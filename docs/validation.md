@@ -17,6 +17,14 @@ The initial hosted build passed both CTest checks in GCC 14.2 release and Addres
 
 The follow-up tests exercise preview and preset saving through the CLI, monotone masks and flicker, reduced motion, cross-host acquisition, stale-generation rejection, and interruption before the old host closes. The POSIX emulator uses a real pseudo-terminal and checks exclusive open, data readiness, and hangup.
 
+## Windows and eGPU hardware harness
+
+The [Windows and eGPU bench guide](../tools/bench/README.md) and all harness files are checked into `tools/bench`. Start at section 0 from the repository root using the existing files. The harness uses Python 3.11 or newer and requires no Python packages.
+
+Run the offline tests with `py -3 -m unittest discover -s tools/bench -v` on Windows or `python3 -m unittest discover -s tools/bench -v` on Linux. On the Windows bench, then run the guide's `bench.py regression` command against the built native agent and desktop. Windows CI runs the same offline regression with the desktop included. Use a local, unlocked session and start with read-only inventory and direct USB. Sleep, animation, partial-selection and lock captures require `--confirm-active` and completed route evidence. The Windows monitor probe reads capabilities and brightness bounds.
+
+Save captures in the ignored `bench-results/` directory or outside the repository. Manifests and raw logs can include local paths and device identifiers. Keep actual observations and traces local unless redacted for a deliberate share. The example evidence and trial files are blank templates. The optional QPC timing hooks require the reviewed source revision named in the guide and a separate worktree. Host-clock spans and offline regressions cannot establish physical panel wake or eGPU/KVM behavior.
+
 ## AW3926QW bench
 
 Use the same GPU, cable, port, monitor firmware and Windows build you intend to run. Record those details without a service tag. Start in dry run with the window visible and let it log transitions during a short controlled session.

@@ -42,6 +42,19 @@ jobs:
       - name: Build Rust desktop
         working-directory: desktop
         run: cargo build --locked --release
+      - name: Test the Windows bench harness offline
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tools/bench -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/bench/bench.py regression --build build --exe build/Release/pressense.exe --desktop desktop/target/release/pressense-desktop.exe --out build/bench-regression
+          $status = $LASTEXITCODE
+          Get-Content build/bench-regression/regression.json
+          if ($status -ne 0) {
+            Get-ChildItem build/bench-regression -Filter '*.txt' | Get-Content
+            exit $status
+          }
       - name: Package and smoke-test extracted desktop
         shell: pwsh
         run: |

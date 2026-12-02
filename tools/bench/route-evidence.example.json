@@ -1,0 +1,16 @@
+{
+  "port": "COM7",
+  "route": "direct",
+  "os_sleep_observed": false,
+  "fresh_frames_while_dark": false,
+  "manual_recovery_tested": false,
+  "host_remained_awake": false,
+  "local_console": false,
+  "kvm_sleep_usb_verified": false,
+  "evidence": "",
+  "monitor_firmware": null,
+  "gpu_link": null,
+  "windows_build": null,
+  "recorded_utc": null,
+  "direct_sleep_validated": false
+}

@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "status": "not_run",
+  "source_commit": null,
+  "agent_sha256": null,
+  "hardware": {
+    "monitor": "AW3926QW", "firmware": null, "gpu": null, "gpu_driver": null,
+    "egpu_enclosure": null, "thunderbolt_port": null, "video_cable_and_port": null,
+    "usb_route": null, "com_port": null, "bridge_board_and_firmware": null,
+    "radar_firmware": null, "windows_build": null, "power_plan": null,
+    "display_layout": null, "hdr_refresh_vrr": null, "os_presence_sensing": null
+  },
+  "cases": [],
+  "power_measurements": [],
+  "limitations": ["No hardware measurements have been performed."]
+}

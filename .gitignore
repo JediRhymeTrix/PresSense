@@ -6,3 +6,6 @@
 *.user
 
 /desktop/target/
+
+/bench-results/
+/tools/bench/__pycache__/
