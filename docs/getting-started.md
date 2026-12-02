@@ -65,3 +65,18 @@ Keep the shade off during first tuning. In dry run, start calibration and leave 
 See [Display controls](display-controls.md) for distance behavior and monitor capabilities. See [Animation presets](animation-presets.md) for all effects and the local editor.
 
 Profiles accept ASCII key/value lines, blank lines and `#` comments. Use one assignment per setting. An invalid reload retains the last valid profile. A valid reload resets presence and clears any active shade.
+
+## Build and test the desktop
+
+Install a C++20 compiler, CMake and Rust from the pinned toolchain in `desktop/rust-toolchain.toml`. On Linux, install OpenGL and the X11 or Wayland development and runtime libraries needed by your distribution. From the repo root:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+cd desktop
+cargo test --locked
+cargo build --locked --release
+```
+
+On macOS and Linux run `./target/release/pressense-desktop --native ../build/pressense --demo` from `desktop`. On Windows run `.\target\release\pressense-desktop.exe --native ..\build\Release\pressense.exe --demo` from that folder. See the [desktop guide](desktop.md) for live operation and replay testing.

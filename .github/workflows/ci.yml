@@ -2,8 +2,10 @@ name: CI
 
 on:
   push:
+    branches: ['**']
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -40,34 +42,40 @@ jobs:
       - name: Build Rust desktop
         working-directory: desktop
         run: cargo build --locked --release
-      - name: Smoke-test portable layout
+      - name: Package and smoke-test extracted desktop
         shell: pwsh
         run: |
           $nativeDir = if ($IsWindows) { "build/Release" } else { "build" }
           $ext = if ($IsWindows) { ".exe" } else { "" }
           $fixture = Join-Path $PWD "$nativeDir/pressense_desktop_pipe_fixture$ext"
-          $portable = Join-Path $PWD "build/portable-unused"
+          $scratchProfile = Join-Path $PWD "build/portable-unused"
           $package = Join-Path $PWD "PresSense-portable"
-          New-Item -ItemType Directory $package | Out-Null
-          Copy-Item "$nativeDir/pressense$ext", "desktop/target/release/pressense-desktop$ext", "config.example.conf" $package
-          Copy-Item -Recurse docs $package
-          $application = Join-Path $package "pressense-desktop$ext"
-          $arguments = "--portable `"$portable`" --self-test --pipe-fixture `"$fixture`""
-          $test = Start-Process -FilePath $application -ArgumentList $arguments -Wait -PassThru
-          if ($test.ExitCode -ne 0) { exit $test.ExitCode }
-          if (Test-Path $portable) { throw "Portable self-test unexpectedly wrote settings" }
+          $extracted = Join-Path $PWD "build/extracted"
+          New-Item -ItemType Directory $package, $extracted | Out-Null
+          Copy-Item "$nativeDir/pressense$ext", "desktop/target/release/pressense-desktop$ext", "config.example.conf", "docs/START-HERE.md" $package
           if ($IsWindows) {
-            Compress-Archive -Path $package -DestinationPath "PresSense-experimental-windows-x64.zip"
+            Compress-Archive -Path $package -DestinationPath "PresSense-windows-x64.zip"
+            Expand-Archive -Path "PresSense-windows-x64.zip" -DestinationPath $extracted
           } else {
-            tar -czf "PresSense-experimental-${{ runner.os }}-${{ runner.arch }}.tar.gz" PresSense-portable
+            $platform = if ($IsMacOS) { "macos-arm64" } else { "linux-x64" }
+            tar -czf "PresSense-$platform.tar.gz" PresSense-portable
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            tar -xzf "PresSense-$platform.tar.gz" -C $extracted
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+          $application = Join-Path $extracted "PresSense-portable/pressense-desktop$ext"
+          $arguments = "--portable `"$scratchProfile`" --self-test --pipe-fixture `"$fixture`""
+          $test = Start-Process -FilePath $application -ArgumentList $arguments -Wait -PassThru
+          if ($test.ExitCode -ne 0) { exit $test.ExitCode }
+          if (Test-Path $scratchProfile) { throw "Portable self-test unexpectedly wrote settings" }
       - name: Retain verified portable build
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: PresSense-experimental-${{ runner.os }}-${{ runner.arch }}
-          path: PresSense-experimental-*
+          name: PresSense-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            PresSense-windows-x64.zip
+            PresSense-*.tar.gz
           if-no-files-found: error
           retention-days: 14
   firmware:
@@ -91,3 +99,19 @@ jobs:
           idf.py -C firmware -B "$PWD/firmware/build-commissioning" -DIDF_TARGET=esp32c3 \
             -DSDKCONFIG=build-commissioning/sdkconfig \
             -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.commissioning" build
+
+      - name: Package default USB firmware and inspect ESP32-C3 images
+        shell: bash
+        run: |
+          source /opt/esp/idf/export.sh
+          esptool.py --chip esp32c3 image_info firmware/build/bootloader/bootloader.bin
+          esptool.py --chip esp32c3 image_info firmware/build/pressense_bridge.bin
+          python .github/scripts/package-firmware.py firmware/build PresSense-esp32c3-super-mini.zip
+      - name: Retain verified default firmware
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: PresSense-firmware
+          path: PresSense-esp32c3-super-mini.zip
+          if-no-files-found: error
+          retention-days: 14

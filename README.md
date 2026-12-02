@@ -1,49 +1,59 @@
 # PresSense
 
-PresSense dims selected displays when you leave your desk and restores them on return. An ESP32-C3 bridges the HLK-LD2410C radar over native USB. Each host keeps its own profiles and controls its own displays. Radar data stays local.
+**Step away and your selected displays dim. Come back and they clear.** PresSense uses a small desk radar over USB to detect presence and run display and idle actions locally on Windows and macOS.
+
+[**Download the private preview**](https://github.com/JediRhymeTrix/PresSense/releases) · [Quick start](#quick-start) · [Compatible hardware](docs/hardware.md) · [Build status](https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml) · [Changelog](CHANGELOG.md)
+
+![PresSense desktop Live Telemetry view with synthetic radar gate values and presence status](docs/media/desktop-replay.png)
+
+*PresSense desktop running its built-in replay. The sensor readings in this screenshot are synthetic.*
 
 ## Quick start
 
-1. Open the desktop app beside its matching native `pressense` executable. Use **Play demo** to explore presence and animation without a radar. Start with `pressense-desktop --demo --portable ./profile` to keep settings beside a portable build.
-2. Follow the [hardware and firmware guide](docs/getting-started.md), connect a USB data cable, and select the bridge under **Devices & updates**. Start monitoring with the display fields blank to confirm presence in dry run.
-3. Choose one SDR monitor or an explicit [display group](docs/display-groups.md). Tune each target in the local profiles and confirm immediate restore before using automatic dimming.
+1. Download the portable archive for your platform from [Releases](https://github.com/JediRhymeTrix/PresSense/releases). Repository access is required. Verify it against `SHA256SUMS` using the [download guide](docs/releases.md#verify-a-download).
+2. Extract the entire archive so the desktop app and its companion agent stay in the same folder. Start the no-hardware demo from that folder.
 
-To build from source:
+   **Windows x64** (PowerShell)
 
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
-(cd desktop && cargo build --locked --release)
-desktop/target/release/pressense-desktop --native "$PWD/build/pressense" --demo
-```
+   ```powershell
+   .\pressense-desktop.exe --demo
+   ```
 
-Use CMake 3.25+, a C++20 compiler, and pinned Rust 1.88.0. Visual Studio builds place `pressense.exe` under `build/Release`. The standalone command supports synthetic replay, profile validation, preset preview, display group validation, and native monitoring where supported.
+   **macOS Apple silicon or Linux x64** (Terminal)
 
-## Platform and hardware status
+   ```sh
+   ./pressense-desktop --demo
+   ```
 
-| Platform or device | Status |
+3. In **Live telemetry**, watch the replay switch between presence and absence. Open **Effects** to preview presets. To use your own hardware, follow [the wiring and firmware setup](docs/hardware.md), select the bridge in **Devices & updates**, and verify its live heartbeat before enabling a display effect. **Restore & pause** immediately clears PresSense effects and stops monitoring.
+
+Use `--portable ./profile` if you want settings beside the extracted app. Portable mode disables login-launch changes. Packages are unsigned and distributed only inside this private repository.
+
+## Make the desk respond to you
+
+| What you want | What PresSense provides |
 | --- | --- |
-| Windows x64 | Native dry run and experimental click-through SDR overlays. Display groups, tray and per-user login launch. |
-| macOS Apple silicon | Native dry run and experimental SDR overlays. Separate local install, menu-bar and per-user login launch. KVM and accessory approval need a bench check. |
-| Linux X11 and Wayland | Build, replay, profile editing, preset preview and group validation. Live display control is a feasibility track. |
-| ESP32-C3 Super Mini + HLK-LD2410C | UART radar bridge with local calibration and USB Serial/JTAG. Flash using the verified board variant and documented ESP-IDF process. |
-| Dell Alienware AW3926QW | First planned physical target. Test KVM input routing and SDR mode. Leave OLED care under monitor control. |
+| A less distracting empty desk | Fade selected SDR displays to a configurable shade. Choose fixed or distance-based shading, a preset or your own declarative effect. |
+| Different behavior on each screen | Assign displays to groups and override effects per display. PresSense restores each targeted display independently. |
+| A calmer animation | Preview effects and adjust intensity, motion and the effect-local black point without changing monitor calibration. |
+| Normal OS behavior when you leave | Optionally keep the display or system awake during presence. On Windows, optionally lock after confirmed absence and a grace period. |
+| A dashboard you can put away | Keep sensor automation running in the Windows tray or macOS menu bar. Live readings stream into the app only while the Live telemetry view is visible and focused. |
 
-The [validation checklist](docs/validation.md) separates automated coverage from monitor, USB power, resume, HDR and audio checks. [Private release documentation](docs/releases.md) describes build verification and artifact scope.
+## Platforms and hardware
 
-## Documentation
+| Target | Available in the preview | Scope |
+| --- | --- | --- |
+| Windows x64 | Native desktop, headless agent, tray, portable settings, keep-awake and delayed lock | Experimental monitor-scoped SDR shading |
+| macOS Apple silicon | Native desktop, headless agent, menu bar, portable settings and keep-awake | Experimental monitor-scoped SDR shading |
+| Linux x64 | Native desktop, replay, effect preview, headless validation | Linux compositor control remains future work |
+| ESP32-C3 Super Mini + Hi-Link LD2410C | Default USB bridge image and separate source-only commissioning variant | Check your board and wiring before flashing. The Alienware AW3926QW is the reference setup. |
 
-| Guide | Covers |
-| --- | --- |
-| [Desktop](docs/desktop.md) | Live telemetry, portable mode, diagnostics, signed local update staging |
-| [Display groups](docs/display-groups.md) | Identity, group defaults and individual settings |
-| [Presence actions](docs/presence-actions.md) | Optional native idle assertions and Windows auto-lock |
-| [Animation presets](docs/animation-presets.md) | Opacity, distance, black point and custom effects |
-| [Hardware setup](docs/getting-started.md), [macOS](docs/macos.md), [handoff](docs/host-handoff.md) | Wiring, accessory approval, firmware and KVM |
-| [Linux feasibility](docs/linux.md) | X11, Wayland, replay and future display backends |
-| [Architecture](docs/architecture.md), [decisions](docs/adr), [protocol](docs/protocol.md) | Runtime ownership, lifecycles and data formats |
-| [Display controls](docs/display-controls.md), [roadmap](docs/roadmap.md) | SDR and HDR limits, OLED care and upcoming work |
-| [Prior work](docs/prior-work.md), [contributing](CONTRIBUTING.md), [security](SECURITY.md) | Provenance, project practices and private reporting |
+The preview preserves display and audio topology. It uses a removable shade, and Dell’s built-in OLED care remains under monitor control. Automatic monitor standby, DDC brightness writes, unattended unlock, physical monitor validation and a production update feed are outside this preview. See [display controls](docs/display-controls.md), [presence actions](docs/presence-actions.md) and the [KVM setup](docs/host-handoff.md).
 
-PresSense is private pending a licensing decision.
+## Privacy and support
+
+Radar processing stays local. Live telemetry uses one volatile sample, with no reading history or external transmission. A USB interruption, stale data, loss of display ownership, or pause cancels display effects. Windows and macOS use independent local profiles. The [hardware guide](docs/hardware.md) covers radar Bluetooth commissioning and KVM handoff.
+
+- [Start here and troubleshoot](docs/START-HERE.md) · [Desktop controls](docs/desktop.md) · [Multiple displays](docs/display-groups.md)
+- [Build from source and verify](docs/getting-started.md#build-and-test-the-desktop) · [Architecture](docs/architecture.md) · [Validation and hardware checklist](docs/validation.md)
+- [Release process](docs/releases.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Private security reports](SECURITY.md)
