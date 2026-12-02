@@ -4,3 +4,5 @@
 /firmware/sdkconfig.old
 /config.local.conf
 *.user
+
+/desktop/target/

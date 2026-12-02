@@ -9,3 +9,7 @@ The target state byte and summary distances do not drive PresSense policy. For e
 ## Replay
 
 Each line contains a nondecreasing millisecond timestamp (0 to 86,400,000), a space, and either an unspaced hexadecimal USB chunk or one of `tick`, `pause`, `resume`, `disconnect`, or `connect`. Replay starts with an attached link. Between disconnect and connect, sensor bytes are ignored. Blank lines and lines beginning with `#` are allowed. Chunks can split or concatenate reports. `tick` advances the watchdog and fade in virtual time. EOF resets the display. The supplied fixture is synthetic and contains errors and fragmented data on purpose.
+
+## Desktop companion
+
+The desktop helper uses inherited stdin and stdout. The UI sends `S <positive-epoch>` for a new subscription and `U` to unsubscribe. Both commands end in LF. The helper emits `PS2 <epoch> <monotonic-ms> <event>` for `attached`, `hold`, `resumed` or `lost`. A reading is `PS2 <epoch> <monotonic-ms> frame <state> <gate> <display-ok> <9 motion energies> <9 still energies>`. A missing gate is `-1`. Display status aggregates the currently configured targets. The serial loop never writes to the desktop pipe. The mailbox keeps one status and one reading, caps samples at eight per second, and drops both on unsubscribe. EOF exits the helper.

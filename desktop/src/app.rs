@@ -1,0 +1,1277 @@
+use std::path::{Path, PathBuf};
+use std::sync::{atomic::Ordering, mpsc};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, Frame, RichText, Sense, Stroke, Vec2};
+
+use crate::{
+    native::{self, Live, Paths, Preferences, DEFAULT_PROFILE},
+    platform::{self, Action, Tray},
+    telemetry::{Event, Frame as Reading, Link, Presence, Sensor, View},
+    updates::{self, Candidate, Channel},
+};
+
+const BACK: Color32 = Color32::from_rgb(16, 20, 27);
+const PANEL: Color32 = Color32::from_rgb(24, 30, 40);
+const BORDER: Color32 = Color32::from_rgb(43, 53, 67);
+const TEXT: Color32 = Color32::from_rgb(235, 240, 245);
+const MUTED: Color32 = Color32::from_rgb(165, 182, 200);
+const MINT: Color32 = Color32::from_rgb(123, 228, 198);
+const AMBER: Color32 = Color32::from_rgb(249, 196, 122);
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Page {
+    Live,
+    Effects,
+    Devices,
+    Settings,
+}
+
+impl Page {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Live => "Live telemetry",
+            Self::Effects => "Effects",
+            Self::Devices => "Devices & updates",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+struct Replay {
+    timeline: Vec<(u64, Event)>,
+    start: Instant,
+    cursor: usize,
+    sensor: Sensor,
+}
+
+impl Replay {
+    fn tick(&mut self, now: Instant) -> Duration {
+        let elapsed = now.saturating_duration_since(self.start).as_millis() as u64;
+        let end = self.timeline.last().map_or(0, |entry| entry.0) + 1300;
+        if elapsed >= end {
+            self.start = now;
+            self.cursor = 0;
+            self.sensor = Sensor::default();
+            return Duration::from_millis(1);
+        }
+        while let Some(&(ms, event)) = self.timeline.get(self.cursor) {
+            if ms > elapsed {
+                return Duration::from_millis(ms - elapsed);
+            }
+            self.sensor
+                .accept(self.start + Duration::from_millis(ms), event);
+            self.cursor += 1;
+        }
+        Duration::from_millis(end - elapsed)
+    }
+}
+
+#[derive(Clone)]
+struct Profile(String);
+
+impl Profile {
+    fn value(&self, key: &str) -> &str {
+        let read = |text: &str| {
+            text.lines().any(|line| {
+                line.split_once('=')
+                    .is_some_and(|(name, _)| name.trim() == key)
+            })
+        };
+        let text = if read(&self.0) {
+            self.0.as_str()
+        } else {
+            DEFAULT_PROFILE
+        };
+        text.lines()
+            .filter_map(|line| line.split_once('='))
+            .find(|(name, _)| name.trim() == key)
+            .map_or("", |(_, value)| {
+                value.split('#').next().unwrap_or_default().trim()
+            })
+    }
+
+    fn set(&mut self, key: &str, value: impl ToString) {
+        let setting = format!("{key}={}", value.to_string());
+        let mut replaced = false;
+        let mut result = String::with_capacity(self.0.len() + setting.len() + 1);
+        for line in self.0.lines() {
+            if !replaced
+                && line
+                    .split_once('=')
+                    .is_some_and(|(name, _)| name.trim() == key)
+            {
+                result.push_str(&setting);
+                replaced = true;
+            } else {
+                result.push_str(line);
+            }
+            result.push('\n');
+        }
+        if !replaced {
+            result.push_str(&setting);
+            result.push('\n');
+        }
+        self.0 = result;
+    }
+
+    fn number(&self, key: &str) -> u64 {
+        self.value(key).parse().unwrap_or_default()
+    }
+
+    fn slider(
+        &mut self,
+        ui: &mut egui::Ui,
+        key: &str,
+        label: &str,
+        range: std::ops::RangeInclusive<u64>,
+    ) {
+        let mut current = self.number(key).clamp(*range.start(), *range.end());
+        if ui
+            .add(egui::Slider::new(&mut current, range).text(label))
+            .changed()
+        {
+            self.set(key, current);
+        }
+    }
+}
+
+pub struct Desktop {
+    paths: Paths,
+    executable: PathBuf,
+    prefs: Preferences,
+    profile: Profile,
+    page: Page,
+    live: Option<Live>,
+    replay: Option<Replay>,
+    ports: Vec<String>,
+    displays: String,
+    tray: Option<Tray>,
+    tray_rx: mpsc::Receiver<Action>,
+    hidden: bool,
+    closing: bool,
+    login: bool,
+    notice: String,
+    preview: Vec<Vec<Vec<u8>>>,
+    preview_index: usize,
+    playing: Option<Instant>,
+    doctor: bool,
+    feed: String,
+    key: String,
+    channel: Channel,
+    candidate: Option<Candidate>,
+    check: Option<mpsc::Receiver<Result<Candidate, String>>>,
+}
+
+fn theme(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(10., 9.);
+    style.spacing.button_padding = Vec2::new(12., 8.);
+    style.spacing.interact_size.y = 27.;
+    style.visuals = egui::Visuals::dark();
+    style.visuals.panel_fill = BACK;
+    style.visuals.window_fill = PANEL;
+    style.visuals.extreme_bg_color = BACK;
+    style.visuals.override_text_color = Some(TEXT);
+    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(34, 43, 56);
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(34, 43, 56);
+    style.visuals.selection.bg_fill = Color32::from_rgb(34, 71, 69);
+    ctx.set_style(style);
+}
+
+fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    Frame::new()
+        .fill(PANEL)
+        .corner_radius(12)
+        .stroke(Stroke::new(1., BORDER))
+        .inner_margin(16)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            content(ui);
+        });
+}
+
+fn muted(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).color(MUTED));
+}
+
+fn action(ui: &mut egui::Ui, text: &str) -> bool {
+    ui.add(
+        egui::Button::new(
+            RichText::new(text)
+                .color(Color32::from_rgb(10, 29, 24))
+                .strong(),
+        )
+        .fill(MINT)
+        .stroke(Stroke::NONE),
+    )
+    .clicked()
+}
+
+fn header(ui: &mut egui::Ui, page: Page, subtitle: &str) {
+    ui.label(RichText::new(page.label()).size(32.).strong());
+    muted(ui, subtitle);
+    ui.add_space(10.);
+}
+
+fn local_preferences(path: &Path) -> Result<Preferences, String> {
+    match native::read(path, 4096)? {
+        Some(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+        None => Ok(Preferences::default()),
+    }
+}
+
+fn local_profile(path: &Path) -> Result<String, String> {
+    match native::read(path, 8192)? {
+        Some(bytes) => String::from_utf8(bytes).map_err(|error| error.to_string()),
+        None => Ok(DEFAULT_PROFILE.into()),
+    }
+}
+
+impl Desktop {
+    pub fn new(
+        ctx: &egui::Context,
+        paths: Paths,
+        executable: PathBuf,
+        demo: bool,
+        background: bool,
+    ) -> Self {
+        theme(ctx);
+        let mut notice = String::new();
+        let prefs = local_preferences(&paths.prefs).unwrap_or_else(|error| {
+            notice = error;
+            Preferences::default()
+        });
+        let profile = Profile(local_profile(&paths.profile).unwrap_or_else(|error| {
+            notice = error;
+            DEFAULT_PROFILE.into()
+        }));
+        let (send, tray_rx) = mpsc::channel();
+        Tray::bind(ctx, send);
+        let login = !paths.portable && platform::login_enabled();
+        let mut app = Self {
+            paths,
+            executable,
+            prefs,
+            profile,
+            login,
+            notice,
+            tray_rx,
+            page: Page::Live,
+            live: None,
+            replay: None,
+            tray: None,
+            hidden: false,
+            closing: false,
+            ports: Vec::new(),
+            displays: String::new(),
+            preview: Vec::new(),
+            preview_index: 0,
+            playing: None,
+            doctor: false,
+            feed: String::new(),
+            key: String::new(),
+            channel: Channel::App,
+            candidate: None,
+            check: None,
+        };
+        app.apply_tray();
+        if demo {
+            app.demo();
+        } else {
+            app.refresh();
+            if background && app.prefs.start_at_login {
+                app.start(ctx);
+            }
+        }
+        if background && app.tray.is_some() {
+            app.hide(ctx);
+        }
+        app
+    }
+
+    fn refresh(&mut self) {
+        match native::discover() {
+            Ok(ports) => {
+                if self.prefs.port.is_empty() && ports.len() == 1 {
+                    self.prefs.port = ports[0].clone();
+                }
+                self.ports = ports;
+            }
+            Err(error) => self.notice = error,
+        }
+    }
+
+    fn apply_tray(&mut self) {
+        if self.prefs.tray && platform::SUPPORTED {
+            if self.tray.is_none() {
+                match Tray::open() {
+                    Ok(tray) => self.tray = Some(tray),
+                    Err(error) => self.notice = error,
+                }
+            }
+        } else {
+            self.tray = None;
+        }
+    }
+
+    fn hide(&mut self, ctx: &egui::Context) {
+        self.hidden = true;
+        self.playing = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    fn restore(&mut self) {
+        self.live = None;
+        self.replay = None;
+        self.playing = None;
+        self.notice = "Monitoring paused. The PresSense overlay is removed.".into();
+    }
+
+    fn demo(&mut self) {
+        self.live = None;
+        match native::replay(&self.paths.agent) {
+            Ok(timeline) => {
+                self.replay = Some(Replay {
+                    timeline,
+                    start: Instant::now(),
+                    cursor: 0,
+                    sensor: Sensor::default(),
+                });
+                self.notice.clear();
+            }
+            Err(error) => self.notice = error,
+        }
+    }
+
+    fn save_preferences(&self) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(&self.prefs).map_err(|error| error.to_string())?;
+        native::save_file(&self.paths.prefs, &bytes)
+    }
+
+    fn start(&mut self, ctx: &egui::Context) {
+        if self.live.is_some() {
+            return;
+        }
+        self.replay = None;
+        let result = (|| {
+            if !platform::SUPPORTED || self.prefs.port.is_empty() {
+                return Err("Select a USB serial data port on Windows or macOS first.".into());
+            }
+            if !self.paths.profile.is_file() {
+                native::save_profile(&self.paths, &self.profile.0)?;
+            }
+            let actual = Profile(local_profile(&self.paths.profile)?);
+            let stale = Duration::from_millis(actual.number("stale_ms").clamp(200, 10000));
+            self.save_preferences()?;
+            Live::start(&self.paths, &self.prefs, stale, ctx)
+        })();
+        match result {
+            Ok(live) => {
+                self.live = Some(live);
+                self.notice.clear();
+            }
+            Err(error) => self.notice = error,
+        }
+    }
+
+    fn save(&mut self, ctx: &egui::Context) {
+        if !self.prefs.overlay.is_empty() && !self.prefs.groups.is_empty() {
+            self.notice = "Choose a single display or a group manifest.".into();
+            return;
+        }
+        if !self.prefs.groups.is_empty() {
+            let validated = native::with_profile(&self.profile.0, |file| {
+                native::output(
+                    native::command(&self.paths.agent)
+                        .arg("display-plan")
+                        .arg(file)
+                        .arg(&self.prefs.groups),
+                )
+            });
+            if let Err(error) = validated {
+                self.notice = error;
+                return;
+            }
+        }
+        match native::save_profile(&self.paths, &self.profile.0)
+            .and_then(|()| self.save_preferences())
+        {
+            Ok(()) => {
+                if self.live.take().is_some() {
+                    self.start(ctx);
+                    if self.live.is_none() {
+                        return;
+                    }
+                }
+                self.notice = "Profile saved on this computer.".into();
+            }
+            Err(error) => self.notice = error,
+        }
+    }
+
+    fn sync_view(&mut self, ctx: &egui::Context) -> View {
+        let view = ctx.input(|input| View {
+            selected: self.page == Page::Live,
+            focused: input.viewport().focused.unwrap_or(input.focused),
+            minimized: input.viewport().minimized.unwrap_or(false),
+            hidden: self.hidden || self.closing,
+            closing: input.viewport().close_requested(),
+        });
+        if let Some(live) = &mut self.live {
+            if let Err(error) = live.view(view.active()) {
+                self.live = None;
+                self.notice = error;
+            }
+        }
+        view
+    }
+
+    fn status(&self, now: Instant) -> (Link, Option<Reading>, Option<Instant>) {
+        if let Some(live) = &self.live {
+            if let Ok(inbox) = live.inbox.lock() {
+                return inbox.sensor.view(now, live.stale);
+            }
+        }
+        if let Some(replay) = &self.replay {
+            return replay.sensor.view(now, Duration::from_millis(500));
+        }
+        (Link::Waiting, None, None)
+    }
+
+    fn overview(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        view: bool,
+        link: Link,
+        reading: Option<Reading>,
+    ) {
+        header(ui, Page::Live, "Presence, radar signal and display status.");
+        let running = self.live.is_some() || self.replay.is_some();
+        let demo = self.replay.is_some();
+        let (headline, description) = match (link, reading.map(|frame| frame.presence)) {
+            _ if running && !view => (
+                "Telemetry paused",
+                "Focus this window to see current radar gates.",
+            ),
+            (Link::Held, _) => (
+                "Session held",
+                "Dimming stays suspended until the local session returns.",
+            ),
+            (Link::Stale, _) => (
+                "Signal stale",
+                "Radar reports stopped. The native agent restores the display.",
+            ),
+            (_, Some(Presence::Present)) => ("Present", "Fresh, valid radar reports are arriving."),
+            (_, Some(Presence::Pending)) => (
+                "Absence pending",
+                "The configured absence timer is running.",
+            ),
+            (_, Some(Presence::Away)) => ("Away", "The configured absence effect is active."),
+            (Link::Validating | Link::Tracking, _) => (
+                "Waiting for presence",
+                "A fresh validated sample establishes local ownership.",
+            ),
+            _ if running => (
+                "Waiting for sensor",
+                "Connect the bridge or check USB routing and accessory approval.",
+            ),
+            _ => (
+                "Monitoring paused",
+                "Connect a sensor or try a synthetic radar recording.",
+            ),
+        };
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(headline).strong().size(29.));
+                if demo {
+                    ui.label(RichText::new("Replay").color(AMBER));
+                }
+            });
+            muted(ui, description);
+            ui.horizontal_wrapped(|ui| {
+                if running {
+                    if action(ui, "Restore & pause") {
+                        self.restore();
+                    }
+                } else {
+                    if action(ui, "Play demo") {
+                        self.demo();
+                    }
+                    if ui
+                        .add_enabled(platform::SUPPORTED, egui::Button::new("Start monitoring"))
+                        .clicked()
+                    {
+                        self.start(ctx);
+                    }
+                }
+                if ui.button("Device setup").clicked() {
+                    self.page = Page::Devices;
+                }
+            });
+        });
+        ui.add_space(7.);
+        ui.columns(3, |columns| {
+            let owner = match link {
+                Link::Tracking if demo => "Replay source",
+                Link::Tracking => "Local sensor",
+                Link::Held => "Suspended",
+                Link::Validating => "Validating",
+                _ => "None",
+            };
+            metric(&mut columns[0], "Sensor ownership", owner);
+            let gate = reading
+                .and_then(|value| value.gate)
+                .map_or("—".into(), |gate| format!("Gate {gate}"));
+            metric(&mut columns[1], "Strongest return", &gate);
+            let display = if self.live.as_ref().is_some_and(|live| live.overlay) {
+                if reading.is_some_and(|frame| !frame.display_ok) {
+                    "Unavailable"
+                } else if link == Link::Tracking {
+                    "SDR overlay"
+                } else {
+                    "Restored"
+                }
+            } else {
+                "Dry run"
+            };
+            metric(&mut columns[2], "Display", display);
+        });
+        ui.add_space(7.);
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Gate energy");
+                ui.label(RichText::new("Motion").color(MINT));
+                ui.label(RichText::new("Still").color(AMBER));
+            });
+            graph(ui, reading);
+        });
+    }
+
+    fn effects(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        header(
+            ui,
+            Page::Effects,
+            "Build a preset and preview it on a synthetic SDR ramp.",
+        );
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let mut animation = self.profile.value("animation").to_string();
+                egui::ComboBox::from_id_salt("effect")
+                    .selected_text(&animation)
+                    .show_ui(ui, |ui| {
+                        for (key, label) in [
+                            ("instant", "Instant"),
+                            ("linear", "Linear"),
+                            ("ease", "Ease in/out"),
+                            ("crt", "CRT"),
+                            ("spiral", "Spiral"),
+                            ("wave", "Wave"),
+                            ("flicker", "Flicker"),
+                            ("dissolve", "Dissolve"),
+                        ] {
+                            ui.selectable_value(&mut animation, key.into(), label);
+                        }
+                    });
+                if animation != self.profile.value("animation") {
+                    self.profile.set("animation", animation);
+                }
+                let mut distance = self.profile.value("target") == "distance";
+                if ui
+                    .checkbox(&mut distance, "Distance-based dimming")
+                    .changed()
+                {
+                    self.profile
+                        .set("target", if distance { "distance" } else { "fixed" });
+                }
+                let mut reduced = self.profile.value("reduced_motion") == "true";
+                if ui.checkbox(&mut reduced, "Reduce motion").changed() {
+                    self.profile.set("reduced_motion", reduced);
+                    self.playing = None;
+                }
+            });
+            self.profile
+                .slider(ui, "opacity", "Away opacity (%)", 1..=95);
+            self.profile
+                .slider(ui, "fade_ms", "Duration (ms)", 0..=10000);
+            self.profile
+                .slider(ui, "effect_intensity", "Effect intensity (%)", 0..=100);
+            self.profile
+                .slider(ui, "effect_black_point", "Effect black point (%)", 0..=35);
+            muted(ui,"Black point controls the effect’s shading curve. The app leaves display calibration and HDR settings alone.");
+            if self.profile.value("target") == "distance" {
+                egui::CollapsingHeader::new("Distance target").show(ui, |ui| {
+                    let far = self.profile.number("distance_far_gate").clamp(1, 8);
+                    self.profile
+                        .slider(ui, "distance_near_gate", "Near gate", 0..=far - 1);
+                    let near = self.profile.number("distance_near_gate").min(7);
+                    self.profile
+                        .slider(ui, "distance_far_gate", "Far gate", near + 1..=8);
+                    self.profile
+                        .slider(ui, "distance_opacity", "Far opacity (%)", 1..=95);
+                    self.profile.slider(
+                        ui,
+                        "distance_debounce_ms",
+                        "Distance debounce (ms)",
+                        0..=2000,
+                    );
+                });
+            }
+            egui::CollapsingHeader::new("Custom effect curve").show(ui, |ui| {
+                let current = self
+                    .profile
+                    .value("effect_curve")
+                    .split(',')
+                    .filter_map(|part| part.trim().parse::<u16>().ok())
+                    .collect::<Vec<_>>();
+                let mut points: [u16; 5] = current.try_into().unwrap_or([0, 250, 500, 750, 1000]);
+                if points[0] != 0
+                    || points[4] != 1000
+                    || points.windows(2).any(|pair| pair[0] > pair[1])
+                {
+                    points = [0, 250, 500, 750, 1000];
+                }
+                let mut changed = false;
+                for index in 1..4 {
+                    let range = points[index - 1]..=points[index + 1];
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut points[index], range)
+                                .text(format!("{}% of transition", index * 25)),
+                        )
+                        .changed();
+                }
+                if ui.button("Reset curve").clicked() {
+                    points = [0, 250, 500, 750, 1000];
+                    changed = true;
+                }
+                if changed {
+                    self.profile.set(
+                        "effect_curve",
+                        points.map(|point| point.to_string()).join(","),
+                    );
+                }
+            });
+        });
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if action(ui, "Preview effect") {
+                    match native::preview(&self.paths.agent, &self.profile.0) {
+                        Ok(preview) => {
+                            self.preview = preview;
+                            let animate = self.profile.value("reduced_motion") != "true"
+                                && self.profile.number("fade_ms") > 0;
+                            self.preview_index = if animate { 0 } else { 20 };
+                            self.playing = animate.then(Instant::now);
+                        }
+                        Err(error) => self.notice = error,
+                    }
+                }
+                if ui.button("Save preset").clicked() {
+                    self.save(ctx);
+                }
+            });
+            if let Some(start) = self.playing {
+                self.preview_index = (start.elapsed().as_millis() * 20
+                    / u128::from(self.profile.number("fade_ms").max(1)))
+                .min(20) as usize;
+                if self.preview_index == 20 {
+                    self.playing = None;
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+            }
+            if let Some(frame) = self.preview.get(self.preview_index) {
+                let (rect, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 155.), Sense::hover());
+                let cell = Vec2::new(rect.width() / 32., rect.height() / 9.);
+                for (y, row) in frame.iter().enumerate() {
+                    for (x, shade) in row.iter().enumerate() {
+                        let origin = rect.min + Vec2::new(x as f32 * cell.x, y as f32 * cell.y);
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(origin, cell + Vec2::splat(0.2)),
+                            0.,
+                            Color32::from_gray(shade * 28),
+                        );
+                    }
+                }
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.preview_index, 0..=20)
+                            .text("Preview position")
+                            .custom_formatter(|index, _| format!("{}%", index as usize * 5)),
+                    )
+                    .changed()
+                {
+                    self.playing = None;
+                }
+            }
+        });
+    }
+
+    fn devices(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        header(
+            ui,
+            Page::Devices,
+            "USB setup, local diagnostics and signed updates.",
+        );
+        card(ui, |ui| {
+            ui.strong("Radar bridge");
+            ui.horizontal_wrapped(|ui| {
+                let label = if self.prefs.port == "auto" {
+                    "Follow a single C3".into()
+                } else {
+                    self.ports
+                        .iter()
+                        .position(|port| port == &self.prefs.port)
+                        .map_or("Select a data port".into(), |index| {
+                            format!("Espressif USB {}", index + 1)
+                        })
+                };
+                egui::ComboBox::from_id_salt("sensor-port")
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        for (index, port) in self.ports.iter().enumerate() {
+                            ui.selectable_value(
+                                &mut self.prefs.port,
+                                port.clone(),
+                                format!("Espressif Serial/JTAG · USB {}", index + 1),
+                            );
+                        }
+                        if cfg!(target_os = "macos") {
+                            ui.selectable_value(
+                                &mut self.prefs.port,
+                                "auto".into(),
+                                "Follow a single C3",
+                            );
+                        }
+                    });
+                if ui.button("Refresh devices").clicked() {
+                    self.refresh();
+                }
+                if self.live.is_some() {
+                    if ui.button("Restore & pause").clicked() {
+                        self.restore();
+                    }
+                } else if ui
+                    .add_enabled(platform::SUPPORTED, egui::Button::new("Start monitoring"))
+                    .clicked()
+                {
+                    self.start(ctx);
+                }
+            });
+            muted(
+                ui,
+                "Connect a USB data cable. With a shared sensor, route USB to the active KVM host.",
+            );
+            if cfg!(target_os = "macos") {
+                muted(ui,"Unlock Apple silicon laptops to approve a new accessory. A powered board may have no serial data.");
+            }
+            egui::CollapsingHeader::new("First firmware installation").show(ui,|ui|{
+                ui.label("Check the board marking and confirm ESP32-C3 and 4 MiB flash. The USB ID alone cannot identify the board.");
+                ui.label("Release PresSense and close other serial monitors. Hold BOOT, tap RESET, then release BOOT if ROM download mode needs manual entry.");
+                ui.label("Use the project’s ESP-IDF flashing guide with the newly enumerated port. Reset and wait for a fresh heartbeat in Live telemetry.");
+            });
+        });
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Doctor");
+                if ui.button("Run local checks").clicked() {
+                    self.refresh();
+                    self.doctor = true;
+                }
+            });
+            if self.doctor {
+                for (label, value) in [
+                    (
+                        "USB data",
+                        if self.ports.is_empty() {
+                            "No supported data port. Check cable, accessory approval and KVM routing."
+                        } else {
+                            "Espressif USB data port detected."
+                        },
+                    ),
+                    (
+                        "Serial & heartbeat",
+                        if self.live.is_some() {
+                            "Open Live telemetry to confirm exclusive ownership and a fresh report."
+                        } else {
+                            "Start monitoring to check serial permissions and heartbeat. Close other serial readers if the port is busy."
+                        },
+                    ),
+                    (
+                        "Display",
+                        if self.prefs.overlay.is_empty() && self.prefs.groups.is_empty() {
+                            "Dry run. Select an explicit monitor under Settings."
+                        } else {
+                            "SDR overlay selected. Check display selection, HDR and KVM handoff on the target machine."
+                        },
+                    ),
+                    (
+                        "Firmware",
+                        "Connected bridge version requires a future on-device version query.",
+                    ),
+                    (
+                        "Login",
+                        if self.login {
+                            "Per-user login launch is enabled."
+                        } else {
+                            "Per-user login launch is disabled."
+                        },
+                    ),
+                    (
+                        "App update",
+                        if self
+                            .candidate
+                            .as_ref()
+                            .is_some_and(|item| item.channel == Channel::App)
+                        {
+                            "Signed candidate verified."
+                        } else {
+                            "Run a local signed update check on demand."
+                        },
+                    ),
+                ] {
+                    ui.strong(label);
+                    muted(ui, value);
+                }
+                muted(ui, "Checks stay local and omit serial IDs.");
+            }
+        });
+        card(ui, |ui| {
+            ui.strong("Local update feed");
+            let previous = self.channel;
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.channel, Channel::App, "Desktop app");
+                ui.selectable_value(&mut self.channel, Channel::Firmware, "Radar firmware");
+            });
+            if self.channel != previous {
+                self.candidate = None;
+            }
+            ui.label("Feed directory");
+            let folder = ui.add(
+                egui::TextEdit::singleline(&mut self.feed)
+                    .hint_text("manifest.json and manifest.sig")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.label("Trusted Ed25519 public key");
+            let key = ui.add(
+                egui::TextEdit::singleline(&mut self.key)
+                    .hint_text("64 hex characters, obtained separately")
+                    .desired_width(f32::INFINITY),
+            );
+            if folder.changed() || key.changed() {
+                self.candidate = None;
+                self.check = None;
+            }
+            if ui
+                .add_enabled(self.check.is_none(), egui::Button::new("Check signed feed"))
+                .clicked()
+            {
+                self.check_feed(ctx);
+            }
+            if self.check.is_some() {
+                ui.spinner();
+            }
+            if let Some(candidate) = &self.candidate {
+                ui.label(format!(
+                    "Verified {} · {} · {}",
+                    candidate.version, candidate.target, candidate.asset
+                ));
+                if candidate.channel == Channel::App
+                    && ui.button("Stage verified app package").clicked()
+                {
+                    let stage = self
+                        .paths
+                        .root
+                        .join("staged")
+                        .join(candidate.version.to_string())
+                        .join(&candidate.asset);
+                    self.notice=match native::save_file(&stage,&candidate.bytes){
+                        Ok(())=>"Verified package staged in the local profile folder. Installation is a separate step.".into(),
+                        Err(error)=>error,
+                    };
+                } else if candidate.channel == Channel::Firmware {
+                    muted(ui,"Package verified for a 4 MiB ESP32-C3 Super Mini. Hardware writes require the ESP-IDF flashing guide.");
+                }
+            }
+        });
+    }
+
+    fn check_feed(&mut self, ctx: &egui::Context) {
+        self.candidate = None;
+        let (send, receive) = mpsc::channel();
+        let directory = PathBuf::from(&self.feed);
+        let key = self.key.clone();
+        let channel = self.channel;
+        let repaint = ctx.clone();
+        match std::thread::Builder::new()
+            .name("pressense-update-check".into())
+            .spawn(move || {
+                let installed =
+                    semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("valid app version");
+                let _ = send.send(updates::verify(
+                    &directory,
+                    &key,
+                    channel,
+                    (channel == Channel::App).then_some(&installed),
+                ));
+                repaint.request_repaint();
+            }) {
+            Ok(_) => self.check = Some(receive),
+            Err(error) => self.notice = error.to_string(),
+        }
+    }
+
+    fn settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        header(
+            ui,
+            Page::Settings,
+            "Tune radar thresholds and choose where PresSense runs.",
+        );
+        card(ui, |ui| {
+            ui.strong("Presence timing");
+            self.profile
+                .slider(ui, "absence_ms", "Absence delay (ms)", 1000..=3_600_000);
+            self.profile
+                .slider(ui, "stale_ms", "Heartbeat timeout (ms)", 200..=10000);
+            let max_return = self.profile.number("stale_ms").saturating_sub(1).min(2000);
+            self.profile
+                .slider(ui, "return_ms", "Return debounce (ms)", 0..=max_return);
+            self.profile.slider(ui, "hysteresis", "Hysteresis", 0..=30);
+            egui::CollapsingHeader::new("Radar thresholds").show(ui, |ui| {
+                muted(
+                    ui,
+                    "Set independent motion and still thresholds. Zero disables a gate.",
+                );
+                for (key, label) in [("motion", "Motion"), ("still", "Still")] {
+                    let raw = self
+                        .profile
+                        .value(key)
+                        .split(',')
+                        .filter_map(|value| value.trim().parse::<u8>().ok())
+                        .collect::<Vec<_>>();
+                    let mut bank: [u8; 9] = raw.try_into().unwrap_or([0; 9]);
+                    let mut changed = false;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(label);
+                        for (index, value) in bank.iter_mut().enumerate() {
+                            changed |= ui
+                                .add(egui::DragValue::new(value).range(0..=100))
+                                .on_hover_text(format!("Gate {index}"))
+                                .changed();
+                        }
+                    });
+                    if changed {
+                        self.profile
+                            .set(key, bank.map(|value| value.to_string()).join(","));
+                    }
+                }
+            });
+        });
+        card(ui, |ui| {
+            ui.strong("Display");
+            muted(ui,"Leave the ID blank for dry run. An explicit display ID enables the experiment’s click-through SDR overlay.");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.prefs.overlay)
+                    .hint_text("Monitor path or display UUID")
+                    .desired_width(f32::INFINITY),
+            );
+            if ui
+                .add_enabled(platform::SUPPORTED, egui::Button::new("List displays"))
+                .clicked()
+            {
+                match native::output(native::command(&self.paths.agent).arg("monitors")) {
+                    Ok(out) => self.displays = String::from_utf8_lossy(&out.stdout).into_owned(),
+                    Err(error) => self.notice = error,
+                }
+            }
+            ui.label("Display group manifest");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.prefs.groups)
+                    .hint_text("Optional path to displays.conf")
+                    .desired_width(f32::INFINITY),
+            );
+            muted(ui, "Use either a single display ID or a group manifest. A manifest selects each display explicitly.");
+            if ui
+                .add_enabled(
+                    !self.prefs.groups.is_empty(),
+                    egui::Button::new("Validate group plan"),
+                )
+                .clicked()
+            {
+                let profile = &self.profile.0;
+                match native::with_profile(profile, |file| {
+                    native::output(
+                        native::command(&self.paths.agent)
+                            .arg("display-plan")
+                            .arg(file)
+                            .arg(&self.prefs.groups),
+                    )
+                }) {
+                    Ok(out) => self.displays = String::from_utf8_lossy(&out.stdout).into_owned(),
+                    Err(error) => self.notice = error,
+                }
+            }
+            if !self.displays.is_empty() {
+                ui.monospace(&self.displays);
+            }
+        });
+        card(ui, |ui| {
+            ui.strong("Background & login");
+            if ui
+                .add_enabled(
+                    platform::SUPPORTED,
+                    egui::Checkbox::new(
+                        &mut self.prefs.tray,
+                        "Keep monitoring in the tray when I close the window",
+                    ),
+                )
+                .changed()
+            {
+                self.apply_tray();
+            }
+            if self.paths.portable {
+                muted(
+                    ui,
+                    "Portable mode keeps saves in the chosen folder and disables OS login changes.",
+                );
+            } else if platform::SUPPORTED {
+                ui.checkbox(
+                    &mut self.prefs.start_at_login,
+                    "Start monitoring on login launch",
+                );
+                let label = if self.login {
+                    "Disable launch at login"
+                } else {
+                    "Enable launch at login"
+                };
+                if ui.button(label).clicked() {
+                    match platform::login(!self.login, &self.executable) {
+                        Ok(()) => {
+                            self.login = !self.login;
+                            self.notice = "Per-user login preference changed.".into();
+                        }
+                        Err(error) => self.notice = error,
+                    }
+                }
+                muted(ui, "Login launch starts in your signed-in desktop session.");
+            } else {
+                muted(
+                    ui,
+                    "Tray and login support are available on Windows and macOS.",
+                );
+            }
+            if action(ui, "Save settings") {
+                self.save(ctx);
+            }
+        });
+    }
+}
+
+impl eframe::App for Desktop {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        while let Ok(event) = self.tray_rx.try_recv() {
+            match event {
+                Action::Open => {
+                    self.hidden = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                Action::Restore => self.restore(),
+                Action::Quit => {
+                    self.closing = true;
+                    self.restore();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        if ctx.input(|input| input.viewport().close_requested()) {
+            if !self.closing && self.tray.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.hide(ctx);
+            } else {
+                self.restore();
+            }
+        }
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.finished.load(Ordering::Acquire))
+        {
+            self.live = None;
+            self.notice="The helper exited. Check the selected display, serial port and any already-running agent.".into();
+        }
+        if let Some(check) = &self.check {
+            match check.try_recv() {
+                Ok(Ok(candidate)) => {
+                    if candidate.channel == self.channel {
+                        self.candidate = Some(candidate);
+                    }
+                    self.check = None;
+                }
+                Ok(Err(error)) => {
+                    self.notice = error;
+                    self.check = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.check = None;
+                    self.notice = "Update check ended early.".into();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let view = self.sync_view(ctx);
+        if view.hidden || view.minimized {
+            return;
+        }
+        let now = Instant::now();
+        let (link, reading, expires) = if view.active() {
+            if let Some(replay) = &mut self.replay {
+                ctx.request_repaint_after(replay.tick(now));
+            }
+            self.status(now)
+        } else {
+            (Link::Waiting, None, None)
+        };
+        if let Some(expires) = expires.filter(|deadline| *deadline > now) {
+            ctx.request_repaint_after(expires - now);
+        }
+
+        egui::SidePanel::left("navigation")
+            .resizable(false)
+            .exact_width(180.)
+            .frame(Frame::new().fill(PANEL).inner_margin(16))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.), Sense::hover());
+                    ui.painter()
+                        .circle_stroke(rect.center(), 8., Stroke::new(1.5, MINT));
+                    ui.painter().circle_filled(rect.center(), 3., MINT);
+                    ui.label(RichText::new("PresSense").strong().size(20.));
+                });
+                ui.add_space(18.);
+                for page in [Page::Live, Page::Effects, Page::Devices, Page::Settings] {
+                    let selected = self.page == page;
+                    let text = RichText::new(page.label()).strong().color(if selected {
+                        MINT
+                    } else {
+                        MUTED
+                    });
+                    if ui
+                        .add(
+                            egui::Button::new(text)
+                                .fill(if selected {
+                                    Color32::from_rgb(31, 63, 63)
+                                } else {
+                                    PANEL
+                                })
+                                .stroke(Stroke::NONE)
+                                .min_size(Vec2::new(ui.available_width(), 36.)),
+                        )
+                        .clicked()
+                    {
+                        self.playing = None;
+                        self.page = page;
+                    }
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    if self.paths.portable {
+                        ui.label(RichText::new("Portable profile").color(MINT));
+                    }
+                    if self.page != Page::Live
+                        && self.live.is_some()
+                        && ui.button("Restore & pause").clicked()
+                    {
+                        self.restore();
+                    }
+                });
+            });
+        if !self.notice.is_empty() {
+            egui::TopBottomPanel::bottom("notice")
+                .frame(Frame::new().fill(PANEL).inner_margin(10))
+                .show(ctx, |ui| {
+                    ui.label(&self.notice);
+                });
+        }
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(BACK).inner_margin(22))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(self.page.label())
+                    .show(ui, |ui| match self.page {
+                        Page::Live => self.overview(ui, ctx, view.active(), link, reading),
+                        Page::Effects => self.effects(ui, ctx),
+                        Page::Devices => self.devices(ui, ctx),
+                        Page::Settings => self.settings(ui, ctx),
+                    });
+            });
+        self.sync_view(ctx);
+    }
+}
+
+fn metric(ui: &mut egui::Ui, label: &str, value: &str) {
+    card(ui, |ui| {
+        muted(ui, label);
+        ui.label(RichText::new(value).size(16.).strong());
+    });
+}
+
+fn graph(ui: &mut egui::Ui, reading: Option<Reading>) {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 157.), Sense::hover());
+    let bottom = rect.bottom() - 22.;
+    let top = rect.top() + 8.;
+    let width = rect.width() / 9.;
+    let painter = ui.painter();
+    for fraction in [0., 0.25, 0.5, 0.75, 1.] {
+        let y = egui::lerp(bottom..=top, fraction);
+        painter.line_segment(
+            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+            Stroke::new(1., BORDER),
+        );
+    }
+    for gate in 0..9 {
+        let center = rect.left() + (gate as f32 + 0.5) * width;
+        let highlighted = reading.and_then(|reading| reading.gate) == Some(gate as u8);
+        if highlighted {
+            let column = egui::Rect::from_min_max(
+                egui::pos2(center - width * 0.39, top),
+                egui::pos2(center + width * 0.39, bottom),
+            );
+            painter.rect_filled(column, 4., Color32::from_rgb(30, 47, 53));
+        }
+        if let Some(reading) = reading {
+            for (offset, energy, color) in [
+                (-0.11, reading.motion[gate], MINT),
+                (0.11, reading.still[gate], AMBER),
+            ] {
+                let x = center + offset * width;
+                let y = bottom - (bottom - top) * f32::from(energy) / 100.;
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(x - width * 0.08, y),
+                        egui::pos2(x + width * 0.08, bottom),
+                    ),
+                    2.,
+                    color,
+                );
+            }
+        }
+        painter.text(
+            egui::pos2(center, bottom + 13.),
+            egui::Align2::CENTER_CENTER,
+            gate,
+            egui::FontId::monospace(12.),
+            if highlighted { MINT } else { MUTED },
+        );
+    }
+    if let Some(reading) = reading {
+        response.on_hover_text(format!(
+            "Motion {:?}\nStill {:?}",
+            reading.motion, reading.still
+        ));
+    }
+}

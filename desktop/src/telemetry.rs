@@ -1,0 +1,295 @@
+use std::io::{self, BufRead};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Presence {
+    Unknown,
+    Present,
+    Pending,
+    Away,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Frame {
+    pub presence: Presence,
+    pub gate: Option<u8>,
+    pub display_ok: bool,
+    pub motion: [u8; 9],
+    pub still: [u8; 9],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Event {
+    Attached,
+    Held,
+    Resumed,
+    Lost,
+    Sample(Frame),
+}
+
+pub fn parse(line: &[u8]) -> Option<(u64, u64, Event)> {
+    let mut fields = std::str::from_utf8(line).ok()?.split_ascii_whitespace();
+    if fields.next()? != "PS2" {
+        return None;
+    }
+    let epoch = fields.next()?.parse().ok()?;
+    if epoch == 0 {
+        return None;
+    }
+    let stamp = fields.next()?.parse().ok()?;
+    let event = match fields.next()? {
+        "attached" => Event::Attached,
+        "hold" => Event::Held,
+        "resumed" => Event::Resumed,
+        "lost" => Event::Lost,
+        "frame" => {
+            let presence = match fields.next()? {
+                "unknown" => Presence::Unknown,
+                "present" => Presence::Present,
+                "pending" => Presence::Pending,
+                "away" => Presence::Away,
+                _ => return None,
+            };
+            let gate = match fields.next()?.parse::<i8>().ok()? {
+                -1 => None,
+                value @ 0..=8 => Some(value as u8),
+                _ => return None,
+            };
+            let display_ok = match fields.next()? {
+                "0" => false,
+                "1" => true,
+                _ => return None,
+            };
+            let mut motion = [0; 9];
+            let mut still = [0; 9];
+            for energy in motion.iter_mut().chain(still.iter_mut()) {
+                *energy = fields.next()?.parse().ok()?;
+                if *energy > 100 {
+                    return None;
+                }
+            }
+            Event::Sample(Frame {
+                presence,
+                gate,
+                display_ok,
+                motion,
+                still,
+            })
+        }
+        _ => return None,
+    };
+    fields.next().is_none().then_some((epoch, stamp, event))
+}
+
+pub fn line(reader: &mut impl BufRead, buffer: &mut Vec<u8>) -> io::Result<bool> {
+    buffer.clear();
+    let mut discard = false;
+    loop {
+        let bytes = reader.fill_buf()?;
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+        let newline = bytes.iter().position(|byte| *byte == b'\n');
+        let count = newline.map_or(bytes.len(), |position| position + 1);
+        if !discard && buffer.len() + count <= 256 {
+            buffer.extend_from_slice(&bytes[..count]);
+        } else {
+            discard = true;
+            buffer.clear();
+        }
+        reader.consume(count);
+        if newline.is_some() {
+            return Ok(true);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Link {
+    #[default]
+    Waiting,
+    Validating,
+    Held,
+    Tracking,
+    Stale,
+}
+
+#[derive(Default)]
+pub struct Sensor {
+    link: Link,
+    latest: Option<(Instant, Frame)>,
+}
+
+impl Sensor {
+    pub fn accept(&mut self, now: Instant, event: Event) {
+        match event {
+            Event::Attached | Event::Resumed => {
+                self.latest = None;
+                self.link = Link::Validating;
+            }
+            Event::Held => {
+                self.latest = None;
+                self.link = Link::Held;
+            }
+            Event::Lost => *self = Self::default(),
+            Event::Sample(value) if matches!(self.link, Link::Validating | Link::Tracking) => {
+                self.link = Link::Tracking;
+                self.latest = Some((now, value));
+            }
+            Event::Sample(_) => {}
+        }
+    }
+
+    pub fn view(&self, now: Instant, stale: Duration) -> (Link, Option<Frame>, Option<Instant>) {
+        match self.latest {
+            Some((stamp, frame)) if now.saturating_duration_since(stamp) < stale => {
+                (Link::Tracking, Some(frame), Some(stamp + stale))
+            }
+            Some(_) => (Link::Stale, None, None),
+            None => (self.link, None, None),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Inbox {
+    pub sensor: Sensor,
+    generation: u64,
+    active: bool,
+}
+
+impl Inbox {
+    pub fn set_view(&mut self, active: bool) -> Option<u64> {
+        if self.active == active {
+            return None;
+        }
+        self.active = active;
+        self.sensor = Sensor::default();
+        if active {
+            self.generation = self.generation.wrapping_add(1).max(1);
+            Some(self.generation)
+        } else {
+            Some(0)
+        }
+    }
+
+    pub fn accept(&mut self, epoch: u64, now: Instant, event: Event) -> bool {
+        if !self.active || self.generation != epoch {
+            return false;
+        }
+        self.sensor.accept(now, event);
+        true
+    }
+}
+
+#[derive(Default)]
+pub struct View {
+    pub selected: bool,
+    pub focused: bool,
+    pub minimized: bool,
+    pub hidden: bool,
+    pub closing: bool,
+}
+
+impl View {
+    pub fn active(&self) -> bool {
+        self.selected && self.focused && !self.minimized && !self.hidden && !self.closing
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Event {
+        parse(b"PS2 1 100 frame present 2 1 0 4 90 0 0 0 0 0 0 0 0 70 0 0 0 0 0 0")
+            .unwrap()
+            .2
+    }
+
+    #[test]
+    fn focused_tab_requires_fresh_events_and_stops_redraws_on_each_exit() {
+        let base = || View {
+            focused: true,
+            selected: true,
+            ..Default::default()
+        };
+        let exits = [
+            View {
+                selected: false,
+                ..base()
+            },
+            View {
+                focused: false,
+                ..base()
+            },
+            View {
+                hidden: true,
+                ..base()
+            },
+            View {
+                minimized: true,
+                ..base()
+            },
+            View {
+                closing: true,
+                ..base()
+            },
+        ];
+        let mut inbox = Inbox::default();
+        let mut repaint_count = 0;
+        let now = Instant::now();
+        let stale = Duration::from_millis(900);
+        for (index, exit) in exits.into_iter().enumerate() {
+            let epoch = index as u64 + 1;
+            assert_eq!(inbox.set_view(base().active()), Some(epoch));
+            assert!(!inbox.accept(epoch - 1, now, sample()));
+            assert_eq!(inbox.sensor.view(now, stale).0, Link::Waiting);
+            for event in [Event::Attached, sample()] {
+                repaint_count += usize::from(inbox.accept(epoch, now, event));
+            }
+            assert_eq!(inbox.sensor.view(now, stale).0, Link::Tracking);
+            assert_eq!(inbox.set_view(exit.active()), Some(0));
+            for _ in 0..100 {
+                repaint_count += usize::from(inbox.accept(epoch, now, sample()));
+            }
+            assert_eq!(inbox.sensor.view(now, stale), (Link::Waiting, None, None));
+        }
+        assert_eq!(repaint_count, 10);
+    }
+
+    #[test]
+    fn power_only_and_locked_return_require_current_valid_frame() {
+        let mut sensor = Sensor::default();
+        let now = Instant::now();
+        let stale = Duration::from_millis(500);
+        sensor.accept(now, sample());
+        assert_eq!(sensor.view(now, stale).0, Link::Waiting);
+        sensor.accept(now, Event::Attached);
+        assert_eq!(sensor.view(now, stale).0, Link::Validating);
+        sensor.accept(now, sample());
+        assert_eq!(sensor.view(now + stale, stale).0, Link::Stale);
+        sensor.accept(now, Event::Held);
+        sensor.accept(now, sample());
+        assert_eq!(sensor.view(now, stale).0, Link::Held);
+        sensor.accept(now, Event::Resumed);
+        assert_eq!(sensor.view(now, stale).0, Link::Validating);
+        sensor.accept(now, sample());
+        assert_eq!(sensor.view(now, stale).0, Link::Tracking);
+        sensor.accept(now, Event::Lost);
+        assert_eq!(sensor.view(now, stale).0, Link::Waiting);
+    }
+
+    #[test]
+    fn oversized_and_invalid_lines_are_bounded() {
+        let mut bytes = vec![b'x'; 4000];
+        bytes.extend(b"\nPS2 3 10 resumed\nPS2 0 11 lost\n");
+        let mut reader = io::BufReader::with_capacity(11, bytes.as_slice());
+        let mut buffer = Vec::new();
+        assert!(line(&mut reader, &mut buffer).unwrap() && buffer.is_empty());
+        assert!(line(&mut reader, &mut buffer).unwrap());
+        assert_eq!(parse(&buffer), Some((3, 10, Event::Resumed)));
+        assert!(line(&mut reader, &mut buffer).unwrap());
+        assert!(parse(&buffer).is_none());
+    }
+}

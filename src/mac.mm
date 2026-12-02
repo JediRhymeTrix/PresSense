@@ -1,3 +1,5 @@
+#include "desktop_bridge.hpp"
+#include "display_groups.hpp"
 #include "session.hpp"
 #include "posix_serial.hpp"
 
@@ -103,8 +105,8 @@ NSString* display_uuid(NSScreen* screen) {
 
 class MacDisplay : public Display {
 public:
-    explicit MacDisplay(const char* target)
-        : target_(target ? [NSString stringWithUTF8String:target] : nil), enabled_(target != nullptr) {
+    explicit MacDisplay(const char* target, bool report)
+        : target_(target ? [NSString stringWithUTF8String:target] : nil), enabled_(target != nullptr), report_(report) {
         if (enabled_ && !target_.length) throw std::runtime_error("expected a display UUID");
     }
 
@@ -115,14 +117,15 @@ public:
             return true;
         }
         if (!enabled_) {
-            if (last_.opacity == 0) std::cout << "dry-run shading\n";
+            if (report_ && last_.opacity == 0) std::cout << "dry-run shading\n";
             last_ = shade;
             return true;
         }
-        auto* screen = window_.visible ? window_.screen : selected_screen();
+        auto* screen = selected_screen();
+        if (window_.visible && window_.screen != screen) [window_ orderOut:nil];
         if (!screen || screen.maximumExtendedDynamicRangeColorComponentValue > 1.0) {
             [window_ orderOut:nil];
-            std::cerr << "Selected display unavailable, mirrored, or reporting active EDR.\n";
+            if (report_) std::cerr << "Selected display unavailable, mirrored, or reporting active EDR.\n";
             return false;
         }
         if (!window_) {
@@ -149,16 +152,19 @@ public:
 
 private:
     NSScreen* selected_screen() const {
+        NSScreen* matched = nil;
         for (NSScreen* screen in NSScreen.screens) {
             auto* uuid = display_uuid(screen);
-            if (uuid && [uuid caseInsensitiveCompare:target_] == NSOrderedSame &&
-                !CGDisplayIsInMirrorSet(display_id(screen))) return screen;
+            if (!uuid || [uuid caseInsensitiveCompare:target_] != NSOrderedSame) continue;
+            if (matched || CGDisplayIsInMirrorSet(display_id(screen))) return nil;
+            matched = screen;
         }
-        return nil;
+        return matched;
     }
 
     NSString* target_;
     bool enabled_;
+    bool report_;
     NSWindow* window_ = nil;
     Shade last_{};
 };
@@ -193,7 +199,7 @@ struct Device {
     std::uint64_t registry_id;
 };
 
-std::optional<Device> matching_device(const std::string& target) {
+std::optional<Device> matching_device(const std::string& target, bool report) {
     io_iterator_t iterator = IO_OBJECT_NULL;
     if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(kIOSerialBSDServiceValue),
                                      &iterator) != KERN_SUCCESS) return std::nullopt;
@@ -209,7 +215,7 @@ std::optional<Device> matching_device(const std::string& target) {
             if (matched) {
                 matched.reset();
                 IOObjectRelease(service);
-                std::cerr << "Several matching USB sensors. Specify an exact callout path.\n";
+                if (report) std::cerr << "Several matching USB sensors. Specify an exact callout path.\n";
                 break;
             }
             matched.emplace(Device{*path, identity});
@@ -241,9 +247,13 @@ int acquire_instance_lock() {
 
 class MacHost {
 public:
-    MacHost(const char* port, const char* config, const char* display)
-        : port_(port), profile_(config), display_(display), agent_(read_config(config), display_),
-          sensor_(agent_) {
+    MacHost(const char* port, const char* config, const char* display, const char* group_path, pressense::DesktopBridge& bridge)
+        : port_(port), profile_(config), display_(display, !bridge.enabled()),
+          agent_(read_config(config), display_,
+                 group_path ? read_display_groups(group_path) : std::vector<DisplayBinding>{},
+                 [&](const char* id) { return std::make_unique<MacDisplay>(id, !bridge.enabled()); },
+                 NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion),
+          sensor_(agent_), bridge_(bridge) {
         if (port_ != "auto" && !port_.starts_with("/dev/cu.")) {
             throw std::runtime_error("use auto or an exact /dev/cu.* callout path");
         }
@@ -281,6 +291,7 @@ public:
         }
         watch(NSApplicationDidChangeScreenParametersNotification, false, ^{
             agent_.reset(now_ms(), Reason::display_changed);
+            bridge_.event(now_ms(), holds_ ? Link::hold : fd_ < 0 ? Link::lost : Link::resumed);
             flush();
             update();
         });
@@ -291,7 +302,7 @@ public:
         watch(NSWorkspaceSessionDidResignActiveNotification, true, ^{ inhibit(inactive, true); });
         watch(NSWorkspaceSessionDidBecomeActiveNotification, true, ^{ inhibit(inactive, false); });
         watch(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, true, ^{ reload(); });
-        menu();
+        if (!bridge_.enabled()) menu();
         reload();
         removal(this, removals_);
         arrival(this, arrivals_);
@@ -332,16 +343,14 @@ private:
 
     void reload() {
         try {
-            auto config = read_config(profile_.c_str());
-            config.reduced_motion = config.reduced_motion ||
-                NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
-            agent_.reconfigure(now_ms(), config);
+            const auto config = read_config(profile_.c_str());
+            agent_.reconfigure(now_ms(), config, NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion);
             flush();
             update();
         } catch (const std::exception& error) {
             agent_.reset(now_ms(), Reason::reloaded);
             update();
-            std::cerr << "Profile reload failed: " << error.what() << '\n';
+            if (!bridge_.enabled()) std::cerr << "Profile reload failed: " << error.what() << '\n';
         }
     }
 
@@ -350,6 +359,7 @@ private:
         else holds_ &= ~hold;
         pause_item_.title = holds_ & manual ? @"Resume dimming" : @"Pause dimming";
         agent_.pause(now_ms(), holds_ != 0);
+        bridge_.event(now_ms(), holds_ ? Link::hold : fd_ < 0 ? Link::lost : Link::resumed);
         flush();
         if (!holds_) reconcile();
         update();
@@ -363,7 +373,7 @@ private:
     void update() {
         agent_.tick(now_ms());
         const auto state = agent_.presence().state();
-        if (state != previous_) {
+        if (!bridge_.enabled() && state != previous_) {
             previous_ = state;
             std::cout << name(state) << ' ' << name(agent_.presence().reason()) << std::endl;
         }
@@ -380,6 +390,7 @@ private:
 
     void detach() {
         sensor_.disconnect(now_ms());
+        bridge_.event(now_ms(), Link::lost);
         fd_ = -1;
         if (registry_id_) retired_id_ = registry_id_;
         registry_id_ = 0;
@@ -391,11 +402,11 @@ private:
 
     void reconcile() {
         if (closing_ || holds_ || fd_ != -1 || canceling_) return;
-        const auto device = matching_device(port_);
+        const auto device = matching_device(port_, !bridge_.enabled());
         if (!device || device->registry_id == retired_id_) return;
         const auto fd = open_serial(device->path.c_str());
         if (fd < 0) {
-            std::cerr << "Selected USB sensor unavailable or already open.\n";
+            if (!bridge_.enabled()) std::cerr << "Selected USB sensor unavailable or already open.\n";
             return;
         }
         serial_ = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, static_cast<uintptr_t>(fd), 0,
@@ -404,6 +415,7 @@ private:
         fd_ = fd;
         registry_id_ = device->registry_id;
         const auto generation = sensor_.connect(now_ms());
+        bridge_.event(now_ms(), Link::attached);
         canceling_ = true;
         dispatch_source_set_cancel_handler(serial_, ^{
             close(fd);
@@ -422,14 +434,16 @@ private:
             } else if (!holds_) {
                 for (std::size_t i = 0; i < result.bytes; ++i) {
                     if (const auto sample = sensor_.decode(generation, bytes[i])) {
-                        agent_.observe(now_ms(), *sample);
+                        const auto time = now_ms();
+                        agent_.observe(time, *sample);
+                        bridge_.frame(time, agent_, *sample);
                     }
                 }
             }
             update();
         });
         dispatch_activate(serial_);
-        std::cout << "Sensor attached\n";
+        if (!bridge_.enabled()) std::cout << "Sensor attached\n";
     }
 
     static void arrival(void* opaque, io_iterator_t iterator) {
@@ -457,8 +471,9 @@ private:
     std::string port_;
     std::string profile_;
     MacDisplay display_;
-    Agent agent_;
-    SensorSession sensor_;
+    DisplayFleet agent_;
+    SensorSession<DisplayFleet> sensor_;
+    DesktopBridge& bridge_;
     int instance_lock_ = -1;
     int fd_ = -1;
     std::uint64_t registry_id_ = 0;
@@ -486,17 +501,22 @@ int monitors() {
         [NSApplication sharedApplication];
         for (NSScreen* screen in NSScreen.screens) {
             auto* uuid = display_uuid(screen);
-            if (uuid) std::cout << uuid.UTF8String << "  " << screen.localizedName.UTF8String << '\n';
+            if (uuid) {
+                const auto blocked = CGDisplayIsInMirrorSet(display_id(screen)) ||
+                    screen.maximumExtendedDynamicRangeColorComponentValue > 1.0;
+                std::cout << uuid.UTF8String << "  " << screen.localizedName.UTF8String
+                          << (blocked ? "  mirrored or EDR" : "  SDR candidate") << '\n';
+            }
         }
     }
     return 0;
 }
 
-int live(const char* port, const char* config, const char* display) {
+int live(const char* port, const char* config, const char* display, const char* group_path, pressense::DesktopBridge& bridge) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        MacHost host(port, config, display);
+        MacHost host(port, config, display, group_path, bridge);
         host.start();
         [NSApp run];
     }

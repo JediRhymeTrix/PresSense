@@ -249,7 +249,7 @@ void usb_handoff_uses_fresh_bytes_and_cancels_animation() {
     const auto original = windows_usb.connect(0);
     auto empty = valid;
     std::fill_n(empty.begin() + 19, 18, 0);
-    const auto feed = [](SensorSession& usb, std::uint64_t token, Agent& agent,
+    const auto feed = [](SensorSession<>& usb, std::uint64_t token, Agent& agent,
                          Millis now, std::span<const std::uint8_t> bytes) {
         for (const auto byte : bytes) {
             if (auto sample = usb.decode(token, byte)) agent.observe(now, *sample);

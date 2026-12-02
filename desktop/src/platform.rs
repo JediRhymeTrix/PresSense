@@ -1,0 +1,164 @@
+use std::path::Path;
+use std::sync::mpsc::Sender;
+
+use eframe::egui;
+
+pub const SUPPORTED: bool = cfg!(any(windows, target_os = "macos"));
+
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub enum Action {
+    Open,
+    Restore,
+    Quit,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub struct Tray {
+    _native: tray_icon::TrayIcon,
+}
+#[cfg(not(any(windows, target_os = "macos")))]
+pub struct Tray;
+
+impl Tray {
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn bind(ctx: &egui::Context, send: Sender<Action>) {
+        let repaint = ctx.clone();
+        tray_icon::menu::MenuEvent::set_event_handler(Some(
+            move |event: tray_icon::menu::MenuEvent| {
+                let action = match event.id.0.as_str() {
+                    "pressense.open" => Action::Open,
+                    "pressense.pause" => Action::Restore,
+                    "pressense.quit" => Action::Quit,
+                    _ => return,
+                };
+                let _ = send.send(action);
+                repaint.request_repaint();
+            },
+        ));
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub fn bind(_: &egui::Context, _: Sender<Action>) {}
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn open() -> Result<Self, String> {
+        use tray_icon::{
+            menu::{Menu, MenuItem},
+            Icon, TrayIconBuilder,
+        };
+        let menu = Menu::new();
+        menu.append_items(&[
+            &MenuItem::with_id("pressense.open", "Open PresSense", true, None),
+            &MenuItem::with_id("pressense.pause", "Restore and pause", true, None),
+            &MenuItem::with_id("pressense.quit", "Quit PresSense", true, None),
+        ])
+        .map_err(|error| error.to_string())?;
+        let mut pixels = Vec::new();
+        for y in -8i32..8 {
+            for x in -8i32..8 {
+                let distance = x * x + y * y;
+                let alpha = if (20..=48).contains(&distance) || distance < 5 {
+                    255
+                } else {
+                    0
+                };
+                pixels.extend_from_slice(&[126, 225, 196, alpha]);
+            }
+        }
+        let icon = Icon::from_rgba(pixels, 16, 16).map_err(|error| error.to_string())?;
+        TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_icon(icon)
+            .with_tooltip("PresSense")
+            .with_icon_as_template(cfg!(target_os = "macos"))
+            .build()
+            .map(|native| Self { _native: native })
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub fn open() -> Result<Self, String> {
+        Err("The system tray integration is available on Windows and macOS.".into())
+    }
+}
+
+#[cfg(windows)]
+const LOGIN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+#[cfg(windows)]
+pub fn login_enabled() -> bool {
+    crate::native::command(Path::new("reg.exe"))
+        .args(["query", LOGIN_KEY, "/v", "PresSenseDesktop"])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+#[cfg(windows)]
+pub fn login(enable: bool, path: &Path) -> Result<(), String> {
+    let mut command = crate::native::command(Path::new("reg.exe"));
+    if enable {
+        let quoted = format!("\"{}\" --background", path.display());
+        command.args([
+            "add",
+            LOGIN_KEY,
+            "/v",
+            "PresSenseDesktop",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &quoted,
+            "/f",
+        ]);
+    } else {
+        command.args(["delete", LOGIN_KEY, "/v", "PresSenseDesktop", "/f"]);
+    }
+    if command.status().is_ok_and(|status| status.success()) {
+        return Ok(());
+    }
+    Err("Windows could not change the per-user Run entry.".into())
+}
+
+#[cfg(target_os = "macos")]
+fn plist() -> Option<std::path::PathBuf> {
+    Some(
+        directories::BaseDirs::new()?
+            .home_dir()
+            .join("Library/LaunchAgents/local.pressense.desktop.plist"),
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub fn login_enabled() -> bool {
+    plist().is_some_and(|path| path.is_file())
+}
+
+#[cfg(target_os = "macos")]
+pub fn login(enable: bool, path: &Path) -> Result<(), String> {
+    let plist = plist().ok_or("Could not resolve the user's LaunchAgents folder")?;
+    if !enable {
+        return match std::fs::remove_file(plist) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.to_string()),
+        };
+    }
+    let path = path
+        .to_str()
+        .ok_or("The app path must be valid UTF-8 for the LaunchAgent")?
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let xml=format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>Label</key><string>local.pressense.desktop</string><key>ProgramArguments</key><array><string>{path}</string><string>--background</string></array><key>RunAtLoad</key><true/><key>LimitLoadToSessionType</key><string>Aqua</string></dict></plist>\n");
+    crate::native::save_file(&plist, xml.as_bytes())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn login_enabled() -> bool {
+    false
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn login(_: bool, _: &Path) -> Result<(), String> {
+    Err("Per-user login integration is available on Windows and macOS.".into())
+}

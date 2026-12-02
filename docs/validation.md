@@ -33,3 +33,11 @@ Use the same GPU, cable, port, monitor firmware and Windows build you intend to 
 | Monitor-managed OLED care | Observe the monitor's scheduled behavior in normal use. Record whether a long standby permits the cycle and how it affects wake. |
 
 Measure present-edge to visible wake with an external high-frame-rate recording or photodiode and a known sensor input event. Record median, 95th percentile, maximum and sample count for motion and seated return. Separately capture host scheduling and rendering latency, first-frame latency after USB reconnect, and the display response to future DDC writes. Measure idle CPU, private working set and I/O wakeups after warm-up in dry run and a steady shade. Measure input current with an inline USB power meter and radar supply current separately if powered separately. Compare the complete setup with the radar disconnected and during steady monitoring. PresSense has no measured bench numbers yet.
+
+## Desktop and multi-display acceptance
+
+- Exercise paused, active, locked, stale, and returned states in demo, then confirm the actual native pipe with the desktop self-test.
+- Validate a three-monitor plan with a group override, an individual override and a protected or unsupported target. Reverse the display order, attach a mirror, and disconnect one output mid-animation. Verify the other outputs continue, and verify independent restoration on return.
+- Change the KVM input during shading and a pending absence. Check that the former host restores and that the new host waits for fresh telemetry. Test Apple silicon with and without preapproved accessory data.
+- Check an HDR output beside an SDR output. Confirm that rejected operations on one target leave the other working. Verify audio topology and unchanged hardware brightness across lock, resume and shutdown.
+- Smoke-test the extracted portable package beside its matching native binary. Test actual Windows and macOS tray and login handling on those hosts. Check live USB power, wake latency, CPU and memory using a real monitor and the radar.

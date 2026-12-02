@@ -1,0 +1,313 @@
+use std::fs;
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use serde::{Deserialize, Serialize};
+
+use crate::telemetry::{self, Event, Inbox};
+
+pub const DEFAULT_PROFILE: &str = include_str!("../../config.example.conf");
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Preferences {
+    pub port: String,
+    pub overlay: String,
+    pub groups: String,
+    pub tray: bool,
+    pub start_at_login: bool,
+}
+
+pub struct Paths {
+    pub profile: PathBuf,
+    pub prefs: PathBuf,
+    pub root: PathBuf,
+    pub agent: PathBuf,
+    pub portable: bool,
+}
+
+impl Paths {
+    pub fn new(agent: PathBuf, root: PathBuf, portable: bool) -> Self {
+        Self {
+            profile: root.join("presence.conf"),
+            prefs: root.join("desktop.json"),
+            root,
+            agent,
+            portable,
+        }
+    }
+}
+
+pub fn command(exe: &Path) -> Command {
+    let mut command = Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command.stdin(Stdio::null()).stderr(Stdio::null());
+    command
+}
+
+pub fn output(command: &mut Command) -> Result<Output, String> {
+    let result = command
+        .output()
+        .map_err(|error| format!("Could not launch the native agent. {error}"))?;
+    if result.status.success() {
+        return Ok(result);
+    }
+    Err(format!(
+        "Native agent exited with {}. Check its path or profile.",
+        result.status
+    ))
+}
+
+pub fn read(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err("Local file exceeds the size limit".into());
+    }
+    Ok(Some(bytes))
+}
+
+pub fn save_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let root = path.parent().ok_or("Invalid output path")?;
+    fs::create_dir_all(root).map_err(|error| error.to_string())?;
+    let mut file = tempfile::NamedTempFile::new_in(root).map_err(|error| error.to_string())?;
+    file.write_all(bytes).map_err(|error| error.to_string())?;
+    file.as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    file.persist(path)
+        .map_err(|error| error.error.to_string())?;
+    Ok(())
+}
+
+fn temporary(bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
+    let mut file = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
+    file.write_all(bytes).map_err(|error| error.to_string())?;
+    Ok(file)
+}
+
+pub fn with_profile<T>(
+    text: &str,
+    task: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    let file = temporary(text.as_bytes())?;
+    task(file.path())
+}
+
+pub fn save_profile(paths: &Paths, text: &str) -> Result<(), String> {
+    let temp = temporary(text.as_bytes())?;
+    output(command(&paths.agent).arg("validate").arg(temp.path()))?;
+    save_file(&paths.profile, text.as_bytes())
+}
+
+pub fn replay(agent: &Path) -> Result<Vec<(u64, Event)>, String> {
+    let fixture = temporary(include_bytes!("../../tests/fixtures/room.replay"))?;
+    let profile = temporary(include_bytes!("../../tests/fixtures/fast.conf"))?;
+    let out = output(
+        command(agent)
+            .arg("replay")
+            .arg(fixture.path())
+            .arg(profile.path())
+            .arg("--telemetry"),
+    )?;
+    let events: Vec<_> = out
+        .stdout
+        .split(|byte| *byte == b'\n')
+        .filter_map(telemetry::parse)
+        .filter(|record| record.0 == 1)
+        .map(|(_, stamp, event)| (stamp, event))
+        .collect();
+    if !matches!(events.first(), Some((0, Event::Attached)))
+        || events.len() > 512
+        || events.windows(2).any(|pair| pair[0].0 > pair[1].0)
+    {
+        return Err("Native replay returned an invalid event sequence".into());
+    }
+    Ok(events)
+}
+
+pub fn preview(agent: &Path, profile: &str) -> Result<Vec<Vec<Vec<u8>>>, String> {
+    let temp = temporary(profile.as_bytes())?;
+    let out = output(command(agent).arg("preview-strip").arg(temp.path()))?;
+    let mut frames = Vec::new();
+    for line in out.stdout.split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        if line.first().is_some_and(u8::is_ascii_digit) {
+            frames.push(Vec::new());
+        } else if let Some(frame) = frames.last_mut() {
+            let row = line
+                .iter()
+                .map(|pixel| {
+                    b" .:-=+*#%@"
+                        .iter()
+                        .position(|level| level == pixel)
+                        .map(|i| i as u8)
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or("Unexpected native preview sample")?;
+            frame.push(row);
+        }
+    }
+    if frames.len() != 21
+        || frames
+            .iter()
+            .any(|frame| frame.len() != 9 || frame.iter().any(|row| row.len() != 32))
+    {
+        return Err("Unexpected native preview dimensions".into());
+    }
+    Ok(frames)
+}
+
+pub fn discover() -> Result<Vec<String>, String> {
+    #[cfg(target_os = "linux")]
+    if !Path::new("/sys/class/tty").is_dir() {
+        return Err("The host tty sysfs mount is unavailable.".into());
+    }
+    let mut list: Vec<_> = serialport::available_ports()
+        .map_err(|error| format!("USB discovery failed ({:?})", error.kind))?
+        .into_iter()
+        .filter_map(|port| match port.port_type {
+            serialport::SerialPortType::UsbPort(usb)
+                if (usb.vid, usb.pid) == (0x303a, 0x1001)
+                    && (!cfg!(target_os = "macos") || port.port_name.starts_with("/dev/cu.")) =>
+            {
+                Some(port.port_name)
+            }
+            _ => None,
+        })
+        .collect();
+    list.sort();
+    list.dedup();
+    Ok(list)
+}
+
+pub struct Live {
+    child: Child,
+    pub inbox: Arc<Mutex<Inbox>>,
+    pub finished: Arc<AtomicBool>,
+    pub stale: Duration,
+    pub overlay: bool,
+}
+
+impl Live {
+    pub fn start(
+        paths: &Paths,
+        prefs: &Preferences,
+        stale: Duration,
+        ctx: &egui::Context,
+    ) -> Result<Self, String> {
+        if !cfg!(any(windows, target_os = "macos")) {
+            return Err("Use replay on this platform.".into());
+        }
+        if prefs.port.is_empty() {
+            return Err("Select a serial data port in Devices.".into());
+        }
+        let mut agent = command(&paths.agent);
+        agent.arg("live").arg(&prefs.port).arg(&paths.profile);
+        if !prefs.overlay.is_empty() && !prefs.groups.is_empty() {
+            return Err("Choose a single display or a group manifest in Settings.".into());
+        }
+        if !prefs.groups.is_empty() {
+            agent.arg("--display-groups").arg(&prefs.groups);
+        } else if !prefs.overlay.is_empty() {
+            agent.arg("--overlay").arg(&prefs.overlay);
+        }
+        let mut child = agent
+            .arg("--telemetry")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        let pipe = child
+            .stdout
+            .take()
+            .ok_or("Native telemetry pipe is unavailable")?;
+        let inbox = Arc::new(Mutex::new(Inbox::default()));
+        let finished = Arc::new(AtomicBool::new(false));
+        let publish = inbox.clone();
+        let exited = finished.clone();
+        let repaint = ctx.clone();
+        let reader = thread::Builder::new()
+            .name("pressense-telemetry".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(pipe);
+                let mut buffer = Vec::with_capacity(256);
+                while matches!(telemetry::line(&mut reader, &mut buffer), Ok(true)) {
+                    if let Some((epoch, _, event)) = telemetry::parse(&buffer) {
+                        if publish
+                            .lock()
+                            .is_ok_and(|mut inbox| inbox.accept(epoch, Instant::now(), event))
+                        {
+                            repaint.request_repaint();
+                        }
+                    }
+                }
+                exited.store(true, Ordering::Release);
+                repaint.request_repaint();
+            });
+        if let Err(error) = reader {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error.to_string());
+        }
+        Ok(Self {
+            child,
+            inbox,
+            finished,
+            stale,
+            overlay: !prefs.overlay.is_empty() || !prefs.groups.is_empty(),
+        })
+    }
+
+    pub fn view(&mut self, active: bool) -> Result<(), String> {
+        let epoch = self
+            .inbox
+            .lock()
+            .map_err(|_| "Telemetry state is unavailable")?
+            .set_view(active);
+        if let Some(epoch) = epoch {
+            let pipe = self
+                .child
+                .stdin
+                .as_mut()
+                .ok_or("Control pipe already closed")?;
+            let sent = if epoch == 0 {
+                writeln!(pipe, "U")
+            } else {
+                writeln!(pipe, "S {epoch}")
+            };
+            sent.map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

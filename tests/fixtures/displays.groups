@@ -1,0 +1,5 @@
+# OS IDs are quoted literally, including Windows backslashes.
+group "Desk" "desk-display.conf"
+display "First-ID" "Desk" "first-display.conf"
+display "\\?\DISPLAY#SECOND" "Desk" "-"
+display "HDR-ID" "-" "-"

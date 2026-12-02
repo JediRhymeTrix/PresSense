@@ -1,3 +1,5 @@
+#include "desktop_bridge.hpp"
+#include "display_groups.hpp"
 #include "calibration.hpp"
 #include "session.hpp"
 
@@ -149,7 +151,7 @@ LRESULT CALLBACK shade_proc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
 
 class NativeDisplay : public Display {
 public:
-    explicit NativeDisplay(const char* path) {
+    explicit NativeDisplay(const char* path, bool report) : report_(report) {
         if (!path) return;
         path_ = parse_monitor_path(path);
         window_.value = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
@@ -161,8 +163,8 @@ public:
     bool shade(Shade shade) override {
         const auto percent = shade.opacity;
         if (path_.empty()) {
-            if (percent == 0) std::cout << "dry-run restored\n";
-            else if (!shaded_) std::cout << "dry-run shading\n";
+            if (report_ && percent == 0) std::cout << "dry-run restored\n";
+            else if (report_ && !shaded_) std::cout << "dry-run shading\n";
             shaded_ = percent != 0;
             return true;
         }
@@ -175,7 +177,7 @@ public:
             try {
                 bounds_ = resolve_monitor(path_, true).rect;
             } catch (const std::exception& error) {
-                std::cerr << error.what() << '\n';
+                if (report_) std::cerr << error.what() << '\n';
                 return false;
             }
         }
@@ -191,6 +193,8 @@ public:
     }
 
 private:
+    bool report_;
+
     bool set_coverage(Shade shade) {
         const auto coverage = shade.coverage;
         if (coverage == 1000) {
@@ -480,7 +484,7 @@ void register_windows() {
     if (!RegisterClassW(&shade)) system_error("registering overlay window");
 }
 
-DWORD timeout(const Agent& agent, const std::optional<Calibration>& calibration) {
+DWORD timeout(const DisplayFleet& agent, const std::optional<Calibration>& calibration) {
     auto deadline = agent.deadline();
     if (calibration && (!deadline || calibration->deadline() < *deadline)) {
         deadline = calibration->deadline();
@@ -539,18 +543,14 @@ int probe_monitor(const char* monitor_path) {
     return 0;
 }
 
-int live(const char* port, const char* config_path, const char* monitor_path) {
+int live(const char* port, const char* config_path, const char* monitor_path, const char* group_path, pressense::DesktopBridge& bridge) {
     const auto device_path = port_path(port);
-    const auto load_profile = [&] {
-        auto config = read_config(config_path);
+    const auto system_reduced_motion = [] {
         BOOL animations = TRUE;
-        if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0) && !animations) {
-            config.reduced_motion = true;
-        }
-        return config;
+        return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0) && !animations;
     };
-    auto config = load_profile();
-    if (monitor_path && !SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+    auto config = read_config(config_path);
+    if ((monitor_path || group_path) && !SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
         system_error("enabling per-monitor DPI awareness");
     }
     register_windows();
@@ -576,7 +576,7 @@ int live(const char* port, const char* config_path, const char* monitor_path) {
     com_filter.dbcc_classguid = com_interface;
     notifications.com = RegisterDeviceNotificationW(control.value, &com_filter,
                                                      DEVICE_NOTIFY_WINDOW_HANDLE);
-    if (!notifications.com) std::cerr << "COM arrival notifications unavailable.\n";
+    if (!notifications.com && !bridge.enabled()) std::cerr << "COM arrival notifications unavailable.\n";
     constexpr UINT modifiers = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
     if (!RegisterHotKey(control.value, pause_key, modifiers, VK_F9) ||
         !RegisterHotKey(control.value, reload_key, modifiers, VK_F10) ||
@@ -585,12 +585,15 @@ int live(const char* port, const char* config_path, const char* monitor_path) {
         system_error("registering Ctrl+Alt+F8 through F11");
     }
 
-    NativeDisplay display(monitor_path);
-    Agent agent(config, display);
+    NativeDisplay display(monitor_path, !bridge.enabled());
+    DisplayFleet agent(config, display, group_path ? read_display_groups(group_path) : std::vector<DisplayBinding>{},
+        [&](const char* id) { return std::make_unique<NativeDisplay>(id, !bridge.enabled()); },
+        system_reduced_motion());
     SensorSession sensor(agent);
     std::uint64_t generation = 0;
     const auto release = [&] {
         sensor.disconnect(GetTickCount64());
+        bridge.event(GetTickCount64(), Link::lost);
         controls.serial_handle = nullptr;
         if (notifications.device) UnregisterDeviceNotification(notifications.device);
         notifications.device = nullptr;
@@ -600,7 +603,7 @@ int live(const char* port, const char* config_path, const char* monitor_path) {
         try {
             serial = std::make_unique<Serial>(device_path);
         } catch (const std::exception& error) {
-            std::cerr << error.what() << ". Waiting for the selected COM port.\n";
+            if (!bridge.enabled()) std::cerr << error.what() << ". Waiting for the selected COM port.\n";
             return;
         }
         controls.serial_handle = serial->port();
@@ -611,28 +614,34 @@ int live(const char* port, const char* config_path, const char* monitor_path) {
         notifications.device = RegisterDeviceNotificationW(control.value, &filter,
                                                             DEVICE_NOTIFY_WINDOW_HANDLE);
         generation = sensor.connect(GetTickCount64());
-        std::cout << "Sensor attached\n";
+        bridge.event(GetTickCount64(), Link::attached);
+        if (!bridge.enabled()) std::cout << "Sensor attached\n";
     };
     std::optional<Calibration> calibration;
     State previous = State::unknown;
     const auto trace_state = [&] {
+        if (bridge.enabled()) return;
         if (agent.presence().state() != previous) {
             previous = agent.presence().state();
             std::cout << name(previous) << " " << name(agent.presence().reason()) << std::endl;
         }
     };
     const auto feed = [&](std::span<const std::uint8_t> bytes) {
+        if (controls.paused()) return;
         for (const auto byte : bytes) {
             if (const auto sample = sensor.decode(generation, byte)) {
                 const auto now = GetTickCount64();
                 if (calibration) calibration->observe(now, *sample);
-                else agent.observe(now, *sample);
+                else {
+                    agent.observe(now, *sample);
+                    bridge.frame(now, agent, *sample);
+                }
                 trace_state();
             }
         }
     };
 
-    std::cout << (monitor_path ? "Experimental SDR overlay" : "Dry run")
+    if (!bridge.enabled()) std::cout << ((monitor_path || group_path) ? "Experimental SDR overlay" : "Dry run")
               << ". Ctrl+Alt+F8 calibrate, F9 pause, F10 reload, F11 status. Ctrl+C exits.\n";
     try {
         for (;;) {
@@ -654,6 +663,7 @@ int live(const char* port, const char* config_path, const char* monitor_path) {
             }
             if (controls.changed_display) {
                 agent.reset(GetTickCount64(), Reason::display_changed);
+                bridge.event(GetTickCount64(), controls.paused() ? Link::hold : serial ? Link::resumed : Link::lost);
                 sensor.flush();
                 if (serial) {
                     try { serial->purge(); } catch (const std::exception&) { release(); }
@@ -664,6 +674,7 @@ int live(const char* port, const char* config_path, const char* monitor_path) {
             if (controls.reset) {
                 calibration.reset();
                 agent.pause(GetTickCount64(), controls.paused());
+                bridge.event(GetTickCount64(), agent.paused() ? Link::hold : serial ? Link::resumed : Link::lost);
                 trace_state();
                 sensor.flush();
                 if (serial) {
@@ -671,7 +682,7 @@ int live(const char* port, const char* config_path, const char* monitor_path) {
                 }
                 if (!controls.paused()) controls.acquire = true;
                 controls.reset = false;
-                std::cout << (agent.paused() ? "paused\n" : "resumed\n");
+                if (!bridge.enabled()) std::cout << (agent.paused() ? "paused\n" : "resumed\n");
             }
             if (controls.acquire && !controls.paused()) {
                 controls.acquire = false;
@@ -680,16 +691,17 @@ int live(const char* port, const char* config_path, const char* monitor_path) {
             if (controls.reload) {
                 controls.reload = false;
                 try {
-                    config = load_profile();
+                    auto candidate = read_config(config_path);
+                    agent.reconfigure(GetTickCount64(), candidate, system_reduced_motion());
+                    config = candidate;
                     calibration.reset();
-                    agent.reconfigure(GetTickCount64(), config);
                     trace_state();
-                    std::cout << "config reloaded\n";
+                    if (!bridge.enabled()) std::cout << "config reloaded\n";
                 } catch (const std::exception& error) {
-                    std::cerr << "config unchanged. " << error.what() << '\n';
+                    if (!bridge.enabled()) std::cerr << "config unchanged. " << error.what() << '\n';
                 }
             }
-            if (controls.calibrate) {
+            if (!bridge.enabled() && controls.calibrate) {
                 controls.calibrate = false;
                 if (calibration) {
                     calibration.reset();
@@ -722,7 +734,7 @@ int live(const char* port, const char* config_path, const char* monitor_path) {
                     calibration.reset();
                 }
             }
-            if (controls.status) {
+            if (!bridge.enabled() && controls.status) {
                 controls.status = false;
                 std::cout << name(agent.presence().state()) << " "
                           << name(agent.presence().reason()) << " margin="
@@ -752,7 +764,7 @@ int live(const char* port, const char* config_path, const char* monitor_path) {
                 release();
                 calibration.reset();
                 trace_state();
-                std::cerr << error.what() << ". Waiting for USB re-enumeration.\n";
+                if (!bridge.enabled()) std::cerr << error.what() << ". Waiting for USB re-enumeration.\n";
             }
         }
     } catch (...) {

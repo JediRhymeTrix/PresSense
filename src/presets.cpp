@@ -124,6 +124,12 @@ int preview_preset(const char* profile) {
     return 0;
 }
 
+int preview_strip(const char* profile) {
+    const auto config = read_config(profile);
+    for (int progress = 0; progress <= 1000; progress += 50) preview_one(config, progress);
+    return 0;
+}
+
 int edit_preset(const char* profile, const char* output) {
     auto config = read_config(profile);
     std::cout << "PresSense animation presets\n";

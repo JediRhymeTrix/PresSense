@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string_view>
 
@@ -44,7 +45,7 @@ enum class Reason { startup, motion, still, no_evidence, absence, stale, disconn
 
 std::string_view name(State state);
 std::string_view name(Reason reason);
-Config read_config(const char* path);
+Config read_config(const std::filesystem::path& path, Config defaults = {});
 
 struct Evidence {
     int margin;

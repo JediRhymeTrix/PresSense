@@ -1,14 +1,17 @@
 ---
 name: Bug report
-about: Report a reproducible PresSense failure
+about: Report an issue with PresSense
 ---
 
-## Behavior and expected result
+## Expected and observed behavior
 
-## Reproduction
+## Steps to reproduce
 
-Include the PresSense commit, Windows version, firmware version, and monitor connector and SDR/HDR mode if applicable. Use a synthetic or sanitized replay when possible.
+## Environment
 
-## Recovery
+- PresSense commit or build
+- OS and architecture
+- Display model and SDR/HDR mode
+- Direct USB or KVM and bridge firmware
 
-Record whether pause, exit, USB disconnect or a power cycle cleared the issue.
+Include a redacted local diagnostic or synthetic replay when possible. Keep serial IDs, system paths and personal occupancy data out of the report.

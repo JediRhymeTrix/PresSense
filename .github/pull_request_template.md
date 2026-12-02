@@ -1,9 +1,11 @@
-## What changed
+## Change
+
+Describe the user-visible behavior and any migration.
 
 ## Validation
 
-Include the exact commands run. List any Windows, radar, or display behavior still awaiting hardware validation.
+List the exact checks run. Separate simulated, native and physical results.
 
-## Behavior changes
+## Display and ownership
 
-Describe any effect on brightness, fallback, or on-device settings.
+If applicable, describe restoration on return, lock, USB loss, topology change and KVM handoff.

@@ -6,9 +6,10 @@ namespace pressense {
 
 // A generation belongs to one exclusive OS handle. The display is cleared before that
 // handle is released and bytes queued by a previous handle cannot seed a new session.
+template<class Engine = Agent>
 class SensorSession {
 public:
-    explicit SensorSession(Agent& agent) : agent_(agent) {}
+    explicit SensorSession(Engine& agent) : agent_(agent) {}
 
     std::uint64_t connect(Millis now) {
         parser_.reset();
@@ -32,7 +33,7 @@ public:
     }
 
 private:
-    Agent& agent_;
+    Engine& agent_;
     RadarParser parser_;
     std::uint64_t generation_ = 0;
     bool active_ = false;

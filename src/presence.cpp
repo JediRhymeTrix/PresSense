@@ -113,13 +113,12 @@ void setting(Config& config, std::string_view key, std::string_view value) {
 
 } // namespace
 
-Config read_config(const char* path) {
+Config read_config(const std::filesystem::path& path, Config config) {
     if (!std::filesystem::is_regular_file(path)) throw std::runtime_error("config must be a regular file");
     std::ifstream file(path);
     if (!file) {
         throw std::runtime_error("cannot open config");
     }
-    Config config;
     std::unordered_set<std::string> seen;
     std::array<char, 257> line{};
     int line_number = 0;

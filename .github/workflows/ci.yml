@@ -3,9 +3,14 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   host:
@@ -13,17 +18,57 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-2022, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 30
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - if: runner.os == 'macOS'
+        run: test "$(uname -m)" = arm64
       - if: runner.os != 'macOS'
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - if: runner.os == 'macOS'
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
       - run: cmake --build build --config Release --parallel
       - run: ctest --test-dir build -C Release --output-on-failure
+      - name: Test Rust desktop
+        working-directory: desktop
+        run: cargo test --locked
+      - name: Build Rust desktop
+        working-directory: desktop
+        run: cargo build --locked --release
+      - name: Smoke-test portable layout
+        shell: pwsh
+        run: |
+          $nativeDir = if ($IsWindows) { "build/Release" } else { "build" }
+          $ext = if ($IsWindows) { ".exe" } else { "" }
+          $fixture = Join-Path $PWD "$nativeDir/pressense_desktop_pipe_fixture$ext"
+          $portable = Join-Path $PWD "build/portable-unused"
+          $package = Join-Path $PWD "PresSense-portable"
+          New-Item -ItemType Directory $package | Out-Null
+          Copy-Item "$nativeDir/pressense$ext", "desktop/target/release/pressense-desktop$ext", "config.example.conf" $package
+          Copy-Item -Recurse docs $package
+          $application = Join-Path $package "pressense-desktop$ext"
+          $arguments = "--portable `"$portable`" --self-test --pipe-fixture `"$fixture`""
+          $test = Start-Process -FilePath $application -ArgumentList $arguments -Wait -PassThru
+          if ($test.ExitCode -ne 0) { exit $test.ExitCode }
+          if (Test-Path $portable) { throw "Portable self-test unexpectedly wrote settings" }
+          if ($IsWindows) {
+            Compress-Archive -Path $package -DestinationPath "PresSense-experimental-windows-x64.zip"
+          } else {
+            tar -czf "PresSense-experimental-${{ runner.os }}-${{ runner.arch }}.tar.gz" PresSense-portable
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Retain verified portable build
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: PresSense-experimental-${{ runner.os }}-${{ runner.arch }}
+          path: PresSense-experimental-*
+          if-no-files-found: error
+          retention-days: 14
   firmware:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

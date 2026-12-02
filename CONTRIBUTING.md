@@ -1,5 +1,5 @@
 # Contributing
 
-Run CMake and CTest as shown in the README. Add a replay session or a focused test when changing handling of sensor evidence, USB errors, timing, or display transitions. Replay fixtures should use synthetic data. Match changes to the smallest verified hardware target and record tested Windows, firmware and monitor modes. Document provenance and notice requirements before importing any third-party material.
+Build and run CTest and the desktop smoke test in the [desktop guide](docs/desktop.md). Use the locked Rust graph. Keep replay fixtures synthetic and describe the hardware a change touches. Changes to display selection, sensor framing, ownership, or animation should state how the display restores after failure or disconnect.
 
-Keep PRs focused. Include the exact checks run and any behavior that needs a physical Windows bench. The hardware trial is manual. CI runs portable checks and compile checks without a connected radar or monitor.
+PRs should include the exact checks run, which parts were tested through the application, and what needs a physical bench. Review licenses and add notices before importing external code. PresSense currently accepts contributions and redistribution only with the repository owner's approval.

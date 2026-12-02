@@ -1,4 +1,6 @@
 #include "session.hpp"
+#include "desktop_bridge.hpp"
+#include "display_groups.hpp"
 
 #include <charconv>
 #include <fstream>
@@ -7,7 +9,7 @@
 #include <string>
 
 #if defined(_WIN32) || defined(__APPLE__)
-int live(const char* port, const char* config, const char* monitor);
+int live(const char* port, const char* config, const char* monitor, const char* groups, pressense::DesktopBridge& bridge);
 int monitors();
 #endif
 #ifdef _WIN32
@@ -15,6 +17,7 @@ int probe_monitor(const char* monitor);
 #endif
 
 int preview_preset(const char* profile);
+int preview_strip(const char* profile);
 int edit_preset(const char* profile, const char* output);
 
 namespace {
@@ -44,7 +47,7 @@ void trace(Millis now, const Presence& presence, State before) {
     }
 }
 
-int replay(const char* path, Config config, bool record_steps) {
+int replay(const char* path, Config config, bool record_steps, bool desktop) {
     std::ifstream file(path);
     if (!file) throw std::runtime_error("cannot open replay");
 
@@ -54,6 +57,14 @@ int replay(const char* path, Config config, bool record_steps) {
     Agent agent(config, display);
     SensorSession sensor(agent);
     auto generation = sensor.connect(0);
+    DesktopBridge bridge(desktop);
+    const auto emit = [&](Millis now, Link event) {
+        if (!desktop) return;
+        bridge.event(now, event);
+        bridge.drain(std::cout);
+    };
+    if (desktop) bridge.subscribe(1);
+    emit(0, Link::attached);
     std::array<char, 2049> buffer{};
     std::size_t line = 0;
     constexpr Millis max_time = 86'400'000;
@@ -89,11 +100,14 @@ int replay(const char* path, Config config, bool record_steps) {
             agent.tick(time);
         } else if (event == "disconnect") {
             sensor.disconnect(time);
+            emit(time, Link::lost);
         } else if (event == "connect") {
             generation = sensor.connect(time);
+            emit(time, Link::attached);
         } else if (event == "pause" || event == "resume") {
             sensor.flush();
             agent.pause(time, event == "pause");
+            emit(time, event == "pause" ? Link::hold : Link::resumed);
         } else {
             if (event.empty() || event.size() % 2 != 0) throw malformed();
             for (std::size_t i = 0; i < event.size(); i += 2) {
@@ -104,6 +118,10 @@ int replay(const char* path, Config config, bool record_steps) {
                 if (const auto sample = sensor.decode(generation, static_cast<std::uint8_t>(byte))) {
                     const auto prior = agent.presence().state();
                     agent.observe(time, *sample);
+                    if (desktop) {
+                        bridge.frame(time, agent, *sample);
+                        bridge.drain(std::cout);
+                    }
                     trace(time, agent.presence(), prior);
                 }
             }
@@ -117,6 +135,7 @@ int replay(const char* path, Config config, bool record_steps) {
     if (!file.eof() || file.bad()) throw std::runtime_error("replay line too long or stream read failed");
     const auto before = agent.presence().state();
     agent.reset(display.now, Reason::finished);
+    emit(display.now, Link::lost);
     trace(display.now, agent.presence(), before);
     return 0;
 }
@@ -127,13 +146,14 @@ void usage() {
         "  pressense replay FILE [CONFIG] [--trace-fade]\n"
         "  pressense presets CONFIG [NEW_CONFIG]\n"
         "  pressense preview CONFIG\n"
+        "  pressense display-plan CONFIG GROUPS\n"
 #ifdef _WIN32
         "  pressense monitors\n"
         "  pressense probe MONITOR_PATH\n"
-        "  pressense live COMn CONFIG [--overlay MONITOR_PATH]\n"
+        "  pressense live COMn CONFIG [--overlay MONITOR_PATH | --display-groups FILE]\n"
 #elif defined(__APPLE__)
         "  pressense monitors\n"
-        "  pressense live auto|/dev/cu.PORT CONFIG [--overlay DISPLAY_UUID]\n"
+        "  pressense live auto|/dev/cu.PORT CONFIG [--overlay DISPLAY_UUID | --display-groups FILE]\n"
 #endif
         "  pressense --help\n";
 }
@@ -151,12 +171,25 @@ int main(int argc, char** argv) {
             return edit_preset(argv[2], argc == 4 ? argv[3] : nullptr);
         }
         if (argc == 3 && argv[1] == "preview"sv) return preview_preset(argv[2]);
+        if (argc == 3 && argv[1] == "preview-strip"sv) return preview_strip(argv[2]);
+        if (argc == 3 && argv[1] == "validate"sv) { (void)read_config(argv[2]); return 0; }
+        if (argc == 4 && argv[1] == "display-plan"sv) {
+            const auto defaults = read_config(argv[2]);
+            for (const auto& binding : read_display_groups(argv[3])) {
+                const auto config = display_config(binding, defaults, false);
+                std::cout << binding.id << "  opacity=" << config.opacity
+                          << "  animation=" << name(config.animation)
+                          << "  away_ms=" << config.absence_ms << "  fade_ms=" << config.fade_ms << '\n';
+            }
+            return 0;
+        }
         if (argc >= 3 && argc <= 5 && argv[1] == "replay"sv) {
             const bool detailed = argv[argc - 1] == "--trace-fade"sv;
-            const auto fields = argc - (detailed ? 1 : 0);
+            const bool desktop = argv[argc - 1] == "--telemetry"sv;
+            const auto fields = argc - ((detailed || desktop) ? 1 : 0);
             if (fields == 3 || fields == 4) {
                 const auto config = fields == 4 ? read_config(argv[3]) : Config{};
-                return replay(argv[2], config, detailed);
+                return replay(argv[2], config, detailed, desktop);
             }
         }
 #ifdef _WIN32
@@ -164,8 +197,16 @@ int main(int argc, char** argv) {
 #endif
 #if defined(_WIN32) || defined(__APPLE__)
         if (argc == 2 && argv[1] == "monitors"sv) return monitors();
-        if ((argc == 4 || (argc == 6 && argv[4] == "--overlay"sv)) && argv[1] == "live"sv) {
-            return live(argv[2], argv[3], argc == 6 ? argv[5] : nullptr);
+        if (argc >= 4 && argv[1] == "live"sv) {
+            const bool desktop = argv[argc - 1] == "--telemetry"sv;
+            const auto fields = argc - (desktop ? 1 : 0);
+            const bool overlay = fields == 6 && argv[4] == "--overlay"sv;
+            const bool groups = fields == 6 && argv[4] == "--display-groups"sv;
+            if (fields == 4 || overlay || groups) {
+                auto bridge = std::make_shared<DesktopBridge>(desktop);
+                if (desktop) start_desktop_io(bridge);
+                return live(argv[2], argv[3], overlay ? argv[5] : nullptr, groups ? argv[5] : nullptr, *bridge);
+            }
         }
 #endif
         usage();

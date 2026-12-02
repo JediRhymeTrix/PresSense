@@ -1,0 +1,44 @@
+# Native desktop
+
+PresSense desktop is a Rust app using egui with its OpenGL backend and AccessKit. It starts the existing C++ agent for actual monitoring. Preview and replay use short-lived native subprocesses. The standalone headless agent remains available.
+
+## Build and start
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+(cd desktop && cargo build --locked --release)
+desktop/target/release/pressense-desktop --native "$PWD/build/pressense" --demo
+```
+
+Use the `.exe` suffix on Windows. The Visual Studio generator places the agent under `build/Release`. The desktop app finds the native executable without `--native` when both live in one directory. Rust 1.88.0 is pinned in the desktop directory. Use the same profile and correctly selected display for live tests.
+
+## Operate
+
+- **Live telemetry** shows presence, USB ownership, gate energies and the display status. Only its focused, visible view subscribes. Changing tabs, unfocusing, minimizing, hiding, or closing ends the stream. A new subscription receives a current link snapshot and waits for a fresh valid sample. The pipe carries no serial IDs or persistent samples.
+- **Effects** edits the local preset. Opacity, motion reduction, curves, and the black point slider affect the SDR overlay. Preview uses an artificial ramp and preserves display calibration. Distance mode adds near and far gate controls.
+- **Devices & updates** discovers supported USB data ports, guides initial setup, and offers redacted local troubleshooting. The USB ID cannot establish the board variant or prove a firmware version. First installation follows the [manual firmware guide](getting-started.md). Establish a fresh radar heartbeat before enabling display shading.
+- **Settings** manages presence thresholds, one monitor or a [display group manifest](display-groups.md), and optional native tray or menu-bar monitoring. **Restore & pause** removes the overlay and releases USB. Login launch is a per-user desktop launch, controlled separately from tray behavior. On Windows it uses HKCU Run. On macOS it uses an Aqua LaunchAgent. Portable mode `--portable DIR` uses that folder and disables OS login changes.
+- With Apple silicon accessory approval, an ESP32 LED can light while the serial data port remains unavailable. Approve an accessory after unlocking. PresSense waits for a current report after lock, KVM switch, or re-enumeration. [Apple accessory guidance](https://support.apple.com/102282)
+
+Host sensing continues while its dashboard is hidden. The bridge still uses radar engineering reports because the automation itself needs separate energies per gate. Basic reports lack these values. The dashboard stores one volatile sample, with no history, background chart timers or awaited network checks. See [Hi-Link data modes](https://github.com/ncmreynolds/ld2410/blob/main/docs/HLK-LD2410C_protocol.md) and [the telemetry wire](protocol.md).
+
+## Signed local updates
+
+Supply a trusted Ed25519 public key separately from the feed. Each channel is a folder containing the exact `manifest.json` bytes, `manifest.sig` with their hex Ed25519 signature, and the artifact. A manifest declares schema 1, channel `app` or `firmware`, semantic version, target, basename, byte size, and SHA-256. Desktop targets use OS-architecture strings such as `macos-aarch64`. Firmware uses `esp32c3` with `"board": "supermini-4m"`. App verification requires a newer version. The current bridge lacks a version response.
+
+App packages can be staged after verification. Installation, remote update transport and native on-device flashing remain pending. The tests simulate confirmation, busy or missing device, ROM mode, capacity mismatch, progress and post-write version checks. The prototype makes no firmware writes.
+
+## Verify
+
+Run CTest, the Rust tests, and the companion self-test:
+
+```sh
+ctest --test-dir build --output-on-failure
+(cd desktop && cargo test --locked)
+desktop/target/release/pressense-desktop --native "$PWD/build/pressense" \
+  --portable "$PWD/build/unused-profile" --self-test \
+  --pipe-fixture "$PWD/build/pressense_desktop_pipe_fixture"
+```
+
+The fixture exercises the actual pipe, silence with no subscriber, a current snapshot after resubscribe, and helper exit on client loss. Measure real idle CPU, RSS, wakeups, USB power and wake latency on the physical hosts before specifying runtime budgets. Report replay checks, cross-builds and hardware validation separately.
