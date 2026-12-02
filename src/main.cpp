@@ -40,6 +40,23 @@ public:
     bool record_steps = false;
 };
 
+class ReplayActions final : public ActionBackend {
+public:
+    explicit ReplayActions(const Millis& now) : now_(now) {}
+    bool set(IdleRequest kind, bool enabled) override {
+        std::cout << now_ << " idle-" << (kind == IdleRequest::display ? "display" : "system")
+                  << ' ' << (enabled ? "hold" : "release") << '\n';
+        return true;
+    }
+    bool supports_lock() const override { return true; }
+    bool lock_session() override {
+        std::cout << now_ << " simulated-lock\n";
+        return true;
+    }
+private:
+    const Millis& now_;
+};
+
 void trace(Millis now, const Presence& presence, State before) {
     if (presence.state() != before) {
         std::cout << now << " state=" << name(presence.state())
@@ -47,14 +64,16 @@ void trace(Millis now, const Presence& presence, State before) {
     }
 }
 
-int replay(const char* path, Config config, bool record_steps, bool desktop) {
+int replay(const char* path, Config config, bool record_steps, bool desktop, bool record_actions) {
     std::ifstream file(path);
     if (!file) throw std::runtime_error("cannot open replay");
 
     MockDisplay display;
     display.ceiling = config.opacity;
     display.record_steps = record_steps;
-    Agent agent(config, display);
+    ReplayActions backend(display.now);
+    PresenceActions actions(config.power, backend);
+    DisplayFleet agent(config, display, {}, {}, false, record_actions ? &actions : nullptr);
     SensorSession sensor(agent);
     auto generation = sensor.connect(0);
     DesktopBridge bridge(desktop);
@@ -143,7 +162,7 @@ int replay(const char* path, Config config, bool record_steps, bool desktop) {
 void usage() {
     std::cout <<
         "PresSense\n"
-        "  pressense replay FILE [CONFIG] [--trace-fade]\n"
+        "  pressense replay FILE [CONFIG] [--trace-fade | --trace-actions]\n"
         "  pressense presets CONFIG [NEW_CONFIG]\n"
         "  pressense preview CONFIG\n"
         "  pressense display-plan CONFIG GROUPS\n"
@@ -186,10 +205,11 @@ int main(int argc, char** argv) {
         if (argc >= 3 && argc <= 5 && argv[1] == "replay"sv) {
             const bool detailed = argv[argc - 1] == "--trace-fade"sv;
             const bool desktop = argv[argc - 1] == "--telemetry"sv;
-            const auto fields = argc - ((detailed || desktop) ? 1 : 0);
+            const bool actions = argv[argc - 1] == "--trace-actions"sv;
+            const auto fields = argc - ((detailed || desktop || actions) ? 1 : 0);
             if (fields == 3 || fields == 4) {
                 const auto config = fields == 4 ? read_config(argv[3]) : Config{};
-                return replay(argv[2], config, detailed, desktop);
+                return replay(argv[2], config, detailed, desktop, actions);
             }
         }
 #ifdef _WIN32

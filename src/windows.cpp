@@ -149,6 +149,54 @@ LRESULT CALLBACK shade_proc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     return DefWindowProcW(window, message, wparam, lparam);
 }
 
+class NativeRequest {
+public:
+    explicit NativeRequest(POWER_REQUEST_TYPE kind) : kind_(kind) {}
+    ~NativeRequest() { (void)set(false); }
+    NativeRequest(const NativeRequest&) = delete;
+    NativeRequest& operator=(const NativeRequest&) = delete;
+
+    bool set(bool enabled) {
+        if (!enabled) {
+            if (handle_ != INVALID_HANDLE_VALUE) {
+                (void)PowerClearRequest(handle_, kind_);
+                CloseHandle(handle_);
+                handle_ = INVALID_HANDLE_VALUE;
+            }
+            return true;
+        }
+        if (handle_ != INVALID_HANDLE_VALUE) return true;
+        wchar_t description[] = L"PresSense detected presence";
+        REASON_CONTEXT context{};
+        context.Version = POWER_REQUEST_CONTEXT_VERSION;
+        context.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+        context.Reason.SimpleReasonString = description;
+        handle_ = PowerCreateRequest(&context);
+        if (handle_ == INVALID_HANDLE_VALUE) return false;
+        if (PowerSetRequest(handle_, kind_)) return true;
+        CloseHandle(handle_);
+        handle_ = INVALID_HANDLE_VALUE;
+        return false;
+    }
+
+private:
+    const POWER_REQUEST_TYPE kind_;
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+};
+
+class NativePresenceActions final : public ActionBackend {
+public:
+    bool set(IdleRequest kind, bool enabled) override {
+        return (kind == IdleRequest::display ? display_ : system_).set(enabled);
+    }
+    bool supports_lock() const override { return true; }
+    bool lock_session() override { return LockWorkStation() != FALSE; }
+
+private:
+    NativeRequest display_{PowerRequestDisplayRequired};
+    NativeRequest system_{PowerRequestSystemRequired};
+};
+
 class NativeDisplay : public Display {
 public:
     explicit NativeDisplay(const char* path, bool report) : report_(report) {
@@ -586,9 +634,11 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
     }
 
     NativeDisplay display(monitor_path, !bridge.enabled());
+    NativePresenceActions power;
+    PresenceActions actions(config.power, power);
     DisplayFleet agent(config, display, group_path ? read_display_groups(group_path) : std::vector<DisplayBinding>{},
         [&](const char* id) { return std::make_unique<NativeDisplay>(id, !bridge.enabled()); },
-        system_reduced_motion());
+        system_reduced_motion(), &actions);
     SensorSession sensor(agent);
     std::uint64_t generation = 0;
     const auto release = [&] {

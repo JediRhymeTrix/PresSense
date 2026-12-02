@@ -63,6 +63,9 @@ void config_text(std::ostream& out, const Config& config) {
         << "\nreduced_motion=" << (config.reduced_motion ? "true" : "false")
         << "\neffect_curve=";
     values(out, config.effect_curve);
+    out << "keep_awake_display=" << (config.power.display ? "true" : "false")
+        << "\nkeep_awake_system=" << (config.power.system ? "true" : "false")
+        << "\nauto_lock_ms=" << config.power.lock_ms << '\n';
 }
 
 void write_new(const char* path, const Config& config) {

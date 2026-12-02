@@ -23,6 +23,7 @@ pub struct Preferences {
     pub overlay: String,
     pub groups: String,
     pub tray: bool,
+    #[serde(alias = "start_monitoring")]
     pub start_at_login: bool,
 }
 

@@ -18,6 +18,14 @@ using Thresholds = std::array<int, gate_count>;
 
 enum class Target { fixed, distance };
 
+struct PowerPolicy {
+    bool display = false;
+    bool system = false;
+    Millis lock_ms = 0;
+
+    bool operator==(const PowerPolicy&) const = default;
+};
+
 struct Config {
     Thresholds motion{0, 45, 40, 45, 0, 0, 0, 0, 0};
     Thresholds still{0, 0, 36, 40, 0, 0, 0, 0, 0};
@@ -37,6 +45,7 @@ struct Config {
     int distance_far_gate = 3;
     int distance_opacity = 35;
     Millis distance_debounce_ms = 250;
+    PowerPolicy power;
 };
 
 enum class State { unknown, present, pending, away };
@@ -69,6 +78,7 @@ public:
     Reason reason() const { return reason_; }
     int margin() const { return margin_; }
     std::optional<int> gate() const { return gate_; }
+    bool has_return_evidence() const { return return_since_.has_value(); }
 
 private:
     Config config_;

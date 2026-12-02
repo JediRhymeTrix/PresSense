@@ -38,6 +38,7 @@ The [validation checklist](docs/validation.md) separates automated coverage from
 | --- | --- |
 | [Desktop](docs/desktop.md) | Live telemetry, portable mode, diagnostics, signed local update staging |
 | [Display groups](docs/display-groups.md) | Identity, group defaults and individual settings |
+| [Presence actions](docs/presence-actions.md) | Optional native idle assertions and Windows auto-lock |
 | [Animation presets](docs/animation-presets.md) | Opacity, distance, black point and custom effects |
 | [Hardware setup](docs/getting-started.md), [macOS](docs/macos.md), [handoff](docs/host-handoff.md) | Wiring, accessory approval, firmware and KVM |
 | [Linux feasibility](docs/linux.md) | X11, Wayland, replay and future display backends |

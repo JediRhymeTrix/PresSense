@@ -48,3 +48,15 @@ execute_process(
 if(NOT status EQUAL 1 OR NOT stderr MATCHES "already exist")
   message(FATAL_ERROR "Preset should refuse overwriting: ${status} ${stderr}")
 endif()
+
+execute_process(
+  COMMAND "${APP}" replay "${FIXTURES}/room.replay" "${FIXTURES}/actions.conf" --trace-actions
+  RESULT_VARIABLE status OUTPUT_VARIABLE trace ERROR_VARIABLE stderr)
+string(REGEX MATCHALL "[0-9]+ simulated-lock" locks "${trace}")
+list(LENGTH locks lock_count)
+if(NOT status EQUAL 0 OR NOT lock_count EQUAL 1 OR
+   NOT trace MATCHES "0 idle-display hold" OR
+   NOT trace MATCHES "1300 idle-system release" OR
+   NOT trace MATCHES "3720 idle-display release")
+  message(FATAL_ERROR "Presence action replay diverged: ${status} ${stderr}\n${trace}")
+endif()

@@ -90,14 +90,20 @@ std::vector<DisplayBinding> read_display_groups(const std::filesystem::path& pat
 }
 
 Config display_config(const DisplayBinding& binding, Config config, bool force_reduced_motion) {
-    if (!binding.group_profile.empty()) config = read_config(binding.group_profile, config);
-    if (!binding.display_profile.empty()) config = read_config(binding.display_profile, config);
+    const auto power = config.power;
+    const auto apply = [&](const std::filesystem::path& path) {
+        if (path.empty()) return;
+        config = read_config(path, config);
+        if (config.power != power) throw std::runtime_error("configure presence power actions only in the global profile");
+    };
+    apply(binding.group_profile);
+    apply(binding.display_profile);
     return system_motion(config, force_reduced_motion);
 }
 
 DisplayFleet::DisplayFleet(Config defaults, Display& primary, std::vector<DisplayBinding> bindings,
-                           const OpenDisplay& open, bool force_reduced_motion)
-    : primary_(system_motion(defaults, force_reduced_motion), primary) {
+                           const OpenDisplay& open, bool force_reduced_motion, PresenceActions* actions)
+    : primary_(system_motion(defaults, force_reduced_motion), primary), actions_(actions) {
     outputs_.reserve(bindings.size());
     for (auto& binding : bindings) {
         const auto config = display_config(binding, defaults, force_reduced_motion);
@@ -114,6 +120,7 @@ void DisplayFleet::reconfigure(Millis now, Config defaults, bool force_reduced_m
     for (const auto& output : outputs_) {
         profiles.push_back(display_config(output.binding, defaults, force_reduced_motion));
     }
+    if (actions_) actions_->configure(defaults.power);
     primary_.reconfigure(now, system_motion(defaults, force_reduced_motion));
     for (std::size_t index = 0; index < outputs_.size(); ++index) {
         outputs_[index].engine.reconfigure(now, profiles[index]);
@@ -122,26 +129,38 @@ void DisplayFleet::reconfigure(Millis now, Config defaults, bool force_reduced_m
 
 void DisplayFleet::observe(Millis now, const Sample& sample) {
     primary_.observe(now, sample);
+    update_actions(now);
     for (auto& output : outputs_) output.engine.observe(now, sample);
 }
 
 void DisplayFleet::tick(Millis now) {
     primary_.tick(now);
+    update_actions(now);
     for (auto& output : outputs_) output.engine.tick(now);
 }
 
 void DisplayFleet::reset(Millis now, Reason reason) {
     primary_.reset(now, reason);
+    update_actions(now);
     for (auto& output : outputs_) output.engine.reset(now, reason);
 }
 
 void DisplayFleet::pause(Millis now, bool value) {
     primary_.pause(now, value);
+    update_actions(now);
     for (auto& output : outputs_) output.engine.pause(now, value);
+}
+
+void DisplayFleet::update_actions(Millis now) {
+    if (actions_) actions_->update(now, presence().state(), presence().has_return_evidence());
 }
 
 std::optional<Millis> DisplayFleet::deadline() const {
     auto result = primary_.deadline();
+    if (actions_) {
+        const auto next = actions_->deadline();
+        if (next && (!result || *next < *result)) result = next;
+    }
     for (const auto& output : outputs_) {
         const auto next = output.engine.deadline();
         if (next && (!result || *next < *result)) result = next;

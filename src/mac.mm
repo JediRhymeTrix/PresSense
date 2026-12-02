@@ -7,6 +7,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ColorSync/ColorSync.h>
 #import <IOKit/IOKitLib.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #import <IOKit/serial/IOSerialKeys.h>
 #import <dispatch/dispatch.h>
 
@@ -102,6 +103,47 @@ NSString* display_uuid(NSScreen* screen) {
     }
     return nil;
 }
+
+class MacIdleAssertion {
+public:
+    explicit MacIdleAssertion(CFStringRef type) : type_(type) {}
+    ~MacIdleAssertion() { (void)set(false); }
+    MacIdleAssertion(const MacIdleAssertion&) = delete;
+    MacIdleAssertion& operator=(const MacIdleAssertion&) = delete;
+
+    bool set(bool enabled) {
+        if (!enabled) {
+            if (id_ && IOPMAssertionRelease(id_) != kIOReturnSuccess) return false;
+            id_ = 0;
+            return true;
+        }
+        if (id_) return true;
+        IOPMAssertionID created = 0;
+        if (IOPMAssertionCreateWithName(type_, kIOPMAssertionLevelOn,
+                                        CFSTR("PresSense detected presence"), &created) != kIOReturnSuccess) {
+            return false;
+        }
+        id_ = created;
+        return id_ != 0;
+    }
+
+private:
+    CFStringRef type_;
+    IOPMAssertionID id_ = 0;
+};
+
+class NativePresenceActions final : public ActionBackend {
+public:
+    bool set(IdleRequest kind, bool enabled) override {
+        return (kind == IdleRequest::display ? display_ : system_).set(enabled);
+    }
+    bool supports_lock() const override { return false; }
+    bool lock_session() override { return false; }
+
+private:
+    MacIdleAssertion display_{kIOPMAssertionTypePreventUserIdleDisplaySleep};
+    MacIdleAssertion system_{kIOPMAssertionTypePreventUserIdleSystemSleep};
+};
 
 class MacDisplay : public Display {
 public:
@@ -247,12 +289,13 @@ int acquire_instance_lock() {
 
 class MacHost {
 public:
-    MacHost(const char* port, const char* config, const char* display, const char* group_path, pressense::DesktopBridge& bridge)
+    MacHost(const char* port, const char* config, const char* display, const char* group_path,
+            Config defaults, pressense::DesktopBridge& bridge)
         : port_(port), profile_(config), display_(display, !bridge.enabled()),
-          agent_(read_config(config), display_,
+          actions_(defaults.power, power_), agent_(defaults, display_,
                  group_path ? read_display_groups(group_path) : std::vector<DisplayBinding>{},
                  [&](const char* id) { return std::make_unique<MacDisplay>(id, !bridge.enabled()); },
-                 NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion),
+                 NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion, &actions_),
           sensor_(agent_), bridge_(bridge) {
         if (port_ != "auto" && !port_.starts_with("/dev/cu.")) {
             throw std::runtime_error("use auto or an exact /dev/cu.* callout path");
@@ -283,9 +326,9 @@ public:
         notifications_ = IONotificationPortCreate(kIOMainPortDefault);
         if (!notifications_) throw std::runtime_error("could not watch for serial devices");
         IONotificationPortSetDispatchQueue(notifications_, dispatch_get_main_queue());
-        if (IONotificationPortAddMatchingNotification(notifications_, kIOFirstMatchNotification,
+        if (IOServiceAddMatchingNotification(notifications_, kIOFirstMatchNotification,
                 IOServiceMatching(kIOSerialBSDServiceValue), arrival, this, &arrivals_) != KERN_SUCCESS ||
-            IONotificationPortAddMatchingNotification(notifications_, kIOTerminatedNotification,
+            IOServiceAddMatchingNotification(notifications_, kIOTerminatedNotification,
                 IOServiceMatching(kIOSerialBSDServiceValue), removal, this, &removals_) != KERN_SUCCESS) {
             throw std::runtime_error("could not subscribe to serial arrivals/removals");
         }
@@ -471,6 +514,8 @@ private:
     std::string port_;
     std::string profile_;
     MacDisplay display_;
+    NativePresenceActions power_;
+    PresenceActions actions_;
     DisplayFleet agent_;
     SensorSession<DisplayFleet> sensor_;
     DesktopBridge& bridge_;
@@ -516,7 +561,7 @@ int live(const char* port, const char* config, const char* display, const char* 
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        MacHost host(port, config, display, group_path, bridge);
+        MacHost host(port, config, display, group_path, read_config(config), bridge);
         host.start();
         [NSApp run];
     }

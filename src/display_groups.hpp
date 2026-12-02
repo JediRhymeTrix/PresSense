@@ -1,6 +1,6 @@
 #pragma once
 
-#include "presence.hpp"
+#include "presence_actions.hpp"
 
 #include <functional>
 #include <memory>
@@ -22,7 +22,8 @@ public:
     using OpenDisplay = std::function<std::unique_ptr<Display>(const char*)>;
 
     DisplayFleet(Config defaults, Display& primary, std::vector<DisplayBinding> bindings,
-                 const OpenDisplay& open, bool force_reduced_motion = false);
+                 const OpenDisplay& open, bool force_reduced_motion = false,
+                 PresenceActions* actions = nullptr);
 
     void reconfigure(Millis now, Config defaults, bool force_reduced_motion);
     void observe(Millis now, const Sample& sample);
@@ -41,7 +42,10 @@ private:
         Agent engine;
     };
 
+    void update_actions(Millis now);
+
     Agent primary_;
+    PresenceActions* actions_;
     std::vector<Output> outputs_;
 };
 

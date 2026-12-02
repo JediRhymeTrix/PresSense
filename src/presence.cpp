@@ -96,7 +96,12 @@ void setting(Config& config, std::string_view key, std::string_view value) {
         config.effect_curve = parse_effect_curve(trim(value));
     } else if (key == "effect_black_point") {
         config.effect_black_point = std::clamp(number(value, -10000, 10000), 0, 35);
-    } else if (key == "motion") config.motion = thresholds(value);
+    } else if (key == "keep_awake_display" || key == "keep_awake_system") {
+        value = trim(value);
+        if (value != "true" && value != "false") throw std::runtime_error("keep-awake setting must be true or false");
+        (key == "keep_awake_display" ? config.power.display : config.power.system) = value == "true";
+    } else if (key == "auto_lock_ms") config.power.lock_ms = number(value, 0, 3'600'000);
+    else if (key == "motion") config.motion = thresholds(value);
     else if (key == "still") config.still = thresholds(value);
     else if (key == "absence_ms") config.absence_ms = number(value, 1000, 3'600'000);
     else if (key == "return_ms") config.return_ms = number(value, 0, 2000);

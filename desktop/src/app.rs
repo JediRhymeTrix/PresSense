@@ -1019,6 +1019,50 @@ impl Desktop {
             }
         });
         card(ui, |ui| {
+            ui.strong("Presence actions");
+            muted(
+                ui,
+                "Idle requests are system-wide and independent of monitor groups.",
+            );
+            for (key, label) in [
+                ("keep_awake_display", "Keep display awake while present"),
+                ("keep_awake_system", "Keep system awake while present"),
+            ] {
+                let mut enabled = self.profile.value(key) == "true";
+                if ui
+                    .add_enabled(
+                        platform::SUPPORTED,
+                        egui::Checkbox::new(&mut enabled, label),
+                    )
+                    .changed()
+                {
+                    self.profile.set(key, enabled);
+                }
+            }
+            let mut lock = self.profile.number("auto_lock_ms") > 0;
+            if ui
+                .add_enabled(
+                    cfg!(windows),
+                    egui::Checkbox::new(&mut lock, "Lock after confirmed absence"),
+                )
+                .changed()
+            {
+                self.profile
+                    .set("auto_lock_ms", if lock { 30000 } else { 0 });
+            }
+            if lock && cfg!(windows) {
+                self.profile.slider(
+                    ui,
+                    "auto_lock_ms",
+                    "Lock grace period (ms)",
+                    1000..=3_600_000,
+                );
+            }
+            if !cfg!(windows) {
+                muted(ui, "Auto-lock uses the Windows interactive session API.");
+            }
+        });
+        card(ui, |ui| {
             ui.strong("Background & login");
             if ui
                 .add_enabled(
