@@ -8,7 +8,11 @@ Check the labels and regulator layout on your particular Super Mini board. With 
 
 The LD2410C can ship with Bluetooth on. Commission the module once over UART using firmware built with `CONFIG_PRESSENSE_DISABLE_RADAR_BLUETOOTH=y` under **PresSense bridge** in menuconfig. The build sends the documented disable and restart commands, reports acknowledgements on the ESP32-C3 UART0 console, and forwards no radar reports. Verify that the radar remains undiscoverable after power cycling. Disable the commissioning option, build and flash the normal firmware before running the agent. It enables the volatile radar engineering mode on boot. Consult the [Hi-Link serial protocol](https://github.com/ncmreynolds/ld2410/blob/main/docs/HLK-LD2410C_protocol.md) for wiring and commissioning commands.
 
-From the ESP-IDF shell and the repo root, with the USB data cable connected, substitute the appropriate port.
+Connect the ESP32-C3 directly to Windows or to a hub that remains attached to Windows. Avoid using the AW3926QW's downstream USB ports for the bridge. The monitor routes those ports to the upstream host assigned to the active video input. A KVM switch to macOS can drop the Windows COM port even if the controller still has power. [Dell AW3926QW User's Guide, USB and KVM configuration](https://dl.dell.com/content/manual37488095-alienware-39-5k-oled-gaming-monitor-aw3926qw-user-s-guide.pdf?language=en-us#page=58)
+
+The connected firmware blocks while waiting for UART input and keeps native USB active. ESP32-C3 USB Serial/JTAG is unavailable in manual light or deep sleep. Treat a USB-preserving low-power profile as a separate measurement target. [Espressif USB Serial/JTAG sleep behavior](https://docs.espressif.com/projects/esp-idf/en/v5.2/esp32c3/api-guides/usb-serial-jtag-console.html)
+
+From the ESP-IDF shell and the repo root, with the USB data cable connected to Windows, substitute the appropriate port.
 
 ```sh
 idf.py -C firmware set-target esp32c3

@@ -21,10 +21,11 @@ Use the same GPU, cable, port, monitor firmware and Windows build you intend to 
 
 | Exercise | Verify |
 | --- | --- |
-| UART and native USB | Repeated engineering reports, successful startup from both devices cold, Bluetooth stays off, and the COM port reopens without stale tail data |
+| UART and native USB | Repeated engineering reports, successful startup from both devices cold, and Bluetooth stays off. Unplug the ESP32-C3, confirm an immediate clear or the stale-data deadline, then verify Windows re-enumeration and restart the agent on the observed port. Confirm that stale fragments never arm dimming. |
 | Seated and still | Typical postures stay present, outside motion does not arm return, and long pauses do not cause false away |
 | Overlay in SDR | Only the selected output fades, pointer and keyboard work, and layout and audio remain in place. Exercise each animation and cancel midway. |
 | Return and override | The shade clears on return, manual pause, unplug, data silence, lock, suspend and before resuming evaluation |
+| KVM and power | With the bridge on direct Windows USB, switch the monitor to the Mac and back. Verify that the bridge stays attached to Windows even if the display change exits the overlay. During an intentional negative-control test on a monitor downstream port, expect the KVM switch to drop Windows USB and the agent to fail bright. Check suspend and resume separately. |
 | Display and session changes | Test dock/hot-plug, mixed DPI, clone, virtual or remote sessions, HDR on startup and HDR changes while shaded, fullscreen and protected UI |
 | Hardware brightness | Use the read-only `probe MONITOR_PATH` command to compare capability, reported bounds and OSD values for each intended SDR/HDR link before the first opt-in write |
 | Monitor-managed OLED care | Observe the monitor's scheduled behavior in normal use. Record whether a long standby permits the cycle and how it affects wake. |

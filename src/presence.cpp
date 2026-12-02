@@ -331,7 +331,8 @@ void Agent::render(Millis now) {
         apply({target});
         return;
     }
-    next_step_ = now + std::min<Millis>(50, config_.fade_ms - elapsed);
+    const Millis interval = shutter_ ? 16 : 50;
+    next_step_ = now + std::min(interval, config_.fade_ms - elapsed);
     const auto progress = static_cast<int>(elapsed * 1000 / config_.fade_ms);
     if (shutter_) {
         if (progress > 0) apply({target, progress});
