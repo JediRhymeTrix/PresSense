@@ -12,6 +12,7 @@ struct SerialRead {
     std::size_t bytes = 0;
 };
 
+int open_owned_lease(const char* path);
 int open_serial(const char* path);
 SerialRead read_serial(int fd, std::span<std::uint8_t> buffer);
 

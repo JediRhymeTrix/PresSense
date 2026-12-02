@@ -17,8 +17,6 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
-#include <sys/file.h>
-#include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -277,13 +275,8 @@ int acquire_instance_lock() {
         throw std::runtime_error("could not get the macOS user runtime directory");
     }
     const auto path = std::string(directory.data()) + "/pressense-live.lock";
-    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-    struct stat info{};
-    if (fd < 0 || fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) ||
-        info.st_uid != getuid() || flock(fd, LOCK_EX | LOCK_NB) != 0) {
-        if (fd >= 0) close(fd);
-        throw std::runtime_error("could not acquire the PresSense live lock for this macOS user");
-    }
+    const int fd = open_owned_lease(path.c_str());
+    if (fd < 0) throw std::runtime_error("could not acquire the PresSense live lock for this macOS user");
     return fd;
 }
 

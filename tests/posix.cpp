@@ -26,6 +26,19 @@ struct Fd {
 } // namespace
 
 int main() {
+    char lease_path[] = "/tmp/pressense-ci-lease-XXXXXX";
+    Fd created{mkstemp(lease_path)};
+    check(created.value >= 0, "create isolated lease fixture");
+    {
+        Fd owner{open_owned_lease(lease_path)};
+        check(owner.value >= 0, "open the per-user agent lease");
+        Fd second{open_owned_lease(lease_path)};
+        check(second.value == -1, "a second agent cannot acquire the lease");
+    }
+    Fd regained{open_owned_lease(lease_path)};
+    check(regained.value >= 0, "closing the old lease permits handoff");
+    check(unlink(lease_path) == 0, "remove isolated lease fixture");
+
     Fd master{posix_openpt(O_RDWR | O_NOCTTY)};
     check(master.value >= 0, "open pseudo-terminal");
     check(grantpt(master.value) == 0 && unlockpt(master.value) == 0, "grant pseudo-terminal slave");
@@ -33,7 +46,12 @@ int main() {
     check(path != nullptr, "obtain tty slave path");
     Fd reader{open_serial(path)};
     check(reader.value >= 0, "open raw exclusive serial reader");
-    check(open_serial(path) == -1, "second reader cannot acquire the owned port");
+#ifndef __APPLE__
+    Fd second{open_serial(path)};
+    check(second.value == -1, "second reader cannot acquire the Linux tty");
+#endif
+    // The macOS fixture verifies raw PTY data and hangup. It permits a second
+    // open even after TIOCEXCL, so test the app's real per-user lease above.
 
     const std::array<std::uint8_t, 7> engineering_prefix{244, 243, 242, 241, 35, 0, 1};
     check(write(master.value, engineering_prefix.data(), engineering_prefix.size()) ==

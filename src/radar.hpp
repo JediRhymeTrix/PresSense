@@ -61,8 +61,8 @@ public:
                 continue;
             }
             const auto frame = std::span<const std::uint8_t>(buffer_.data(), length + 10);
-            std::fill(sample.motion.begin() + payload[11] + 1, sample.motion.end(), 0);
-            std::fill(sample.still.begin() + payload[12] + 1, sample.still.end(), 0);
+            std::fill(sample.motion.begin() + payload[11] + 1, sample.motion.end(), std::uint8_t{0});
+            std::fill(sample.still.begin() + payload[12] + 1, sample.still.end(), std::uint8_t{0});
             consumed_ = frame.size();
             return Report{sample, frame};
         }
