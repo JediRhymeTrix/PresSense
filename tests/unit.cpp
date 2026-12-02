@@ -248,7 +248,7 @@ void usb_handoff_uses_fresh_bytes_and_cancels_animation() {
     SensorSession mac_usb(mac);
     const auto original = windows_usb.connect(0);
     auto empty = valid;
-    std::fill_n(empty.begin() + 19, 18, 0);
+    std::fill_n(empty.begin() + 19, 18, std::uint8_t{0});
     const auto feed = [](SensorSession<>& usb, std::uint64_t token, Agent& agent,
                          Millis now, std::span<const std::uint8_t> bytes) {
         for (const auto byte : bytes) {
