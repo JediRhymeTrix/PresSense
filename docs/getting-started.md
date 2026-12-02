@@ -29,6 +29,8 @@ Copy-Item config.example.conf config.local.conf
 .\build\Release\pressense.exe monitors
 ```
 
+Run `pressense probe MONITOR_PATH` on demand to query DDC/CI brightness bounds using the exact path from `monitors`. The probe makes no writes. Run it in a separate console outside normal operation because the monitor driver can take time to respond.
+
 In live dry run, compare the transition reasons while seated, still, walking away, and returning. When ready to try the experimental shade, copy the exact path for the intended SDR output from `monitors` and pass it as a single PowerShell argument after `--overlay`. The overlay requires a distinct, non-cloned output and known SDR mode. A topology change or unplug exits the process. Restart with the current port and monitor path when the hardware is stable.
 
 | Hotkey | Action |
@@ -49,6 +51,13 @@ Keep the shade off during first tuning. In dry run, start calibration and leave 
 | `absence_ms` | 1,000–3,600,000 | 60,000 |
 | `stale_ms` | 200–10,000 | 900 |
 | `fade_ms` | 0–10,000 | 1,500 |
-| `opacity` | 1–95 percent | 65 |
+| `opacity` | 1–95 percent away shade | 65 |
+| `target` | fixed or distance | fixed |
+| `animation` | instant, linear, ease or crt | linear |
+| `distance_near_gate`, `distance_far_gate` | 0–7 and 1–8, with near below far | 1 and 3 |
+| `distance_opacity` | 1–95 percent, no higher than away opacity in distance mode | 35 |
+| `distance_debounce_ms` | 0–2,000 | 250 |
+
+See [Display controls](display-controls.md) for the distance behavior and monitor capabilities.
 
 Profiles accept ASCII key/value lines, blank lines and `#` comments. Use one assignment per setting. An invalid reload retains the last valid profile. A valid reload resets presence and clears any active shade.

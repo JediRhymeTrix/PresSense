@@ -2,7 +2,7 @@
 
 ## Automated checks
 
-CTest covers the bounded engineering report parser, serial fragmentation and resynchronization, gate masking and hysteresis, absence and return timing, the stale watchdog, fail-bright display transitions, bounded calibration, and invalid configuration. The integration check runs the actual CLI against a synthetic desk trace and matches display output and transition reasons exactly.
+CTest covers the bounded engineering report parser, serial fragmentation and resynchronization, gate masking and hysteresis, absence and return timing, the stale watchdog, fail-bright display transitions, bounded calibration, and invalid configuration. The integration check runs the actual CLI against synthetic desk traces and matches display output and transition reasons exactly. Separate traces cover fixed fades, nearest-gate distance debounce and rearm, and manual override during a CRT-style transition.
 
 Run the normal release build and these commands from the repo root.
 
@@ -13,6 +13,8 @@ ctest --test-dir build -C Release --output-on-failure
 
 The tests use virtual timestamps. Their return and fade intervals describe policy, not measured performance. CI builds the Windows x64 and Linux hosts plus normal and commissioning firmware. Windows COM behavior, interactive session events, the overlay and DDC/CI need a physical bench.
 
+The initial hosted build passed both CTest checks in GCC 14.2 release and AddressSanitizer/UndefinedBehaviorSanitizer builds. LeakSanitizer was disabled because the hosted sandbox uses ptrace. LLVM-MinGW 20250114 linked the x64 Windows executable against system DLLs. ESP-IDF v5.4.4 compiled and linked the normal and Bluetooth commissioning images. These builds were performed without flashing any device.
+
 ## AW3926QW bench
 
 Use the same GPU, cable, port, monitor firmware and Windows build you intend to run. Record those details without a service tag. Start in dry run with the window visible and let it log transitions during a short controlled session.
@@ -21,9 +23,10 @@ Use the same GPU, cable, port, monitor firmware and Windows build you intend to 
 | --- | --- |
 | UART and native USB | Repeated engineering reports, successful startup from both devices cold, Bluetooth stays off, and the COM port reopens without stale tail data |
 | Seated and still | Typical postures stay present, outside motion does not arm return, and long pauses do not cause false away |
-| Overlay in SDR | Only the selected output fades, pointer and keyboard work, layout and audio remain in place |
+| Overlay in SDR | Only the selected output fades, pointer and keyboard work, and layout and audio remain in place. Exercise each animation and cancel midway. |
 | Return and override | The shade clears on return, manual pause, unplug, data silence, lock, suspend and before resuming evaluation |
 | Display and session changes | Test dock/hot-plug, mixed DPI, clone, virtual or remote sessions, HDR on startup and HDR changes while shaded, fullscreen and protected UI |
-| Hardware brightness | With a future read-only probe, compare capability, reported bounds and OSD values for each intended SDR/HDR link before the first opt-in write |
+| Hardware brightness | Use the read-only `probe MONITOR_PATH` command to compare capability, reported bounds and OSD values for each intended SDR/HDR link before the first opt-in write |
+| Monitor-managed OLED care | Observe the monitor's scheduled behavior in normal use. Record whether a long standby permits the cycle and how it affects wake. |
 
 Measure present-edge to visible wake with an external high-frame-rate recording or photodiode and a known sensor input event. Record median, 95th percentile, maximum and sample count for motion and seated return. Separately capture host scheduling and rendering latency, first-frame latency after USB reconnect, and the display response to future DDC writes. Measure idle CPU, private working set and I/O wakeups after warm-up in dry run and a steady shade. Measure input current with an inline USB power meter and radar supply current separately if powered separately. Compare the complete setup with the radar disconnected and during steady monitoring. PresSense has no measured bench numbers yet.

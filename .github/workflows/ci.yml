@@ -39,6 +39,6 @@ jobs:
         shell: bash
         run: |
           source /opt/esp/idf/export.sh
-          idf.py -C firmware -B build-commissioning -DIDF_TARGET=esp32c3 \
+          idf.py -C firmware -B "$PWD/firmware/build-commissioning" -DIDF_TARGET=esp32c3 \
             -DSDKCONFIG=build-commissioning/sdkconfig \
             -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.commissioning" build

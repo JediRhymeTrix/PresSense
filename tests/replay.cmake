@@ -1,11 +1,18 @@
-execute_process(
-  COMMAND "${APP}" replay "${FIXTURES}/room.replay" "${FIXTURES}/fast.conf" --trace-fade
-  RESULT_VARIABLE status OUTPUT_VARIABLE actual ERROR_VARIABLE stderr)
-file(READ "${FIXTURES}/room.expected" expected)
-string(REPLACE "\r\n" "\n" actual "${actual}")
-if(NOT status EQUAL 0 OR NOT actual STREQUAL expected)
-  message(FATAL_ERROR "Replay exited ${status}\n${stderr}\nExpected:\n${expected}\nActual:\n${actual}")
-endif()
+foreach(case room distance crt)
+  if(case STREQUAL "room")
+    set(config fast)
+  else()
+    set(config "${case}")
+  endif()
+  execute_process(
+    COMMAND "${APP}" replay "${FIXTURES}/${case}.replay" "${FIXTURES}/${config}.conf" --trace-fade
+    RESULT_VARIABLE status OUTPUT_VARIABLE actual ERROR_VARIABLE stderr)
+  file(READ "${FIXTURES}/${case}.expected" expected)
+  string(REPLACE "\r\n" "\n" actual "${actual}")
+  if(NOT status EQUAL 0 OR NOT actual STREQUAL expected)
+    message(FATAL_ERROR "${case} replay exited ${status}\n${stderr}\nExpected:\n${expected}\nActual:\n${actual}")
+  endif()
+endforeach()
 
 execute_process(
   COMMAND "${APP}" replay "${FIXTURES}/room.replay" "${FIXTURES}/invalid.conf"

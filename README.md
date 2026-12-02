@@ -2,7 +2,7 @@
 
 PresSense dims one Windows monitor when its desk is empty. The target setup pairs an ESP32-C3 Super Mini and HLK-LD2410C radar over UART, then sends gate energy reports to a native Windows agent over USB Serial/JTAG. The runtime uses local files and I/O and has no application dependencies beyond the operating system.
 
-The first slice includes the ESP32 bridge, a Windows serial dry run, a deterministic replay, and an opt-in experimental SDR shade. Hardware brightness control and standby are pending validation on the Dell Alienware AW3926QW.
+The first slice includes the ESP32 bridge, a Windows serial dry run, a deterministic replay, and an opt-in experimental SDR shade with separate fixed or distance-based targets and instant, linear, eased, or CRT-style animation. Hardware brightness control and standby are pending validation on the Dell Alienware AW3926QW.
 
 ## Try the replay
 
@@ -25,6 +25,7 @@ Start with the [hardware and Windows guide](docs/getting-started.md). Windows li
 | --- | --- |
 | [Architecture](docs/architecture.md) | Timing, privacy and failure behavior |
 | [Protocol](docs/protocol.md) | Radar and USB framing, replay format |
+| [Display controls](docs/display-controls.md) | Dimming settings, DDC/CI rollout, and AW3926QW OLED care |
 | [Validation](docs/validation.md) | Automated checks and AW3926QW bench procedure |
 | [Prior work and notices](docs/prior-work.md) | Sources, licenses and independent implementation |
 | [Roadmap](docs/roadmap.md) | Hardware milestones and display control decisions |

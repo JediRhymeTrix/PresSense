@@ -73,7 +73,19 @@ Thresholds thresholds(std::string_view text) {
 }
 
 void setting(Config& config, std::string_view key, std::string_view value) {
-    if (key == "motion") config.motion = thresholds(value);
+    if (key == "target") {
+        value = trim(value);
+        if (value == "fixed") config.target = Target::fixed;
+        else if (value == "distance") config.target = Target::distance;
+        else throw std::runtime_error("target must be fixed or distance");
+    } else if (key == "animation") {
+        value = trim(value);
+        if (value == "instant") config.animation = Animation::instant;
+        else if (value == "linear") config.animation = Animation::linear;
+        else if (value == "ease") config.animation = Animation::ease;
+        else if (value == "crt") config.animation = Animation::crt;
+        else throw std::runtime_error("animation must be instant, linear, ease or crt");
+    } else if (key == "motion") config.motion = thresholds(value);
     else if (key == "still") config.still = thresholds(value);
     else if (key == "absence_ms") config.absence_ms = number(value, 1000, 3'600'000);
     else if (key == "return_ms") config.return_ms = number(value, 0, 2000);
@@ -81,6 +93,10 @@ void setting(Config& config, std::string_view key, std::string_view value) {
     else if (key == "fade_ms") config.fade_ms = number(value, 0, 10'000);
     else if (key == "hysteresis") config.hysteresis = number(value, 0, 30);
     else if (key == "opacity") config.opacity = number(value, 1, 95);
+    else if (key == "distance_near_gate") config.distance_near_gate = number(value, 0, 7);
+    else if (key == "distance_far_gate") config.distance_far_gate = number(value, 1, 8);
+    else if (key == "distance_opacity") config.distance_opacity = number(value, 1, 95);
+    else if (key == "distance_debounce_ms") config.distance_debounce_ms = number(value, 0, 2000);
     else throw std::runtime_error("unknown setting");
 }
 
@@ -123,17 +139,30 @@ Config read_config(const char* path) {
         std::all_of(config.still.begin(), config.still.end(), [](int value) { return value == 0; })) {
         throw std::runtime_error("enable at least one motion or still gate");
     }
+    if (config.distance_near_gate >= config.distance_far_gate) {
+        throw std::runtime_error("distance_near_gate must be below distance_far_gate");
+    }
+    if (config.target == Target::distance && config.distance_opacity > config.opacity) {
+        throw std::runtime_error("distance_opacity must not exceed the away opacity");
+    }
     return config;
 }
 
 Evidence strongest(const Config& config, const Sample& sample, bool holding) {
-    Evidence result{-101, Reason::no_evidence};
+    Evidence result{-101, Reason::no_evidence, std::nullopt};
     const auto compare = [&](const Thresholds& thresholds, const auto& energies, Reason kind) {
         for (std::size_t gate = 0; gate < gate_count; ++gate) {
             if (thresholds[gate] == 0) continue;
             const auto threshold = std::max(1, thresholds[gate] - (holding ? config.hysteresis : 0));
             const auto margin = energies[gate] - threshold;
-            if (margin > result.margin) result = {margin, kind};
+            if (margin > result.margin) {
+                result.margin = margin;
+                result.kind = kind;
+            }
+            const auto gate_index = static_cast<int>(gate);
+            if (margin >= 0 && (!result.gate || gate_index < *result.gate)) {
+                result.gate = gate_index;
+            }
         }
     };
     compare(config.motion, sample.motion, Reason::motion);
@@ -146,6 +175,7 @@ void Presence::observe(Millis now, const Sample& sample) {
     last_ = now;
     const auto evidence = strongest(config_, sample, state_ == State::present || state_ == State::pending);
     margin_ = evidence.margin;
+    gate_ = evidence.gate;
 
     if (margin_ >= 0) {
         absent_since_.reset();
@@ -182,6 +212,7 @@ void Presence::reset(Reason reason) {
     state_ = State::unknown;
     reason_ = reason;
     margin_ = -100;
+    gate_.reset();
     last_.reset();
     absent_since_.reset();
     return_since_.reset();
@@ -198,7 +229,14 @@ std::optional<Millis> Presence::deadline() const {
 }
 
 void Agent::observe(Millis now, const Sample& sample) {
-    if (!paused_) presence_.observe(now, sample);
+    if (!paused_) {
+        presence_.tick(now);
+        if (presence_.state() == State::unknown) reset_distance();
+        const auto previous = presence_.state();
+        presence_.observe(now, sample);
+        if (previous == State::away && presence_.state() == State::present) reset_distance();
+        if (config_.target == Target::distance) update_distance(now);
+    }
     render(now);
 }
 
@@ -209,6 +247,7 @@ void Agent::tick(Millis now) {
 
 void Agent::reset(Millis now, Reason reason) {
     presence_.reset(reason);
+    reset_distance();
     render(now);
 }
 
@@ -220,6 +259,7 @@ void Agent::pause(Millis now, bool value) {
 void Agent::reconfigure(Millis now, Config config) {
     config_ = config;
     presence_.reconfigure(config);
+    reset_distance();
     render(now);
 }
 
@@ -229,38 +269,89 @@ std::optional<Millis> Agent::deadline() const {
     return deadline;
 }
 
+void Agent::update_distance(Millis now) {
+    const auto gate = presence_.gate();
+    if (presence_.state() != State::present || !gate) {
+        candidate_gate_.reset();
+        return;
+    }
+    if (*gate <= config_.distance_near_gate) {
+        distance_armed_ = true;
+        distance_target_ = 0;
+        candidate_gate_.reset();
+        return;
+    }
+    if (!distance_armed_) return;
+    const int band = std::min(*gate, config_.distance_far_gate);
+    if (!candidate_gate_ || *candidate_gate_ != band) {
+        candidate_gate_ = band;
+        candidate_since_ = now;
+    }
+    if (now - candidate_since_ >= config_.distance_debounce_ms) {
+        const int width = config_.distance_far_gate - config_.distance_near_gate;
+        distance_target_ = config_.distance_opacity * (band - config_.distance_near_gate) / width;
+    }
+}
+
+void Agent::reset_distance() {
+    distance_armed_ = false;
+    distance_target_ = 0;
+    candidate_gate_.reset();
+}
+
 void Agent::render(Millis now) {
-    if (!display_ok_ || presence_.state() != State::away) {
-        fade_start_.reset();
+    const auto state = presence_.state();
+    if (state == State::unknown) reset_distance();
+    const int target = state == State::away ? config_.opacity : distance_target_;
+    if (target == 0 || !display_ok_) {
+        requested_ = 0;
         next_step_.reset();
-        apply(0);
+        apply({});
         return;
     }
-    if (!fade_start_) {
+    if (requested_ != target) {
+        requested_ = target;
+        starting_opacity_ = applied_.opacity;
         fade_start_ = now;
-    } else if (!next_step_ || now < *next_step_) {
-        return;
+        // Start the shutter from bright. Existing distance shading eases to the away target.
+        shutter_ = config_.animation == Animation::crt && state == State::away &&
+                   applied_.opacity == 0;
+        if (config_.animation == Animation::instant || config_.fade_ms == 0) {
+            next_step_.reset();
+            apply({target});
+            return;
+        }
+        next_step_ = now;
     }
-    const auto elapsed = now - *fade_start_;
+    if (!next_step_ || now < *next_step_) return;
+
+    const auto elapsed = now - fade_start_;
     if (elapsed >= config_.fade_ms) {
         next_step_.reset();
-        apply(config_.opacity);
+        apply({target});
         return;
     }
     next_step_ = now + std::min<Millis>(50, config_.fade_ms - elapsed);
-    apply(static_cast<int>(elapsed * config_.opacity / config_.fade_ms));
+    const auto progress = static_cast<int>(elapsed * 1000 / config_.fade_ms);
+    if (shutter_) {
+        if (progress > 0) apply({target, progress});
+    } else {
+        const auto curve = config_.animation == Animation::linear ? progress :
+                           progress * progress * (3000 - 2 * progress) / 1'000'000;
+        apply({starting_opacity_ + (target - starting_opacity_) * curve / 1000});
+    }
 }
 
-void Agent::apply(int percent) {
-    if (percent == applied_) return;
-    if (!display_.shade(percent)) {
-        display_.shade(0);
+void Agent::apply(Shade shade) {
+    if (shade == applied_) return;
+    if (!display_.shade(shade)) {
+        display_.shade({});
         display_ok_ = false;
         next_step_.reset();
-        applied_ = 0;
+        applied_ = {};
         return;
     }
-    applied_ = percent;
+    applied_ = shade;
 }
 
 } // namespace pressense

@@ -1,0 +1,6 @@
+0 state=present reason=motion
+300 state=pending reason=no-evidence
+1300 state=away reason=absence
+1350 shade=65 coverage=250
+1370 shade=0
+1370 state=unknown reason=paused

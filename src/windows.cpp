@@ -2,6 +2,8 @@
 
 #include <windows.h>
 #include <dbt.h>
+#include <highlevelmonitorconfigurationapi.h>
+#include <physicalmonitorenumerationapi.h>
 #include <wtsapi32.h>
 
 #include <array>
@@ -44,6 +46,7 @@ struct Output {
     std::wstring label;
     std::wstring path;
     bool known_sdr;
+    bool cloned;
 };
 
 std::vector<Output> active_outputs() {
@@ -75,9 +78,14 @@ std::vector<Output> active_outputs() {
                             path.targetInfo.adapterId, path.targetInfo.id};
             const bool sdr = DisplayConfigGetDeviceInfo(&color.header) == ERROR_SUCCESS &&
                              !color.advancedColorEnabled;
-            // Keep unresolved targets in the list so a clone cannot look like a unique output.
+            const auto same_source = [&](const DISPLAYCONFIG_PATH_INFO& other) {
+                return path.sourceInfo.id == other.sourceInfo.id &&
+                       path.sourceInfo.adapterId.LowPart == other.sourceInfo.adapterId.LowPart &&
+                       path.sourceInfo.adapterId.HighPart == other.sourceInfo.adapterId.HighPart;
+            };
+            const bool cloned = std::count_if(paths.begin(), paths.end(), same_source) > 1;
             outputs.push_back({source.viewGdiDeviceName, target.monitorFriendlyDeviceName,
-                               target.monitorDevicePath, sdr});
+                               target.monitorDevicePath, sdr, cloned});
         }
         return outputs;
     }
@@ -85,9 +93,9 @@ std::vector<Output> active_outputs() {
 }
 
 struct MonitorRect {
-    const std::wstring& source;
+    std::wstring source;
     RECT rect{};
-    bool found = false;
+    HMONITOR monitor = nullptr;
 };
 
 BOOL CALLBACK find_rect(HMONITOR monitor, HDC, LPRECT, LPARAM opaque) {
@@ -96,28 +104,39 @@ BOOL CALLBACK find_rect(HMONITOR monitor, HDC, LPRECT, LPARAM opaque) {
     info.cbSize = sizeof(info);
     if (GetMonitorInfoW(monitor, reinterpret_cast<MONITORINFO*>(&info)) && target.source == info.szDevice) {
         target.rect = info.rcMonitor;
-        target.found = true;
+        target.monitor = monitor;
         return FALSE;
     }
     return TRUE;
 }
 
-RECT overlay_rect(const std::wstring& path) {
+std::wstring parse_monitor_path(const char* argument) {
+    std::wstring path;
+    for (; *argument != '\0'; ++argument) {
+        if (static_cast<unsigned char>(*argument) > 127) {
+            throw std::runtime_error("copy the ASCII monitor path from pressense monitors");
+        }
+        path += static_cast<wchar_t>(*argument);
+    }
+    if (path.empty()) throw std::runtime_error("empty monitor path");
+    return path;
+}
+
+MonitorRect resolve_monitor(const std::wstring& path, bool require_sdr) {
     const auto outputs = active_outputs();
     const auto matches = [&](const Output& out) { return _wcsicmp(path.c_str(), out.path.c_str()) == 0; };
     const auto match = std::find_if(outputs.begin(), outputs.end(), matches);
-    if (match == outputs.end() || !match->known_sdr ||
-        std::count_if(outputs.begin(), outputs.end(), matches) != 1 ||
-        std::count_if(outputs.begin(), outputs.end(),
-                      [&](const auto& out) { return out.source == match->source; }) != 1) {
-        throw std::runtime_error("overlay requires one matching, non-cloned SDR output");
+    if (match == outputs.end() || match->cloned ||
+        std::count_if(outputs.begin(), outputs.end(), matches) != 1) {
+        throw std::runtime_error("select one matching, non-cloned monitor");
     }
+    if (require_sdr && !match->known_sdr) throw std::runtime_error("overlay requires known SDR mode");
     MonitorRect target{match->source};
     EnumDisplayMonitors(nullptr, nullptr, find_rect, reinterpret_cast<LPARAM>(&target));
-    if (!target.found || target.rect.right <= target.rect.left || target.rect.bottom <= target.rect.top) {
+    if (!target.monitor || target.rect.right <= target.rect.left || target.rect.bottom <= target.rect.top) {
         throw std::runtime_error("monitor bounds unavailable");
     }
-    return target.rect;
+    return target;
 }
 
 LRESULT CALLBACK shade_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -130,21 +149,16 @@ class NativeDisplay : public Display {
 public:
     explicit NativeDisplay(const char* path) {
         if (!path) return;
-        while (*path != '\0') {
-            if (static_cast<unsigned char>(*path) > 127) {
-                throw std::runtime_error("copy the ASCII monitor path from pressense monitors");
-            }
-            path_ += static_cast<wchar_t>(*path++);
-        }
-        if (path_.empty()) throw std::runtime_error("empty overlay monitor path");
-        overlay_rect(path_);
+        path_ = parse_monitor_path(path);
+        resolve_monitor(path_, true);
         window_.value = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
                                        WS_EX_TOOLWINDOW, shade_class, L"", WS_POPUP,
                                        0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!window_.value) system_error("creating overlay");
     }
 
-    bool shade(int percent) override {
+    bool shade(Shade shade) override {
+        const auto percent = shade.opacity;
         if (path_.empty()) {
             if (percent == 0) std::cout << "dry-run restored\n";
             else if (!shaded_) std::cout << "dry-run shading\n";
@@ -158,12 +172,13 @@ public:
         }
         if (!shaded_) {
             try {
-                bounds_ = overlay_rect(path_);
+                bounds_ = resolve_monitor(path_, true).rect;
             } catch (const std::exception& error) {
                 std::cerr << error.what() << '\n';
                 return false;
             }
         }
+        if (shade.coverage != coverage_ && !set_coverage(shade.coverage)) return false;
         const auto alpha = static_cast<BYTE>((255 * percent + 50) / 100);
         if (!SetLayeredWindowAttributes(window_.value, 0, alpha, LWA_ALPHA)) return false;
         if (!shaded_ && !SetWindowPos(window_.value, HWND_TOPMOST, bounds_.left, bounds_.top,
@@ -174,10 +189,32 @@ public:
     }
 
 private:
+    bool set_coverage(int coverage) {
+        if (coverage == 1000) {
+            if (!SetWindowRgn(window_.value, nullptr, TRUE)) return false;
+        } else {
+            const auto width = bounds_.right - bounds_.left;
+            const auto height = bounds_.bottom - bounds_.top;
+            const auto band = static_cast<int>(static_cast<long long>(height) * coverage / 2000);
+            const auto top = CreateRectRgn(0, 0, width, band);
+            const auto bottom = CreateRectRgn(0, height - band, width, height);
+            const bool joined = top && bottom && CombineRgn(top, top, bottom, RGN_OR) != ERROR;
+            if (bottom) DeleteObject(bottom);
+            // Windows owns the region after a successful SetWindowRgn.
+            if (!joined || !SetWindowRgn(window_.value, top, TRUE)) {
+                if (top) DeleteObject(top);
+                return false;
+            }
+        }
+        coverage_ = coverage;
+        return true;
+    }
+
     std::wstring path_;
     Window window_{nullptr};
     RECT bounds_{};
     bool shaded_ = false;
+    int coverage_ = 1000;
 };
 
 HANDLE open_port(const char* port) {
@@ -403,8 +440,46 @@ int monitors() {
     for (const auto& output : active_outputs()) {
         std::wcout << output.label << L"  " << output.source
                    << (output.known_sdr ? L"  SDR  " : L"  advanced color or unknown  ")
-                   << output.path << L'\n';
+                   << (output.cloned ? L"cloned  " : L"") << output.path << L'\n';
     }
+    return 0;
+}
+
+int probe_monitor(const char* monitor_path) {
+    const auto target = resolve_monitor(parse_monitor_path(monitor_path), false);
+    DWORD count = 0;
+    if (!GetNumberOfPhysicalMonitorsFromHMONITOR(target.monitor, &count)) {
+        system_error("counting physical monitors");
+    }
+    if (count != 1) throw std::runtime_error("the selected output must have one physical monitor");
+    PHYSICAL_MONITOR physical{};
+    if (!GetPhysicalMonitorsFromHMONITOR(target.monitor, count, &physical)) {
+        system_error("opening physical monitor");
+    }
+    struct CloseMonitor {
+        HANDLE handle;
+        ~CloseMonitor() { DestroyPhysicalMonitor(handle); }
+    } close{physical.hPhysicalMonitor};
+    DWORD capabilities = 0;
+    DWORD temperatures = 0;
+    if (!GetMonitorCapabilities(close.handle, &capabilities, &temperatures)) {
+        system_error("reading DDC/CI monitor capabilities");
+    }
+    if (!(capabilities & MC_CAPS_BRIGHTNESS)) {
+        std::cout << "DDC/CI brightness capability was not advertised.\n";
+        return 0;
+    }
+    DWORD minimum = 0;
+    DWORD current = 0;
+    DWORD maximum = 0;
+    if (!GetMonitorBrightness(close.handle, &minimum, &current, &maximum)) {
+        system_error("reading DDC/CI brightness");
+    }
+    if (minimum > current || current > maximum || minimum == maximum) {
+        throw std::runtime_error("the monitor returned invalid brightness bounds");
+    }
+    std::cout << "DDC/CI brightness minimum=" << minimum << " current=" << current
+              << " maximum=" << maximum << '\n';
     return 0;
 }
 

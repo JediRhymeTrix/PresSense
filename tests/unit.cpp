@@ -139,13 +139,30 @@ void calibration_is_advisory_and_bounded() {
 
 class FakeDisplay : public Display {
 public:
-    bool shade(int percent) override {
-        changes.push_back(percent);
-        return allowed || percent == 0;
+    bool shade(Shade shade) override {
+        changes.push_back(shade.opacity);
+        return allowed || shade.opacity == 0;
     }
     std::vector<int> changes;
     bool allowed = true;
 };
+
+void eased_dimming_starts_gently() {
+    Config config;
+    config.absence_ms = 1000;
+    config.fade_ms = 200;
+    config.animation = Animation::ease;
+    FakeDisplay display;
+    Agent agent(config, display);
+    agent.observe(0, {});
+    agent.observe(500, {});
+    agent.observe(1000, {});
+    agent.tick(1050);
+    agent.tick(1100);
+    agent.tick(1150);
+    agent.tick(1200);
+    check(display.changes == std::vector<int>({10, 32, 54, 65}));
+}
 
 void controls_are_fail_bright() {
     Config config;
@@ -194,5 +211,6 @@ int main() {
     parse_reports();
     recognises_still_presence_and_masks_gates();
     controls_are_fail_bright();
+    eased_dimming_starts_gently();
     calibration_is_advisory_and_bounded();
 }

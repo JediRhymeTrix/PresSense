@@ -9,6 +9,7 @@
 #ifdef _WIN32
 int live(const char* port, const char* config, const char* monitor);
 int monitors();
+int probe_monitor(const char* monitor);
 #endif
 
 namespace {
@@ -17,9 +18,11 @@ using namespace pressense;
 
 class MockDisplay : public Display {
 public:
-    bool shade(int percent) override {
-        if (record_steps || percent == 0 || percent == ceiling) {
-            std::cout << now << " shade=" << percent << '\n';
+    bool shade(Shade shade) override {
+        if (record_steps || shade.opacity == 0 || shade.opacity == ceiling) {
+            std::cout << now << " shade=" << shade.opacity;
+            if (shade.coverage != 1000) std::cout << " coverage=" << shade.coverage;
+            std::cout << '\n';
         }
         return true;
     }
@@ -117,6 +120,7 @@ void usage() {
         "  pressense replay FILE [CONFIG] [--trace-fade]\n"
 #ifdef _WIN32
         "  pressense monitors\n"
+        "  pressense probe MONITOR_PATH\n"
         "  pressense live COMn CONFIG [--overlay MONITOR_PATH]\n"
 #endif
         "  pressense --help\n";
@@ -141,6 +145,7 @@ int main(int argc, char** argv) {
         }
 #ifdef _WIN32
         if (argc == 2 && argv[1] == "monitors"sv) return monitors();
+        if (argc == 3 && argv[1] == "probe"sv) return probe_monitor(argv[2]);
         if ((argc == 4 || (argc == 6 && argv[4] == "--overlay"sv)) && argv[1] == "live"sv) {
             return live(argv[2], argv[3], argc == 6 ? argv[5] : nullptr);
         }
