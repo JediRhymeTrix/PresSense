@@ -1,0 +1,21 @@
+0 state=present reason=motion
+300 state=pending reason=no-evidence
+1300 state=away reason=absence
+1350 shade=16
+1400 shade=32
+1450 shade=48
+1500 shade=65
+1700 shade=0
+1700 state=present reason=motion
+1800 state=pending reason=no-evidence
+2800 state=away reason=absence
+2850 shade=16
+2900 shade=32
+2950 shade=48
+3000 shade=65
+3200 shade=0
+3200 state=unknown reason=stale
+3400 state=present reason=motion
+3500 state=unknown reason=paused
+3700 state=present reason=motion
+3720 state=unknown reason=disconnected

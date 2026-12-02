@@ -1,0 +1,6 @@
+/build*/
+/firmware/build*/
+/firmware/sdkconfig
+/firmware/sdkconfig.old
+/config.local.conf
+*.user

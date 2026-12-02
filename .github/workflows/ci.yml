@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build --config Release --parallel
+      - run: ctest --test-dir build -C Release --output-on-failure
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container: espressif/idf:v5.4.4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build ESP32-C3 bridge
+        shell: bash
+        run: |
+          source /opt/esp/idf/export.sh
+          test "$(git -C /opt/esp/idf rev-parse HEAD)" = 296b6eab9445fd720e71aecab961e2d3fbca9944
+          idf.py -C firmware -DIDF_TARGET=esp32c3 build
+      - name: Build Bluetooth commissioning variant
+        shell: bash
+        run: |
+          source /opt/esp/idf/export.sh
+          idf.py -C firmware -B build-commissioning -DIDF_TARGET=esp32c3 \
+            -DSDKCONFIG=build-commissioning/sdkconfig \
+            -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.commissioning" build

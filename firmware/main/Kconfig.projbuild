@@ -1,0 +1,21 @@
+menu "PresSense bridge"
+
+config PRESSENSE_RX
+    int "ESP32-C3 UART1 RX GPIO (connect radar TX)"
+    default 4
+    range 0 21
+
+config PRESSENSE_TX
+    int "ESP32-C3 UART1 TX GPIO (connect radar RX)"
+    default 5
+    range 0 21
+
+config PRESSENSE_DISABLE_RADAR_BLUETOOTH
+    bool "Commissioning only: disable radar Bluetooth and restart the radar"
+    default n
+    help
+        Flash once to a radar with known factory UART settings. This writes the
+        radar's nonvolatile settings. It reports completion on the UART0 console
+        and forwards no radar data. Flash normal firmware again afterwards.
+
+endmenu

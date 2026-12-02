@@ -1,0 +1,266 @@
+#include "presence.hpp"
+
+#include <charconv>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <unordered_set>
+
+namespace pressense {
+
+std::string_view name(State state) {
+    switch (state) {
+    case State::unknown: return "unknown";
+    case State::present: return "present";
+    case State::pending: return "pending";
+    case State::away: return "away";
+    }
+    return "?";
+}
+
+std::string_view name(Reason reason) {
+    switch (reason) {
+    case Reason::startup: return "startup";
+    case Reason::motion: return "motion";
+    case Reason::still: return "still";
+    case Reason::no_evidence: return "no-evidence";
+    case Reason::absence: return "absence";
+    case Reason::stale: return "stale";
+    case Reason::disconnected: return "disconnected";
+    case Reason::paused: return "paused";
+    case Reason::resumed: return "resumed";
+    case Reason::reloaded: return "reloaded";
+    case Reason::finished: return "finished";
+    case Reason::display_changed: return "display-changed";
+    }
+    return "?";
+}
+
+namespace {
+
+std::string_view trim(std::string_view text) {
+    const auto first = text.find_first_not_of(" \t\r");
+    if (first == text.npos) {
+        return {};
+    }
+    return text.substr(first, text.find_last_not_of(" \t\r") - first + 1);
+}
+
+int number(std::string_view text, int min, int max) {
+    text = trim(text);
+    if (text.empty()) throw std::runtime_error("missing numeric value");
+    int value = 0;
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (result.ec != std::errc{} || result.ptr != text.data() + text.size() ||
+        value < min || value > max) {
+        throw std::runtime_error("invalid value or outside allowed range");
+    }
+    return value;
+}
+
+Thresholds thresholds(std::string_view text) {
+    Thresholds values{};
+    for (std::size_t gate = 0; gate < values.size(); ++gate) {
+        const auto comma = text.find(',');
+        if ((comma == text.npos) != (gate == values.size() - 1)) {
+            throw std::runtime_error("expected nine comma-separated gate thresholds");
+        }
+        values[gate] = number(text.substr(0, comma), 0, 100);
+        text.remove_prefix(comma == text.npos ? text.size() : comma + 1);
+    }
+    return values;
+}
+
+void setting(Config& config, std::string_view key, std::string_view value) {
+    if (key == "motion") config.motion = thresholds(value);
+    else if (key == "still") config.still = thresholds(value);
+    else if (key == "absence_ms") config.absence_ms = number(value, 1000, 3'600'000);
+    else if (key == "return_ms") config.return_ms = number(value, 0, 2000);
+    else if (key == "stale_ms") config.stale_ms = number(value, 200, 10'000);
+    else if (key == "fade_ms") config.fade_ms = number(value, 0, 10'000);
+    else if (key == "hysteresis") config.hysteresis = number(value, 0, 30);
+    else if (key == "opacity") config.opacity = number(value, 1, 95);
+    else throw std::runtime_error("unknown setting");
+}
+
+} // namespace
+
+Config read_config(const char* path) {
+    if (!std::filesystem::is_regular_file(path)) throw std::runtime_error("config must be a regular file");
+    std::ifstream file(path);
+    if (!file) {
+        throw std::runtime_error("cannot open config");
+    }
+    Config config;
+    std::unordered_set<std::string> seen;
+    std::array<char, 257> line{};
+    int line_number = 0;
+    while (file.getline(line.data(), line.size())) {
+        ++line_number;
+        const auto size = static_cast<std::size_t>(file.gcount()) - (file.eof() ? 0 : 1);
+        const auto raw = std::string_view(line.data(), size);
+        const auto text = trim(raw.substr(0, raw.find('#')));
+        if (text.empty()) continue;
+        const auto equals = text.find('=');
+        const auto key = trim(text.substr(0, equals));
+        try {
+            if (equals == text.npos || !seen.emplace(key).second) {
+                throw std::runtime_error("expected a single assignment per setting");
+            }
+            setting(config, key, text.substr(equals + 1));
+        } catch (const std::runtime_error& error) {
+            throw std::runtime_error("config line " + std::to_string(line_number) + ": " + error.what());
+        }
+    }
+    if (!file.eof() || file.bad()) {
+        throw std::runtime_error("config line exceeds 256 characters or cannot be read");
+    }
+    if (config.return_ms >= config.stale_ms) {
+        throw std::runtime_error("return_ms must be below stale_ms");
+    }
+    if (std::all_of(config.motion.begin(), config.motion.end(), [](int value) { return value == 0; }) &&
+        std::all_of(config.still.begin(), config.still.end(), [](int value) { return value == 0; })) {
+        throw std::runtime_error("enable at least one motion or still gate");
+    }
+    return config;
+}
+
+Evidence strongest(const Config& config, const Sample& sample, bool holding) {
+    Evidence result{-101, Reason::no_evidence};
+    const auto compare = [&](const Thresholds& thresholds, const auto& energies, Reason kind) {
+        for (std::size_t gate = 0; gate < gate_count; ++gate) {
+            if (thresholds[gate] == 0) continue;
+            const auto threshold = std::max(1, thresholds[gate] - (holding ? config.hysteresis : 0));
+            const auto margin = energies[gate] - threshold;
+            if (margin > result.margin) result = {margin, kind};
+        }
+    };
+    compare(config.motion, sample.motion, Reason::motion);
+    compare(config.still, sample.still, Reason::still);
+    return result;
+}
+
+void Presence::observe(Millis now, const Sample& sample) {
+    tick(now);
+    last_ = now;
+    const auto evidence = strongest(config_, sample, state_ == State::present || state_ == State::pending);
+    margin_ = evidence.margin;
+
+    if (margin_ >= 0) {
+        absent_since_.reset();
+        if (state_ != State::away) {
+            state_ = State::present;
+            reason_ = evidence.kind;
+            return;
+        }
+        if (!return_since_) return_since_ = now;
+        if (now - *return_since_ >= config_.return_ms) {
+            state_ = State::present;
+            reason_ = evidence.kind;
+            return_since_.reset();
+        }
+        return;
+    }
+
+    return_since_.reset();
+    if (state_ == State::away) return;
+    if (!absent_since_) absent_since_ = now;
+    state_ = State::pending;
+    reason_ = Reason::no_evidence;
+    if (now - *absent_since_ >= config_.absence_ms) {
+        state_ = State::away;
+        reason_ = Reason::absence;
+    }
+}
+
+void Presence::tick(Millis now) {
+    if (last_ && now - *last_ >= config_.stale_ms) reset(Reason::stale);
+}
+
+void Presence::reset(Reason reason) {
+    state_ = State::unknown;
+    reason_ = reason;
+    margin_ = -100;
+    last_.reset();
+    absent_since_.reset();
+    return_since_.reset();
+}
+
+void Presence::reconfigure(Config config) {
+    config_ = config;
+    reset(Reason::reloaded);
+}
+
+std::optional<Millis> Presence::deadline() const {
+    if (!last_) return std::nullopt;
+    return *last_ + config_.stale_ms;
+}
+
+void Agent::observe(Millis now, const Sample& sample) {
+    if (!paused_) presence_.observe(now, sample);
+    render(now);
+}
+
+void Agent::tick(Millis now) {
+    presence_.tick(now);
+    render(now);
+}
+
+void Agent::reset(Millis now, Reason reason) {
+    presence_.reset(reason);
+    render(now);
+}
+
+void Agent::pause(Millis now, bool value) {
+    paused_ = value;
+    reset(now, value ? Reason::paused : Reason::resumed);
+}
+
+void Agent::reconfigure(Millis now, Config config) {
+    config_ = config;
+    presence_.reconfigure(config);
+    render(now);
+}
+
+std::optional<Millis> Agent::deadline() const {
+    auto deadline = presence_.deadline();
+    if (next_step_ && (!deadline || *next_step_ < *deadline)) return next_step_;
+    return deadline;
+}
+
+void Agent::render(Millis now) {
+    if (!display_ok_ || presence_.state() != State::away) {
+        fade_start_.reset();
+        next_step_.reset();
+        apply(0);
+        return;
+    }
+    if (!fade_start_) {
+        fade_start_ = now;
+    } else if (!next_step_ || now < *next_step_) {
+        return;
+    }
+    const auto elapsed = now - *fade_start_;
+    if (elapsed >= config_.fade_ms) {
+        next_step_.reset();
+        apply(config_.opacity);
+        return;
+    }
+    next_step_ = now + std::min<Millis>(50, config_.fade_ms - elapsed);
+    apply(static_cast<int>(elapsed * config_.opacity / config_.fade_ms));
+}
+
+void Agent::apply(int percent) {
+    if (percent == applied_) return;
+    if (!display_.shade(percent)) {
+        display_.shade(0);
+        display_ok_ = false;
+        next_step_.reset();
+        applied_ = 0;
+        return;
+    }
+    applied_ = percent;
+}
+
+} // namespace pressense
