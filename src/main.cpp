@@ -1,4 +1,4 @@
-#include "presence.hpp"
+#include "session.hpp"
 
 #include <charconv>
 #include <fstream>
@@ -6,11 +6,16 @@
 #include <stdexcept>
 #include <string>
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
 int live(const char* port, const char* config, const char* monitor);
 int monitors();
+#endif
+#ifdef _WIN32
 int probe_monitor(const char* monitor);
 #endif
+
+int preview_preset(const char* profile);
+int edit_preset(const char* profile, const char* output);
 
 namespace {
 
@@ -47,7 +52,8 @@ int replay(const char* path, Config config, bool record_steps) {
     display.ceiling = config.opacity;
     display.record_steps = record_steps;
     Agent agent(config, display);
-    RadarParser parser;
+    SensorSession sensor(agent);
+    auto generation = sensor.connect(0);
     std::array<char, 2049> buffer{};
     std::size_t line = 0;
     constexpr Millis max_time = 86'400'000;
@@ -82,10 +88,11 @@ int replay(const char* path, Config config, bool record_steps) {
         if (event == "tick") {
             agent.tick(time);
         } else if (event == "disconnect") {
-            parser.reset();
-            agent.reset(time, Reason::disconnected);
+            sensor.disconnect(time);
+        } else if (event == "connect") {
+            generation = sensor.connect(time);
         } else if (event == "pause" || event == "resume") {
-            parser.reset();
+            sensor.flush();
             agent.pause(time, event == "pause");
         } else {
             if (event.empty() || event.size() % 2 != 0) throw malformed();
@@ -94,9 +101,9 @@ int replay(const char* path, Config config, bool record_steps) {
                 const auto end = event.data() + i + 2;
                 const auto parsed = std::from_chars(event.data() + i, end, byte, 16);
                 if (parsed.ec != std::errc{} || parsed.ptr != end) throw malformed();
-                if (const auto report = parser.push(static_cast<std::uint8_t>(byte))) {
+                if (const auto sample = sensor.decode(generation, static_cast<std::uint8_t>(byte))) {
                     const auto prior = agent.presence().state();
-                    agent.observe(time, report->sample);
+                    agent.observe(time, *sample);
                     trace(time, agent.presence(), prior);
                 }
             }
@@ -118,10 +125,15 @@ void usage() {
     std::cout <<
         "PresSense\n"
         "  pressense replay FILE [CONFIG] [--trace-fade]\n"
+        "  pressense presets CONFIG [NEW_CONFIG]\n"
+        "  pressense preview CONFIG\n"
 #ifdef _WIN32
         "  pressense monitors\n"
         "  pressense probe MONITOR_PATH\n"
         "  pressense live COMn CONFIG [--overlay MONITOR_PATH]\n"
+#elif defined(__APPLE__)
+        "  pressense monitors\n"
+        "  pressense live auto|/dev/cu.PORT CONFIG [--overlay DISPLAY_UUID]\n"
 #endif
         "  pressense --help\n";
 }
@@ -135,6 +147,10 @@ int main(int argc, char** argv) {
             usage();
             return 0;
         }
+        if ((argc == 3 || argc == 4) && argv[1] == "presets"sv) {
+            return edit_preset(argv[2], argc == 4 ? argv[3] : nullptr);
+        }
+        if (argc == 3 && argv[1] == "preview"sv) return preview_preset(argv[2]);
         if (argc >= 3 && argc <= 5 && argv[1] == "replay"sv) {
             const bool detailed = argv[argc - 1] == "--trace-fade"sv;
             const auto fields = argc - (detailed ? 1 : 0);
@@ -144,8 +160,10 @@ int main(int argc, char** argv) {
             }
         }
 #ifdef _WIN32
-        if (argc == 2 && argv[1] == "monitors"sv) return monitors();
         if (argc == 3 && argv[1] == "probe"sv) return probe_monitor(argv[2]);
+#endif
+#if defined(_WIN32) || defined(__APPLE__)
+        if (argc == 2 && argv[1] == "monitors"sv) return monitors();
         if ((argc == 4 || (argc == 6 && argv[4] == "--overlay"sv)) && argv[1] == "live"sv) {
             return live(argv[2], argv[3], argc == 6 ? argv[5] : nullptr);
         }

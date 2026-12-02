@@ -8,7 +8,7 @@ Check the labels and regulator layout on your particular Super Mini board. With 
 
 The LD2410C can ship with Bluetooth on. Commission the module once over UART using firmware built with `CONFIG_PRESSENSE_DISABLE_RADAR_BLUETOOTH=y` under **PresSense bridge** in menuconfig. The build sends the documented disable and restart commands, reports acknowledgements on the ESP32-C3 UART0 console, and forwards no radar reports. Verify that the radar remains undiscoverable after power cycling. Disable the commissioning option, build and flash the normal firmware before running the agent. It enables the volatile radar engineering mode on boot. Consult the [Hi-Link serial protocol](https://github.com/ncmreynolds/ld2410/blob/main/docs/HLK-LD2410C_protocol.md) for wiring and commissioning commands.
 
-Connect the ESP32-C3 directly to Windows or to a hub that remains attached to Windows. Avoid using the AW3926QW's downstream USB ports for the bridge. The monitor routes those ports to the upstream host assigned to the active video input. A KVM switch to macOS can drop the Windows COM port even if the controller still has power. [Dell AW3926QW User's Guide, USB and KVM configuration](https://dl.dell.com/content/manual37488095-alienware-39-5k-oled-gaming-monitor-aw3926qw-user-s-guide.pdf?language=en-us#page=58)
+For a single-host baseline, connect the ESP32-C3 directly to Windows or to a hub that remains attached to Windows. For an intentional Windows–Mac handoff, pair the upstream USB host with each video input and use the [linked KVM setup](host-handoff.md). The monitor routes those ports to the upstream host assigned to the active video input. A KVM switch to macOS can drop the Windows COM port even if the controller still has power. [Dell AW3926QW User's Guide, USB and KVM configuration](https://dl.dell.com/content/manual37488095-alienware-39-5k-oled-gaming-monitor-aw3926qw-user-s-guide.pdf?language=en-us#page=58)
 
 The connected firmware blocks while waiting for UART input and keeps native USB active. ESP32-C3 USB Serial/JTAG is unavailable in manual light or deep sleep. Treat a USB-preserving low-power profile as a separate measurement target. [Espressif USB Serial/JTAG sleep behavior](https://docs.espressif.com/projects/esp-idf/en/v5.2/esp32c3/api-guides/usb-serial-jtag-console.html)
 
@@ -35,7 +35,7 @@ Copy-Item config.example.conf config.local.conf
 
 Run `pressense probe MONITOR_PATH` on demand to query DDC/CI brightness bounds using the exact path from `monitors`. The probe makes no writes. Run it in a separate console outside normal operation because the monitor driver can take time to respond.
 
-In live dry run, compare the transition reasons while seated, still, walking away, and returning. When ready to try the experimental shade, copy the exact path for the intended SDR output from `monitors` and pass it as a single PowerShell argument after `--overlay`. The overlay requires a distinct, non-cloned output and known SDR mode. A topology change or unplug exits the process. Restart with the current port and monitor path when the hardware is stable.
+In live dry run, compare the transition reasons while seated, still, walking away, and returning. When ready to try the experimental shade, copy the exact path for the intended SDR output from `monitors` and pass it as a single PowerShell argument after `--overlay`. The overlay requires a distinct, non-cloned output and known SDR mode. A topology change or unplug clears the shade. The host waits for the selected COM port to return. If Windows assigns a different COM number, restart with that number.
 
 | Hotkey | Action |
 | --- | --- |
@@ -57,11 +57,11 @@ Keep the shade off during first tuning. In dry run, start calibration and leave 
 | `fade_ms` | 0–10,000 | 1,500 |
 | `opacity` | 1–95 percent away shade | 65 |
 | `target` | fixed or distance | fixed |
-| `animation` | instant, linear, ease or crt | linear |
+| `animation` | instant, linear, ease, crt, spiral, wave, flicker or dissolve | linear |
 | `distance_near_gate`, `distance_far_gate` | 0–7 and 1–8, with near below far | 1 and 3 |
 | `distance_opacity` | 1–95 percent, no higher than away opacity in distance mode | 35 |
 | `distance_debounce_ms` | 0–2,000 | 250 |
 
-See [Display controls](display-controls.md) for the distance behavior and monitor capabilities.
+See [Display controls](display-controls.md) for distance behavior and monitor capabilities. See [Animation presets](animation-presets.md) for all effects and the local editor.
 
 Profiles accept ASCII key/value lines, blank lines and `#` comments. Use one assignment per setting. An invalid reload retains the last valid profile. A valid reload resets presence and clears any active shade.

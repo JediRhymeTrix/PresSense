@@ -10,6 +10,8 @@ A profile chooses a target and an animation independently. The current backend a
 
 Distance mode uses the nearest enabled gate clearing its motion or still threshold. It interpolates between the near and far gate up to the configured distance opacity. Consecutive reports in a more distant band must meet the debounce before changing the target. Entering the near band clears the shade immediately and arms distance dimming. After returning from away, the display stays bright throughout the approach until a near observation re-arms distance dimming. During the absence dwell, the last distance shade persists while reports remain fresh. Verify gate resolution and coverage at your desk. Range evidence does not identify individuals.
 
+The [animation preset editor](animation-presets.md) also provides spiral, wave, flicker, dissolve, and custom timing and black-point controls.
+
 ## Monitor capabilities and rollout
 
 | Feature | Evidence | PresSense status |

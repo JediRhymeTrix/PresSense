@@ -1,5 +1,6 @@
 #pragma once
 
+#include "effects.hpp"
 #include "radar.hpp"
 
 #include <array>
@@ -15,7 +16,6 @@ using Millis = std::uint64_t;
 using Thresholds = std::array<int, gate_count>;
 
 enum class Target { fixed, distance };
-enum class Animation { instant, linear, ease, crt };
 
 struct Config {
     Thresholds motion{0, 45, 40, 45, 0, 0, 0, 0, 0};
@@ -28,6 +28,10 @@ struct Config {
     int opacity = 65;
     Target target = Target::fixed;
     Animation animation = Animation::linear;
+    EffectCurve effect_curve = default_effect_curve;
+    int effect_intensity = 100;
+    int effect_black_point = 0;
+    bool reduced_motion = false;
     int distance_near_gate = 1;
     int distance_far_gate = 3;
     int distance_opacity = 35;
@@ -36,7 +40,7 @@ struct Config {
 
 enum class State { unknown, present, pending, away };
 enum class Reason { startup, motion, still, no_evidence, absence, stale, disconnected,
-                    paused, resumed, reloaded, finished, display_changed };
+                    paused, resumed, reloaded, finished, display_changed, connected };
 
 std::string_view name(State state);
 std::string_view name(Reason reason);
@@ -76,12 +80,6 @@ private:
     std::optional<Millis> return_since_;
 };
 
-struct Shade {
-    int opacity = 0;
-    int coverage = 1000; // covered vertical area in thousandths
-    bool operator==(const Shade&) const = default;
-};
-
 class Display {
 public:
     virtual ~Display() = default;
@@ -117,7 +115,8 @@ private:
     Shade applied_{};
     int starting_opacity_ = 0;
     int requested_ = 0;
-    bool shutter_ = false;
+    Animation effect_ = Animation::instant;
+    Millis duration_ = 0;
 
     bool distance_armed_ = false;
     int distance_target_ = 0;

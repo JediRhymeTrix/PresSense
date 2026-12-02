@@ -8,4 +8,4 @@ The target state byte and summary distances do not drive PresSense policy. For e
 
 ## Replay
 
-Each line contains a nondecreasing millisecond timestamp (0 to 86,400,000), a space, and either an unspaced hexadecimal USB chunk or one of `tick`, `pause`, `resume`, or `disconnect`. Blank lines and lines beginning with `#` are allowed. Chunks can split or concatenate reports. `tick` advances the watchdog and fade in virtual time. EOF resets the display. The supplied fixture is synthetic and contains errors and fragmented data on purpose.
+Each line contains a nondecreasing millisecond timestamp (0 to 86,400,000), a space, and either an unspaced hexadecimal USB chunk or one of `tick`, `pause`, `resume`, `disconnect`, or `connect`. Replay starts with an attached link. Between disconnect and connect, sensor bytes are ignored. Blank lines and lines beginning with `#` are allowed. Chunks can split or concatenate reports. `tick` advances the watchdog and fade in virtual time. EOF resets the display. The supplied fixture is synthetic and contains errors and fragmented data on purpose.

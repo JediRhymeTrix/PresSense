@@ -11,9 +11,11 @@ ctest --test-dir build -C Release --output-on-failure
 ./build/pressense replay tests/fixtures/room.replay tests/fixtures/fast.conf --trace-fade
 ~~~
 
-The tests use virtual timestamps. Their return and fade intervals describe policy, not measured performance. CI builds the Windows x64 and Linux hosts plus normal and commissioning firmware. Windows COM behavior, interactive session events, the overlay and DDC/CI need a physical bench.
+The tests use virtual timestamps. Their return and fade intervals describe policy, not measured performance. CI is configured to build the Windows x64, macOS, and Linux hosts plus normal and commissioning firmware. Windows COM behavior, interactive session events, the overlay and DDC/CI need a physical bench.
 
 The initial hosted build passed both CTest checks in GCC 14.2 release and AddressSanitizer/UndefinedBehaviorSanitizer builds. LeakSanitizer was disabled because the hosted sandbox uses ptrace. LLVM-MinGW 20250114 linked the x64 Windows executable against system DLLs. ESP-IDF v5.4.4 compiled and linked the normal and Bluetooth commissioning images. These builds were performed without flashing any device.
+
+The follow-up tests exercise preview and preset saving through the CLI, monotone masks and flicker, reduced motion, cross-host acquisition, stale-generation rejection, and interruption before the old host closes. The POSIX emulator uses a real pseudo-terminal and checks exclusive open, data readiness, and hangup.
 
 ## AW3926QW bench
 
@@ -21,11 +23,11 @@ Use the same GPU, cable, port, monitor firmware and Windows build you intend to 
 
 | Exercise | Verify |
 | --- | --- |
-| UART and native USB | Repeated engineering reports, successful startup from both devices cold, and Bluetooth stays off. Unplug the ESP32-C3, confirm an immediate clear or the stale-data deadline, then verify Windows re-enumeration and restart the agent on the observed port. Confirm that stale fragments never arm dimming. |
+| UART and native USB | Repeated engineering reports, successful startup from both devices cold, and Bluetooth stays off. Unplug the ESP32-C3, confirm an immediate clear or the stale-data deadline, then verify re-enumeration and automatic reacquisition on the configured port. Confirm that stale fragments never arm dimming. |
 | Seated and still | Typical postures stay present, outside motion does not arm return, and long pauses do not cause false away |
 | Overlay in SDR | Only the selected output fades, pointer and keyboard work, and layout and audio remain in place. Exercise each animation and cancel midway. |
 | Return and override | The shade clears on return, manual pause, unplug, data silence, lock, suspend and before resuming evaluation |
-| KVM and power | With the bridge on direct Windows USB, switch the monitor to the Mac and back. Verify that the bridge stays attached to Windows even if the display change exits the overlay. During an intentional negative-control test on a monitor downstream port, expect the KVM switch to drop Windows USB and the agent to fail bright. Check suspend and resume separately. |
+| KVM and power | With the bridge on direct Windows USB, switch the monitor to the Mac and back. Verify that the bridge stays attached to Windows even if the display change exits the overlay. Then intentionally move the bridge to the linked KVM route, launch both hosts separately, and verify that USB detaches from the old host and acquires on the new host. Exercise switching during an animation and while the old host is paused or asleep. Check suspend and resume separately. |
 | Display and session changes | Test dock/hot-plug, mixed DPI, clone, virtual or remote sessions, HDR on startup and HDR changes while shaded, fullscreen and protected UI |
 | Hardware brightness | Use the read-only `probe MONITOR_PATH` command to compare capability, reported bounds and OSD values for each intended SDR/HDR link before the first opt-in write |
 | Monitor-managed OLED care | Observe the monitor's scheduled behavior in normal use. Record whether a long standby permits the cycle and how it affects wake. |

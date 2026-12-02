@@ -1,0 +1,504 @@
+#include "session.hpp"
+#include "posix_serial.hpp"
+
+#import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <ColorSync/ColorSync.h>
+#import <IOKit/IOKitLib.h>
+#import <IOKit/serial/IOSerialKeys.h>
+#import <dispatch/dispatch.h>
+
+#include <chrono>
+#include <cmath>
+#include <fcntl.h>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <termios.h>
+#include <unistd.h>
+
+using namespace pressense;
+
+@interface PresSenseView : NSView
+- (void)applyShade:(Shade)shade;
+@end
+
+@implementation PresSenseView {
+    Shade _shade;
+}
+
+- (BOOL)isFlipped { return YES; }
+
+- (void)applyShade:(Shade)shade {
+    _shade = shade;
+    self.needsDisplay = YES;
+}
+
+- (void)drawRect:(NSRect)dirty {
+    [NSColor.clearColor setFill];
+    NSRectFillUsingOperation(dirty, NSCompositingOperationCopy);
+    const auto bounds = self.bounds;
+    [[NSColor colorWithWhite:0 alpha:_shade.opacity / 100.0] setFill];
+    if (_shade.coverage == 1000) {
+        NSRectFillUsingOperation(bounds, NSCompositingOperationCopy);
+    } else if (_shade.pattern == Animation::crt) {
+        const auto band = bounds.size.height * _shade.coverage / 2000.0;
+        NSRectFillUsingOperation(NSMakeRect(0, 0, bounds.size.width, band), NSCompositingOperationCopy);
+        NSRectFillUsingOperation(NSMakeRect(0, bounds.size.height - band, bounds.size.width, band),
+                                 NSCompositingOperationCopy);
+    } else {
+        const auto mask = animation_mask(_shade.pattern, _shade.coverage);
+        // Rounded shared cell boundaries avoid hairline gaps between adjacent tiles.
+        for (int row = 0; row < mask_rows; ++row) {
+            const auto top = std::floor(bounds.size.height * row / mask_rows);
+            const auto bottom = std::floor(bounds.size.height * (row + 1) / mask_rows);
+            for (int col = 0; col < mask_columns; ++col) {
+                if (!mask[static_cast<std::size_t>(row * mask_columns + col)]) continue;
+                const auto left = std::floor(bounds.size.width * col / mask_columns);
+                const auto right = std::floor(bounds.size.width * (col + 1) / mask_columns);
+                NSRectFillUsingOperation(NSMakeRect(left, top, right - left, bottom - top),
+                                         NSCompositingOperationCopy);
+            }
+        }
+    }
+}
+@end
+
+@interface PresSenseCommands : NSObject
+@property(nonatomic, copy) void (^togglePause)(void);
+@property(nonatomic, copy) void (^reloadProfile)(void);
+@property(nonatomic, copy) void (^openProfile)(void);
+- (void)toggle:(id)sender;
+- (void)reload:(id)sender;
+- (void)openConfig:(id)sender;
+@end
+
+@implementation PresSenseCommands
+- (void)toggle:(id)sender { (void)sender; self.togglePause(); }
+- (void)reload:(id)sender { (void)sender; self.reloadProfile(); }
+- (void)openConfig:(id)sender { (void)sender; self.openProfile(); }
+@end
+
+namespace {
+
+Millis now_ms() {
+    using namespace std::chrono;
+    return static_cast<Millis>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+CGDirectDisplayID display_id(NSScreen* screen) {
+    return [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+}
+
+NSString* display_uuid(NSScreen* screen) {
+    if (const auto uuid = CGDisplayCreateUUIDFromDisplayID(display_id(screen))) {
+        NSString* value = CFBridgingRelease(CFUUIDCreateString(kCFAllocatorDefault, uuid));
+        CFRelease(uuid);
+        return value;
+    }
+    return nil;
+}
+
+class MacDisplay : public Display {
+public:
+    explicit MacDisplay(const char* target)
+        : target_(target ? [NSString stringWithUTF8String:target] : nil), enabled_(target != nullptr) {
+        if (enabled_ && !target_.length) throw std::runtime_error("expected a display UUID");
+    }
+
+    bool shade(Shade shade) override {
+        if (shade.opacity == 0) {
+            [window_ orderOut:nil];
+            last_ = {};
+            return true;
+        }
+        if (!enabled_) {
+            if (last_.opacity == 0) std::cout << "dry-run shading\n";
+            last_ = shade;
+            return true;
+        }
+        auto* screen = window_.visible ? window_.screen : selected_screen();
+        if (!screen || screen.maximumExtendedDynamicRangeColorComponentValue > 1.0) {
+            [window_ orderOut:nil];
+            std::cerr << "Selected display unavailable, mirrored, or reporting active EDR.\n";
+            return false;
+        }
+        if (!window_) {
+            window_ = [[NSWindow alloc] initWithContentRect:screen.frame styleMask:NSWindowStyleMaskBorderless
+                                                   backing:NSBackingStoreBuffered defer:NO];
+            window_.opaque = NO;
+            window_.backgroundColor = NSColor.clearColor;
+            window_.hasShadow = NO;
+            window_.ignoresMouseEvents = YES;
+            window_.level = NSStatusWindowLevel - 1;
+            window_.animationBehavior = NSWindowAnimationBehaviorNone;
+            window_.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                         NSWindowCollectionBehaviorFullScreenAuxiliary;
+            window_.contentView = [[PresSenseView alloc] initWithFrame:NSZeroRect];
+        }
+        if (!window_.visible) {
+            [window_ setFrame:screen.frame display:NO];
+        }
+        [(PresSenseView*)window_.contentView applyShade:shade];
+        if (!window_.visible) [window_ orderFrontRegardless];
+        last_ = shade;
+        return true;
+    }
+
+private:
+    NSScreen* selected_screen() const {
+        for (NSScreen* screen in NSScreen.screens) {
+            auto* uuid = display_uuid(screen);
+            if (uuid && [uuid caseInsensitiveCompare:target_] == NSOrderedSame &&
+                !CGDisplayIsInMirrorSet(display_id(screen))) return screen;
+        }
+        return nil;
+    }
+
+    NSString* target_;
+    bool enabled_;
+    NSWindow* window_ = nil;
+    Shade last_{};
+};
+
+std::optional<std::string> callout(io_service_t service) {
+    const auto value = IORegistryEntryCreateCFProperty(service, CFSTR(kIOCalloutDeviceKey),
+                                                       kCFAllocatorDefault, 0);
+    if (!value) return std::nullopt;
+    std::array<char, 512> path{};
+    const bool valid = CFGetTypeID(value) == CFStringGetTypeID() &&
+        CFStringGetCString(static_cast<CFStringRef>(value), path.data(),
+                           static_cast<CFIndex>(path.size()), kCFStringEncodingUTF8);
+    CFRelease(value);
+    if (valid) return std::string(path.data());
+    return std::nullopt;
+}
+
+bool usb_number(io_service_t service, CFStringRef property, int expected) {
+    const auto value = IORegistryEntrySearchCFProperty(service, kIOServicePlane, property,
+        kCFAllocatorDefault, kIORegistryIterateParents | kIORegistryIterateRecursively);
+    if (!value) return false;
+    int number = 0;
+    const bool matches = CFGetTypeID(value) == CFNumberGetTypeID() &&
+        CFNumberGetValue(static_cast<CFNumberRef>(value), kCFNumberIntType, &number) &&
+        number == expected;
+    CFRelease(value);
+    return matches;
+}
+
+struct Device {
+    std::string path;
+    std::uint64_t registry_id;
+};
+
+std::optional<Device> matching_device(const std::string& target) {
+    io_iterator_t iterator = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(kIOSerialBSDServiceValue),
+                                     &iterator) != KERN_SUCCESS) return std::nullopt;
+    std::optional<Device> matched;
+    while (const auto service = IOIteratorNext(iterator)) {
+        const auto path = callout(service);
+        const bool expected = path && (target == "auto" ?
+            path->starts_with("/dev/cu.usbmodem") &&
+            usb_number(service, CFSTR("idVendor"), 0x303a) &&
+            usb_number(service, CFSTR("idProduct"), 0x1001) : *path == target);
+        std::uint64_t identity = 0;
+        if (expected && IORegistryEntryGetRegistryEntryID(service, &identity) == KERN_SUCCESS) {
+            if (matched) {
+                matched.reset();
+                IOObjectRelease(service);
+                std::cerr << "Several matching USB sensors. Specify an exact callout path.\n";
+                break;
+            }
+            matched.emplace(Device{*path, identity});
+        }
+        IOObjectRelease(service);
+    }
+    IOObjectRelease(iterator);
+    return matched;
+}
+
+int acquire_instance_lock() {
+    // BSD advisory locks on device nodes are not portable. Use the per-user macOS
+    // runtime directory to serialize PresSense instances before the TIOCEXCL open.
+    std::array<char, 1024> directory{};
+    const auto length = confstr(_CS_DARWIN_USER_TEMP_DIR, directory.data(), directory.size());
+    if (length == 0 || length > directory.size()) {
+        throw std::runtime_error("could not get the macOS user runtime directory");
+    }
+    const auto path = std::string(directory.data()) + "/pressense-live.lock";
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    struct stat info{};
+    if (fd < 0 || fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) ||
+        info.st_uid != getuid() || flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        if (fd >= 0) close(fd);
+        throw std::runtime_error("could not acquire the PresSense live lock for this macOS user");
+    }
+    return fd;
+}
+
+class MacHost {
+public:
+    MacHost(const char* port, const char* config, const char* display)
+        : port_(port), profile_(config), display_(display), agent_(read_config(config), display_),
+          sensor_(agent_) {
+        if (port_ != "auto" && !port_.starts_with("/dev/cu.")) {
+            throw std::runtime_error("use auto or an exact /dev/cu.* callout path");
+        }
+    }
+
+    ~MacHost() {
+        closing_ = true;
+        detach();
+        for (id token in tokens_) {
+            [NSNotificationCenter.defaultCenter removeObserver:token];
+            [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:token];
+        }
+        if (timer_) dispatch_source_cancel(timer_);
+        if (arrivals_) IOObjectRelease(arrivals_);
+        if (removals_) IOObjectRelease(removals_);
+        if (notifications_) IONotificationPortDestroy(notifications_);
+        if (instance_lock_ >= 0) close(instance_lock_);
+    }
+
+    void start() {
+        instance_lock_ = acquire_instance_lock();
+        timer_ = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        if (!timer_) throw std::runtime_error("could not create the timer");
+        dispatch_source_set_event_handler(timer_, ^{ update(); });
+        dispatch_source_set_timer(timer_, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        dispatch_activate(timer_);
+        notifications_ = IONotificationPortCreate(kIOMainPortDefault);
+        if (!notifications_) throw std::runtime_error("could not watch for serial devices");
+        IONotificationPortSetDispatchQueue(notifications_, dispatch_get_main_queue());
+        if (IONotificationPortAddMatchingNotification(notifications_, kIOFirstMatchNotification,
+                IOServiceMatching(kIOSerialBSDServiceValue), arrival, this, &arrivals_) != KERN_SUCCESS ||
+            IONotificationPortAddMatchingNotification(notifications_, kIOTerminatedNotification,
+                IOServiceMatching(kIOSerialBSDServiceValue), removal, this, &removals_) != KERN_SUCCESS) {
+            throw std::runtime_error("could not subscribe to serial arrivals/removals");
+        }
+        watch(NSApplicationDidChangeScreenParametersNotification, false, ^{
+            agent_.reset(now_ms(), Reason::display_changed);
+            flush();
+            update();
+        });
+        watch(NSWorkspaceWillSleepNotification, true, ^{ inhibit(sleeping, true); });
+        watch(NSWorkspaceDidWakeNotification, true, ^{ inhibit(sleeping, false); });
+        watch(NSWorkspaceScreensDidSleepNotification, true, ^{ inhibit(screen_sleeping, true); });
+        watch(NSWorkspaceScreensDidWakeNotification, true, ^{ inhibit(screen_sleeping, false); });
+        watch(NSWorkspaceSessionDidResignActiveNotification, true, ^{ inhibit(inactive, true); });
+        watch(NSWorkspaceSessionDidBecomeActiveNotification, true, ^{ inhibit(inactive, false); });
+        watch(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, true, ^{ reload(); });
+        menu();
+        reload();
+        removal(this, removals_);
+        arrival(this, arrivals_);
+    }
+
+private:
+    enum Hold : unsigned { manual = 1, sleeping = 2, screen_sleeping = 4, inactive = 8 };
+
+    void watch(NSString* event, bool workspace, void (^action)(void)) {
+        if (!tokens_) tokens_ = [NSMutableArray array];
+        NSNotificationCenter* center = workspace ? NSWorkspace.sharedWorkspace.notificationCenter :
+                                                   NSNotificationCenter.defaultCenter;
+        id token = [center addObserverForName:event object:nil queue:NSOperationQueue.mainQueue
+                                   usingBlock:^(NSNotification* note) { (void)note; action(); }];
+        [tokens_ addObject:token];
+    }
+
+    void menu() {
+        commands_ = [PresSenseCommands new];
+        commands_.togglePause = ^{ inhibit(manual, !(holds_ & manual)); };
+        commands_.reloadProfile = ^{ reload(); };
+        commands_.openProfile = ^{
+            auto* url = [NSURL fileURLWithFileSystemRepresentation:profile_.c_str()
+                                                       isDirectory:NO relativeToURL:nil];
+            [NSWorkspace.sharedWorkspace openURL:url];
+        };
+        item_ = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+        item_.button.title = @"PresSense";
+        auto* menu = [[NSMenu alloc] initWithTitle:@"PresSense"];
+        pause_item_ = [menu addItemWithTitle:@"Pause dimming" action:@selector(toggle:) keyEquivalent:@""];
+        pause_item_.target = commands_;
+        [menu addItemWithTitle:@"Reload profile" action:@selector(reload:) keyEquivalent:@""].target = commands_;
+        [menu addItemWithTitle:@"Open profile in editor" action:@selector(openConfig:) keyEquivalent:@""].target = commands_;
+        [menu addItem:[NSMenuItem separatorItem]];
+        [menu addItemWithTitle:@"Quit PresSense" action:@selector(terminate:) keyEquivalent:@"q"].target = NSApp;
+        item_.menu = menu;
+    }
+
+    void reload() {
+        try {
+            auto config = read_config(profile_.c_str());
+            config.reduced_motion = config.reduced_motion ||
+                NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+            agent_.reconfigure(now_ms(), config);
+            flush();
+            update();
+        } catch (const std::exception& error) {
+            agent_.reset(now_ms(), Reason::reloaded);
+            update();
+            std::cerr << "Profile reload failed: " << error.what() << '\n';
+        }
+    }
+
+    void inhibit(Hold hold, bool enabled) {
+        if (enabled) holds_ |= hold;
+        else holds_ &= ~hold;
+        pause_item_.title = holds_ & manual ? @"Resume dimming" : @"Pause dimming";
+        agent_.pause(now_ms(), holds_ != 0);
+        flush();
+        if (!holds_) reconcile();
+        update();
+    }
+
+    void flush() {
+        sensor_.flush();
+        if (fd_ != -1 && tcflush(fd_, TCIFLUSH) != 0) detach();
+    }
+
+    void update() {
+        agent_.tick(now_ms());
+        const auto state = agent_.presence().state();
+        if (state != previous_) {
+            previous_ = state;
+            std::cout << name(state) << ' ' << name(agent_.presence().reason()) << std::endl;
+        }
+        if (!timer_) return;
+        const auto deadline = agent_.deadline();
+        auto next = DISPATCH_TIME_FOREVER;
+        if (deadline) {
+            const auto now = now_ms();
+            next = dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(*deadline > now ?
+                *deadline - now : 0) * NSEC_PER_MSEC);
+        }
+        dispatch_source_set_timer(timer_, next, DISPATCH_TIME_FOREVER, 0);
+    }
+
+    void detach() {
+        sensor_.disconnect(now_ms());
+        fd_ = -1;
+        if (registry_id_) retired_id_ = registry_id_;
+        registry_id_ = 0;
+        if (serial_) {
+            dispatch_source_cancel(serial_);
+            serial_ = nullptr;
+        }
+    }
+
+    void reconcile() {
+        if (closing_ || holds_ || fd_ != -1 || canceling_) return;
+        const auto device = matching_device(port_);
+        if (!device || device->registry_id == retired_id_) return;
+        const auto fd = open_serial(device->path.c_str());
+        if (fd < 0) {
+            std::cerr << "Selected USB sensor unavailable or already open.\n";
+            return;
+        }
+        serial_ = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, static_cast<uintptr_t>(fd), 0,
+                                         dispatch_get_main_queue());
+        if (!serial_) { close(fd); return; }
+        fd_ = fd;
+        registry_id_ = device->registry_id;
+        const auto generation = sensor_.connect(now_ms());
+        canceling_ = true;
+        dispatch_source_set_cancel_handler(serial_, ^{
+            close(fd);
+            canceling_ = false;
+            if (retry_after_close_) {
+                retry_after_close_ = false;
+                reconcile();
+            }
+        });
+        dispatch_source_set_event_handler(serial_, ^{
+            if (fd_ != fd) return;
+            std::array<std::uint8_t, 256> bytes{};
+            const auto result = read_serial(fd, bytes);
+            if (result.status == ReadStatus::removed) {
+                detach();
+            } else if (!holds_) {
+                for (std::size_t i = 0; i < result.bytes; ++i) {
+                    if (const auto sample = sensor_.decode(generation, bytes[i])) {
+                        agent_.observe(now_ms(), *sample);
+                    }
+                }
+            }
+            update();
+        });
+        dispatch_activate(serial_);
+        std::cout << "Sensor attached\n";
+    }
+
+    static void arrival(void* opaque, io_iterator_t iterator) {
+        auto& host = *static_cast<MacHost*>(opaque);
+        while (const auto device = IOIteratorNext(iterator)) IOObjectRelease(device);
+        if (host.canceling_ && host.fd_ == -1) host.retry_after_close_ = true;
+        host.reconcile();
+        host.update();
+    }
+
+    static void removal(void* opaque, io_iterator_t iterator) {
+        auto& host = *static_cast<MacHost*>(opaque);
+        while (const auto device = IOIteratorNext(iterator)) {
+            std::uint64_t identity = 0;
+            if (host.fd_ != -1 && IORegistryEntryGetRegistryEntryID(device, &identity) == KERN_SUCCESS &&
+                identity == host.registry_id_) {
+                host.detach();
+                host.retry_after_close_ = true;
+            }
+            IOObjectRelease(device);
+        }
+        host.update();
+    }
+
+    std::string port_;
+    std::string profile_;
+    MacDisplay display_;
+    Agent agent_;
+    SensorSession sensor_;
+    int instance_lock_ = -1;
+    int fd_ = -1;
+    std::uint64_t registry_id_ = 0;
+    std::uint64_t retired_id_ = 0;
+    unsigned holds_ = 0;
+    bool closing_ = false;
+    bool canceling_ = false;
+    bool retry_after_close_ = false;
+    State previous_ = State::unknown;
+    dispatch_source_t timer_ = nullptr;
+    dispatch_source_t serial_ = nullptr;
+    IONotificationPortRef notifications_ = nullptr;
+    io_iterator_t arrivals_ = IO_OBJECT_NULL;
+    io_iterator_t removals_ = IO_OBJECT_NULL;
+    PresSenseCommands* commands_ = nil;
+    NSStatusItem* item_ = nil;
+    NSMenuItem* pause_item_ = nil;
+    NSMutableArray* tokens_ = nil;
+};
+
+} // namespace
+
+int monitors() {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        for (NSScreen* screen in NSScreen.screens) {
+            auto* uuid = display_uuid(screen);
+            if (uuid) std::cout << uuid.UTF8String << "  " << screen.localizedName.UTF8String << '\n';
+        }
+    }
+    return 0;
+}
+
+int live(const char* port, const char* config, const char* display) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        MacHost host(port, config, display);
+        host.start();
+        [NSApp run];
+    }
+    return 0;
+}

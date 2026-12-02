@@ -33,6 +33,7 @@ std::string_view name(Reason reason) {
     case Reason::reloaded: return "reloaded";
     case Reason::finished: return "finished";
     case Reason::display_changed: return "display-changed";
+    case Reason::connected: return "connected";
     }
     return "?";
 }
@@ -79,12 +80,22 @@ void setting(Config& config, std::string_view key, std::string_view value) {
         else if (value == "distance") config.target = Target::distance;
         else throw std::runtime_error("target must be fixed or distance");
     } else if (key == "animation") {
+        const auto animation = animation_by_name(trim(value));
+        if (!animation) throw std::runtime_error("unknown animation");
+        config.animation = *animation;
+    } else if (key == "reduced_motion") {
         value = trim(value);
-        if (value == "instant") config.animation = Animation::instant;
-        else if (value == "linear") config.animation = Animation::linear;
-        else if (value == "ease") config.animation = Animation::ease;
-        else if (value == "crt") config.animation = Animation::crt;
-        else throw std::runtime_error("animation must be instant, linear, ease or crt");
+        if (value == "true") config.reduced_motion = true;
+        else if (value == "false") config.reduced_motion = false;
+        else throw std::runtime_error("reduced_motion must be true or false");
+    } else if (key == "preset_schema") {
+        number(value, 1, 1);
+    } else if (key == "effect_intensity") {
+        config.effect_intensity = std::clamp(number(value, -10000, 10000), 0, 100);
+    } else if (key == "effect_curve") {
+        config.effect_curve = parse_effect_curve(trim(value));
+    } else if (key == "effect_black_point") {
+        config.effect_black_point = std::clamp(number(value, -10000, 10000), 0, 35);
     } else if (key == "motion") config.motion = thresholds(value);
     else if (key == "still") config.still = thresholds(value);
     else if (key == "absence_ms") config.absence_ms = number(value, 1000, 3'600'000);
@@ -246,6 +257,7 @@ void Agent::tick(Millis now) {
 }
 
 void Agent::reset(Millis now, Reason reason) {
+    if (reason == Reason::connected || reason == Reason::display_changed) display_ok_ = true;
     presence_.reset(reason);
     reset_distance();
     render(now);
@@ -313,10 +325,16 @@ void Agent::render(Millis now) {
         requested_ = target;
         starting_opacity_ = applied_.opacity;
         fade_start_ = now;
-        // Start the shutter from bright. Existing distance shading eases to the away target.
-        shutter_ = config_.animation == Animation::crt && state == State::away &&
-                   applied_.opacity == 0;
-        if (config_.animation == Animation::instant || config_.fade_ms == 0) {
+        effect_ = config_.reduced_motion ? Animation::instant : config_.animation;
+        if ((has_pattern(effect_) || effect_ == Animation::flicker) &&
+            (state != State::away || starting_opacity_ != 0)) {
+            effect_ = Animation::ease;
+        }
+        duration_ = config_.fade_ms;
+        if (effect_ == Animation::flicker && duration_ != 0) {
+            duration_ = std::max<Millis>(duration_, 1600);
+        }
+        if (effect_ == Animation::instant || duration_ == 0) {
             next_step_.reset();
             apply({target});
             return;
@@ -326,21 +344,16 @@ void Agent::render(Millis now) {
     if (!next_step_ || now < *next_step_) return;
 
     const auto elapsed = now - fade_start_;
-    if (elapsed >= config_.fade_ms) {
+    if (elapsed >= duration_) {
         next_step_.reset();
         apply({target});
         return;
     }
-    const Millis interval = shutter_ ? 16 : 50;
-    next_step_ = now + std::min(interval, config_.fade_ms - elapsed);
-    const auto progress = static_cast<int>(elapsed * 1000 / config_.fade_ms);
-    if (shutter_) {
-        if (progress > 0) apply({target, progress});
-    } else {
-        const auto curve = config_.animation == Animation::linear ? progress :
-                           progress * progress * (3000 - 2 * progress) / 1'000'000;
-        apply({starting_opacity_ + (target - starting_opacity_) * curve / 1000});
-    }
+    const Millis interval = has_pattern(effect_) && config_.effect_intensity > 0 ? 16 : 50;
+    next_step_ = now + std::min(interval, duration_ - elapsed);
+    const auto progress = static_cast<int>(elapsed * 1000 / duration_);
+    apply(animation_frame(effect_, starting_opacity_, target, progress,
+                          config_.effect_intensity, config_.effect_black_point, config_.effect_curve));
 }
 
 void Agent::apply(Shade shade) {

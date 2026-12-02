@@ -20,3 +20,31 @@ execute_process(
 if(NOT status EQUAL 1 OR NOT actual STREQUAL "" OR NOT stderr MATCHES "config line 3")
   message(FATAL_ERROR "Malformed config was not rejected: ${status} ${stderr} ${actual}")
 endif()
+
+set(preset "${CMAKE_CURRENT_BINARY_DIR}/generated-preset.conf")
+set(input "${CMAKE_CURRENT_BINARY_DIR}/preset-input.txt")
+file(REMOVE "${preset}")
+file(WRITE "${input}" "6\n101\n99\n1200\n0\n0,120,500,880,1000\ny\n")
+execute_process(
+  COMMAND "${APP}" presets "${FIXTURES}/fast.conf" "${preset}"
+  INPUT_FILE "${input}" RESULT_VARIABLE status OUTPUT_VARIABLE menu ERROR_VARIABLE stderr)
+if(NOT status EQUAL 0 OR NOT menu MATCHES "Profile saved")
+  message(FATAL_ERROR "Preset menu failed: ${status} ${stderr} ${menu}")
+endif()
+file(READ "${preset}" actual)
+if(NOT actual MATCHES "animation=wave" OR NOT actual MATCHES "effect_intensity=100" OR
+   NOT actual MATCHES "effect_black_point=35" OR NOT actual MATCHES "absence_ms=1000" OR
+   NOT actual MATCHES "effect_curve=0,120,500,880,1000")
+  message(FATAL_ERROR "Preset values were not saved: ${actual}")
+endif()
+execute_process(COMMAND "${APP}" preview "${preset}"
+                RESULT_VARIABLE status OUTPUT_VARIABLE preview ERROR_VARIABLE stderr)
+if(NOT status EQUAL 0 OR NOT preview MATCHES "50% through transition")
+  message(FATAL_ERROR "Saved preset preview failed: ${status} ${stderr} ${preview}")
+endif()
+execute_process(
+  COMMAND "${APP}" presets "${FIXTURES}/fast.conf" "${preset}"
+  INPUT_FILE "${input}" RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE stderr)
+if(NOT status EQUAL 1 OR NOT stderr MATCHES "already exist")
+  message(FATAL_ERROR "Preset should refuse overwriting: ${status} ${stderr}")
+endif()

@@ -10,3 +10,5 @@
 2700 shade=35
 2740 shade=0
 2740 state=unknown reason=disconnected
+2910 state=present reason=motion
+2920 state=unknown reason=disconnected

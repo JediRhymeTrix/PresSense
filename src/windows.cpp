@@ -1,4 +1,5 @@
 #include "calibration.hpp"
+#include "session.hpp"
 
 #include <windows.h>
 #include <dbt.h>
@@ -9,6 +10,7 @@
 #include <array>
 #include <cwchar>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -150,7 +152,6 @@ public:
     explicit NativeDisplay(const char* path) {
         if (!path) return;
         path_ = parse_monitor_path(path);
-        resolve_monitor(path_, true);
         window_.value = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
                                        WS_EX_TOOLWINDOW, shade_class, L"", WS_POPUP,
                                        0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -178,7 +179,8 @@ public:
                 return false;
             }
         }
-        if (shade.coverage != coverage_ && !set_coverage(shade.coverage)) return false;
+        if ((!shaded_ || shade.coverage != coverage_ || shade.pattern != pattern_) &&
+            !set_coverage(shade)) return false;
         const auto alpha = static_cast<BYTE>((255 * percent + 50) / 100);
         if (!SetLayeredWindowAttributes(window_.value, 0, alpha, LWA_ALPHA)) return false;
         if (!shaded_ && !SetWindowPos(window_.value, HWND_TOPMOST, bounds_.left, bounds_.top,
@@ -189,10 +191,11 @@ public:
     }
 
 private:
-    bool set_coverage(int coverage) {
+    bool set_coverage(Shade shade) {
+        const auto coverage = shade.coverage;
         if (coverage == 1000) {
             if (!SetWindowRgn(window_.value, nullptr, TRUE)) return false;
-        } else {
+        } else if (shade.pattern == Animation::crt) {
             const auto width = bounds_.right - bounds_.left;
             const auto height = bounds_.bottom - bounds_.top;
             const auto band = static_cast<int>(static_cast<long long>(height) * coverage / 2000);
@@ -205,8 +208,46 @@ private:
                 if (top) DeleteObject(top);
                 return false;
             }
+        } else {
+            const auto mask = animation_mask(shade.pattern, coverage);
+            struct RegionData {
+                RGNDATAHEADER header;
+                RECT rectangles[mask_rows * mask_columns / 2];
+            } region{};
+            const auto width = bounds_.right - bounds_.left;
+            const auto height = bounds_.bottom - bounds_.top;
+            for (int row = 0; row < mask_rows; ++row) {
+                int col = 0;
+                while (col < mask_columns) {
+                    if (!mask[static_cast<std::size_t>(row * mask_columns + col)]) {
+                        ++col;
+                        continue;
+                    }
+                    const auto left = col;
+                    do { ++col; } while (col < mask_columns &&
+                        mask[static_cast<std::size_t>(row * mask_columns + col)]);
+                    region.rectangles[region.header.nCount++] = {
+                        left * width / mask_columns, row * height / mask_rows,
+                        col * width / mask_columns, (row + 1) * height / mask_rows
+                    };
+                }
+            }
+            region.header.dwSize = sizeof(RGNDATAHEADER);
+            region.header.iType = RDH_RECTANGLES;
+            region.header.nRgnSize = static_cast<DWORD>(region.header.nCount * sizeof(RECT));
+            region.header.rcBound = {0, 0, width, height};
+            const auto size = static_cast<DWORD>(sizeof(RGNDATAHEADER) + region.header.nRgnSize);
+            const auto handle = region.header.nCount ?
+                ExtCreateRegion(nullptr, size, reinterpret_cast<RGNDATA*>(&region)) :
+                CreateRectRgn(0, 0, 0, 0);
+            if (!handle) return false;
+            if (!SetWindowRgn(window_.value, handle, TRUE)) {
+                DeleteObject(handle);
+                return false;
+            }
         }
         coverage_ = coverage;
+        pattern_ = shade.pattern;
         return true;
     }
 
@@ -215,9 +256,10 @@ private:
     RECT bounds_{};
     bool shaded_ = false;
     int coverage_ = 1000;
+    Animation pattern_ = Animation::instant;
 };
 
-HANDLE open_port(const char* port) {
+std::wstring port_path(const char* port) {
     const std::string_view name(port);
     unsigned index = 0;
     if (!name.starts_with("COM") || name.size() <= 3 || name.size() > 8 ||
@@ -228,16 +270,20 @@ HANDLE open_port(const char* port) {
         if (digit < '0' || digit > '9') throw std::runtime_error("invalid COM port");
         index = index * 10 + static_cast<unsigned>(digit - '0');
     }
-    const auto device = L"\\\\.\\COM" + std::to_wstring(index);
-    return CreateFileW(device.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                       OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    return L"\\\\.\\COM" + std::to_wstring(index);
+}
+
+HANDLE open_port(const std::wstring& device) {
+    const auto handle = CreateFileW(device.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                    OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) system_error("opening USB COM port");
+    return handle;
 }
 
 class Serial {
 public:
-    explicit Serial(const char* port)
+    explicit Serial(const std::wstring& port)
         : port_(open_port(port)), event(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
-        if (port_.value == INVALID_HANDLE_VALUE) system_error("opening USB COM port");
         if (!event.value) system_error("creating serial event");
 
         DCB settings{};
@@ -331,6 +377,8 @@ struct Control {
     bool quit = false;
     bool changed_display = false;
     bool removed = false;
+    bool acquire = true;
+    HANDLE serial_handle = nullptr;
     bool locked = false;
     bool suspended = false;
     bool manual = false;
@@ -359,9 +407,12 @@ LRESULT CALLBACK control_proc(HWND window, UINT message, WPARAM wparam, LPARAM l
         controls->changed_display = true;
         return 0;
     case WM_DEVICECHANGE:
+        if (wparam == DBT_DEVICEARRIVAL || wparam == DBT_DEVNODES_CHANGED) controls->acquire = true;
         if (wparam == DBT_DEVICEREMOVEPENDING || wparam == DBT_DEVICEREMOVECOMPLETE) {
             const auto* info = reinterpret_cast<const DEV_BROADCAST_HDR*>(lparam);
-            if (info && info->dbch_devicetype == DBT_DEVTYP_HANDLE) controls->removed = true;
+            if (info && info->dbch_devicetype == DBT_DEVTYP_HANDLE &&
+                reinterpret_cast<const DEV_BROADCAST_HANDLE*>(info)->dbch_handle ==
+                    controls->serial_handle) controls->removed = true;
         }
         return TRUE;
     case WM_WTSSESSION_CHANGE:
@@ -378,6 +429,9 @@ LRESULT CALLBACK control_proc(HWND window, UINT message, WPARAM wparam, LPARAM l
             controls->reset = true;
         }
         return TRUE;
+    case WM_SETTINGCHANGE:
+        controls->reload = true;
+        return 0;
     case WM_HOTKEY:
         if (wparam == pause_key) { controls->manual = !controls->manual; controls->reset = true; }
         if (wparam == reload_key) controls->reload = true;
@@ -404,8 +458,10 @@ bool session_unlocked() {
 struct Notifications {
     HWND window;
     HDEVNOTIFY device = nullptr;
+    HDEVNOTIFY com = nullptr;
     ~Notifications() {
         if (device) UnregisterDeviceNotification(device);
+        if (com) UnregisterDeviceNotification(com);
         WTSUnRegisterSessionNotification(window);
     }
 };
@@ -484,12 +540,21 @@ int probe_monitor(const char* monitor_path) {
 }
 
 int live(const char* port, const char* config_path, const char* monitor_path) {
-    auto config = read_config(config_path);
+    const auto device_path = port_path(port);
+    const auto load_profile = [&] {
+        auto config = read_config(config_path);
+        BOOL animations = TRUE;
+        if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0) && !animations) {
+            config.reduced_motion = true;
+        }
+        return config;
+    };
+    auto config = load_profile();
     if (monitor_path && !SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
         system_error("enabling per-monitor DPI awareness");
     }
     register_windows();
-    Serial serial(port);
+    std::unique_ptr<Serial> serial;
     Control controls;
     Window control{CreateWindowExW(0, control_class, L"PresSense", WS_OVERLAPPED,
                                   0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), &controls)};
@@ -501,12 +566,17 @@ int live(const char* port, const char* config_path, const char* monitor_path) {
     controls.locked = !session_unlocked();
     if (controls.locked) throw std::runtime_error("start PresSense in an unlocked interactive session");
 
-    DEV_BROADCAST_HANDLE filter{};
-    filter.dbch_size = sizeof(filter);
-    filter.dbch_devicetype = DBT_DEVTYP_HANDLE;
-    filter.dbch_handle = serial.port();
-    notifications.device = RegisterDeviceNotificationW(control.value, &filter, DEVICE_NOTIFY_WINDOW_HANDLE);
-    if (!notifications.device) std::cerr << "USB event registration unavailable. Stale-data watchdog active.\n";
+    // GUID_DEVINTERFACE_COMPORT. The interface broadcast is for arrival; handle broadcasts
+    // identify removal of the one open port.
+    constexpr GUID com_interface{0x86e0d1e0, 0x8089, 0x11d0,
+                                 {0x9c, 0xe4, 0x08, 0x00, 0x3e, 0x30, 0x1f, 0x73}};
+    DEV_BROADCAST_DEVICEINTERFACE_W com_filter{};
+    com_filter.dbcc_size = sizeof(com_filter);
+    com_filter.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+    com_filter.dbcc_classguid = com_interface;
+    notifications.com = RegisterDeviceNotificationW(control.value, &com_filter,
+                                                     DEVICE_NOTIFY_WINDOW_HANDLE);
+    if (!notifications.com) std::cerr << "COM arrival notifications unavailable.\n";
     constexpr UINT modifiers = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
     if (!RegisterHotKey(control.value, pause_key, modifiers, VK_F9) ||
         !RegisterHotKey(control.value, reload_key, modifiers, VK_F10) ||
@@ -517,7 +587,32 @@ int live(const char* port, const char* config_path, const char* monitor_path) {
 
     NativeDisplay display(monitor_path);
     Agent agent(config, display);
-    RadarParser parser;
+    SensorSession sensor(agent);
+    std::uint64_t generation = 0;
+    const auto release = [&] {
+        sensor.disconnect(GetTickCount64());
+        controls.serial_handle = nullptr;
+        if (notifications.device) UnregisterDeviceNotification(notifications.device);
+        notifications.device = nullptr;
+        serial.reset();
+    };
+    const auto acquire = [&] {
+        try {
+            serial = std::make_unique<Serial>(device_path);
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << ". Waiting for the selected COM port.\n";
+            return;
+        }
+        controls.serial_handle = serial->port();
+        DEV_BROADCAST_HANDLE filter{};
+        filter.dbch_size = sizeof(filter);
+        filter.dbch_devicetype = DBT_DEVTYP_HANDLE;
+        filter.dbch_handle = serial->port();
+        notifications.device = RegisterDeviceNotificationW(control.value, &filter,
+                                                            DEVICE_NOTIFY_WINDOW_HANDLE);
+        generation = sensor.connect(GetTickCount64());
+        std::cout << "Sensor attached\n";
+    };
     std::optional<Calibration> calibration;
     State previous = State::unknown;
     const auto trace_state = [&] {
@@ -528,10 +623,10 @@ int live(const char* port, const char* config_path, const char* monitor_path) {
     };
     const auto feed = [&](std::span<const std::uint8_t> bytes) {
         for (const auto byte : bytes) {
-            if (const auto report = parser.push(byte)) {
+            if (const auto sample = sensor.decode(generation, byte)) {
                 const auto now = GetTickCount64();
-                if (calibration) calibration->observe(now, report->sample);
-                else agent.observe(now, report->sample);
+                if (calibration) calibration->observe(now, *sample);
+                else agent.observe(now, *sample);
                 trace_state();
             }
         }
@@ -546,27 +641,46 @@ int live(const char* port, const char* config_path, const char* monitor_path) {
                 if (message.message == WM_QUIT) controls.quit = true;
                 DispatchMessageW(&message);
             }
-            if (controls.quit || controls.removed || controls.changed_display) {
-                auto reason = Reason::finished;
-                if (controls.removed) reason = Reason::disconnected;
-                if (controls.changed_display) reason = Reason::display_changed;
-                agent.reset(GetTickCount64(), reason);
-                std::cout << name(reason) << '\n';
+            if (controls.quit) {
+                release();
                 return 0;
+            }
+            if (controls.removed) {
+                release();
+                calibration.reset();
+                controls.removed = false;
+                controls.acquire = true;
+                trace_state();
+            }
+            if (controls.changed_display) {
+                agent.reset(GetTickCount64(), Reason::display_changed);
+                sensor.flush();
+                if (serial) {
+                    try { serial->purge(); } catch (const std::exception&) { release(); }
+                }
+                controls.changed_display = false;
+                trace_state();
             }
             if (controls.reset) {
                 calibration.reset();
                 agent.pause(GetTickCount64(), controls.paused());
                 trace_state();
-                parser.reset();
-                serial.purge();
+                sensor.flush();
+                if (serial) {
+                    try { serial->purge(); } catch (const std::exception&) { release(); }
+                }
+                if (!controls.paused()) controls.acquire = true;
                 controls.reset = false;
                 std::cout << (agent.paused() ? "paused\n" : "resumed\n");
+            }
+            if (controls.acquire && !controls.paused()) {
+                controls.acquire = false;
+                if (!serial) acquire();
             }
             if (controls.reload) {
                 controls.reload = false;
                 try {
-                    config = read_config(config_path);
+                    config = load_profile();
                     calibration.reset();
                     agent.reconfigure(GetTickCount64(), config);
                     trace_state();
@@ -617,25 +731,32 @@ int live(const char* port, const char* config_path, const char* monitor_path) {
             }
             agent.tick(GetTickCount64());
             trace_state();
-            if (!agent.display_ok()) throw std::runtime_error("overlay stopped after a display error");
 
-            if (!serial.pending() && !controls.paused()) {
-                if (const auto bytes = serial.begin()) {
-                    feed(*bytes);
-                    continue;
+            try {
+                if (serial && !serial->pending() && !controls.paused()) {
+                    if (const auto bytes = serial->begin()) {
+                        feed(*bytes);
+                        continue;
+                    }
                 }
+                const auto event = serial ? serial->signal() : nullptr;
+                const DWORD count = serial && serial->pending() ? 1 : 0;
+                const auto result = MsgWaitForMultipleObjectsEx(count, &event, timeout(agent, calibration),
+                                                                QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                if (result == WAIT_FAILED) system_error("waiting for USB or Windows events");
+                // Dispatch queued system transitions before processing a completed read.
+                if (count && result == WAIT_OBJECT_0 &&
+                    !PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE)) feed(serial->finish());
+            } catch (const std::exception& error) {
+                if (!serial) throw;
+                release();
+                calibration.reset();
+                trace_state();
+                std::cerr << error.what() << ". Waiting for USB re-enumeration.\n";
             }
-            const auto event = serial.signal();
-            const DWORD count = serial.pending() ? 1 : 0;
-            const auto result = MsgWaitForMultipleObjectsEx(count, &event, timeout(agent, calibration),
-                                                            QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            if (result == WAIT_FAILED) system_error("waiting for USB or Windows events");
-            // Let any queued system transitions clear/purge input before processing it.
-            if (count && result == WAIT_OBJECT_0 &&
-                !PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE)) feed(serial.finish());
         }
     } catch (...) {
-        agent.reset(GetTickCount64(), Reason::disconnected);
+        release();
         throw;
     }
 }

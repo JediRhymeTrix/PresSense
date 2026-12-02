@@ -1,4 +1,5 @@
 #include "calibration.hpp"
+#include "session.hpp"
 
 #include <array>
 #include <cstdlib>
@@ -205,6 +206,91 @@ void controls_are_fail_bright() {
     check(display.changes.size() == 6);
 }
 
+
+void effects_are_bounded_and_monotonic() {
+    constexpr EffectCurve custom{0, 70, 480, 910, 1000};
+    check(parse_effect_curve("0, 70,480,910,1000") == custom);
+    const auto normal = animation_frame(Animation::linear, 0, 80, 500, 100, 0);
+    const auto crushed = animation_frame(Animation::linear, 0, 80, 500, 100, 35);
+    check(crushed.opacity > normal.opacity);
+
+    for (const auto kind : {Animation::crt, Animation::spiral, Animation::wave, Animation::dissolve}) {
+        const auto early = animation_mask(kind, 200);
+        const auto later = animation_mask(kind, 600);
+        check(std::count(early.begin(), early.end(), true) > 0);
+        check(std::count(later.begin(), later.end(), true) <
+              static_cast<std::ptrdiff_t>(later.size()));
+        for (std::size_t i = 0; i < early.size(); ++i) check(!early[i] || later[i]);
+        check(animation_frame(kind, 0, 65, 1000, 100, 35, custom) == Shade{65});
+    }
+    check(animation_mask(Animation::spiral, 400) != animation_mask(Animation::dissolve, 400));
+    check(animation_frame(Animation::spiral, 0, 65, 500, 0, 0).coverage == 1000);
+
+    for (int target = 1; target <= 95; ++target) {
+        int last = 0;
+        for (int progress = 0; progress <= 1000; ++progress) {
+            const auto level = animation_frame(Animation::flicker, 0, target, progress, 100, 35);
+            check(level.opacity >= last && level.opacity <= target && level.coverage == 1000);
+            last = level.opacity;
+        }
+    }
+}
+
+void usb_handoff_uses_fresh_bytes_and_cancels_animation() {
+    Config config;
+    config.absence_ms = 1000;
+    config.animation = Animation::spiral;
+    FakeDisplay windows_display;
+    FakeDisplay mac_display;
+    Agent windows(config, windows_display);
+    Agent mac(config, mac_display);
+    SensorSession windows_usb(windows);
+    SensorSession mac_usb(mac);
+    const auto original = windows_usb.connect(0);
+    auto empty = valid;
+    std::fill_n(empty.begin() + 19, 18, 0);
+    const auto feed = [](SensorSession& usb, std::uint64_t token, Agent& agent,
+                         Millis now, std::span<const std::uint8_t> bytes) {
+        for (const auto byte : bytes) {
+            if (auto sample = usb.decode(token, byte)) agent.observe(now, *sample);
+        }
+    };
+    feed(windows_usb, original, windows, 0, empty);
+    feed(windows_usb, original, windows, 500, empty);
+    feed(windows_usb, original, windows, 1000, empty);
+    windows.tick(1260);
+    check(!windows_display.changes.empty() && windows_display.changes.back() > 0);
+
+    // USB acquisition is independent of the other process. Deliver arrival on the new host
+    // before processing the old host's unplug callback.
+    const auto new_mac = mac_usb.connect(1270);
+    feed(mac_usb, new_mac, mac, 1270, valid);
+    check(mac.presence().state() == State::present && mac_display.changes.empty());
+    feed(windows_usb, original, windows, 1270, std::span(valid).first(20));
+    windows_usb.disconnect(1280);
+    check(windows_display.changes.back() == 0 && !windows.deadline());
+    feed(windows_usb, original, windows, 1300, valid);
+    check(windows.presence().state() == State::unknown);
+
+    const auto renewed = windows_usb.connect(1700);
+    check(renewed != original);
+    feed(windows_usb, original, windows, 1710, valid);
+    feed(windows_usb, renewed, windows, 1720, std::span(valid).subspan(20));
+    check(windows.presence().state() == State::unknown);
+    feed(windows_usb, renewed, windows, 1730, valid);
+    check(windows.presence().state() == State::present);
+
+    config.reduced_motion = true;
+    FakeDisplay calm_display;
+    Agent calm(config, calm_display);
+    calm.observe(0, {});
+    calm.observe(500, {});
+    calm.observe(1000, {});
+    check(calm_display.changes == std::vector<int>{65});
+    calm.pause(1001, true);
+    check(calm_display.changes == std::vector<int>({65, 0}));
+}
+
 } // namespace
 
 int main() {
@@ -213,4 +299,6 @@ int main() {
     controls_are_fail_bright();
     eased_dimming_starts_gently();
     calibration_is_advisory_and_bounded();
+    effects_are_bounded_and_monotonic();
+    usb_handoff_uses_fresh_bytes_and_cancels_animation();
 }
