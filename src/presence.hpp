@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace pressense {
@@ -17,6 +18,7 @@ using Millis = std::uint64_t;
 using Thresholds = std::array<int, gate_count>;
 
 enum class Target { fixed, distance };
+enum class AwayAction { sleep, os_idle };
 
 struct PowerPolicy {
     bool display = false;
@@ -36,7 +38,7 @@ struct Config {
     int hysteresis = 7;
     int opacity = 65;
     Target target = Target::fixed;
-    Animation animation = Animation::linear;
+    Animation animation = Animation::instant;
     EffectCurve effect_curve = default_effect_curve;
     int effect_intensity = 100;
     int effect_black_point = 0;
@@ -46,6 +48,8 @@ struct Config {
     int distance_opacity = 35;
     Millis distance_debounce_ms = 250;
     PowerPolicy power;
+    AwayAction away_action = AwayAction::sleep;
+    std::string wake_route_port;
 };
 
 enum class State { unknown, present, pending, away };
@@ -54,7 +58,11 @@ enum class Reason { startup, motion, still, no_evidence, absence, stale, disconn
 
 std::string_view name(State state);
 std::string_view name(Reason reason);
-Config read_config(const std::filesystem::path& path, Config defaults = {});
+// Existing global profiles missing away_action migrate to OS idle. Group overrides
+// inherit their global selection and cannot configure session-wide power.
+Config read_config(const std::filesystem::path& path);
+Config bind_wake_route(Config config, std::string_view current_port);
+Config read_config(const std::filesystem::path& path, Config inherited);
 
 struct Evidence {
     int margin;
@@ -99,7 +107,11 @@ public:
 
 class Agent {
 public:
-    Agent(Config config, Display& display) : presence_(config), config_(config), display_(display) {}
+    Agent(Config config, Display& display, bool transition_only = false)
+        : presence_(config), config_(config), display_(display), transition_only_(transition_only) {}
+
+    void pre_sleep(Millis now, bool enabled);
+    bool animating() const { return next_step_.has_value(); }
 
     void observe(Millis now, const Sample& sample);
     void tick(Millis now);
@@ -135,6 +147,8 @@ private:
     Millis candidate_since_ = 0;
     bool paused_ = false;
     bool display_ok_ = true;
+    bool transition_only_;
+    bool pre_sleep_ = false;
 };
 
 } // namespace pressense

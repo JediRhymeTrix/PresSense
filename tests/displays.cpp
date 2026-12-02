@@ -42,6 +42,7 @@ void independent_outputs(const std::filesystem::path& fixtures) {
     defaults.return_ms = 0;
     defaults.stale_ms = 900;
     defaults.fade_ms = 200;
+    defaults.animation = Animation::linear;
     const auto bindings = read_display_groups(fixtures / "displays.groups");
     check(bindings.size() == 3);
     check(bindings[1].id == R"(\\?\DISPLAY#SECOND)");
@@ -106,9 +107,218 @@ void independent_outputs(const std::filesystem::path& fixtures) {
     check(outputs[0]->current == 0 && outputs[1]->current == 0 && !fleet.deadline());
 }
 
+class ScreenPower final : public DisplayPower {
+public:
+    bool supports_sleep(std::span<const std::string> selected) const override {
+        return all_outputs_selected(active, selected);
+    }
+    bool sleep_displays() override {
+        for (const auto* display : outputs) check(display->current == 0);
+        ++sleeps;
+        return sleep_ok;
+    }
+    bool wake_displays() override { ++wakes; return wake_ok; }
+
+    std::vector<std::string> active{"desk"};
+    std::vector<MockDisplay*> outputs;
+    int sleeps = 0;
+    int wakes = 0;
+    bool sleep_ok = true;
+    bool wake_ok = true;
+};
+
+Sample occupied() {
+    Sample sample;
+    sample.motion[2] = 90;
+    return sample;
+}
+
+void departure(DisplayFleet& fleet, Millis start) {
+    fleet.observe(start, occupied());
+    fleet.observe(start + 80, occupied());
+    fleet.observe(start + 100, {});
+    fleet.observe(start + 500, {});
+    fleet.observe(start + 900, {});
+    fleet.observe(start + 1099, {});
+}
+
+void reversible_sleep(const std::filesystem::path& fixtures) {
+    Config defaults;
+    defaults.absence_ms = 1000;
+    defaults.stale_ms = 500;
+    defaults.wake_route_port = "replay";
+    check(defaults.away_action == AwayAction::sleep && defaults.animation == Animation::instant);
+    auto old = read_config(fixtures / "fast.conf");
+    check(old.away_action == AwayAction::os_idle && old.animation == Animation::linear && old.stale_ms == 400);
+    check(bind_wake_route(defaults, "other").wake_route_port.empty());
+    check(bind_wake_route(defaults, "replay").wake_route_port == "replay");
+    check(!all_outputs_selected(std::vector<std::string>{"desk", "DESK"}, std::vector<std::string>{"desk", "desk"}));
+
+    MockDisplay desk;
+    ScreenPower power;
+    power.outputs = {&desk};
+    DisplayFleet fleet(defaults, desk, {}, {}, false, nullptr, &power, "Desk");
+    fleet.observe(0, {});
+    fleet.observe(400, {});
+    fleet.observe(800, {});
+    fleet.observe(1100, {});
+    check(fleet.presence().state() == State::away && power.sleeps == 0 && desk.current == 0);
+    departure(fleet, 1200);
+    check(power.sleeps == 0);
+    fleet.observe(2300, {});
+    check(power.sleeps == 1 && desk.current == 0);
+
+    fleet.session_locked(2310, true);
+    check(power.wakes == 0);
+    fleet.observe(2320, occupied()); // First returning evidence wakes to the lock screen.
+    check(power.wakes == 1 && fleet.presence().has_return_evidence());
+    fleet.observe(2340, {}); // A short reflection cannot reissue sleep.
+    fleet.observe(2390, occupied());
+    fleet.observe(2480, occupied());
+    fleet.observe(2490, {});
+    fleet.observe(2850, {});
+    fleet.observe(3250, {});
+    fleet.observe(3490, {});
+    check(power.sleeps == 1);
+    fleet.session_locked(3500, false);
+
+    departure(fleet, 3600);
+    fleet.observe(4700, {});
+    fleet.pause(4710, true); // Manual, host suspend and session holds use the same release.
+    check(power.sleeps == 2 && power.wakes == 2 && !fleet.deadline());
+    fleet.pause(4800, false);
+    departure(fleet, 4900);
+    fleet.observe(6000, {});
+    fleet.tick(6500);
+    check(power.sleeps == 3 && power.wakes == 3 && !fleet.deadline());
+    departure(fleet, 6700);
+    fleet.observe(7800, {});
+    SensorSession sensor(fleet);
+    const auto obsolete = sensor.connect(7810); // A new local owner cancels an old request.
+    sensor.disconnect(7815);
+    check(power.sleeps == 4 && power.wakes == 4 && !sensor.decode(obsolete, 0xf4));
+    auto fallback = defaults;
+    fallback.wake_route_port.clear();
+    fleet.reconfigure(7900, fallback, false);
+    departure(fleet, 8000);
+    fleet.observe(9100, {});
+    check(power.sleeps == 4 && desk.current == 0 && !fleet.display_ok());
+    old.stale_ms = 500;
+    fleet.reconfigure(9200, old, false);
+    departure(fleet, 9300);
+    fleet.observe(10400, {});
+    check(power.sleeps == 4 && desk.current == 0);
+}
+
+void transient_group_and_fail_open() {
+    Config defaults;
+    defaults.absence_ms = 1000;
+    defaults.stale_ms = 500;
+    defaults.animation = Animation::linear;
+    defaults.fade_ms = 200;
+    defaults.wake_route_port = "replay";
+    ScreenPower power;
+    power.active = {"desk", "hdr"};
+    MockDisplay unused;
+    std::vector<DisplayBinding> bindings{{"desk", {}, {}}, {"hdr", {}, {}}};
+    DisplayFleet fleet(defaults, unused, bindings, [&](const char* id) {
+        auto display = std::make_unique<MockDisplay>();
+        display->available = std::string_view(id) != "hdr";
+        power.outputs.push_back(display.get());
+        return display;
+    }, false, nullptr, &power);
+    auto* desk = power.outputs[0];
+    auto* hdr = power.outputs[1];
+
+    departure(fleet, 0);
+    fleet.observe(1100, {});
+    fleet.tick(1180);
+    check(desk->current > 0 && hdr->current == 0 && hdr->rejected == 1 && power.sleeps == 0);
+    fleet.observe(1181, occupied());
+    fleet.observe(1190, {});
+    fleet.tick(1299);
+    check(desk->current == 0 && power.sleeps == 0 && power.wakes == 0);
+
+    // An added unselected output cancels a transition before any session-wide command.
+    departure(fleet, 1400);
+    fleet.observe(2500, {});
+    fleet.tick(2580);
+    power.active.push_back("projector");
+    fleet.tick(2700);
+    check(desk->current == 0 && power.sleeps == 0 && !fleet.display_ok());
+    fleet.reset(2750, Reason::display_changed);
+    departure(fleet, 2800);
+    fleet.observe(3900, {});
+    fleet.tick(3950);
+    check(desk->current == 0 && power.sleeps == 0);
+
+    power.active.pop_back();
+    fleet.reset(4000, Reason::display_changed);
+    departure(fleet, 4100);
+    fleet.observe(5200, {});
+    fleet.tick(5300);
+    check(desk->current > 0);
+    fleet.tick(5400);
+    check(desk->current == 0 && hdr->current == 0 && power.sleeps == 1);
+    fleet.reset(5410, Reason::disconnected);
+    check(power.wakes == 1);
+
+    power.sleep_ok = false;
+    departure(fleet, 5500);
+    fleet.observe(6600, {});
+    fleet.tick(6800);
+    check(desk->current == 0 && power.sleeps == 2 && power.wakes == 2 && !fleet.display_ok());
+    departure(fleet, 6900);
+    fleet.observe(8000, {});
+    fleet.tick(8200);
+    check(desk->current == 0 && power.sleeps == 2);
+}
+
+class LockCallback final : public ActionBackend {
+public:
+    bool set(IdleRequest, bool) override { return true; }
+    bool supports_lock() const override { return true; }
+    bool lock_session() override { ++attempts; return true; }
+    int attempts = 0;
+};
+
+void lock_grace_keeps_return_cancellable() {
+    Config defaults;
+    defaults.absence_ms = 1000;
+    defaults.stale_ms = 500;
+    defaults.animation = Animation::linear;
+    defaults.fade_ms = 200;
+    defaults.power.lock_ms = 100;
+    defaults.wake_route_port = "replay";
+    LockCallback lock;
+    PresenceActions actions(defaults.power, lock);
+    MockDisplay desk;
+    ScreenPower power;
+    power.outputs = {&desk};
+    DisplayFleet fleet(defaults, desk, {}, {}, false, &actions, &power, "desk");
+
+    departure(fleet, 0);
+    fleet.observe(1100, {});
+    check(actions.deadline() == 1200 && power.sleeps == 0 && desk.current == 0);
+    fleet.observe(1199, occupied());
+    fleet.tick(1200);
+    check(lock.attempts == 0 && power.sleeps == 0 && !actions.deadline());
+    fleet.observe(1290, occupied());
+    departure(fleet, 1400);
+    fleet.observe(2500, {});
+    fleet.tick(2600);
+    check(lock.attempts == 1 && power.sleeps == 1 && desk.current == 0);
+    fleet.session_locked(2610, true);
+    fleet.observe(2620, occupied());
+    check(power.wakes == 1 && lock.attempts == 1);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     check(argc == 2);
     independent_outputs(argv[1]);
+    reversible_sleep(argv[1]);
+    transient_group_and_fail_open();
+    lock_grace_keeps_return_cancellable();
 }

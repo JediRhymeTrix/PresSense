@@ -1,6 +1,6 @@
 # Presence actions
 
-Presence actions are optional and independent of dimming. In the desktop app use **Settings → Presence actions**, or add these settings to the global profile:
+Use **Settings → Presence actions** or set the global profile. Both keep-awake options default to false. A zero lock delay disables auto-lock.
 
 ```ini
 keep_awake_display=true
@@ -8,26 +8,25 @@ keep_awake_system=false
 auto_lock_ms=30000
 ```
 
-Both keep-awake flags default to false. A zero lock delay disables auto-lock. The display request affects the desktop session as a whole. The system request affects the machine's idle sleep. Display groups only govern which SDR overlays PresSense controls.
+The optional display request protects the desktop session from idle display sleep while presence is confirmed. The system request affects machine-wide idle sleep. These requests release on confirmed departure, unknown or stale data, loss of the session, pause and shutdown. The OS may turn the display off promptly after release if its idle timer is already expired. Keep-awake uses scoped native assertions and is independent of explicit [display sleep and wake](display-controls.md). [Microsoft power requests](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-powersetrequest) · [Apple IOPM assertions](https://developer.apple.com/documentation/iokit/1557134-iopmassertioncreatewithname)
 
-A native request begins on confirmed presence. It stays held through brief pending absences, and ends on confirmed departure, stale or invalidated ownership, lock, pause, or shutdown. PresSense does not synthesize activity or reset idle timers. If the OS idle timer has already expired, its display may turn off promptly after the request is released. User-invoked sleep and platform power policies still apply. Windows uses `PowerCreateRequest`, `PowerSetRequest` and `PowerClearRequest`. macOS uses IOKit user-idle display and system assertions. [Microsoft power requests](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-powersetrequest) · [Apple IOPM assertions](https://developer.apple.com/documentation/iokit/1557134-iopmassertioncreatewithname)
+## Auto-lock and return
 
-Windows auto-lock uses the documented interactive desktop `LockWorkStation` API after the configured grace period. Qualifying return evidence cancels the grace period while return is being confirmed. A dropped, stale or held session cancels the deadline and cannot cause a lock. An uninterrupted absence makes one lock request. The OS reports the actual session lock through its session events. This release leaves macOS locking to macOS settings. Linux can replay the policy in dry run. A future Linux host would need compositor idle inhibition for the display or a logind inhibitor for system sleep, depending on its desktop policy. [Windows LockWorkStation](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-lockworkstation) · [systemd-inhibit](https://www.freedesktop.org/software/systemd/man/latest/systemd-inhibit.html)
+With a lock delay configured, qualifying return evidence, a stale or dropped link, or a held session cancels the deadline. An uninterrupted absence makes one lock request. When locking and display sleep are both eligible, the active lock grace period finishes first.
 
-## Return and sign-in
+- **Windows** uses `LockWorkStation` and handles native session lock events. Radar can request display wake while the workstation is still locked. Windows owns Windows Hello and sign-in. [Microsoft LockWorkStation](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-lockworkstation)
+- **macOS** uses the documented Control–Command–Q Lock Screen shortcut through the Core Graphics event API. Enable it explicitly and grant the native `pressense` agent Accessibility access. The agent checks permission before posting the shortcut and skips the action without it. Native Touch ID, Apple Watch Auto Unlock and password sign-in remain under macOS control. Check the shortcut and permission on your macOS release before relying on auto-lock. [Apple keyboard shortcuts](https://support.apple.com/en-us/102650) · [Core Graphics event posting](https://developer.apple.com/documentation/coregraphics/cgevent/post(tap:)) · [Apple Watch Auto Unlock](https://support.apple.com/102442)
+- **Linux** can replay the policy without native actuation.
 
-Return restores any active overlays when the local agent is running and has fresh sensor data. After the workstation has locked, use the OS lock screen and normal input. There is no separate radar wake option in this release. The current bridge does not qualify as an OS-integrated wake sensor. Display off or lock is distinct from system suspend or S3, where the serial user process may not run. Firmware and hardware must be verified before promising wake from sleep.
+BLEUnlock documents a BLE proximity workflow that stores a login password in Keychain and requires Accessibility for its unlock path. PresSense uses radar as a presence signal and leaves authentication to the OS. [BLEUnlock documentation](https://github.com/ts1/BLEUnlock)
 
-Microsoft documents wake on approach for registered Human Presence Sensors and can combine it with a configured Windows Hello face sign-in. The OS can require an input or wait during Hello debounce. The Win32 power and serial APIs do not start or complete a lock-screen Hello attempt for this app. Human Presence Sensing is a sensor-class integration with validity and detection data, and wake support must be exposed through the supported sensor driver/platform path. The ESP32-C3 native USB Serial/JTAG function is fixed CDC/JTAG. Firmware on this controller cannot add the sensor HID interface. That path would require a different USB controller or a supported sensor driver/platform integration, plus a separate power and compatibility qualification. [Microsoft wake on approach](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/sensors-presence-wake-on-approach) · [Microsoft presence sensor guidelines](https://learn.microsoft.com/en-us/windows-hardware/design/component-guidelines/sensors-presence-sensors) · [Espressif C3 USB controller](https://docs.espressif.com/projects/esp-idf/en/v5.1/esp32c3/api-guides/usb-serial-jtag-console.html)
-
-BLEUnlock documents storing the user's password in Keychain and using Accessibility for macOS unlock. The PresSense radar indicates occupancy and cannot authenticate a person or an enrolled device. Use Touch ID, Apple Watch Auto Unlock or the standard sign-in interaction provided by macOS. [BLEUnlock documentation](https://github.com/ts1/BLEUnlock) · [Apple Watch Auto Unlock](https://support.apple.com/102442)
+The ESP32-C3 bridge runs through native USB CDC/JTAG. The app has no supported integration that starts Windows Hello or lets a radar event wake a host in S3 or full suspend. Compatible Windows Human Presence Sensors use a separate OS and driver integration. [Microsoft wake on approach](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/sensors-presence-wake-on-approach) · [Espressif native USB](https://docs.espressif.com/projects/esp-idf/en/v5.4.4/esp32c3/api-guides/usb-serial-jtag-console.html)
 
 ## Dry run
 
-Use the same synthetic serial fixture with a power-enabled profile. The trace prints simulated requests and never calls native power or lock APIs.
-
 ```sh
+pressense replay tests/fixtures/room.replay tests/fixtures/power.conf --trace-power
 pressense replay tests/fixtures/room.replay tests/fixtures/actions.conf --trace-actions
 ```
 
-Before enabling live actions, bench-test idle display and system sleep separately, native manual suspend, cancelled auto-lock, reactivation with the lock screen, and KVM USB loss during grace. Take care to distinguish an OS power-policy decision from the behavior of the radar and overlay.
+These traces use simulated display, keep-awake and lock callbacks. Test the native behavior with the [bench sequence](validation.md#display-sleep-bench-sequence) before relying on it.

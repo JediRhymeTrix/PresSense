@@ -19,7 +19,7 @@ int main() {
     Sample sample;
     sample.motion[2] = 82;
     const auto start = std::chrono::steady_clock::now();
-    for (;;) {
+    while (!bridge->stopping()) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - start).count();
         const auto ms = static_cast<Millis>(elapsed);

@@ -1,30 +1,27 @@
-# Dimming and monitor controls
+# Display sleep, wake and monitor controls
 
-A profile chooses a target and an animation independently. The current backend applies an SDR shade. An opacity of 65 means a 65% black layer over the composited desktop. Actual luminance depends on the content, panel, and monitor settings.
+New profiles select **Sleep & wake** with animations off. After fresh presence followed by confirmed absence, PresSense can ask Windows or macOS to put the session’s displays to sleep. The first qualifying radar evidence on return requests display wake while the local agent is running. This operates on the display session. System suspend and authentication follow the operating system’s policies.
 
-| Setting | Choices | Behavior |
-| --- | --- | --- |
-| Target | fixed, distance | Fixed dims after the absence dwell. Distance also shades while an established occupant moves farther away. Both use the configured away opacity after the dwell. |
-| Animation | instant, linear, ease, crt | Instant sets the target in one step. Linear and ease change opacity, with ease starting and ending gently. CRT closes dark bands toward a horizontal slit on a bright-to-away transition. Distance changes and transitions from an existing shade use eased opacity in CRT mode. |
-| Return | immediate | Confirmed return, manual pause, and safety resets cancel the effect and clear the shade in the current event-loop iteration. Future DDC restoration will have separate driver and panel latency. |
+| Setup | Behavior |
+| --- | --- |
+| Every active display explicitly selected, local session and verified bridge port | Experimental native display sleep and sensor-driven display wake |
+| Missing, duplicated, cloned, unselected or otherwise ambiguous output | OS idle fallback. No overlay. |
+| Unverified or changed bridge port, auto-selected Mac port, or unavailable power API | OS idle fallback. Optionally use the existing keep-display-awake assertion while present. |
+| HDR, unknown SDR status, or reduced motion | Skip that output’s transition. Display sleep remains subject to complete session coverage. |
+| Linux | Replay and preview available. Live display power remains with the OS. |
 
-Distance mode uses the nearest enabled gate clearing its motion or still threshold. It interpolates between the near and far gate up to the configured distance opacity. Consecutive reports in a more distant band must meet the debounce before changing the target. Entering the near band clears the shade immediately and arms distance dimming. After returning from away, the display stays bright throughout the approach until a near observation re-arms distance dimming. During the absence dwell, the last distance shade persists while reports remain fresh. Verify gate resolution and coverage at your desk. Range evidence does not identify individuals.
+## Setup and migration
 
-The [animation preset editor](animation-presets.md) also provides spiral, wave, flicker, dissolve, and custom timing and black-point controls.
+1. Start with the host awake, one display, direct sensor USB and no animation. Use the OS display-sleep control, allow the display to remain dark, and confirm the bridge still supplies fresh radar frames. Recover with ordinary input if needed.
+2. In **Settings → Display**, select the exact output, or a group containing every active output. Select **Sleep & wake** and confirm that the selected USB data port stays connected during display sleep. Move the device back to OS idle if you change the wiring and cannot verify the wake path.
+3. Sit until presence is confirmed, then leave through the configured dwell. Return with the host still awake and look for normal wake or the OS lock screen.
 
-## Monitor capabilities and rollout
+An existing profile with no `away_action` is interpreted as **OS idle**. Gate settings, animations, group assignments and other saved options retain their values. Old shades do not run indefinitely, and nothing is rewritten on load. To migrate, explicitly select **Sleep & wake** and confirm your port. An optional legacy animation can then run once before sleep. In a native profile set `away_action=sleep`, `wake_route_port` to the exact live port, and `animation=instant` for no transition. Select a single output with `--display ID`, or a [group](display-groups.md) with `--display-groups FILE`. macOS `auto` continues to support monitoring in OS idle fallback.
 
-| Feature | Evidence | PresSense status |
-| --- | --- | --- |
-| Hardware brightness | Microsoft documents DDC/CI brightness reads and writes with capability and bounds queries. Dell's AW3926QW guide lists brightness as a DDC/CI adjustment and says OSD brightness and contrast are disabled while processing HDR. | Use `pressense probe MONITOR_PATH` to read capability and bounds on demand. Verify response on each intended cable, mode, and firmware before opt-in writes. Save the prior level at the start of each dimming session. |
-| Below hardware minimum | A Win32 layered window shades the selected SDR output. | Implemented experimentally. A future profile can add the shade at a verified hardware minimum, with independent restoration on return. |
-| Standby and wake | MCCS power control is a candidate where supported. AW3926QW wake, routing, and audio behavior remain bench questions. | Disabled. Consider a separate opt-in long-absence action after checking wake, topology, audio, and OLED maintenance interactions. |
-| Pixel Refresh | Dell documents the AW3926QW OSD command and an automatic monitor-managed cycle when the monitor enters standby or is turned off after more than four hours of accumulated use. Its model guide estimates about seven to nine minutes. | Leave onboard scheduling and protections enabled. No documented host command or due-status API was verified for this model. Routine presence changes never start a refresh. |
-| Panel Refresh and other protections | Dell documents Panel Refresh for some Alienware models. The AW3926QW guide describes Pixel Refresh in its OLED Panel Maintenance menu. Dell Display and Peripheral Manager uses DDC/CI for supported settings. | Panel Refresh, pixel protection toggles, and OSD automation are unsupported in PresSense. Model-specific support would require vendor documentation and detection of the correct model and firmware. |
+Windows uses [`SC_MONITORPOWER`](https://learn.microsoft.com/en-us/windows/win32/menurc/wm-syscommand) and a one-shot [`ES_DISPLAY_REQUIRED`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setthreadexecutionstate) on wake. If the [Windows 11 Presence Sensing policy](https://support.microsoft.com/en-us/windows/privacy/managing-presence-sensing-settings-in-windows-11) already manages departure or approach, use **OS idle** in PresSense to avoid overlapping actions. PresSense takes its signal from the USB bridge. macOS uses Apple’s [`pmset displaysleepnow`](https://github.com/apple-oss-distributions/PowerManagement/blob/main/pmset/pmset.1) and [`IOPMAssertionDeclareUserActivity`](https://developer.apple.com/documentation/iokit/1557127-iopmassertiondeclareuseractivity) for display wake. Keep-awake assertions for both platforms are independent [presence actions](presence-actions.md).
 
-Prefer a monitor-managed care cycle. If Dell publishes a due-status interface, presence could help find a convenient window. Any future maintenance action needs explicit enablement, positive capability detection, a long continuous absence, and suppression during lock, suspend, stale data, and resume. Leave a refresh already in progress under monitor control. Undocumented VCP writes, OSD emulation, and repeated or forced refreshes are outside the supported path.
+## Optional transition and hardware scope
 
-- [Microsoft Win32 brightness API](https://learn.microsoft.com/en-us/windows/win32/api/highlevelmonitorconfigurationapi/nf-highlevelmonitorconfigurationapi-setmonitorbrightness)
-- [Dell AW3926QW User's Guide, HDR](https://dl.dell.com/content/manual37488095-alienware-39-5k-oled-gaming-monitor-aw3926qw-user-s-guide.pdf?language=en-us#page=55), [DDC/CI](https://dl.dell.com/content/manual37488095-alienware-39-5k-oled-gaming-monitor-aw3926qw-user-s-guide.pdf?language=en-us#page=63), and [Pixel Refresh](https://dl.dell.com/content/manual37488095-alienware-39-5k-oled-gaming-monitor-aw3926qw-user-s-guide.pdf?language=en-us#page=64)
-- [Dell guidance for Pixel Refresh on AW3926QW](https://www.dell.com/support/kbdoc/en-sg/000372929/line-defects-mura-or-abnormal-display-on-alienware-monitors)
-- [Dell Display and Peripheral Manager for Windows](https://www.dell.com/support/kbdoc/en-us/000287285/dell-display-and-peripheral-manager-for-windows)
+Select an [animation](animation-presets.md) to briefly shade eligible SDR outputs. A fixed or last stable distance target can set the effect intensity. The overlay clears before sleep, and cancels on return, pause, topology change, stale data or handoff. Its opacity and black point apply to the effect. Permanent display calibration remains independent.
+
+The current power requests cover the desktop session. DDC/CI is read-only on Windows via `pressense probe MONITOR_PATH`. A future per-monitor sleep backend needs documented control, an independently validated wake path and proof that another output stays lit. Keep OLED maintenance under the monitor’s built-in schedule. KVM and AW3926QW behavior are [bench checks](validation.md#display-sleep-bench-sequence).

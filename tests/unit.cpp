@@ -170,6 +170,7 @@ void controls_are_fail_bright() {
     config.absence_ms = 1000;
     config.stale_ms = 800;
     config.fade_ms = 200;
+    config.animation = Animation::linear;
     FakeDisplay display;
     Agent agent(config, display);
     const Sample empty{};

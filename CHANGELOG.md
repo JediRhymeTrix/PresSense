@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.0-alpha.2
+
+- New profiles choose display-only sleep and wake with transitions off. Native commands require every active display to be selected and an explicitly verified sensor port.
+- Existing profiles without a power policy fall back to OS idle and retain their settings. The optional SDR transition clears before display sleep.
+- Added an opt-in macOS lock delay with Accessibility approval. Wake returns control to the OS sign-in screen.
+- Bench-test the AW3926QW, KVM and signed-in desktop sessions before relying on the new power behavior.
+
 ## v0.2.0-alpha.1
 
 First private experimental preview of radar-driven display dimming and presence automation.

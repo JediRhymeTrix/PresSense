@@ -4,7 +4,7 @@
 | --- | --- |
 | USB bridge | ESP32-C3 Super Mini with 4 MB flash and native USB data |
 | Radar | Hi-Link HLK-LD2410C on 3.3 V UART signals, with stable 5 V radar power and shared ground |
-| Reference display | Dell Alienware AW3926QW, with monitor effects initially limited to supported SDR outputs |
+| Reference display | Dell Alienware AW3926QW, with pre-sleep effects limited to supported SDR outputs |
 | Enclosure | AW3926QW prototype housing with printable parts and assembly notes. Check monitor fit, ventilation, and cable clearance before attaching it. Physical fit is unverified. |
 
 - [Firmware images and checksums](https://github.com/JediRhymeTrix/PresSense/releases)

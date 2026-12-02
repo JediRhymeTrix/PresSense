@@ -80,6 +80,8 @@ impl Profile {
         };
         let text = if read(&self.0) {
             self.0.as_str()
+        } else if key == "away_action" {
+            return "os_idle";
         } else {
             DEFAULT_PROFILE
         };
@@ -89,6 +91,14 @@ impl Profile {
             .map_or("", |(_, value)| {
                 value.split('#').next().unwrap_or_default().trim()
             })
+    }
+
+    fn screen_sleep(&self, prefs: &Preferences) -> bool {
+        self.value("away_action") == "sleep"
+            && !prefs.port.is_empty()
+            && prefs.port != "auto"
+            && self.value("wake_route_port") == prefs.port
+            && (!prefs.overlay.is_empty() || !prefs.groups.is_empty())
     }
 
     fn set(&mut self, key: &str, value: impl ToString) {
@@ -325,7 +335,7 @@ impl Desktop {
         self.live = None;
         self.replay = None;
         self.playing = None;
-        self.notice = "Monitoring paused. The PresSense overlay is removed.".into();
+        self.notice = "Monitoring paused. PresSense cleared its display action.".into();
     }
 
     fn demo(&mut self) {
@@ -364,7 +374,13 @@ impl Desktop {
             let actual = Profile(local_profile(&self.paths.profile)?);
             let stale = Duration::from_millis(actual.number("stale_ms").clamp(200, 10000));
             self.save_preferences()?;
-            Live::start(&self.paths, &self.prefs, stale, ctx)
+            Live::start(
+                &self.paths,
+                &self.prefs,
+                stale,
+                actual.screen_sleep(&self.prefs),
+                ctx,
+            )
         })();
         match result {
             Ok(live) => {
@@ -525,16 +541,18 @@ impl Desktop {
                 .and_then(|value| value.gate)
                 .map_or("—".into(), |gate| format!("Gate {gate}"));
             metric(&mut columns[1], "Strongest return", &gate);
-            let display = if self.live.as_ref().is_some_and(|live| live.overlay) {
-                if reading.is_some_and(|frame| !frame.display_ok) {
-                    "Unavailable"
-                } else if link == Link::Tracking {
-                    "SDR overlay"
-                } else {
-                    "Restored"
+            let display = match self.live.as_ref() {
+                Some(live)
+                    if live.screen_sleep && !reading.is_some_and(|frame| !frame.display_ok) =>
+                {
+                    if link == Link::Tracking {
+                        "Sleep / wake"
+                    } else {
+                        "Waiting for sensor"
+                    }
                 }
-            } else {
-                "Dry run"
+                Some(_) => "OS idle fallback",
+                None => "Replay / inactive",
             };
             metric(&mut columns[2], "Display", display);
         });
@@ -579,7 +597,7 @@ impl Desktop {
                 }
                 let mut distance = self.profile.value("target") == "distance";
                 if ui
-                    .checkbox(&mut distance, "Distance-based dimming")
+                    .checkbox(&mut distance, "Use distance for transition intensity")
                     .changed()
                 {
                     self.profile
@@ -802,10 +820,10 @@ impl Desktop {
                     ),
                     (
                         "Display",
-                        if self.prefs.overlay.is_empty() && self.prefs.groups.is_empty() {
-                            "Dry run. Select an explicit monitor under Settings."
+                        if self.profile.screen_sleep(&self.prefs) {
+                            "Display sleep is configured. The agent checks all active outputs before requesting sleep."
                         } else {
-                            "SDR overlay selected. Check display selection, HDR and KVM handoff on the target machine."
+                            "OS idle fallback. See display selection and USB wake-route settings."
                         },
                     ),
                     (
@@ -972,7 +990,41 @@ impl Desktop {
         });
         card(ui, |ui| {
             ui.strong("Display");
-            muted(ui,"Leave the ID blank for dry run. An explicit display ID enables the experiment’s click-through SDR overlay.");
+            let mut away = self.profile.value("away_action") == "sleep";
+            ui.horizontal_wrapped(|ui| {
+                let sleep_selected = ui
+                    .selectable_value(&mut away, true, "Sleep & wake")
+                    .changed();
+                let idle_selected = ui.selectable_value(&mut away, false, "OS idle").changed();
+                if sleep_selected || idle_selected {
+                    self.profile
+                        .set("away_action", if away { "sleep" } else { "os_idle" });
+                }
+            });
+            muted(ui, "Sleep & wake uses the OS display session. Select every active display explicitly. Any unselected or ambiguous output leaves display power to the OS.");
+            let explicit_port = !self.prefs.port.is_empty() && self.prefs.port != "auto";
+            let mut verified =
+                explicit_port && self.profile.value("wake_route_port") == self.prefs.port;
+            if ui
+                .add_enabled(
+                    platform::SUPPORTED && away && explicit_port,
+                    egui::Checkbox::new(
+                        &mut verified,
+                        "This USB port stays connected while the display sleeps",
+                    ),
+                )
+                .changed()
+            {
+                self.profile.set(
+                    "wake_route_port",
+                    if verified {
+                        self.prefs.port.as_str()
+                    } else {
+                        ""
+                    },
+                );
+            }
+            muted(ui, "Use a direct host USB port for first setup. Recheck when moving to a hub or monitor KVM. An unverified route uses OS idle without shading.");
             ui.add(
                 egui::TextEdit::singleline(&mut self.prefs.overlay)
                     .hint_text("Monitor path or display UUID")
@@ -1042,7 +1094,7 @@ impl Desktop {
             let mut lock = self.profile.number("auto_lock_ms") > 0;
             if ui
                 .add_enabled(
-                    cfg!(windows),
+                    platform::SUPPORTED,
                     egui::Checkbox::new(&mut lock, "Lock after confirmed absence"),
                 )
                 .changed()
@@ -1050,7 +1102,7 @@ impl Desktop {
                 self.profile
                     .set("auto_lock_ms", if lock { 30000 } else { 0 });
             }
-            if lock && cfg!(windows) {
+            if lock && platform::SUPPORTED {
                 self.profile.slider(
                     ui,
                     "auto_lock_ms",
@@ -1058,8 +1110,8 @@ impl Desktop {
                     1000..=3_600_000,
                 );
             }
-            if !cfg!(windows) {
-                muted(ui, "Auto-lock uses the Windows interactive session API.");
+            if cfg!(target_os = "macos") {
+                muted(ui, "Auto-lock uses macOS’s Lock Screen shortcut. Grant the native PresSense agent Accessibility access first. Touch ID, Apple Watch, and password sign-in are handled by macOS.");
             }
         });
         card(ui, |ui| {
@@ -1317,5 +1369,38 @@ fn graph(ui: &mut egui::Ui, reading: Option<Reading>) {
             "Motion {:?}\nStill {:?}",
             reading.motion, reading.still
         ));
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn old_profiles_use_os_idle_and_keep_their_settings() {
+        let mut old =
+            Profile("animation=crt\nauto_lock_ms=16000\nkeep_awake_display=true\n".into());
+        assert_eq!(old.value("away_action"), "os_idle");
+        old.set("away_action", "sleep");
+        assert_eq!(old.value("animation"), "crt");
+        assert_eq!(old.number("auto_lock_ms"), 16000);
+        assert_eq!(old.value("keep_awake_display"), "true");
+    }
+
+    #[test]
+    fn new_power_policy_requires_a_matching_explicit_route_and_display() {
+        let mut profile = Profile(DEFAULT_PROFILE.into());
+        let mut prefs = Preferences {
+            port: "COM7".into(),
+            ..Preferences::default()
+        };
+        assert_eq!(profile.value("away_action"), "sleep");
+        assert_eq!(profile.value("animation"), "instant");
+        profile.set("wake_route_port", "COM7");
+        assert!(!profile.screen_sleep(&prefs));
+        prefs.overlay = "selected".into();
+        assert!(profile.screen_sleep(&prefs));
+        prefs.port = "COM8".into();
+        assert!(!profile.screen_sleep(&prefs));
     }
 }

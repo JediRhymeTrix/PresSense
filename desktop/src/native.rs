@@ -209,7 +209,7 @@ pub struct Live {
     pub inbox: Arc<Mutex<Inbox>>,
     pub finished: Arc<AtomicBool>,
     pub stale: Duration,
-    pub overlay: bool,
+    pub screen_sleep: bool,
 }
 
 impl Live {
@@ -217,6 +217,7 @@ impl Live {
         paths: &Paths,
         prefs: &Preferences,
         stale: Duration,
+        screen_sleep: bool,
         ctx: &egui::Context,
     ) -> Result<Self, String> {
         if !cfg!(any(windows, target_os = "macos")) {
@@ -233,7 +234,7 @@ impl Live {
         if !prefs.groups.is_empty() {
             agent.arg("--display-groups").arg(&prefs.groups);
         } else if !prefs.overlay.is_empty() {
-            agent.arg("--overlay").arg(&prefs.overlay);
+            agent.arg("--display").arg(&prefs.overlay);
         }
         let mut child = agent
             .arg("--telemetry")
@@ -278,7 +279,7 @@ impl Live {
             inbox,
             finished,
             stale,
-            overlay: !prefs.overlay.is_empty() || !prefs.groups.is_empty(),
+            screen_sleep,
         })
     }
 
@@ -308,6 +309,14 @@ impl Live {
 impl Drop for Live {
     fn drop(&mut self) {
         drop(self.child.stdin.take());
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => thread::sleep(Duration::from_millis(15)),
+                Err(_) => break,
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

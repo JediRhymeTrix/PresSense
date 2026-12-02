@@ -5,6 +5,7 @@
 
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <Carbon/Carbon.h>
 #import <ColorSync/ColorSync.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
@@ -12,6 +13,7 @@
 #import <dispatch/dispatch.h>
 
 #include <chrono>
+#include <csignal>
 #include <cmath>
 #include <fcntl.h>
 #include <iostream>
@@ -93,8 +95,8 @@ CGDirectDisplayID display_id(NSScreen* screen) {
     return [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
 }
 
-NSString* display_uuid(NSScreen* screen) {
-    if (const auto uuid = CGDisplayCreateUUIDFromDisplayID(display_id(screen))) {
+NSString* display_uuid(CGDirectDisplayID display) {
+    if (const auto uuid = CGDisplayCreateUUIDFromDisplayID(display)) {
         NSString* value = CFBridgingRelease(CFUUIDCreateString(kCFAllocatorDefault, uuid));
         CFRelease(uuid);
         return value;
@@ -130,17 +132,112 @@ private:
     IOPMAssertionID id_ = 0;
 };
 
-class NativePresenceActions final : public ActionBackend {
+bool local_console() {
+    NSDictionary* session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    return [session[(__bridge NSString*)kCGSessionOnConsoleKey] boolValue] &&
+           [session[(__bridge NSString*)kCGSessionLoginDoneKey] boolValue];
+}
+
+struct DisplayRequest {
+    NSTask* task = nil;
+    IOPMAssertionID wake_id = 0;
+    bool wake_after_exit = false;
+    bool failed = false;
+
+    ~DisplayRequest() { if (wake_id) (void)IOPMAssertionRelease(wake_id); }
+
+    bool wake() {
+        return IOPMAssertionDeclareUserActivity(CFSTR("PresSense display wake"),
+            kIOPMUserActiveLocal, &wake_id) == kIOReturnSuccess;
+    }
+};
+
+class NativePresenceActions final : public ActionBackend, public DisplayPower {
 public:
     bool set(IdleRequest kind, bool enabled) override {
         return (kind == IdleRequest::display ? display_ : system_).set(enabled);
     }
-    bool supports_lock() const override { return false; }
-    bool lock_session() override { return false; }
+
+    bool supports_lock() const override { return CGPreflightPostEventAccess(); }
+
+    bool lock_session() override {
+        auto* front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (!local_console() || !front || [front.bundleIdentifier isEqualToString:@"com.apple.loginwindow"] ||
+            !supports_lock()) return false;
+        const auto down = CGEventCreateKeyboardEvent(nullptr, kVK_ANSI_Q, true);
+        const auto up = CGEventCreateKeyboardEvent(nullptr, kVK_ANSI_Q, false);
+        if (down && up) {
+            constexpr auto flags = kCGEventFlagMaskControl | kCGEventFlagMaskCommand;
+            CGEventSetFlags(down, flags);
+            CGEventSetFlags(up, flags);
+            CGEventPost(kCGHIDEventTap, down);
+            CGEventPost(kCGHIDEventTap, up);
+        }
+        const bool posted = down && up;
+        if (down) CFRelease(down);
+        if (up) CFRelease(up);
+        return posted;
+    }
+
+    bool healthy() const override { return !operation_->failed; }
+
+    bool supports_sleep(std::span<const std::string> selected) const override {
+        if (!local_console() || !healthy() || operation_->task || access("/usr/bin/pmset", X_OK)) return false;
+        std::array<CGDirectDisplayID, 17> ids{};
+        uint32_t count = 0;
+        if (CGGetOnlineDisplayList(static_cast<uint32_t>(ids.size()), ids.data(), &count) != kCGErrorSuccess ||
+            count >= ids.size()) return false;
+        std::vector<std::string> online;
+        for (uint32_t index = 0; index < count; ++index) {
+            const auto id = ids[index];
+            auto* uuid = display_uuid(id);
+            if (!uuid || CGDisplayIsInMirrorSet(id)) return false;
+            online.emplace_back(uuid.UTF8String);
+        }
+        return all_outputs_selected(online, selected);
+    }
+
+    bool sleep_displays() override {
+        @autoreleasepool {
+            auto* task = [NSTask new];
+            task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/pmset"];
+            task.arguments = @[@"displaysleepnow"];
+            task.standardInput = NSFileHandle.fileHandleWithNullDevice;
+            task.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+            task.standardError = NSFileHandle.fileHandleWithNullDevice;
+            std::weak_ptr<DisplayRequest> weak = operation_;
+            task.terminationHandler = ^(NSTask* ended) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    const auto current = weak.lock();
+                    if (!current || current->task != ended) return;
+                    const bool canceled = current->wake_after_exit;
+                    current->task = nil;
+                    current->wake_after_exit = false;
+                    if (canceled) {
+                        (void)current->wake();
+                    } else if (ended.terminationStatus != 0) {
+                        current->failed = true;
+                    }
+                });
+            };
+            if (![task launchAndReturnError:nullptr]) return false;
+            operation_->task = task;
+            return true;
+        }
+    }
+
+    bool wake_displays() override {
+        if (operation_->task) {
+            operation_->wake_after_exit = true;
+            if (operation_->task.running) [operation_->task terminate];
+        }
+        return operation_->wake();
+    }
 
 private:
     MacIdleAssertion display_{kIOPMAssertionTypePreventUserIdleDisplaySleep};
     MacIdleAssertion system_{kIOPMAssertionTypePreventUserIdleSystemSleep};
+    std::shared_ptr<DisplayRequest> operation_ = std::make_shared<DisplayRequest>();
 };
 
 class MacDisplay : public Display {
@@ -194,7 +291,7 @@ private:
     NSScreen* selected_screen() const {
         NSScreen* matched = nil;
         for (NSScreen* screen in NSScreen.screens) {
-            auto* uuid = display_uuid(screen);
+            auto* uuid = display_uuid(display_id(screen));
             if (!uuid || [uuid caseInsensitiveCompare:target_] != NSOrderedSame) continue;
             if (matched || CGDisplayIsInMirrorSet(display_id(screen))) return nil;
             matched = screen;
@@ -288,7 +385,7 @@ public:
           actions_(defaults.power, power_), agent_(defaults, display_,
                  group_path ? read_display_groups(group_path) : std::vector<DisplayBinding>{},
                  [&](const char* id) { return std::make_unique<MacDisplay>(id, !bridge.enabled()); },
-                 NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion, &actions_),
+                 NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion, &actions_, &power_, display),
           sensor_(agent_), bridge_(bridge) {
         if (port_ != "auto" && !port_.starts_with("/dev/cu.")) {
             throw std::runtime_error("use auto or an exact /dev/cu.* callout path");
@@ -303,6 +400,7 @@ public:
             [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:token];
         }
         if (timer_) dispatch_source_cancel(timer_);
+        for (const auto& source : quit_signals_) if (source) dispatch_source_cancel(source);
         if (arrivals_) IOObjectRelease(arrivals_);
         if (removals_) IOObjectRelease(removals_);
         if (notifications_) IONotificationPortDestroy(notifications_);
@@ -331,21 +429,36 @@ public:
             flush();
             update();
         });
+        watch(NSApplicationWillTerminateNotification, false, ^{
+            closing_ = true;
+            detach();
+        });
         watch(NSWorkspaceWillSleepNotification, true, ^{ inhibit(sleeping, true); });
         watch(NSWorkspaceDidWakeNotification, true, ^{ inhibit(sleeping, false); });
-        watch(NSWorkspaceScreensDidSleepNotification, true, ^{ inhibit(screen_sleeping, true); });
-        watch(NSWorkspaceScreensDidWakeNotification, true, ^{ inhibit(screen_sleeping, false); });
         watch(NSWorkspaceSessionDidResignActiveNotification, true, ^{ inhibit(inactive, true); });
         watch(NSWorkspaceSessionDidBecomeActiveNotification, true, ^{ inhibit(inactive, false); });
         watch(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, true, ^{ reload(); });
-        if (!bridge_.enabled()) menu();
+        if (!bridge_.enabled()) {
+            menu();
+            const std::array signals{SIGINT, SIGTERM};
+            for (std::size_t index = 0; index < signals.size(); ++index) {
+                const auto signal = signals[index];
+                auto source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, static_cast<uintptr_t>(signal),
+                                                     0, dispatch_get_main_queue());
+                if (!source) continue;
+                std::signal(signal, SIG_IGN);
+                quit_signals_[index] = source;
+                dispatch_source_set_event_handler(source, ^{ [NSApp terminate:nil]; });
+                dispatch_activate(source);
+            }
+        }
         reload();
         removal(this, removals_);
         arrival(this, arrivals_);
     }
 
 private:
-    enum Hold : unsigned { manual = 1, sleeping = 2, screen_sleeping = 4, inactive = 8 };
+    enum Hold : unsigned { manual = 1, sleeping = 2, inactive = 4 };
 
     void watch(NSString* event, bool workspace, void (^action)(void)) {
         if (!tokens_) tokens_ = [NSMutableArray array];
@@ -368,7 +481,7 @@ private:
         item_ = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
         item_.button.title = @"PresSense";
         auto* menu = [[NSMenu alloc] initWithTitle:@"PresSense"];
-        pause_item_ = [menu addItemWithTitle:@"Pause dimming" action:@selector(toggle:) keyEquivalent:@""];
+        pause_item_ = [menu addItemWithTitle:@"Pause monitoring" action:@selector(toggle:) keyEquivalent:@""];
         pause_item_.target = commands_;
         [menu addItemWithTitle:@"Reload profile" action:@selector(reload:) keyEquivalent:@""].target = commands_;
         [menu addItemWithTitle:@"Open profile in editor" action:@selector(openConfig:) keyEquivalent:@""].target = commands_;
@@ -379,7 +492,7 @@ private:
 
     void reload() {
         try {
-            const auto config = read_config(profile_.c_str());
+            const auto config = bind_wake_route(read_config(profile_.c_str()), port_);
             agent_.reconfigure(now_ms(), config, NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion);
             flush();
             update();
@@ -393,7 +506,7 @@ private:
     void inhibit(Hold hold, bool enabled) {
         if (enabled) holds_ |= hold;
         else holds_ &= ~hold;
-        pause_item_.title = holds_ & manual ? @"Resume dimming" : @"Pause dimming";
+        pause_item_.title = holds_ & manual ? @"Resume monitoring" : @"Pause monitoring";
         agent_.pause(now_ms(), holds_ != 0);
         bridge_.event(now_ms(), holds_ ? Link::hold : fd_ < 0 ? Link::lost : Link::resumed);
         flush();
@@ -521,6 +634,7 @@ private:
     bool canceling_ = false;
     bool retry_after_close_ = false;
     State previous_ = State::unknown;
+    std::array<dispatch_source_t, 2> quit_signals_{};
     dispatch_source_t timer_ = nullptr;
     dispatch_source_t serial_ = nullptr;
     IONotificationPortRef notifications_ = nullptr;
@@ -538,7 +652,7 @@ int monitors() {
     @autoreleasepool {
         [NSApplication sharedApplication];
         for (NSScreen* screen in NSScreen.screens) {
-            auto* uuid = display_uuid(screen);
+            auto* uuid = display_uuid(display_id(screen));
             if (uuid) {
                 const auto blocked = CGDisplayIsInMirrorSet(display_id(screen)) ||
                     screen.maximumExtendedDynamicRangeColorComponentValue > 1.0;
@@ -554,9 +668,18 @@ int live(const char* port, const char* config, const char* display, const char* 
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        MacHost host(port, config, display, group_path, read_config(config), bridge);
+        MacHost host(port, config, display, group_path, bind_wake_route(read_config(config), port), bridge);
         host.start();
+        bridge.on_stop([] {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [NSApp stop:nil];
+                [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                    location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil
+                    subtype:0 data1:0 data2:0] atStart:NO];
+            });
+        });
         [NSApp run];
+        bridge.on_stop({});
     }
     return 0;
 }

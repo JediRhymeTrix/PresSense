@@ -35,17 +35,17 @@ Copy-Item config.example.conf config.local.conf
 
 Run `pressense probe MONITOR_PATH` on demand to query DDC/CI brightness bounds using the exact path from `monitors`. The probe makes no writes. Run it in a separate console outside normal operation because the monitor driver can take time to respond.
 
-In live dry run, compare the transition reasons while seated, still, walking away, and returning. When ready to try the experimental shade, copy the exact path for the intended SDR output from `monitors` and pass it as a single PowerShell argument after `--overlay`. The overlay requires a distinct, non-cloned output and known SDR mode. A topology change or unplug clears the shade. The host waits for the selected COM port to return. If Windows assigns a different COM number, restart with that number.
+Use this OS-idle run to check seated presence, departure and return while no display command is enabled. Follow [display sleep setup](display-controls.md#setup-and-migration) when the sensor is stable. On a one-display Windows desktop, copy the exact path from `monitors` and pass it after `--display`. If Windows reassigns the COM port, select and verify the new port.
 
 | Hotkey | Action |
 | --- | --- |
 | Ctrl+Alt+F8 | Start or cancel empty-desk calibration |
-| Ctrl+Alt+F9 | Pause or resume automatic dimming and immediately clear the shade on pause |
+| Ctrl+Alt+F9 | Pause or resume monitoring and release PresSense display actions |
 | Ctrl+Alt+F10 | Validate and reload the profile |
 | Ctrl+Alt+F11 | Print current state, reason and threshold margin |
 | Ctrl+C in the console | Exit |
 
-Keep the shade off during first tuning. In dry run, start calibration and leave the desk within five seconds. After twenty seconds of valid reports, use the suggested thresholds as a starting point. Check that still presence is detected in normal seated positions. Raise or disable channels affected by reflections, traffic, or fans. A connected sensor continuously reporting negative margins can eventually mark the desk away. Use longer absence timing while tuning or while reading motionlessly.
+Use OS idle during first tuning. In dry run, start calibration and leave the desk within five seconds. After twenty seconds of valid reports, use the suggested thresholds as a starting point. Check that still presence is detected in normal seated positions. Raise or disable channels affected by reflections, traffic, or fans. A connected sensor continuously reporting negative margins can eventually mark the desk away. Use longer absence timing while tuning or while reading motionlessly.
 
 | Setting | Range | Default |
 | --- | --- | --- |
@@ -55,16 +55,16 @@ Keep the shade off during first tuning. In dry run, start calibration and leave 
 | `absence_ms` | 1,000–3,600,000 | 60,000 |
 | `stale_ms` | 200–10,000 | 900 |
 | `fade_ms` | 0–10,000 | 1,500 |
-| `opacity` | 1–95 percent away shade | 65 |
-| `target` | fixed or distance | fixed |
-| `animation` | instant, linear, ease, crt, spiral, wave, flicker or dissolve | linear |
+| `opacity` | 1–95 percent temporary transition shade | 65 |
+| `target` | fixed or distance-based transition intensity | fixed |
+| `animation` | instant, linear, ease, crt, spiral, wave, flicker or dissolve | instant (off) |
 | `distance_near_gate`, `distance_far_gate` | 0–7 and 1–8, with near below far | 1 and 3 |
 | `distance_opacity` | 1–95 percent, no higher than away opacity in distance mode | 35 |
 | `distance_debounce_ms` | 0–2,000 | 250 |
 
 See [Display controls](display-controls.md) for distance behavior and monitor capabilities. See [Animation presets](animation-presets.md) for all effects and the local editor.
 
-Profiles accept ASCII key/value lines, blank lines and `#` comments. Use one assignment per setting. An invalid reload retains the last valid profile. A valid reload resets presence and clears any active shade.
+Profiles accept ASCII key/value lines, blank lines and `#` comments. Use one assignment per setting. An invalid reload retains the last valid profile. A valid reload resets presence and clears any active transition and outstanding display sleep request.
 
 ## Build and test the desktop
 

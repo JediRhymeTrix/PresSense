@@ -17,7 +17,7 @@ void PresenceActions::configure(PowerPolicy policy) {
     lock_at_.reset();
 }
 
-void PresenceActions::update(Millis now, State state, bool return_evidence) {
+bool PresenceActions::update(Millis now, State state, bool return_evidence) {
     if (state != State::away) {
         lock_attempted_ = false;
         lock_at_.reset();
@@ -33,17 +33,24 @@ void PresenceActions::update(Millis now, State state, bool return_evidence) {
         confirmed_present_ = false;
         release();
     }
-    if (state != State::away || !policy_.lock_ms || !backend_.supports_lock() || lock_attempted_) return;
+    if (state != State::away || !policy_.lock_ms || lock_attempted_) return false;
     if (return_evidence) {
         lock_at_.reset();
-        return;
+        return false;
     }
-    if (!lock_at_) lock_at_ = now + policy_.lock_ms;
+    if (!lock_at_) {
+        if (!backend_.supports_lock()) {
+            lock_attempted_ = true;
+            return false;
+        }
+        lock_at_ = now + policy_.lock_ms;
+    }
     if (now >= *lock_at_) {
         lock_at_.reset();
         lock_attempted_ = true;
-        (void)backend_.lock_session();
+        return backend_.lock_session();
     }
+    return false;
 }
 
 } // namespace pressense

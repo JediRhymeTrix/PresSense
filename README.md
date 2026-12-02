@@ -1,12 +1,14 @@
 # PresSense
 
-**Step away and your selected displays dim. Come back and they clear.** PresSense uses a small desk radar over USB to detect presence and run display and idle actions locally on Windows and macOS.
+**Step away and your displays can sleep. Come back and they wake.** PresSense uses a USB desk radar to run display and idle actions locally on Windows and macOS. Display sleep requires every active output to be selected and a verified USB wake route.
 
 [**Download the private preview**](https://github.com/JediRhymeTrix/PresSense/releases) · [Quick start](#quick-start) · [Compatible hardware](docs/hardware.md) · [Build status](https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml) · [Changelog](CHANGELOG.md)
 
 ![PresSense desktop Live Telemetry view with synthetic radar gate values and presence status](docs/media/desktop-replay.png)
 
-*PresSense desktop running its built-in replay. The sensor readings in this screenshot are synthetic.*
+*PresSense desktop running its built-in replay with synthetic readings, recorded in alpha.1.*
+
+The instructions below describe the sleep-first build on `main`. The tagged alpha.1 predates it.
 
 ## Quick start
 
@@ -25,7 +27,7 @@
    ./pressense-desktop --demo
    ```
 
-3. In **Live telemetry**, watch the replay switch between presence and absence. Open **Effects** to preview presets. To use your own hardware, follow [the wiring and firmware setup](docs/hardware.md), select the bridge in **Devices & updates**, and verify its live heartbeat before enabling a display effect. **Restore & pause** immediately clears PresSense effects and stops monitoring.
+3. In **Live telemetry**, watch the replay switch between presence and absence. Open **Effects** to preview presets. To use your own hardware, follow [the wiring and firmware setup](docs/hardware.md), select the bridge in **Devices & updates**, and verify its live heartbeat, and follow the [display sleep setup](docs/display-controls.md#setup-and-migration). **Restore & pause** immediately clears PresSense effects and stops monitoring.
 
 Use `--portable ./profile` if you want settings beside the extracted app. Portable mode disables login-launch changes. Packages are unsigned and distributed only inside this private repository.
 
@@ -33,26 +35,26 @@ Use `--portable ./profile` if you want settings beside the extracted app. Portab
 
 | What you want | What PresSense provides |
 | --- | --- |
-| A less distracting empty desk | Fade selected SDR displays to a configurable shade. Choose fixed or distance-based shading, a preset or your own declarative effect. |
-| Different behavior on each screen | Assign displays to groups and override effects per display. PresSense restores each targeted display independently. |
-| A calmer animation | Preview effects and adjust intensity, motion and the effect-local black point without changing monitor calibration. |
-| Normal OS behavior when you leave | Optionally keep the display or system awake during presence. On Windows, optionally lock after confirmed absence and a grace period. |
+| A less distracting empty desk | Request display sleep after confirmed absence and wake on the first qualifying return signal. New profiles start with animations off. |
+| Different behavior on each screen | Assign displays to groups and override the optional transitions per display. If an active output is unselected, the OS keeps control of display power. |
+| A calmer animation | Preview a short SDR transition and adjust intensity, motion and effect-local black point. The overlay clears before the sleep request. |
+| Normal OS behavior when you leave | Optionally keep the display or system awake during presence. Optionally lock Windows or macOS after confirmed absence and a grace period. macOS requires Accessibility permission for the native agent. |
 | A dashboard you can put away | Keep sensor automation running in the Windows tray or macOS menu bar. Live readings stream into the app only while the Live telemetry view is visible and focused. |
 
 ## Platforms and hardware
 
 | Target | Available in the preview | Scope |
 | --- | --- | --- |
-| Windows x64 | Native desktop, headless agent, tray, portable settings, keep-awake and delayed lock | Experimental monitor-scoped SDR shading |
-| macOS Apple silicon | Native desktop, headless agent, menu bar, portable settings and keep-awake | Experimental monitor-scoped SDR shading |
+| Windows x64 | Native desktop, headless agent, tray, portable settings, keep-awake and delayed lock | Experimental display-only sleep and wake |
+| macOS Apple silicon | Native desktop, headless agent, menu bar, portable settings, keep-awake and opt-in delayed lock | Experimental display-only sleep and wake |
 | Linux x64 | Native desktop, replay, effect preview, headless validation | Linux compositor control remains future work |
 | ESP32-C3 Super Mini + Hi-Link LD2410C | Default USB bridge image and separate source-only commissioning variant | Check your board and wiring before flashing. The Alienware AW3926QW is the reference setup. |
 
-The preview preserves display and audio topology. It uses a removable shade, and Dell’s built-in OLED care remains under monitor control. Automatic monitor standby, DDC brightness writes, unattended unlock, physical monitor validation and a production update feed are outside this preview. See [display controls](docs/display-controls.md), [presence actions](docs/presence-actions.md) and the [KVM setup](docs/host-handoff.md).
+PresSense uses session-wide display commands, with OS idle as the fallback for partial selections or an unverified route. The host must stay awake to read radar data. Dell’s OLED care and the OS sign-in screen remain under their own controls. Physical display sleep, USB and KVM behavior still require bench validation. See [display controls](docs/display-controls.md), [presence actions](docs/presence-actions.md) and the [KVM setup](docs/host-handoff.md).
 
 ## Privacy and support
 
-Radar processing stays local. Live telemetry uses one volatile sample, with no reading history or external transmission. A USB interruption, stale data, loss of display ownership, or pause cancels display effects. Windows and macOS use independent local profiles. The [hardware guide](docs/hardware.md) covers radar Bluetooth commissioning and KVM handoff.
+Radar processing stays local. Live telemetry uses one volatile sample, with no reading history or external transmission. A USB interruption, stale data, loss of ownership, or pause clears a transition and requests wake if PresSense put the displays to sleep. Windows and macOS use independent local profiles. The [hardware guide](docs/hardware.md) covers radar Bluetooth commissioning and KVM handoff.
 
 - [Start here and troubleshoot](docs/START-HERE.md) · [Desktop controls](docs/desktop.md) · [Multiple displays](docs/display-groups.md)
 - [Build from source and verify](docs/getting-started.md#build-and-test-the-desktop) · [Architecture](docs/architecture.md) · [Validation and hardware checklist](docs/validation.md)

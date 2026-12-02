@@ -22,7 +22,7 @@ public:
     PresenceActions& operator=(const PresenceActions&) = delete;
 
     void configure(PowerPolicy policy);
-    void update(Millis now, State state, bool return_evidence = false);
+    bool update(Millis now, State state, bool return_evidence = false);
     std::optional<Millis> deadline() const { return lock_at_; }
 
 private:

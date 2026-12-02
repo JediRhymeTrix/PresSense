@@ -60,3 +60,23 @@ if(NOT status EQUAL 0 OR NOT lock_count EQUAL 1 OR
    NOT trace MATCHES "3720 idle-display release")
   message(FATAL_ERROR "Presence action replay diverged: ${status} ${stderr}\n${trace}")
 endif()
+
+execute_process(
+  COMMAND "${APP}" replay "${FIXTURES}/room.replay" "${FIXTURES}/power.conf" --trace-power
+  RESULT_VARIABLE status OUTPUT_VARIABLE trace ERROR_VARIABLE stderr)
+string(REGEX MATCHALL "[0-9]+ simulated-display-sleep" sleeps "${trace}")
+string(REGEX MATCHALL "[0-9]+ simulated-display-wake" wakes "${trace}")
+list(LENGTH sleeps sleep_count)
+list(LENGTH wakes wake_count)
+if(NOT status EQUAL 0 OR NOT sleep_count EQUAL 2 OR NOT wake_count EQUAL 2 OR
+   NOT trace MATCHES "1300 simulated-display-sleep" OR NOT trace MATCHES "1510 simulated-display-wake" OR
+   trace MATCHES "shade=")
+  message(FATAL_ERROR "Display sleep replay diverged: ${status} ${stderr}\n${trace}")
+endif()
+
+execute_process(
+  COMMAND "${APP}" replay "${FIXTURES}/room.replay" "${FIXTURES}/fast.conf" --trace-power
+  RESULT_VARIABLE status OUTPUT_VARIABLE trace ERROR_VARIABLE stderr)
+if(NOT status EQUAL 0 OR trace MATCHES "simulated-display|shade=")
+  message(FATAL_ERROR "A migrated shade profile actuated displays: ${status} ${stderr}\n${trace}")
+endif()

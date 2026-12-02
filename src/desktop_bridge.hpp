@@ -5,7 +5,7 @@
 #include <atomic>
 #include <charconv>
 #include <condition_variable>
-#include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -36,6 +36,20 @@ class DesktopBridge {
 public:
     explicit DesktopBridge(bool enabled) : enabled_(enabled) {}
     bool enabled() const { return enabled_; }
+    bool stopping() const { return stop_requested_.load(std::memory_order_acquire); }
+
+    void on_stop(std::function<void()> callback) {
+        const std::lock_guard lock(mutex_);
+        stop_handler_ = std::move(callback);
+        if (stopping() && stop_handler_) stop_handler_();
+    }
+
+    void request_stop() {
+        const std::lock_guard lock(mutex_);
+        if (stop_requested_.exchange(true, std::memory_order_acq_rel)) return;
+        ready_.notify_all();
+        if (stop_handler_) stop_handler_();
+    }
 
     void subscribe(std::uint64_t epoch) {
         const std::lock_guard lock(mutex_);
@@ -79,16 +93,16 @@ public:
     }
 
     void stream(std::ostream& out) {
-        while (out) {
+        while (out && !stopping()) {
             if (const auto record = next(true)) write(out, *record);
         }
-        std::_Exit(0);
+        request_stop();
     }
 
 private:
     std::optional<Record> next(bool wait) {
         std::unique_lock lock(mutex_);
-        if (wait) ready_.wait(lock, [&] { return status_ || reading_; });
+        if (wait) ready_.wait(lock, [&] { return stopping() || status_ || reading_; });
         auto& slot = status_ ? status_ : reading_;
         auto record = slot;
         slot.reset();
@@ -110,6 +124,8 @@ private:
 
     const bool enabled_;
     std::atomic<std::uint64_t> epoch_{0};
+    std::atomic<bool> stop_requested_{false};
+    std::function<void()> stop_handler_;
     std::mutex mutex_;
     std::condition_variable ready_;
     Link link_ = Link::lost;
@@ -140,8 +156,8 @@ inline void start_desktop_io(std::shared_ptr<DesktopBridge> bridge) {
             length = 0;
         }
         bridge->subscribe(0);
-        // When the control pipe closes, the OS drops this process's overlay and USB ownership.
-        std::_Exit(0);
+        // Give the platform loop a chance to wake displays it put to sleep before exit.
+        bridge->request_stop();
     }).detach();
 }
 

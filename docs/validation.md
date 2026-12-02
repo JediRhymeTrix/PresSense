@@ -23,16 +23,16 @@ Use the same GPU, cable, port, monitor firmware and Windows build you intend to 
 
 | Exercise | Verify |
 | --- | --- |
-| UART and native USB | Repeated engineering reports, successful startup from both devices cold, and Bluetooth stays off. Unplug the ESP32-C3, confirm an immediate clear or the stale-data deadline, then verify re-enumeration and automatic reacquisition on the configured port. Confirm that stale fragments never arm dimming. |
+| UART and native USB | Repeated engineering reports, successful startup from both devices cold, and Bluetooth stays off. Unplug the ESP32-C3, confirm an immediate clear or the stale-data deadline, then verify re-enumeration and automatic reacquisition on the configured port. Confirm that stale fragments never arm display sleep. |
 | Seated and still | Typical postures stay present, outside motion does not arm return, and long pauses do not cause false away |
 | Overlay in SDR | Only the selected output fades, pointer and keyboard work, and layout and audio remain in place. Exercise each animation and cancel midway. |
-| Return and override | The shade clears on return, manual pause, unplug, data silence, lock, suspend and before resuming evaluation |
+| Return and override | Requested sleep reverses on return, manual pause, unplug, data silence or suspend. An optional shade clears before sleep or on cancellation. A locked session remains locked after display wake. |
 | KVM and power | With the bridge on direct Windows USB, switch the monitor to the Mac and back. Verify that the bridge stays attached to Windows even if the display change exits the overlay. Then intentionally move the bridge to the linked KVM route, launch both hosts separately, and verify that USB detaches from the old host and acquires on the new host. Exercise switching during an animation and while the old host is paused or asleep. Check suspend and resume separately. |
 | Display and session changes | Test dock/hot-plug, mixed DPI, clone, virtual or remote sessions, HDR on startup and HDR changes while shaded, fullscreen and protected UI |
 | Hardware brightness | Use the read-only `probe MONITOR_PATH` command to compare capability, reported bounds and OSD values for each intended SDR/HDR link before the first opt-in write |
 | Monitor-managed OLED care | Observe the monitor's scheduled behavior in normal use. Record whether a long standby permits the cycle and how it affects wake. |
 
-Measure present-edge to visible wake with an external high-frame-rate recording or photodiode and a known sensor input event. Record median, 95th percentile, maximum and sample count for motion and seated return. Separately capture host scheduling and rendering latency, first-frame latency after USB reconnect, and the display response to future DDC writes. Measure idle CPU, private working set and I/O wakeups after warm-up in dry run and a steady shade. Measure input current with an inline USB power meter and radar supply current separately if powered separately. Compare the complete setup with the radar disconnected and during steady monitoring. PresSense has no measured bench numbers yet.
+Measure present-edge to visible wake with an external high-frame-rate recording or photodiode and a known sensor input event. Record median, 95th percentile, maximum and sample count for motion and seated return. Separately capture host scheduling and rendering latency, first-frame latency after USB reconnect, and the display response to future DDC writes. Measure idle CPU, private working set and I/O wakeups after warm-up in OS idle fallback and during display sleep monitoring. Measure input current with an inline USB power meter and radar supply current separately if powered separately. Compare the complete setup with the radar disconnected and during steady monitoring. PresSense has no measured bench numbers yet.
 
 ## Desktop and multi-display acceptance
 
@@ -41,3 +41,10 @@ Measure present-edge to visible wake with an external high-frame-rate recording 
 - Change the KVM input during shading and a pending absence. Check that the former host restores and that the new host waits for fresh telemetry. Test Apple silicon with and without preapproved accessory data.
 - Check an HDR output beside an SDR output. Confirm that rejected operations on one target leave the other working. Verify audio topology and unchanged hardware brightness across lock, resume and shutdown.
 - Smoke-test the extracted portable package beside its matching native binary. Test actual Windows and macOS tray and login handling on those hosts. Check live USB power, wake latency, CPU and memory using a real monitor and the radar.
+
+## Display sleep bench sequence
+
+1. Keep the host awake, connect the ESP32-C3 directly, use one display, and leave animation off. Put the display to sleep through the OS and confirm the radar still delivers valid frames. Recover manually if necessary before enabling the PresSense route.
+2. Select the exact display and USB port. Sit long enough to establish presence, leave through the dwell, and return without using a keyboard. Repeat at the lock screen with auto-lock enabled. Check that native authentication still applies and that canceling the grace period skips the lock.
+3. Repeat with two outputs and only one selected. Confirm the default OS policy still controls both. Then try a complete group with mixed SDR and HDR. Check hotplug and HDR changes during an optional pre-sleep animation.
+4. Test full host suspend separately. Test KVM display sleep, USB loss and re-enumeration only after direct USB succeeds. Keep KVM in OS idle fallback unless the monitor power state consistently preserves the bridge’s data path.

@@ -3,6 +3,7 @@
 #include "display_groups.hpp"
 
 #include <charconv>
+#include <csignal>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -40,7 +41,7 @@ public:
     bool record_steps = false;
 };
 
-class ReplayActions final : public ActionBackend {
+class ReplayActions final : public ActionBackend, public DisplayPower {
 public:
     explicit ReplayActions(const Millis& now) : now_(now) {}
     bool set(IdleRequest kind, bool enabled) override {
@@ -51,6 +52,17 @@ public:
     bool supports_lock() const override { return true; }
     bool lock_session() override {
         std::cout << now_ << " simulated-lock\n";
+        return true;
+    }
+    bool supports_sleep(std::span<const std::string> selected) const override {
+        return selected.size() == 1 && selected.front() == "replay";
+    }
+    bool sleep_displays() override {
+        std::cout << now_ << " simulated-display-sleep\n";
+        return true;
+    }
+    bool wake_displays() override {
+        std::cout << now_ << " simulated-display-wake\n";
         return true;
     }
 private:
@@ -64,7 +76,7 @@ void trace(Millis now, const Presence& presence, State before) {
     }
 }
 
-int replay(const char* path, Config config, bool record_steps, bool desktop, bool record_actions) {
+int replay(const char* path, Config config, bool record_steps, bool desktop, bool record_actions, bool record_power) {
     std::ifstream file(path);
     if (!file) throw std::runtime_error("cannot open replay");
 
@@ -73,7 +85,10 @@ int replay(const char* path, Config config, bool record_steps, bool desktop, boo
     display.record_steps = record_steps;
     ReplayActions backend(display.now);
     PresenceActions actions(config.power, backend);
-    DisplayFleet agent(config, display, {}, {}, false, record_actions ? &actions : nullptr);
+    if (record_power) config = bind_wake_route(std::move(config), "replay");
+    else if (!record_steps) config.wake_route_port.clear();
+    DisplayFleet agent(config, display, {}, {}, false, record_actions ? &actions : nullptr,
+                       record_steps ? nullptr : &backend, record_power ? "replay" : nullptr);
     SensorSession sensor(agent);
     auto generation = sensor.connect(0);
     DesktopBridge bridge(desktop);
@@ -162,17 +177,17 @@ int replay(const char* path, Config config, bool record_steps, bool desktop, boo
 void usage() {
     std::cout <<
         "PresSense\n"
-        "  pressense replay FILE [CONFIG] [--trace-fade | --trace-actions]\n"
+        "  pressense replay FILE [CONFIG] [--trace-power | --trace-actions | --trace-fade]\n"
         "  pressense presets CONFIG [NEW_CONFIG]\n"
         "  pressense preview CONFIG\n"
         "  pressense display-plan CONFIG GROUPS\n"
 #ifdef _WIN32
         "  pressense monitors\n"
         "  pressense probe MONITOR_PATH\n"
-        "  pressense live COMn CONFIG [--overlay MONITOR_PATH | --display-groups FILE]\n"
+        "  pressense live COMn CONFIG [--display MONITOR_PATH | --display-groups FILE]\n"
 #elif defined(__APPLE__)
         "  pressense monitors\n"
-        "  pressense live auto|/dev/cu.PORT CONFIG [--overlay DISPLAY_UUID | --display-groups FILE]\n"
+        "  pressense live auto|/dev/cu.PORT CONFIG [--display DISPLAY_UUID | --display-groups FILE]\n"
 #endif
         "  pressense --help\n";
 }
@@ -206,10 +221,11 @@ int main(int argc, char** argv) {
             const bool detailed = argv[argc - 1] == "--trace-fade"sv;
             const bool desktop = argv[argc - 1] == "--telemetry"sv;
             const bool actions = argv[argc - 1] == "--trace-actions"sv;
-            const auto fields = argc - ((detailed || desktop || actions) ? 1 : 0);
+            const bool power = argv[argc - 1] == "--trace-power"sv;
+            const auto fields = argc - ((detailed || desktop || actions || power) ? 1 : 0);
             if (fields == 3 || fields == 4) {
                 const auto config = fields == 4 ? read_config(argv[3]) : Config{};
-                return replay(argv[2], config, detailed, desktop, actions);
+                return replay(argv[2], config, detailed, desktop, actions, power);
             }
         }
 #ifdef _WIN32
@@ -220,11 +236,16 @@ int main(int argc, char** argv) {
         if (argc >= 4 && argv[1] == "live"sv) {
             const bool desktop = argv[argc - 1] == "--telemetry"sv;
             const auto fields = argc - (desktop ? 1 : 0);
-            const bool overlay = fields == 6 && argv[4] == "--overlay"sv;
+            const bool overlay = fields == 6 && (argv[4] == "--display"sv || argv[4] == "--overlay"sv);
             const bool groups = fields == 6 && argv[4] == "--display-groups"sv;
             if (fields == 4 || overlay || groups) {
                 auto bridge = std::make_shared<DesktopBridge>(desktop);
-                if (desktop) start_desktop_io(bridge);
+                if (desktop) {
+#ifdef SIGPIPE
+                    std::signal(SIGPIPE, SIG_IGN);
+#endif
+                    start_desktop_io(bridge);
+                }
                 return live(argv[2], argv[3], overlay ? argv[5] : nullptr, groups ? argv[5] : nullptr, *bridge);
             }
         }

@@ -90,29 +90,49 @@ std::vector<DisplayBinding> read_display_groups(const std::filesystem::path& pat
 }
 
 Config display_config(const DisplayBinding& binding, Config config, bool force_reduced_motion) {
-    const auto power = config.power;
+    const auto global = config;
     const auto apply = [&](const std::filesystem::path& path) {
         if (path.empty()) return;
         config = read_config(path, config);
-        if (config.power != power) throw std::runtime_error("configure presence power actions only in the global profile");
+        if (config.power != global.power || config.away_action != global.away_action ||
+            config.wake_route_port != global.wake_route_port) {
+            throw std::runtime_error("configure presence and display power actions only in the global profile");
+        }
     };
     apply(binding.group_profile);
     apply(binding.display_profile);
     return system_motion(config, force_reduced_motion);
 }
 
+bool all_outputs_selected(std::span<const std::string> active, std::span<const std::string> selected) {
+    if (active.empty() || active.size() != selected.size()) return false;
+    std::unordered_set<std::string> remaining;
+    for (const auto& id : active) {
+        if (id.empty() || !remaining.emplace(identity_key(id)).second) return false;
+    }
+    return std::all_of(selected.begin(), selected.end(), [&](const auto& id) {
+        return remaining.erase(identity_key(id)) == 1;
+    });
+}
+
 DisplayFleet::DisplayFleet(Config defaults, Display& primary, std::vector<DisplayBinding> bindings,
-                           const OpenDisplay& open, bool force_reduced_motion, PresenceActions* actions)
-    : primary_(system_motion(defaults, force_reduced_motion), primary), actions_(actions) {
+                           const OpenDisplay& open, bool force_reduced_motion, PresenceActions* actions,
+                           DisplayPower* power, const char* primary_id)
+    : primary_(system_motion(defaults, force_reduced_motion), primary, power != nullptr),
+      actions_(actions), power_(power), defaults_(defaults) {
+    if (primary_id) selected_.emplace_back(primary_id);
     outputs_.reserve(bindings.size());
     for (auto& binding : bindings) {
+        selected_.push_back(binding.id);
         const auto config = display_config(binding, defaults, force_reduced_motion);
         auto display = open(binding.id.c_str());
         if (!display) throw std::runtime_error("display factory returned no display");
-        auto engine = Agent(config, *display);
+        auto engine = Agent(config, *display, power != nullptr);
         outputs_.push_back({std::move(binding), std::move(display), std::move(engine)});
     }
 }
+
+DisplayFleet::~DisplayFleet() { wake(); }
 
 void DisplayFleet::reconfigure(Millis now, Config defaults, bool force_reduced_motion) {
     std::vector<Config> profiles;
@@ -120,6 +140,9 @@ void DisplayFleet::reconfigure(Millis now, Config defaults, bool force_reduced_m
     for (const auto& output : outputs_) {
         profiles.push_back(display_config(output.binding, defaults, force_reduced_motion));
     }
+    reset(now, Reason::reloaded);
+    defaults_ = defaults;
+    fallback_ = backend_failed_;
     if (actions_) actions_->configure(defaults.power);
     primary_.reconfigure(now, system_motion(defaults, force_reduced_motion));
     for (std::size_t index = 0; index < outputs_.size(); ++index) {
@@ -128,31 +151,121 @@ void DisplayFleet::reconfigure(Millis now, Config defaults, bool force_reduced_m
 }
 
 void DisplayFleet::observe(Millis now, const Sample& sample) {
+    // Give a stale session its own cancellation before a new sample can seed presence.
+    if (presence().deadline() && now >= *presence().deadline()) reset(now, Reason::stale);
     primary_.observe(now, sample);
-    update_actions(now);
     for (auto& output : outputs_) output.engine.observe(now, sample);
+    update_power(now, update_actions(now));
 }
 
 void DisplayFleet::tick(Millis now) {
     primary_.tick(now);
-    update_actions(now);
     for (auto& output : outputs_) output.engine.tick(now);
+    update_power(now, update_actions(now));
 }
 
 void DisplayFleet::reset(Millis now, Reason reason) {
     primary_.reset(now, reason);
-    update_actions(now);
     for (auto& output : outputs_) output.engine.reset(now, reason);
+    update_power(now, update_actions(now));
 }
 
 void DisplayFleet::pause(Millis now, bool value) {
     primary_.pause(now, value);
-    update_actions(now);
     for (auto& output : outputs_) output.engine.pause(now, value);
+    update_power(now, update_actions(now));
 }
 
-void DisplayFleet::update_actions(Millis now) {
-    if (actions_) actions_->update(now, presence().state(), presence().has_return_evidence());
+void DisplayFleet::session_locked(Millis now, bool value) {
+    locked_ = value;
+    if (!value) {
+        reset(now, Reason::resumed);
+        return;
+    }
+    stop_effect(now);
+    armed_ = false;
+    update_actions(now);
+}
+
+bool DisplayFleet::update_actions(Millis now) {
+    return actions_ && actions_->update(now, locked_ ? State::unknown : presence().state(), has_return_evidence());
+}
+
+bool DisplayFleet::has_return_evidence() const {
+    return presence().has_return_evidence() || std::any_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
+        return output.engine.presence().has_return_evidence();
+    });
+}
+
+void DisplayFleet::stop_effect(Millis now) {
+    if (!pre_sleep_) return;
+    pre_sleep_ = false;
+    primary_.pre_sleep(now, false);
+    for (auto& output : outputs_) output.engine.pre_sleep(now, false);
+}
+
+void DisplayFleet::wake() {
+    if (!sleeping_) return;
+    sleeping_ = false;
+    if (!power_->wake_displays()) fallback_ = backend_failed_ = true;
+}
+
+bool DisplayFleet::sleep_eligible() const {
+    return !backend_failed_ && defaults_.away_action == AwayAction::sleep &&
+           !defaults_.wake_route_port.empty() && !selected_.empty() && power_->supports_sleep(selected_);
+}
+
+void DisplayFleet::update_power(Millis now, bool just_locked) {
+    if (!power_) return;
+    if (!power_->healthy()) {
+        fallback_ = backend_failed_ = true;
+        stop_effect(now);
+        wake();
+    }
+    const auto state = presence().state();
+    const bool all_away = state == State::away && std::all_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
+        return output.engine.presence().state() == State::away;
+    });
+    if (!all_away || has_return_evidence()) {
+        stop_effect(now);
+        wake();
+        if (state == State::unknown || state == State::present) {
+            armed_ = state == State::present && !locked_;
+            attempted_ = false;
+            fallback_ = backend_failed_;
+        }
+        return;
+    }
+    if (locked_ || sleeping_ || !armed_ || (attempted_ && !pre_sleep_)) return;
+
+    if (!pre_sleep_) {
+        // Let an opted-in lock finish its grace period before display sleep.
+        if (actions_ && actions_->deadline()) return;
+        attempted_ = true;
+        if (!sleep_eligible()) {
+            fallback_ = defaults_.away_action == AwayAction::sleep;
+            return;
+        }
+        if (!just_locked) {
+            pre_sleep_ = true;
+            if (outputs_.empty()) primary_.pre_sleep(now, true);
+            for (auto& output : outputs_) output.engine.pre_sleep(now, true);
+        }
+    }
+    if (primary_.animating() || std::any_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
+        return output.engine.animating();
+    })) return;
+
+    stop_effect(now);
+    if (!sleep_eligible()) {
+        fallback_ = true;
+        return;
+    }
+    sleeping_ = true;
+    if (!power_->sleep_displays()) {
+        fallback_ = backend_failed_ = true;
+        wake();
+    }
 }
 
 std::optional<Millis> DisplayFleet::deadline() const {
@@ -169,6 +282,7 @@ std::optional<Millis> DisplayFleet::deadline() const {
 }
 
 bool DisplayFleet::display_ok() const {
+    if (power_) return !fallback_;
     return primary_.display_ok() && std::all_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
         return output.engine.display_ok();
     });

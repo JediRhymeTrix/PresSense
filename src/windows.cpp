@@ -45,6 +45,27 @@ struct Window {
     ~Window() { if (value) DestroyWindow(value); }
 };
 
+std::atomic<HWND> console_window{nullptr};
+
+BOOL WINAPI console_stop(DWORD event) {
+    if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) return FALSE;
+    const auto window = console_window.load(std::memory_order_relaxed);
+    return window && PostMessageW(window, WM_CLOSE, 0, 0);
+}
+
+struct ConsoleStop {
+    explicit ConsoleStop(HWND window, bool enabled) : registered(enabled && SetConsoleCtrlHandler(console_stop, TRUE)) {
+        if (registered) console_window.store(window, std::memory_order_relaxed);
+    }
+    ~ConsoleStop() {
+        if (registered) {
+            console_window.store(nullptr, std::memory_order_relaxed);
+            SetConsoleCtrlHandler(console_stop, FALSE);
+        }
+    }
+    bool registered;
+};
+
 struct Output {
     std::wstring source;
     std::wstring label;
@@ -75,7 +96,9 @@ std::vector<Output> active_outputs() {
             DISPLAYCONFIG_TARGET_DEVICE_NAME target{};
             target.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof(target),
                              path.targetInfo.adapterId, path.targetInfo.id};
-            if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) continue;
+            if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) {
+                throw std::runtime_error("could not identify every active display source");
+            }
             DisplayConfigGetDeviceInfo(&target.header);
             DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO color{};
             color.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, sizeof(color),
@@ -184,15 +207,49 @@ private:
     HANDLE handle_ = INVALID_HANDLE_VALUE;
 };
 
-class NativePresenceActions final : public ActionBackend {
+class NativePresenceActions final : public ActionBackend, public DisplayPower {
 public:
+    explicit NativePresenceActions(HWND window) : window_(window) {}
+
     bool set(IdleRequest kind, bool enabled) override {
         return (kind == IdleRequest::display ? display_ : system_).set(enabled);
     }
     bool supports_lock() const override { return true; }
     bool lock_session() override { return LockWorkStation() != FALSE; }
 
+    bool supports_sleep(std::span<const std::string> selected) const override {
+        DWORD session = 0;
+        if (GetSystemMetrics(SM_REMOTESESSION) || !ProcessIdToSessionId(GetCurrentProcessId(), &session) ||
+            session != WTSGetActiveConsoleSessionId()) return false;
+        try {
+            const auto outputs = active_outputs();
+            if (outputs.size() != selected.size()) return false;
+            return std::all_of(outputs.begin(), outputs.end(), [&](const Output& output) {
+                if (output.cloned || output.path.empty()) return false;
+                return std::count_if(selected.begin(), selected.end(), [&](const std::string& id) {
+                    return _wcsicmp(parse_monitor_path(id.c_str()).c_str(), output.path.c_str()) == 0;
+                }) == 1 && std::count_if(outputs.begin(), outputs.end(), [&](const Output& other) {
+                    return _wcsicmp(output.path.c_str(), other.path.c_str()) == 0;
+                }) == 1;
+            });
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
+
+    bool sleep_displays() override {
+        (void)DefWindowProcW(window_, WM_SYSCOMMAND, SC_MONITORPOWER, 2);
+        return true; // Dispatch has no panel acknowledgement.
+    }
+
+    bool wake_displays() override {
+        (void)DefWindowProcW(window_, WM_SYSCOMMAND, SC_MONITORPOWER, static_cast<LPARAM>(-1));
+        // One-shot display activity also works on systems where the command is ignored.
+        return SetThreadExecutionState(ES_DISPLAY_REQUIRED) != 0;
+    }
+
 private:
+    HWND window_;
     NativeRequest display_{PowerRequestDisplayRequired};
     NativeRequest system_{PowerRequestSystemRequired};
 };
@@ -432,6 +489,8 @@ struct Control {
     bool acquire = true;
     HANDLE serial_handle = nullptr;
     bool locked = false;
+    bool lock_changed = false;
+    bool inactive = false;
     bool suspended = false;
     bool manual = false;
     bool reset = false;
@@ -439,7 +498,7 @@ struct Control {
     bool status = false;
     bool calibrate = false;
 
-    bool paused() const { return locked || suspended || manual; }
+    bool paused() const { return inactive || suspended || manual; }
 };
 
 LRESULT CALLBACK control_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -468,9 +527,12 @@ LRESULT CALLBACK control_proc(HWND window, UINT message, WPARAM wparam, LPARAM l
         }
         return TRUE;
     case WM_WTSSESSION_CHANGE:
-        if (wparam == WTS_SESSION_LOCK || wparam == WTS_SESSION_UNLOCK ||
-            wparam == WTS_CONSOLE_DISCONNECT || wparam == WTS_REMOTE_DISCONNECT) {
-            controls->locked = wparam != WTS_SESSION_UNLOCK;
+        if (wparam == WTS_SESSION_LOCK || wparam == WTS_SESSION_UNLOCK) {
+            controls->locked = wparam == WTS_SESSION_LOCK;
+            controls->lock_changed = true;
+        } else if (wparam == WTS_CONSOLE_DISCONNECT || wparam == WTS_REMOTE_DISCONNECT ||
+                   wparam == WTS_CONSOLE_CONNECT || wparam == WTS_REMOTE_CONNECT) {
+            controls->inactive = wparam == WTS_CONSOLE_DISCONNECT || wparam == WTS_REMOTE_DISCONNECT;
             controls->reset = true;
         }
         return 0;
@@ -597,7 +659,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
         BOOL animations = TRUE;
         return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0) && !animations;
     };
-    auto config = read_config(config_path);
+    auto config = bind_wake_route(read_config(config_path), port);
     if ((monitor_path || group_path) && !SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
         system_error("enabling per-monitor DPI awareness");
     }
@@ -607,6 +669,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
     Window control{CreateWindowExW(0, control_class, L"PresSense", WS_OVERLAPPED,
                                   0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), &controls)};
     if (!control.value) system_error("creating control window");
+    ConsoleStop console_stop_handler(control.value, !bridge.enabled());
     Notifications notifications{control.value};
     if (!WTSRegisterSessionNotification(control.value, NOTIFY_FOR_THIS_SESSION)) {
         system_error("subscribing to session changes");
@@ -634,11 +697,12 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
     }
 
     NativeDisplay display(monitor_path, !bridge.enabled());
-    NativePresenceActions power;
+    NativePresenceActions power(control.value);
     PresenceActions actions(config.power, power);
     DisplayFleet agent(config, display, group_path ? read_display_groups(group_path) : std::vector<DisplayBinding>{},
         [&](const char* id) { return std::make_unique<NativeDisplay>(id, !bridge.enabled()); },
-        system_reduced_motion(), &actions);
+        system_reduced_motion(), &actions, &power, monitor_path);
+    bridge.on_stop([window = control.value] { PostMessageW(window, WM_CLOSE, 0, 0); });
     SensorSession sensor(agent);
     std::uint64_t generation = 0;
     const auto release = [&] {
@@ -691,7 +755,8 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
         }
     };
 
-    if (!bridge.enabled()) std::cout << ((monitor_path || group_path) ? "Experimental SDR overlay" : "Dry run")
+    if (!bridge.enabled()) std::cout << ((!config.wake_route_port.empty() && (monitor_path || group_path) &&
+        config.away_action == AwayAction::sleep) ? "Display sleep/wake policy" : "OS idle fallback")
               << ". Ctrl+Alt+F8 calibrate, F9 pause, F10 reload, F11 status. Ctrl+C exits.\n";
     try {
         for (;;) {
@@ -701,6 +766,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 DispatchMessageW(&message);
             }
             if (controls.quit) {
+                bridge.on_stop({});
                 release();
                 return 0;
             }
@@ -719,6 +785,12 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                     try { serial->purge(); } catch (const std::exception&) { release(); }
                 }
                 controls.changed_display = false;
+                trace_state();
+            }
+            if (controls.lock_changed) {
+                agent.session_locked(GetTickCount64(), controls.locked);
+                calibration.reset();
+                controls.lock_changed = false;
                 trace_state();
             }
             if (controls.reset) {
@@ -741,7 +813,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
             if (controls.reload) {
                 controls.reload = false;
                 try {
-                    auto candidate = read_config(config_path);
+                    auto candidate = bind_wake_route(read_config(config_path), port);
                     agent.reconfigure(GetTickCount64(), candidate, system_reduced_motion());
                     config = candidate;
                     calibration.reset();
@@ -818,6 +890,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
             }
         }
     } catch (...) {
+        bridge.on_stop({});
         release();
         throw;
     }

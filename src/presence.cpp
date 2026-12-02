@@ -100,6 +100,17 @@ void setting(Config& config, std::string_view key, std::string_view value) {
         value = trim(value);
         if (value != "true" && value != "false") throw std::runtime_error("keep-awake setting must be true or false");
         (key == "keep_awake_display" ? config.power.display : config.power.system) = value == "true";
+    } else if (key == "away_action") {
+        value = trim(value);
+        if (value == "sleep") config.away_action = AwayAction::sleep;
+        else if (value == "os_idle") config.away_action = AwayAction::os_idle;
+        else throw std::runtime_error("away_action must be sleep or os_idle");
+    } else if (key == "wake_route_port") {
+        value = trim(value);
+        if (value.size() > 128 || std::any_of(value.begin(), value.end(), [](unsigned char byte) {
+            return byte < 33 || byte > 126;
+        })) throw std::runtime_error("expected an explicit ASCII serial port");
+        config.wake_route_port = value;
     } else if (key == "auto_lock_ms") config.power.lock_ms = number(value, 0, 3'600'000);
     else if (key == "motion") config.motion = thresholds(value);
     else if (key == "still") config.still = thresholds(value);
@@ -117,6 +128,17 @@ void setting(Config& config, std::string_view key, std::string_view value) {
 }
 
 } // namespace
+
+Config read_config(const std::filesystem::path& path) {
+    Config defaults;
+    defaults.away_action = AwayAction::os_idle;
+    return read_config(path, defaults);
+}
+
+Config bind_wake_route(Config config, std::string_view current_port) {
+    if (current_port == "auto" || config.wake_route_port != current_port) config.wake_route_port.clear();
+    return config;
+}
 
 Config read_config(const std::filesystem::path& path, Config config) {
     if (!std::filesystem::is_regular_file(path)) throw std::runtime_error("config must be a regular file");
@@ -243,6 +265,11 @@ std::optional<Millis> Presence::deadline() const {
     return *last_ + config_.stale_ms;
 }
 
+void Agent::pre_sleep(Millis now, bool enabled) {
+    pre_sleep_ = enabled;
+    render(now);
+}
+
 void Agent::observe(Millis now, const Sample& sample) {
     if (!paused_) {
         presence_.tick(now);
@@ -263,6 +290,7 @@ void Agent::tick(Millis now) {
 void Agent::reset(Millis now, Reason reason) {
     if (reason == Reason::connected || reason == Reason::display_changed) display_ok_ = true;
     presence_.reset(reason);
+    pre_sleep_ = false;
     reset_distance();
     render(now);
 }
@@ -275,6 +303,7 @@ void Agent::pause(Millis now, bool value) {
 void Agent::reconfigure(Millis now, Config config) {
     config_ = config;
     presence_.reconfigure(config);
+    pre_sleep_ = false;
     reset_distance();
     render(now);
 }
@@ -318,7 +347,12 @@ void Agent::reset_distance() {
 void Agent::render(Millis now) {
     const auto state = presence_.state();
     if (state == State::unknown) reset_distance();
-    const int target = state == State::away ? config_.opacity : distance_target_;
+    int target = state == State::away ? config_.opacity : distance_target_;
+    if (transition_only_) {
+        const bool play = pre_sleep_ && state == State::away && !presence_.has_return_evidence() &&
+                          !config_.reduced_motion && config_.animation != Animation::instant && config_.fade_ms;
+        target = play ? (config_.target == Target::distance && distance_target_ > 0 ? distance_target_ : config_.opacity) : 0;
+    }
     if (target == 0 || !display_ok_) {
         requested_ = 0;
         next_step_.reset();
@@ -350,7 +384,7 @@ void Agent::render(Millis now) {
     const auto elapsed = now - fade_start_;
     if (elapsed >= duration_) {
         next_step_.reset();
-        apply({target});
+        apply({transition_only_ ? 0 : target});
         return;
     }
     const Millis interval = has_pattern(effect_) && config_.effect_intensity > 0 ? 16 : 50;

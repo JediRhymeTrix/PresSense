@@ -4,6 +4,7 @@
 
 #include <functional>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace pressense {
@@ -17,19 +18,36 @@ struct DisplayBinding {
 std::vector<DisplayBinding> read_display_groups(const std::filesystem::path& path);
 Config display_config(const DisplayBinding& binding, Config defaults, bool force_reduced_motion);
 
+class DisplayPower {
+public:
+    virtual ~DisplayPower() = default;
+    virtual bool healthy() const { return true; }
+    virtual bool supports_sleep(std::span<const std::string> selected) const = 0;
+    virtual bool sleep_displays() = 0;
+    virtual bool wake_displays() = 0;
+};
+
+// The platform adapters reject ambiguous identities before calling this helper.
+bool all_outputs_selected(std::span<const std::string> active, std::span<const std::string> selected);
+
 class DisplayFleet {
 public:
     using OpenDisplay = std::function<std::unique_ptr<Display>(const char*)>;
 
     DisplayFleet(Config defaults, Display& primary, std::vector<DisplayBinding> bindings,
                  const OpenDisplay& open, bool force_reduced_motion = false,
-                 PresenceActions* actions = nullptr);
+                 PresenceActions* actions = nullptr, DisplayPower* power = nullptr,
+                 const char* primary_id = nullptr);
+    ~DisplayFleet();
+    DisplayFleet(const DisplayFleet&) = delete;
+    DisplayFleet& operator=(const DisplayFleet&) = delete;
 
     void reconfigure(Millis now, Config defaults, bool force_reduced_motion);
     void observe(Millis now, const Sample& sample);
     void tick(Millis now);
     void reset(Millis now, Reason reason);
     void pause(Millis now, bool value);
+    void session_locked(Millis now, bool value);
     std::optional<Millis> deadline() const;
     bool display_ok() const;
     bool paused() const { return primary_.paused(); }
@@ -42,11 +60,26 @@ private:
         Agent engine;
     };
 
-    void update_actions(Millis now);
+    bool update_actions(Millis now);
+    void update_power(Millis now, bool just_locked = false);
+    void stop_effect(Millis now);
+    void wake();
+    bool sleep_eligible() const;
+    bool has_return_evidence() const;
 
     Agent primary_;
     PresenceActions* actions_;
+    DisplayPower* power_;
+    Config defaults_;
     std::vector<Output> outputs_;
+    std::vector<std::string> selected_;
+    bool locked_ = false;
+    bool armed_ = false;
+    bool attempted_ = false;
+    bool pre_sleep_ = false;
+    bool sleeping_ = false;
+    bool fallback_ = false;
+    bool backend_failed_ = false;
 };
 
 } // namespace pressense
