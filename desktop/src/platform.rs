@@ -51,7 +51,7 @@ impl Tray {
     pub fn open() -> Result<Self, String> {
         use tray_icon::{
             menu::{CheckMenuItem, Menu, MenuItem},
-            Icon, TrayIconBuilder,
+            TrayIconBuilder,
         };
         let menu = Menu::new();
         let pause = CheckMenuItem::with_id(
@@ -76,19 +76,7 @@ impl Tray {
             &MenuItem::with_id("pressense.quit", "Quit PresSense", true, None),
         ])
         .map_err(|error| error.to_string())?;
-        let mut pixels = Vec::new();
-        for y in -8i32..8 {
-            for x in -8i32..8 {
-                let distance = x * x + y * y;
-                let alpha = if (20..=48).contains(&distance) || distance < 5 {
-                    255
-                } else {
-                    0
-                };
-                pixels.extend_from_slice(&[126, 225, 196, alpha]);
-            }
-        }
-        let icon = Icon::from_rgba(pixels, 16, 16).map_err(|error| error.to_string())?;
+        let icon = Self::icon(false)?;
         TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_icon(icon)
@@ -102,6 +90,34 @@ impl Tray {
             })
             .map_err(|error| error.to_string())
     }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn icon(feedback: bool) -> Result<tray_icon::Icon, String> {
+        let center = if feedback { 19 } else { 5 };
+        let mut pixels = Vec::new();
+        for y in -8i32..8 {
+            for x in -8i32..8 {
+                let distance = x * x + y * y;
+                let alpha = if (20..=48).contains(&distance) || distance < center {
+                    255
+                } else {
+                    0
+                };
+                pixels.extend_from_slice(&[126, 225, 196, alpha]);
+            }
+        }
+        tray_icon::Icon::from_rgba(pixels, 16, 16).map_err(|error| error.to_string())
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn feedback(&self, active: bool) {
+        if let Ok(icon) = Self::icon(active) {
+            let _ = self.native.set_icon(Some(icon));
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub fn feedback(&self, _: bool) {}
 
     #[cfg(any(windows, target_os = "macos"))]
     pub fn status(&self, paused: bool, camera: bool, text: &str) {

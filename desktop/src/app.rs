@@ -165,6 +165,7 @@ pub struct Desktop {
     cameras: Vec<(String, String)>,
     camera_task: Option<mpsc::Receiver<String>>,
     jump_to_camera: bool,
+    feedback_until: Option<Instant>,
     hidden: bool,
     closing: bool,
     login: bool,
@@ -280,6 +281,7 @@ impl Desktop {
             cameras: Vec::new(),
             camera_task: None,
             jump_to_camera: false,
+            feedback_until: None,
             page: Page::Live,
             live: None,
             replay: None,
@@ -378,11 +380,21 @@ impl Desktop {
         }
     }
 
+    fn shortcut_feedback(&mut self, ctx: &egui::Context) {
+        if let Some(tray) = &self.tray {
+            let duration = Duration::from_millis(1200);
+            self.feedback_until = Some(Instant::now() + duration);
+            tray.feedback(true);
+            ctx.request_repaint_after(duration);
+        }
+    }
+
     fn toggle_presence(&mut self, ctx: &egui::Context) {
         if self.live.is_none() {
             self.prefs.paused = false;
             self.start(ctx);
             self.refresh_tray();
+            self.shortcut_feedback(ctx);
             return;
         }
         let pause = !self.prefs.paused;
@@ -400,6 +412,7 @@ impl Desktop {
             Err(error) => error,
         };
         self.refresh_tray();
+        self.shortcut_feedback(ctx);
     }
 
     fn toggle_feature(&mut self, index: usize, ctx: &egui::Context) {
@@ -456,6 +469,7 @@ impl Desktop {
             Err(error) => error,
         };
         self.refresh_tray();
+        self.shortcut_feedback(ctx);
     }
 
     fn camera_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1496,6 +1510,17 @@ impl Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if let Some(deadline) = self.feedback_until {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                self.feedback_until = None;
+                if let Some(tray) = &self.tray {
+                    tray.feedback(false);
+                }
+            } else {
+                ctx.request_repaint_after(wait);
+            }
+        }
         while let Ok(event) = self.tray_rx.try_recv() {
             match event {
                 Action::Open | Action::CameraSettings => {

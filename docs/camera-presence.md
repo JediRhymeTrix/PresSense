@@ -27,7 +27,7 @@ A shutter or poor lighting can yield **Dark**. A plausible low-confidence detect
 
 In **Settings → Keyboard Shortcuts**, enter optional combinations such as `Ctrl+Alt+F9` for pause/resume or a feature toggle, then save. Use a letter, number or F1–F12 with Ctrl, Alt or Command. macOS uses the corresponding physical key positions. Leave a field blank to disable it. PresSense rejects duplicates and displays native registration errors. Choose alternatives to any OS shortcut even if registration succeeds. Windows and macOS use registered key events without key polling, administrative or Accessibility permission. The existing macOS auto-lock action has its own separate Accessibility requirement.
 
-The global pause, tray or menu-bar action and desktop buttons cancel ongoing camera checks, stop pending display and lock actions, and release idle assertions. Pause clears PresSense's temporary effects and leaves a display that is already asleep to normal OS input. Resume waits for fresh radar samples. Quick toggles update the menu and desktop status without opening the app or issuing display wake for feedback.
+The global pause, tray or menu-bar action and desktop buttons cancel ongoing camera checks, stop pending display and lock actions, and release idle assertions. Pause clears PresSense's temporary effects and leaves a display that is already asleep to normal OS input. Resume waits for fresh radar samples. Quick toggles update the menu and desktop status. A brief tray or menu-bar icon change gives feedback without opening the app or issuing a display wake.
 
 ## Bench checks
 
