@@ -1,3 +1,4 @@
+#include "camera_windows.hpp"
 #include "desktop_bridge.hpp"
 #include "display_groups.hpp"
 #include "calibration.hpp"
@@ -496,11 +497,17 @@ struct Control {
     bool reset = false;
     bool reload = false;
     bool feature_reload = false;
+    bool display_off_seen = false;
+    bool display_woke = false;
     bool status = false;
     bool calibrate = false;
 
     bool paused() const { return inactive || suspended || manual; }
 };
+
+// GUID_SESSION_DISPLAY_STATUS is scoped to the interactive user session.
+constexpr GUID session_display_status{0x2b84c20e, 0xad23, 0x4ddf,
+                                      {0x93, 0xdb, 0x05, 0xff, 0xbd, 0x7e, 0xfc, 0xa5}};
 
 LRESULT CALLBACK control_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_NCCREATE) {
@@ -538,6 +545,16 @@ LRESULT CALLBACK control_proc(HWND window, UINT message, WPARAM wparam, LPARAM l
         }
         return 0;
     case WM_POWERBROADCAST:
+        if (wparam == PBT_POWERSETTINGCHANGE && lparam) {
+            const auto* event = reinterpret_cast<const POWERBROADCAST_SETTING*>(lparam);
+            if (event->PowerSetting == session_display_status && event->DataLength == sizeof(DWORD)) {
+                if (event->Data[0] == 0) controls->display_off_seen = true;
+                if (event->Data[0] != 0 && controls->display_off_seen) {
+                    controls->display_off_seen = false;
+                    controls->display_woke = true;
+                }
+            }
+        }
         if (wparam == PBT_APMSUSPEND || wparam == PBT_APMRESUMEAUTOMATIC ||
             wparam == PBT_APMRESUMESUSPEND) {
             controls->suspended = wparam == PBT_APMSUSPEND;
@@ -581,7 +598,9 @@ struct Notifications {
     HWND window;
     HDEVNOTIFY device = nullptr;
     HDEVNOTIFY com = nullptr;
+    HPOWERNOTIFY display = nullptr;
     ~Notifications() {
+        if (display) UnregisterPowerSettingNotification(display);
         if (device) UnregisterDeviceNotification(device);
         if (com) UnregisterDeviceNotification(com);
         WTSUnRegisterSessionNotification(window);
@@ -668,7 +687,6 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
         return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0) && !animations;
     };
     auto config = bind_wake_route(read_config(config_path), port);
-    config.camera.master = false;
     if ((monitor_path || group_path) && !SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
         system_error("enabling per-monitor DPI awareness");
     }
@@ -680,6 +698,8 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
     if (!control.value) system_error("creating control window");
     ConsoleStop console_stop_handler(control.value, !bridge.enabled());
     Notifications notifications{control.value};
+    notifications.display = RegisterPowerSettingNotification(control.value, &session_display_status,
+                                                                DEVICE_NOTIFY_WINDOW_HANDLE);
     if (!WTSRegisterSessionNotification(control.value, NOTIFY_FOR_THIS_SESSION)) {
         system_error("subscribing to session changes");
     }
@@ -708,9 +728,14 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
     NativeDisplay display(monitor_path, !bridge.enabled());
     NativePresenceActions power(control.value);
     PresenceActions actions(config.power, power);
+    WindowsCameraProbe camera;
     DisplayFleet agent(config, display, group_path ? read_display_groups(group_path) : std::vector<DisplayBinding>{},
         [&](const char* id) { return std::make_unique<NativeDisplay>(id, !bridge.enabled()); },
-        system_reduced_motion(), &actions, &power, monitor_path);
+        system_reduced_motion(), &actions, &power, monitor_path, &camera,
+        [&](Millis time, CameraPhase phase, CameraResult verdict, Millis elapsed) {
+            if (bridge.enabled()) bridge.camera(time, phase, verdict, elapsed);
+            else std::cout << "camera " << name(phase) << ' ' << name(verdict) << ' ' << elapsed << "ms" << std::endl;
+        });
     bridge.on_control([window = control.value](char command) {
         PostMessageW(window, WM_APP + 6, static_cast<WPARAM>(command), 0);
     });
@@ -739,7 +764,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
         filter.dbch_handle = serial->port();
         notifications.device = RegisterDeviceNotificationW(control.value, &filter,
                                                             DEVICE_NOTIFY_WINDOW_HANDLE);
-        generation = sensor.connect(GetTickCount64());
+        generation = sensor.connect(GetTickCount64(), port);
         bridge.event(GetTickCount64(), Link::attached);
         if (!bridge.enabled()) std::cout << "Sensor attached\n";
     };
@@ -790,6 +815,10 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 controls.acquire = true;
                 trace_state();
             }
+            if (controls.display_woke) {
+                controls.display_woke = false;
+                agent.display_woke();
+            }
             if (controls.changed_display) {
                 agent.reset(GetTickCount64(), Reason::display_changed);
                 bridge.event(GetTickCount64(), controls.paused() ? Link::hold : serial ? Link::resumed : Link::lost);
@@ -828,7 +857,6 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 controls.feature_reload = false;
                 try {
                     auto candidate = bind_wake_route(read_config(config_path), port);
-                    candidate.camera.master = false;
                     agent.controls(GetTickCount64(), candidate);
                 } catch (const std::exception&) {}
             }
@@ -836,7 +864,6 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 controls.reload = false;
                 try {
                     auto candidate = bind_wake_route(read_config(config_path), port);
-                    candidate.camera.master = false;
                     agent.reconfigure(GetTickCount64(), candidate, system_reduced_motion());
                     config = candidate;
                     calibration.reset();
@@ -896,13 +923,16 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                         continue;
                     }
                 }
-                const auto event = serial ? serial->signal() : nullptr;
-                const DWORD count = serial && serial->pending() ? 1 : 0;
-                const auto result = MsgWaitForMultipleObjectsEx(count, &event, timeout(agent, calibration),
+                std::array<HANDLE, 2> events{};
+                const bool serial_pending = serial && serial->pending();
+                DWORD count = 0;
+                if (serial_pending) events[count++] = serial->signal();
+                if (const auto pending = camera.signal()) events[count++] = pending;
+                const auto result = MsgWaitForMultipleObjectsEx(count, events.data(), timeout(agent, calibration),
                                                                 QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 if (result == WAIT_FAILED) system_error("waiting for USB or Windows events");
                 // Dispatch queued system transitions before processing a completed read.
-                if (count && result == WAIT_OBJECT_0 &&
+                if (serial_pending && result == WAIT_OBJECT_0 &&
                     !PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE)) feed(serial->finish());
             } catch (const std::exception& error) {
                 if (!serial) throw;

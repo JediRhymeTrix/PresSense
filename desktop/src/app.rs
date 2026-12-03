@@ -147,6 +147,18 @@ impl Profile {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CameraSetup {
+    Find,
+    Permission,
+    Test,
+}
+
+enum CameraSetupResult {
+    Devices(Vec<(String, String)>),
+    Notice(String),
+}
+
 pub struct Desktop {
     paths: Paths,
     executable: PathBuf,
@@ -163,7 +175,7 @@ pub struct Desktop {
     registered_keys: Option<Shortcuts>,
     active_keys: std::collections::BTreeMap<String, String>,
     cameras: Vec<(String, String)>,
-    camera_task: Option<mpsc::Receiver<String>>,
+    camera_task: Option<mpsc::Receiver<CameraSetupResult>>,
     jump_to_camera: bool,
     feedback_until: Option<Instant>,
     hidden: bool,
@@ -478,26 +490,44 @@ impl Desktop {
             self.jump_to_camera = false;
             heading.scroll_to_me(Some(egui::Align::TOP));
         }
-        if !cfg!(target_os = "macos") {
-            muted(ui, "Live camera checks are currently available on macOS. Radar and ordinary display wake still work on this platform.");
+        if !platform::SUPPORTED {
+            muted(ui, "Live camera checks are available on macOS and Windows. Radar replay still works on this platform.");
             return;
         }
         muted(ui, "The camera stays closed between checks. PresSense checks for a person locally without recording or identifying anyone.");
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Find cameras").clicked() {
-                match native::camera_devices(&self.paths.agent) {
-                    Ok(cameras) => {
-                        self.notice = if cameras.is_empty() { "No cameras found. Connect a data-capable camera and check System Settings.".into() } else { "Choose a camera, then grant access and test it.".into() };
-                        self.cameras = cameras;
-                    }
-                    Err(error) => self.notice = error,
-                }
+            if ui
+                .add_enabled(
+                    self.camera_task.is_none(),
+                    egui::Button::new("Find cameras"),
+                )
+                .clicked()
+            {
+                self.begin_camera_task(ctx, CameraSetup::Find);
             }
-            if ui.add_enabled(self.camera_task.is_none(), egui::Button::new("Grant camera access")).clicked() {
-                self.begin_camera_task(ctx, true);
+            if ui
+                .add_enabled(
+                    self.camera_task.is_none(),
+                    egui::Button::new(if cfg!(windows) {
+                        "Open camera privacy settings"
+                    } else {
+                        "Grant camera access"
+                    }),
+                )
+                .clicked()
+            {
+                self.begin_camera_task(ctx, CameraSetup::Permission);
             }
-            if ui.add_enabled(self.camera_task.is_none() && (self.live.is_none() || self.prefs.paused) && !self.profile.value("camera_device").is_empty(), egui::Button::new("Test camera")).clicked() {
-                self.begin_camera_task(ctx, false);
+            if ui
+                .add_enabled(
+                    self.camera_task.is_none()
+                        && (self.live.is_none() || self.prefs.paused)
+                        && !self.profile.value("camera_device").is_empty(),
+                    egui::Button::new("Test camera"),
+                )
+                .clicked()
+            {
+                self.begin_camera_task(ctx, CameraSetup::Test);
             }
         });
         let mut choice = self.profile.value("camera_device").to_owned();
@@ -553,10 +583,18 @@ impl Desktop {
                 self.profile.slider(ui, sensitivity, "Sensitivity", 1..=100)
             });
         }
-        muted(ui, "Allow PresSense in System Settings → Privacy & Security → Camera. Pause monitoring to test in normal lighting, including while leaning back. Higher sensitivity accepts more possible detections.");
+        if cfg!(windows) {
+            muted(ui, "In Windows Settings → Privacy & security → Camera, check Camera access and Let desktop apps access your camera. Your organization may manage these settings.");
+        } else {
+            muted(
+                ui,
+                "Allow PresSense in System Settings → Privacy & Security → Camera.",
+            );
+        }
+        muted(ui, "Pause monitoring to test in normal lighting, including while leaning back. Higher sensitivity accepts more possible detections.");
     }
 
-    fn begin_camera_task(&mut self, ctx: &egui::Context, permission: bool) {
+    fn begin_camera_task(&mut self, ctx: &egui::Context, request: CameraSetup) {
         let agent = self.paths.agent.clone();
         let selected = self.profile.value("camera_device").to_owned();
         let level = self
@@ -569,21 +607,31 @@ impl Desktop {
         let launched = std::thread::Builder::new()
             .name("pressense-camera-setup".into())
             .spawn(move || {
-                let message = if permission {
-                    native::camera_permission(&agent)
-                } else {
-                    native::test_camera(&agent, &selected, level, wake_level)
+                let result = match request {
+                    CameraSetup::Find => match native::camera_devices(&agent) {
+                        Ok(devices) => CameraSetupResult::Devices(devices),
+                        Err(error) => CameraSetupResult::Notice(error),
+                    },
+                    CameraSetup::Permission => {
+                        CameraSetupResult::Notice(native::camera_permission(&agent))
+                    }
+                    CameraSetup::Test => CameraSetupResult::Notice(native::test_camera(
+                        &agent, &selected, level, wake_level,
+                    )),
                 };
-                let _ = send.send(message);
+                let _ = send.send(result);
                 repaint.request_repaint();
             });
         match launched {
             Ok(_) => {
                 self.camera_task = Some(receive);
-                self.notice = if permission {
-                    "Waiting for macOS camera consent…"
-                } else {
-                    "Checking the selected camera…"
+                self.notice = match request {
+                    CameraSetup::Find => "Finding available cameras…",
+                    CameraSetup::Permission if cfg!(windows) => {
+                        "Opening Windows camera privacy settings…"
+                    }
+                    CameraSetup::Permission => "Waiting for macOS camera consent…",
+                    CameraSetup::Test => "Checking the selected camera…",
                 }
                 .into();
             }
@@ -1545,7 +1593,17 @@ impl eframe::App for Desktop {
         if let Some(task) = &self.camera_task {
             if let Ok(result) = task.try_recv() {
                 self.camera_task = None;
-                self.notice = result;
+                self.notice = match result {
+                    CameraSetupResult::Notice(message) => message,
+                    CameraSetupResult::Devices(devices) => {
+                        self.cameras = devices;
+                        if self.cameras.is_empty() {
+                            "No cameras found. Check the camera connection, shutter and system privacy settings.".into()
+                        } else {
+                            "Choose a camera, check camera permissions, and test it.".into()
+                        }
+                    }
+                };
             }
         }
         if ctx.input(|input| input.viewport().close_requested()) {

@@ -45,6 +45,7 @@ public:
 
     void reconfigure(Millis now, Config defaults, bool force_reduced_motion);
     void observe(Millis now, const Sample& sample);
+    void observe_reading(Millis now, const PresenceReading& reading);
     void tick(Millis now);
     void reset(Millis now, Reason reason);
     void pause(Millis now, bool value);
@@ -84,6 +85,7 @@ private:
     bool pre_sleep_ = false;
     bool suppress_effect_ = false;
     bool sleeping_ = false;
+    bool wake_vetoed_ = false;
     bool fallback_ = false;
     bool backend_failed_ = false;
 };

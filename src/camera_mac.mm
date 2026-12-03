@@ -66,6 +66,17 @@ bool usable_light(CVPixelBufferRef frame) {
     CVPixelBufferUnlockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
     return sum >= 64 * 32 && highlights >= 6;
 }
+CameraResult vision_person(CVPixelBufferRef frame, double confidence) {
+    VNDetectHumanRectanglesRequest* request = [[VNDetectHumanRectanglesRequest alloc] init];
+    request.upperBodyOnly = YES;
+    VNImageRequestHandler* handler = [[VNImageRequestHandler alloc] initWithCVPixelBuffer:frame options:@{}];
+    if (![handler performRequests:@[request] error:nullptr]) return CameraResult::unavailable;
+    for (VNHumanObservation* match in request.results) {
+        if (match.confidence >= confidence) return CameraResult::person;
+    }
+    return request.results.count ? CameraResult::uncertain : CameraResult::clear;
+}
+
 }
 
 @interface PresSenseBurst : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate> {
@@ -99,20 +110,12 @@ bool usable_light(CVPixelBufferRef frame) {
         CVPixelBufferRef frame = CMSampleBufferGetImageBuffer(sample);
         if (frame && usable_light(frame)) {
             ++usable;
-            VNDetectHumanRectanglesRequest* request = [[VNDetectHumanRectanglesRequest alloc] init];
-            request.upperBodyOnly = YES;
-            VNImageRequestHandler* handler = [[VNImageRequestHandler alloc] initWithCVPixelBuffer:frame options:@{}];
-            if (![handler performRequests:@[request] error:nullptr]) {
-                [self finish:CameraResult::uncertain];
+            const auto verdict = vision_person(frame, confidence);
+            if (verdict == CameraResult::person || verdict == CameraResult::unavailable) {
+                [self finish:verdict == CameraResult::person ? verdict : CameraResult::uncertain];
                 return;
             }
-            for (VNHumanObservation* match in request.results) {
-                if (match.confidence >= confidence) {
-                    [self finish:CameraResult::person];
-                    return;
-                }
-                ambiguous = true;
-            }
+            ambiguous = ambiguous || verdict == CameraResult::uncertain;
         }
         if (usable >= 2 && !ambiguous) [self finish:CameraResult::clear];
         else if (samples >= 4) [self finish:usable ? CameraResult::uncertain : CameraResult::dark];

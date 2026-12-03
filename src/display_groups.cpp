@@ -142,6 +142,7 @@ void DisplayFleet::display_woke() {
     if (!sleeping_) return;
     camera_.cancel();
     sleeping_ = false;
+    wake_vetoed_ = false;
 }
 
 void DisplayFleet::manual_pause(Millis now, bool value) {
@@ -150,7 +151,10 @@ void DisplayFleet::manual_pause(Millis now, bool value) {
 }
 
 void DisplayFleet::controls(Millis now, const Config& config) {
-    if (defaults_.camera != config.camera) camera_.cancel();
+    if (defaults_.camera != config.camera) {
+        camera_.cancel();
+        wake_vetoed_ = false;
+    }
     if (defaults_.power != config.power && actions_) actions_->configure(config.power);
     if (defaults_.away_action != config.away_action) {
         camera_.cancel();
@@ -186,6 +190,13 @@ void DisplayFleet::observe(Millis now, const Sample& sample) {
     update_power(now, update_actions(now));
 }
 
+void DisplayFleet::observe_reading(Millis now, const PresenceReading& reading) {
+    if (presence().deadline() && now >= *presence().deadline()) reset(now, Reason::stale);
+    primary_.observe_reading(now, reading);
+    for (auto& output : outputs_) output.engine.observe_reading(now, reading);
+    update_power(now, update_actions(now));
+}
+
 void DisplayFleet::tick(Millis now) {
     primary_.tick(now);
     for (auto& output : outputs_) output.engine.tick(now);
@@ -217,7 +228,7 @@ void DisplayFleet::session_locked(Millis now, bool value) {
 }
 
 bool DisplayFleet::update_actions(Millis now) {
-    return actions_ && actions_->update(now, locked_ ? State::unknown : presence().state(), has_return_evidence());
+    return actions_ && actions_->update(now, locked_ ? State::unknown : presence().state(), has_return_evidence(), !sleeping_);
 }
 
 bool DisplayFleet::has_return_evidence() const {
@@ -236,6 +247,7 @@ void DisplayFleet::stop_effect(Millis now) {
 void DisplayFleet::wake() {
     if (!sleeping_) return;
     sleeping_ = false;
+    wake_vetoed_ = false;
     if (!power_->wake_displays()) fallback_ = backend_failed_ = true;
 }
 
@@ -264,14 +276,19 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
         });
         if (!confirmed) {
             camera_.cancel();
+            if (all_away && !return_evidence) wake_vetoed_ = false;
             return;
         }
-        if (camera_.check(now, CameraPhase::wake, defaults_.camera) == CameraDecision::waiting) return;
+        if (wake_vetoed_) return;
+        const auto decision = camera_.check(now, CameraPhase::wake, defaults_.camera);
+        if (decision == CameraDecision::veto_wake) wake_vetoed_ = true;
+        if (decision != CameraDecision::proceed) return;
     }
     if (!all_away || return_evidence) {
         camera_.cancel();
         stop_effect(now);
         wake();
+        update_actions(now);
         if (state == State::unknown || state == State::present) {
             armed_ = state == State::present && !locked_;
             attempted_ = false;

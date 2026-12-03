@@ -65,7 +65,7 @@ impl Chord {
 }
 
 pub fn supported(index: usize) -> bool {
-    crate::platform::SUPPORTED && (!(1..=3).contains(&index) || cfg!(target_os = "macos"))
+    crate::platform::SUPPORTED && index < FEATURES.len()
 }
 
 fn validate_impl(

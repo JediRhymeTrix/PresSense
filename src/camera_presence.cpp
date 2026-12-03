@@ -5,11 +5,9 @@
 namespace pressense {
 namespace {
 
-constexpr Millis capture_limit = 1800;
 constexpr Millis attempt_interval = 3000;
 constexpr Millis error_backoff = 20000;
 constexpr Millis sleep_veto_grace = 15000;
-constexpr Millis clear_wake_grace = 1000;
 
 constexpr std::array<std::string_view, 10> outcomes{
     "person", "clear", "dark", "uncertain", "denied", "busy", "missing", "timeout", "unavailable", "limited"};
@@ -46,11 +44,8 @@ CameraDecision CameraGate::finish(Millis now, CameraResult result) {
         deadline_ = now + sleep_veto_grace;
         return CameraDecision::waiting;
     }
-    if (phase == CameraPhase::wake && result == CameraResult::clear) {
-        deadline_ = now + clear_wake_grace;
-        return CameraDecision::waiting;
-    }
     cancel();
+    if (phase == CameraPhase::wake && result == CameraResult::clear) return CameraDecision::veto_wake;
     if (phase == CameraPhase::wake || result == CameraResult::clear) return CameraDecision::proceed;
     return CameraDecision::os_idle;
 }
@@ -68,14 +63,8 @@ CameraDecision CameraGate::check(Millis now, CameraPhase phase, const CameraSett
         if (const auto result = probe_->take_result()) return finish(now, *result);
         return CameraDecision::waiting;
     }
-    if (deadline_) {
-        if (now < *deadline_) return CameraDecision::waiting;
-        if (phase == CameraPhase::wake) {
-            cancel();
-            return CameraDecision::proceed;
-        }
-    }
-    if (!probe_ || settings.device.empty()) return finish(now, CameraResult::unavailable);
+    if (deadline_ && now < *deadline_) return CameraDecision::waiting;
+    if (!probe_ || !probe_->capabilities().available || settings.device.empty()) return finish(now, CameraResult::unavailable);
     if (now < next_capture_) return finish(now, CameraResult::limited);
     const auto sensitivity = phase == CameraPhase::sleep ? settings.sleep_sensitivity : settings.wake_sensitivity;
     next_capture_ = now + attempt_interval;
@@ -83,7 +72,7 @@ CameraDecision CameraGate::check(Millis now, CameraPhase phase, const CameraSett
     if (!probe_->start(settings.device, sensitivity)) return finish(now, CameraResult::unavailable);
     capturing_ = true;
     started_ = now;
-    deadline_ = now + capture_limit;
+    deadline_ = now + camera_capture_limit;
     return CameraDecision::waiting;
 }
 

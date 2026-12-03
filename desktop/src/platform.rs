@@ -64,7 +64,7 @@ impl Tray {
         let camera = CheckMenuItem::with_id(
             "pressense.camera",
             "Use camera for presence checks",
-            cfg!(target_os = "macos"),
+            true,
             false,
             None,
         );
@@ -122,7 +122,7 @@ impl Tray {
     #[cfg(any(windows, target_os = "macos"))]
     pub fn status(&self, paused: bool, camera: bool, text: &str) {
         self.pause.set_checked(paused);
-        self.camera.set_checked(cfg!(target_os = "macos") && camera);
+        self.camera.set_checked(camera);
         let _ = self.native.set_tooltip(Some(text));
     }
 

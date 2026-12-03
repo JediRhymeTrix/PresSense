@@ -30,9 +30,39 @@ add_executable(pressense src/main.cpp src/presets.cpp)
 target_link_libraries(pressense PRIVATE presence Threads::Threads)
 strict_warnings(pressense)
 if(WIN32)
-  target_sources(pressense PRIVATE src/windows.cpp)
+  target_sources(pressense PRIVATE src/windows.cpp src/camera_windows.cpp)
   target_compile_definitions(pressense PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
-  target_link_libraries(pressense PRIVATE user32 gdi32 wtsapi32 dxva2)
+  target_link_libraries(pressense PRIVATE user32 gdi32 wtsapi32 dxva2 shell32)
+  set(PRESSENSE_CAMERA_DEPS "" CACHE PATH "Pinned Windows camera dependency directory")
+  if(PRESSENSE_CAMERA_DEPS)
+    add_executable(pressense-camera src/windows_camera_worker.cpp src/human_detector.cpp)
+    target_link_libraries(pressense-camera PRIVATE presence mf mfplat mfreadwrite mfuuid ole32 bcrypt)
+    target_compile_definitions(pressense-camera PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+    target_include_directories(pressense-camera SYSTEM PRIVATE "${PRESSENSE_CAMERA_DEPS}/ort/build/native/include")
+    strict_warnings(pressense-camera)
+    set(camera_runtime "${PRESSENSE_CAMERA_DEPS}/ort/runtimes/win-x64/native")
+    get_property(camera_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if(camera_multi_config)
+      set(camera_output "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/camera")
+    else()
+      set(camera_output "${CMAKE_CURRENT_BINARY_DIR}/camera")
+    endif()
+    set_target_properties(pressense-camera PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${camera_output}")
+    set(camera_assets
+      "${PRESSENSE_CAMERA_DEPS}/person.onnx"
+      "${PRESSENSE_CAMERA_DEPS}/License-person.txt"
+      "${PRESSENSE_CAMERA_DEPS}/License-onnxruntime.txt"
+      "${PRESSENSE_CAMERA_DEPS}/ThirdPartyNotices-onnxruntime.txt"
+      "${camera_runtime}/onnxruntime.dll"
+      "${camera_runtime}/onnxruntime_providers_shared.dll")
+    add_custom_target(pressense_camera_assets ALL
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${camera_output}"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${camera_assets} "${camera_output}"
+      VERBATIM)
+    add_dependencies(pressense pressense-camera pressense_camera_assets)
+    install(TARGETS pressense-camera RUNTIME DESTINATION bin/camera)
+    install(FILES ${camera_assets} DESTINATION bin/camera)
+  endif()
 elseif(APPLE)
   enable_language(OBJCXX)
   set_target_properties(pressense PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)

@@ -1,0 +1,374 @@
+#include "human_detector.hpp"
+
+#include <windows.h>
+#include <bcrypt.h>
+#include <mfapi.h>
+#include <mferror.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <wrl/client.h>
+
+#include <onnxruntime_c_api.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdlib>
+#include <charconv>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+using Microsoft::WRL::ComPtr;
+using namespace pressense;
+
+constexpr auto video_stream = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+constexpr std::string_view model_digest = "47fd5599d6fa17608f03e0eb0ae230baa6e597d7e8a2c8199fe00abea55a701f";
+
+void required(HRESULT status) {
+    if (FAILED(status)) throw status;
+}
+
+CameraResult capture_error(HRESULT code) {
+    if (code == E_ACCESSDENIED || code == HRESULT_FROM_WIN32(ERROR_ACCESS_DISABLED_BY_POLICY))
+        return CameraResult::denied;
+    if (code == HRESULT_FROM_WIN32(ERROR_BUSY) || code == HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE) ||
+        code == HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION) || code == MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED)
+        return CameraResult::busy;
+    if (code == HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED) || code == MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED)
+        return CameraResult::missing;
+    return CameraResult::unavailable;
+}
+
+class MediaFoundation {
+public:
+    MediaFoundation() {
+        required(CoInitializeEx(nullptr, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE));
+        const auto status = MFStartup(MF_VERSION);
+        if (FAILED(status)) CoUninitialize();
+        required(status);
+    }
+    ~MediaFoundation() { MFShutdown(); CoUninitialize(); }
+};
+
+class Hash {
+public:
+    Hash() {
+        if (BCryptOpenAlgorithmProvider(&algorithm_, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
+            throw std::runtime_error("Could not start SHA-256");
+    }
+    ~Hash() { BCryptCloseAlgorithmProvider(algorithm_, 0); }
+
+    std::string digest(std::span<const std::uint8_t> bytes) const {
+        DWORD size = 0, returned = 0;
+        if (BCryptGetProperty(algorithm_, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&size),
+                              static_cast<ULONG>(sizeof(size)), &returned, 0) < 0 || !size || size > 65536)
+            throw std::runtime_error("Could not get SHA-256 object size");
+        std::vector<std::uint8_t> object(size);
+        BCRYPT_HASH_HANDLE handle = nullptr;
+        if (BCryptCreateHash(algorithm_, &handle, object.data(), size, nullptr, 0, 0) < 0)
+            throw std::runtime_error("Could not create SHA-256");
+        std::array<std::uint8_t, 32> digest{};
+        const auto okay = BCryptHashData(handle, const_cast<PUCHAR>(bytes.data()), static_cast<ULONG>(bytes.size()), 0) >= 0 &&
+                          BCryptFinishHash(handle, digest.data(), static_cast<ULONG>(digest.size()), 0) >= 0;
+        BCryptDestroyHash(handle);
+        if (!okay) throw std::runtime_error("Could not verify SHA-256");
+        constexpr std::string_view hex = "0123456789abcdef";
+        std::string result;
+        for (const auto byte : digest) {
+            result += hex[byte >> 4];
+            result += hex[byte & 15];
+        }
+        return result;
+    }
+
+private:
+    BCRYPT_ALG_HANDLE algorithm_ = nullptr;
+};
+
+std::filesystem::path worker_directory() {
+    wchar_t path[32768];
+    const auto length = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
+    if (!length || length >= std::size(path)) throw std::runtime_error("No camera package path");
+    return std::filesystem::path(std::wstring_view(path, length)).parent_path();
+}
+
+class DetectorPackage {
+public:
+    DetectorPackage(const std::filesystem::path& directory, const Hash& hash) {
+        const auto path = directory / L"person.onnx";
+        const auto size = std::filesystem::file_size(path);
+        if (!size || size > 13'000'000) throw std::runtime_error("Invalid person detector size");
+        model.resize(static_cast<std::size_t>(size));
+        std::ifstream input(path, std::ios::binary);
+        if (!input.read(reinterpret_cast<char*>(model.data()), static_cast<std::streamsize>(size)) ||
+            hash.digest(model) != model_digest) throw std::runtime_error("Person detector checksum mismatch");
+
+        library = LoadLibraryExW((directory / L"onnxruntime.dll").c_str(), nullptr,
+                                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (!library) throw std::runtime_error("Could not load the packaged ONNX Runtime");
+        using GetRuntime = const OrtApiBase*(ORT_API_CALL*)();
+        // GetProcAddress returns an untyped Windows function pointer.
+        const auto raw = GetProcAddress(library, "OrtGetApiBase");
+        static_assert(sizeof(raw) == sizeof(GetRuntime));
+        const auto get_runtime = std::bit_cast<GetRuntime>(raw);
+        if (!get_runtime || !HumanDetector::initialize(get_runtime())) {
+            FreeLibrary(library);
+            library = nullptr;
+            throw std::runtime_error("Incompatible ONNX Runtime");
+        }
+    }
+
+    ~DetectorPackage() { if (library) FreeLibrary(library); }
+    std::vector<std::uint8_t> model;
+
+private:
+    HMODULE library = nullptr;
+};
+
+std::wstring attribute(IMFAttributes* attributes, const GUID& key) {
+    WCHAR* data = nullptr;
+    UINT32 length = 0;
+    required(attributes->GetAllocatedString(key, &data, &length));
+    const std::unique_ptr<WCHAR, decltype(&CoTaskMemFree)> buffer(data, &CoTaskMemFree);
+    if (length > 4096) throw std::runtime_error("Camera identity too long");
+    return {data, length};
+}
+
+std::string camera_id(IMFActivate* device, const Hash& hash) {
+    const auto id = attribute(device, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK);
+    return hash.digest({reinterpret_cast<const std::uint8_t*>(id.data()), id.size() * sizeof(wchar_t)});
+}
+
+std::string display_label(IMFActivate* device) {
+    const auto name = attribute(device, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME);
+    if (name.empty()) return "Camera";
+    const auto count = static_cast<int>(name.size());
+    const auto bytes = WideCharToMultiByte(CP_UTF8, 0, name.data(), count, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 0) return "Camera";
+    std::string result(static_cast<std::size_t>(bytes), '\0');
+    if (!WideCharToMultiByte(CP_UTF8, 0, name.data(), count, result.data(), bytes, nullptr, nullptr))
+        return "Camera";
+    for (auto& byte : result) if (static_cast<unsigned char>(byte) < 32) byte = ' ';
+    return result;
+}
+
+class Devices {
+public:
+    Devices() {
+        ComPtr<IMFAttributes> attributes;
+        required(MFCreateAttributes(&attributes, 1));
+        required(attributes->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID));
+        required(MFEnumDeviceSources(attributes.Get(), &devices_, &count_));
+    }
+
+    ~Devices() {
+        for (UINT32 index = 0; index < count_; ++index) devices_[index]->Release();
+        CoTaskMemFree(devices_);
+    }
+
+    std::span<IMFActivate*> list() const { return {devices_, count_}; }
+
+private:
+    IMFActivate** devices_ = nullptr;
+    UINT32 count_ = 0;
+};
+
+struct Dimensions {
+    UINT32 width = 0;
+    UINT32 height = 0;
+};
+
+Dimensions format_camera(IMFSourceReader& reader) {
+    Dimensions best;
+    ComPtr<IMFMediaType> native;
+    for (DWORD index = 0; index < 128; ++index) {
+        ComPtr<IMFMediaType> type;
+        const auto status = reader.GetNativeMediaType(video_stream, index, &type);
+        if (status == MF_E_NO_MORE_TYPES) break;
+        required(status);
+        Dimensions candidate;
+        if (FAILED(MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &candidate.width, &candidate.height))) continue;
+        if (candidate.width < 160 || candidate.height < 120 || candidate.width > 1280 || candidate.height > 720)
+            continue;
+        const auto area = candidate.width * candidate.height;
+        const auto previous = best.width * best.height;
+        constexpr auto preferred = 640u * 480u;
+        const auto rate = [](UINT32 pixels) { return pixels <= preferred ? preferred - pixels : pixels; };
+        if (!native || rate(area) < rate(previous)) {
+            best = candidate;
+            native = std::move(type);
+        }
+    }
+    if (!native) throw std::runtime_error("No supported webcam resolution");
+
+    required(reader.SetCurrentMediaType(video_stream, nullptr, native.Get()));
+    ComPtr<IMFMediaType> output;
+    required(MFCreateMediaType(&output));
+    required(output->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
+    required(output->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32));
+    required(MFSetAttributeSize(output.Get(), MF_MT_FRAME_SIZE, best.width, best.height));
+    required(reader.SetCurrentMediaType(video_stream, nullptr, output.Get()));
+    required(reader.GetCurrentMediaType(video_stream, &output));
+    Dimensions actual;
+    required(MFGetAttributeSize(output.Get(), MF_MT_FRAME_SIZE, &actual.width, &actual.height));
+    if (actual.width != best.width || actual.height != best.height)
+        throw std::runtime_error("Unexpected webcam resolution");
+    return actual;
+}
+
+struct LinearLock {
+    IMFMediaBuffer* buffer;
+    ~LinearLock() { buffer->Unlock(); }
+};
+
+struct FrameLock {
+    IMF2DBuffer2* buffer;
+    ~FrameLock() { buffer->Unlock2D(); }
+};
+
+std::vector<float> convert_frame(IMFSample& sample, Dimensions size, LONG default_stride) {
+    ComPtr<IMFMediaBuffer> buffer;
+    required(sample.ConvertToContiguousBuffer(&buffer));
+    const auto width = static_cast<int>(size.width);
+    const auto height = static_cast<int>(size.height);
+    const auto convert = [&](BYTE* top, LONG stride, BYTE* first, DWORD length) {
+        const auto row_size = static_cast<std::int64_t>(width) * 4;
+        const auto delta = static_cast<std::int64_t>(stride) * (height - 1);
+        const auto offset = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(top)) -
+                            static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(first));
+        if (!top || !first || std::abs(static_cast<std::int64_t>(stride)) < row_size ||
+            offset + std::min<std::int64_t>(0, delta) < 0 ||
+            offset + std::max<std::int64_t>(0, delta) + row_size > length)
+            throw std::runtime_error("Invalid webcam buffer");
+        const BgraFrame frame{top, stride, width, height};
+        return sufficiently_lit(frame) ? person_input(frame) : std::vector<float>{};
+    };
+
+    ComPtr<IMF2DBuffer2> surface;
+    BYTE* top = nullptr;
+    BYTE* first = nullptr;
+    DWORD length = 0;
+    if (SUCCEEDED(buffer.As(&surface))) {
+        LONG stride = 0;
+        required(surface->Lock2DSize(MF2DBuffer_LockFlags_Read, &top, &stride, &first, &length));
+        const FrameLock lock{surface.Get()};
+        return convert(top, stride, first, length);
+    }
+    required(buffer->Lock(&first, nullptr, &length));
+    const LinearLock lock{buffer.Get()};
+    const auto offset = default_stride < 0 ? -static_cast<std::int64_t>(default_stride) * (height - 1) : 0;
+    if (!first || offset > length) throw std::runtime_error("Invalid linear webcam buffer");
+    return convert(first + offset, default_stride, first, length);
+}
+
+struct Burst {
+    CameraResult status = CameraResult::uncertain;
+    std::vector<std::vector<float>> frames;
+};
+
+Burst capture(std::string_view selected, const Hash& hash) {
+    const MediaFoundation media;
+    const Devices cameras;
+    ComPtr<IMFMediaSource> source;
+    for (auto* device : cameras.list()) {
+        if (camera_id(device, hash) == selected) {
+            required(device->ActivateObject(IID_PPV_ARGS(&source)));
+            break;
+        }
+    }
+    if (!source) return {CameraResult::missing, {}};
+    struct Shutdown {
+        IMFMediaSource* device;
+        ~Shutdown() { device->Shutdown(); }
+    } shutdown{source.Get()};
+
+    ComPtr<IMFAttributes> attributes;
+    required(MFCreateAttributes(&attributes, 1));
+    required(attributes->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE));
+    ComPtr<IMFSourceReader> reader;
+    required(MFCreateSourceReaderFromMediaSource(source.Get(), attributes.Get(), &reader));
+    required(reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE));
+    required(reader->SetStreamSelection(video_stream, TRUE));
+    const auto size = format_camera(*reader.Get());
+    ComPtr<IMFMediaType> negotiated;
+    required(reader->GetCurrentMediaType(video_stream, &negotiated));
+    UINT32 stride_bits = 0;
+    LONG stride = 0;
+    if (SUCCEEDED(negotiated->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride_bits))) stride = std::bit_cast<LONG>(stride_bits);
+    else required(MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.Data1, size.width, &stride));
+
+    Burst burst;
+    unsigned samples = 0;
+    for (unsigned read = 0; read < 8 && samples < 4; ++read) {
+        DWORD flags = 0;
+        ComPtr<IMFSample> sample;
+        required(reader->ReadSample(video_stream, 0, nullptr, &flags, nullptr, &sample));
+        if (flags & MF_SOURCE_READERF_ERROR) return {CameraResult::unavailable, {}};
+        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) return {CameraResult::uncertain, {}};
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
+        if (!sample || ++samples == 1) continue;
+        auto frame = convert_frame(*sample.Get(), size, stride);
+        if (!frame.empty()) burst.frames.push_back(std::move(frame));
+    }
+    if (burst.frames.empty()) burst.status = samples >= 3 ? CameraResult::dark : CameraResult::uncertain;
+    return burst;
+}
+
+CameraResult verify(std::string_view selected, unsigned sensitivity, const Hash& hash) {
+    const DetectorPackage package(worker_directory(), hash);
+    HumanDetector detector(package.model);
+    // Release the selected camera before running inference on the bounded tensors.
+    auto burst = capture(selected, hash);
+    unsigned clear = 0;
+    for (auto& frame : burst.frames) {
+        const auto outcome = detector.detect(frame, sensitivity);
+        if (outcome == CameraResult::person) return outcome;
+        if (outcome == CameraResult::clear) ++clear;
+    }
+    if (clear >= 2 && clear == burst.frames.size()) return CameraResult::clear;
+    return burst.status;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        if (argc == 2 && std::string_view(argv[1]) == "list") {
+            const MediaFoundation media;
+            const Hash hash;
+            const Devices devices;
+            for (auto* device : devices.list()) std::cout << camera_id(device, hash) << '\t' << display_label(device) << '\n';
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "self-test") {
+            const Hash hash;
+            const DetectorPackage package(worker_directory(), hash);
+            HumanDetector detector(package.model);
+            std::vector<float> neutral(3 * person_input_side * person_input_side);
+            if (detector.detect(neutral, 65) != CameraResult::clear) return 1;
+            std::cout << "Packaged ONNX Runtime and pinned MediaPipe detector passed CPU inference\n";
+            return 0;
+        }
+        if (argc == 4 && std::string_view(argv[1]) == "snapshot") {
+            const std::string_view id = argv[2], level = argv[3];
+            unsigned sensitivity = 0;
+            const auto parsed = std::from_chars(level.begin(), level.end(), sensitivity);
+            if (id.size() == 64 && id.find_first_not_of("0123456789abcdef") == id.npos &&
+                parsed.ec == std::errc{} && parsed.ptr == level.end() && sensitivity >= 1 && sensitivity <= 100) {
+                const Hash hash;
+                return camera_exit_code(verify(id, sensitivity, hash));
+            }
+        }
+    } catch (HRESULT code) {
+        return camera_exit_code(capture_error(code));
+    } catch (const std::exception& error) {
+        std::cerr << "Camera helper: " << error.what() << '\n';
+        return camera_exit_code(CameraResult::unavailable);
+    }
+    return 2;
+}

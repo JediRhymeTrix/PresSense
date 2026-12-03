@@ -33,6 +33,7 @@ std::string_view name(Reason reason) {
     case Reason::reloaded: return "reloaded";
     case Reason::finished: return "finished";
     case Reason::display_changed: return "display-changed";
+    case Reason::source_present: return "source present";
     case Reason::connected: return "connected";
     }
     return "?";
@@ -226,8 +227,25 @@ Evidence strongest(const Config& config, const Sample& sample, bool holding) {
 
 void Presence::observe(Millis now, const Sample& sample) {
     tick(now);
+    observe_evidence(now, strongest(config_, sample, state_ == State::present || state_ == State::pending));
+}
+
+void Presence::observe_reading(Millis now, const PresenceReading& reading) {
+    if (reading.gates) {
+        observe(now, *reading.gates);
+        return;
+    }
+    if (reading.occupancy == Occupancy::unknown) {
+        reset(Reason::disconnected);
+        return;
+    }
+    tick(now);
+    const bool present = reading.occupancy == Occupancy::present;
+    observe_evidence(now, {present ? 1 : -1, present ? Reason::source_present : Reason::no_evidence, std::nullopt});
+}
+
+void Presence::observe_evidence(Millis now, Evidence evidence) {
     last_ = now;
-    const auto evidence = strongest(config_, sample, state_ == State::present || state_ == State::pending);
     margin_ = evidence.margin;
     gate_ = evidence.gate;
 
@@ -296,6 +314,13 @@ void Agent::observe(Millis now, const Sample& sample) {
         if (previous == State::away && presence_.state() == State::present) reset_distance();
         if (config_.target == Target::distance) update_distance(now);
     }
+    render(now);
+}
+
+void Agent::observe_reading(Millis now, const PresenceReading& reading) {
+    if (paused_) return;
+    presence_.observe_reading(now, reading);
+    update_distance(now);
     render(now);
 }
 

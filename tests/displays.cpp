@@ -315,6 +315,9 @@ void lock_grace_keeps_return_cancellable() {
 
 class FakeCamera final : public CameraProbe {
 public:
+    VerifierCapabilities capabilities() const override {
+        return {"fake-camera", VerifierConsent::synthetic, true, true};
+    }
     bool start(std::string_view device, unsigned sensitivity) override {
         check(device == "test-camera" && !open);
         ++starts;
@@ -409,13 +412,9 @@ void camera_wake_cannot_trap() {
     check(!probe.open && !power.wakes);
     fleet.observe(1280, occupied());
     check(probe.open && probe.level == 39);
-    probe.result = CameraResult::clear;
+    probe.result = CameraResult::person;
     fleet.tick(1300);
-    check(last == CameraResult::clear && !power.wakes && !probe.open);
-    fleet.tick(2299);
-    check(!power.wakes);
-    fleet.tick(2300);
-    check(power.wakes == 1 && probe.starts == 1);
+    check(last == CameraResult::person && power.wakes == 1 && !probe.open && probe.starts == 1);
 
     departure(fleet, 4800);
     fleet.observe(5900, {});
@@ -448,6 +447,85 @@ void camera_wake_cannot_trap() {
     check(!probe.open);
     fleet.tick(35090);
     check(power.wakes == 2);
+}
+
+struct BinarySource {
+    static constexpr SourceCapabilities capabilities() { return {"fake-binary", false, false, false}; }
+    void reset() {}
+};
+
+class IdleBackend final : public ActionBackend {
+public:
+    bool set(IdleRequest action, bool enabled) override {
+        if (action == IdleRequest::display) display = enabled;
+        if (action == IdleRequest::system) system = enabled;
+        return true;
+    }
+    bool supports_lock() const override { return false; }
+    bool lock_session() override { return false; }
+
+    bool display = false;
+    bool system = false;
+};
+
+void camera_clear_vetoes_repeated_source_presence() {
+    auto config = camera_config(false, true);
+    config.power = {true, true, 0};
+    FakeCamera camera;
+    MockDisplay desk;
+    ScreenPower power;
+    IdleBackend idle;
+    PresenceActions actions(config.power, idle);
+    DisplayFleet fleet(config, desk, {}, {}, false, &actions, &power, "desk", &camera);
+    SensorSession<DisplayFleet, BinarySource> source(fleet);
+    check(source.capabilities().adapter == "fake-binary" && !source.capabilities().gate_energy);
+    const auto generation = source.connect(0, "desk-sensor");
+    check(source.device_identity() == "desk-sensor");
+    const auto send = [&](Millis now, Occupancy occupancy) {
+        PresenceReading reading;
+        reading.occupancy = occupancy;
+        check(source.accept(generation, now, reading));
+    };
+    send(0, Occupancy::present);
+    check(!fleet.presence().gate() && idle.display && idle.system);
+    send(100, Occupancy::absent);
+    send(1100, Occupancy::absent);
+    check(power.sleeps == 1 && !idle.display && !idle.system);
+    send(1200, Occupancy::present);
+    send(1280, Occupancy::present);
+    check(camera.open && !idle.display && idle.system);
+    camera.result = CameraResult::clear;
+    fleet.tick(1300);
+    check(!camera.open && !power.wakes);
+    for (Millis now = 1900; now <= 11900; now += 1000) {
+        send(now, Occupancy::present);
+        check(!power.wakes && !idle.display && camera.starts == 1);
+    }
+    send(12100, Occupancy::absent);
+    send(12200, Occupancy::present); // A single dropped report cannot clear the veto.
+    check(!power.wakes && camera.starts == 1);
+    send(12500, Occupancy::absent);
+    send(13500, Occupancy::absent);
+    send(13600, Occupancy::present);
+    send(13680, Occupancy::present);
+    check(camera.open && camera.starts == 2 && !power.wakes);
+    camera.result = CameraResult::clear;
+    fleet.tick(13720);
+    check(!power.wakes && !idle.display);
+    fleet.display_woke(); // The OS already lit the display on ordinary input.
+    fleet.tick(13800);
+    check(!power.wakes && idle.display);
+
+    send(14000, Occupancy::absent);
+    send(15000, Occupancy::absent);
+    check(power.sleeps == 2);
+    send(15100, Occupancy::unknown);
+    check(power.wakes == 1 && !idle.display && !idle.system);
+    source.disconnect(15200);
+    check(source.device_identity().empty());
+    PresenceReading late;
+    late.occupancy = Occupancy::present;
+    check(!source.accept(generation, 15201, late));
 }
 
 void camera_failures_and_independent_switches() {
@@ -487,5 +565,6 @@ int main(int argc, char** argv) {
     lock_grace_keeps_return_cancellable();
     camera_veto_and_cancellation();
     camera_wake_cannot_trap();
+    camera_clear_vetoes_repeated_source_presence();
     camera_failures_and_independent_switches();
 }

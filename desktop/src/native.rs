@@ -208,7 +208,18 @@ pub fn discover() -> Result<Vec<String>, String> {
 }
 
 pub fn camera_devices(agent: &Path) -> Result<Vec<(String, String)>, String> {
-    let out = output(command(agent).arg("cameras"))?;
+    let out = command(agent)
+        .arg("cameras")
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !out.status.success() {
+        return Err(match out.status.code() {
+            Some(44) => camera_denied(),
+            Some(45) => "Camera busy. Close other camera apps and try again.",
+            _ if cfg!(windows) => "Windows camera helper is unavailable. Keep the camera subfolder with the extracted PresSense executables.",
+            _ => "Could not list cameras. Check the native helper and system camera settings.",
+        }.into());
+    }
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .take(32)
@@ -220,7 +231,23 @@ pub fn camera_devices(agent: &Path) -> Result<Vec<(String, String)>, String> {
         .collect())
 }
 
+fn camera_denied() -> &'static str {
+    if cfg!(windows) {
+        "Camera access was denied. Check Camera access and Let desktop apps access your camera in Windows Settings → Privacy & security → Camera."
+    } else {
+        "Camera access was denied. Allow PresSense in System Settings → Privacy & Security → Camera."
+    }
+}
+
 pub fn camera_permission(agent: &Path) -> String {
+    if cfg!(windows) {
+        return match command(agent).arg("camera-permission").status() {
+            Ok(status) if status.success() => {
+                "Windows Camera settings opened. Return here and choose Test camera.".into()
+            }
+            _ => camera_denied().into(),
+        };
+    }
     match command(agent).arg("camera-permission").status() {
         Ok(status) if status.success() => "Camera access granted. Select the camera and run Test camera.".into(),
         _ => "Camera access has not been granted. Open System Settings → Privacy & Security → Camera, allow PresSense, and try again.".into(),
@@ -236,7 +263,8 @@ pub fn test_camera(agent: &Path, device: &str, sleep: u64, wake: u64) -> String 
             .ok()
             .and_then(|status| status.code())
     };
-    let describe = |status| match status {
+    let describe = |status| {
+        match status {
         Some(40) => "person detected",
         Some(41) => "no person detected",
         Some(42) => "too dark. Open the shutter or improve lighting",
@@ -247,7 +275,9 @@ pub fn test_camera(agent: &Path, device: &str, sleep: u64, wake: u64) -> String 
         Some(45) => "busy. Close other apps using the selected camera",
         Some(46) => "camera missing. Reconnect it and choose it again",
         Some(47) => "camera timed out. Check the data connection or use another camera",
+        _ if cfg!(windows) => "camera or detector unavailable. Check the connection and keep the camera subfolder with the extracted app",
         _ => "camera unavailable",
+    }
     };
     let status = run(sleep);
     let elapsed = start.elapsed().as_millis();

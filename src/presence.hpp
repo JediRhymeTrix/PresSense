@@ -2,7 +2,7 @@
 
 #include "camera_presence.hpp"
 #include "effects.hpp"
-#include "radar.hpp"
+#include "presence_source.hpp"
 
 #include <array>
 #include <cstdint>
@@ -54,7 +54,7 @@ struct Config {
 
 enum class State { unknown, present, pending, away };
 enum class Reason { startup, motion, still, no_evidence, absence, stale, disconnected,
-                    paused, resumed, reloaded, finished, display_changed, connected };
+                    paused, resumed, reloaded, finished, display_changed, connected, source_present };
 
 std::string_view name(State state);
 std::string_view name(Reason reason);
@@ -77,6 +77,7 @@ public:
     explicit Presence(Config config) : config_(config) {}
 
     void observe(Millis now, const Sample& sample);
+    void observe_reading(Millis now, const PresenceReading& reading);
     void tick(Millis now);
     void reset(Reason reason);
     void reconfigure(Config config);
@@ -89,6 +90,7 @@ public:
     bool has_return_evidence() const { return return_since_.has_value(); }
 
 private:
+    void observe_evidence(Millis now, Evidence evidence);
     Config config_;
     State state_ = State::unknown;
     Reason reason_ = Reason::startup;
@@ -114,6 +116,7 @@ public:
     bool animating() const { return next_step_.has_value(); }
 
     void observe(Millis now, const Sample& sample);
+    void observe_reading(Millis now, const PresenceReading& reading);
     void tick(Millis now);
     void reset(Millis now, Reason reason);
     void pause(Millis now, bool value);

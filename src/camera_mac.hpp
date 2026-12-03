@@ -7,6 +7,9 @@ class MacCameraProbe final : public CameraProbe {
 public:
     MacCameraProbe();
     ~MacCameraProbe() override;
+    VerifierCapabilities capabilities() const override {
+        return {"apple-vision", VerifierConsent::platform_prompt, true, true};
+    }
     bool start(std::string_view device, unsigned sensitivity) override;
     std::optional<CameraResult> take_result() override;
     void cancel() override;

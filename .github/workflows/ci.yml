@@ -30,8 +30,15 @@ jobs:
           persist-credentials: false
       - if: runner.os == 'macOS'
         run: test "$(uname -m)" = arm64
-      - if: runner.os != 'macOS'
+      - if: runner.os == 'Linux'
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Stage pinned Windows camera dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./.github/scripts/stage-windows-camera.ps1 build/camera-deps
+          cmake -S . -B build "-DPRESSENSE_CAMERA_DEPS=$PWD/build/camera-deps"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - if: runner.os == 'macOS'
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
       - run: cmake --build build --config Release --parallel
@@ -71,6 +78,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           if ($IsWindows) {
+            Copy-Item "$nativeDir/camera" -Destination $package -Recurse
+            Copy-Item "docs/camera-presence.md" $package
             Compress-Archive -Path $package -DestinationPath "PresSense-windows-x64.zip"
             Expand-Archive -Path "PresSense-windows-x64.zip" -DestinationPath $extracted
           } else {
@@ -83,6 +92,13 @@ jobs:
           $relativeApp = if ($IsMacOS) { "PresSense-portable/PresSense.app/Contents/MacOS/pressense-desktop" } else { "PresSense-portable/pressense-desktop$ext" }
           $application = Join-Path $extracted $relativeApp
           $arguments = "--portable `"$scratchProfile`" --self-test --pipe-fixture `"$fixture`""
+          if ($IsWindows) {
+            $packagedAgent = Join-Path $extracted "PresSense-portable/pressense.exe"
+            & $packagedAgent camera-status
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $packagedAgent camera-self-test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           $test = Start-Process -FilePath $application -ArgumentList $arguments -Wait -PassThru
           if ($test.ExitCode -ne 0) { exit $test.ExitCode }
           if (Test-Path $scratchProfile) { throw "Portable self-test unexpectedly wrote settings" }

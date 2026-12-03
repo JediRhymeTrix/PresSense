@@ -31,7 +31,7 @@ The instructions below describe the sleep-first build on `main`. The tagged alph
 
 Use `--portable ./profile` if you want settings beside the extracted app. Portable mode disables login-launch changes. Packages are unsigned and distributed only inside this private repository.
 
-Camera presence checks on macOS and global keyboard shortcuts on macOS and Windows are available in the development build. [Camera and shortcut setup](docs/camera-presence.md)
+Opt-in camera presence checks and global shortcuts are available on Windows 11 x64 and macOS in development builds. A clear no-person result vetoes radar-triggered display wake until a fresh absence and return. [Camera and shortcut setup](docs/camera-presence.md)
 
 ## Make the desk respond to you
 

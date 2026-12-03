@@ -13,7 +13,7 @@ using Millis = std::uint64_t;
 
 enum class CameraPhase { sleep, wake };
 enum class CameraResult { person, clear, dark, uncertain, denied, busy, missing, timeout, unavailable, limited };
-enum class CameraDecision { waiting, proceed, os_idle };
+enum class CameraDecision { waiting, proceed, os_idle, veto_wake };
 
 struct CameraSettings {
     std::string device;
@@ -30,9 +30,21 @@ std::string_view name(CameraResult result);
 int camera_exit_code(CameraResult result);
 CameraResult camera_result_from_exit(int code);
 
+enum class VerifierConsent { platform_prompt, privacy_settings, synthetic };
+
+struct VerifierCapabilities {
+    std::string_view adapter;
+    VerifierConsent consent;
+    bool selectable_device;
+    bool available;
+};
+
+inline constexpr Millis camera_capture_limit = 1800;
+
 class CameraProbe {
 public:
     virtual ~CameraProbe() = default;
+    virtual VerifierCapabilities capabilities() const = 0;
     virtual bool start(std::string_view device, unsigned sensitivity) = 0;
     virtual std::optional<CameraResult> take_result() = 0;
     virtual void cancel() = 0;

@@ -583,7 +583,7 @@ private:
         if (!serial_) { close(fd); return; }
         fd_ = fd;
         registry_id_ = device->registry_id;
-        const auto generation = sensor_.connect(now_ms());
+        const auto generation = sensor_.connect(now_ms(), device->path);
         bridge_.event(now_ms(), Link::attached);
         canceling_ = true;
         dispatch_source_set_cancel_handler(serial_, ^{
