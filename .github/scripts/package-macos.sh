@@ -10,7 +10,39 @@ plutil -lint "$app/Contents/Info.plist" src/CameraUsage.plist
 codesign --force --sign - --identifier local.pressense.agent "$app/Contents/MacOS/pressense"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
-test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = local.pressense.desktop
-test -n "$(plutil -extract NSCameraUsageDescription raw "$app/Contents/Info.plist")"
-codesign -dv "$app/Contents/MacOS/pressense" 2>&1 | sed -n '/^Identifier=local\.pressense\.agent$/p' | grep -q .
-otool -X -s __TEXT __info_plist "$app/Contents/MacOS/pressense" | xxd -r -p | plutil -extract NSCameraUsageDescription raw -o - - | grep -q PresSense
+echo "Verified signatures for the macOS app and helper"
+python3 - "$app" <<'PY'
+import plistlib
+import subprocess
+import sys
+from pathlib import Path
+
+app = Path(sys.argv[1])
+helper = app / "Contents/MacOS/pressense"
+signature = subprocess.run(
+    ["codesign", "--display", "--verbose=4", helper],
+    capture_output=True, text=True, check=True,
+).stderr
+if "Identifier=local.pressense.agent" not in signature.splitlines():
+    raise SystemExit(f"Unexpected helper signing identity:\n{signature}")
+
+# Read the embedded plist from its Mach-O section without parsing a hex dump.
+sections = subprocess.check_output(["otool", "-l", helper], text=True).split("\nSection\n")
+for section in sections[1:]:
+    fields = dict(line.split(maxsplit=1) for line in section.splitlines() if len(line.split()) == 2)
+    if fields.get("sectname") == "__info_plist" and fields.get("segname") == "__TEXT":
+        with helper.open("rb") as binary:
+            binary.seek(int(fields["offset"]))
+            identity = plistlib.loads(binary.read(int(fields["size"], 16)).rstrip(b"\x00"))
+        break
+else:
+    raise SystemExit("Native camera helper is missing its embedded Info.plist")
+
+for info, expected in (
+    (identity, "local.pressense.agent"),
+    (plistlib.loads((app / "Contents/Info.plist").read_bytes()), "local.pressense.desktop"),
+):
+    if info.get("CFBundleIdentifier") != expected or not info.get("NSCameraUsageDescription"):
+        raise SystemExit(f"Missing camera usage description or identity for {expected}")
+    print(f"Verified {expected} and its camera usage description")
+PY
