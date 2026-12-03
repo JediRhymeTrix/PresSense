@@ -1,3 +1,4 @@
+#include "camera_mac.hpp"
 #include "desktop_bridge.hpp"
 #include "display_groups.hpp"
 #include "session.hpp"
@@ -385,10 +386,28 @@ public:
           actions_(defaults.power, power_), agent_(defaults, display_,
                  group_path ? read_display_groups(group_path) : std::vector<DisplayBinding>{},
                  [&](const char* id) { return std::make_unique<MacDisplay>(id, !bridge.enabled()); },
-                 NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion, &actions_, &power_, display),
+                 NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion, &actions_, &power_, display,
+                 &camera_, [&bridge](Millis time, CameraPhase phase, CameraResult result, Millis elapsed) {
+                     if (!bridge.enabled()) std::cout << "camera " << name(phase) << ' ' << name(result)
+                                                      << ' ' << elapsed << "ms" << std::endl;
+                     else bridge.camera(time, phase, result, elapsed);
+                 }),
           sensor_(agent_), bridge_(bridge) {
+        camera_.on_ready([this] { update(); });
         if (port_ != "auto" && !port_.starts_with("/dev/cu.")) {
             throw std::runtime_error("use auto or an exact /dev/cu.* callout path");
+        }
+    }
+
+    void desktop_control(char command) {
+        if (command == 'P' || command == 'R') {
+            if (command == 'P') agent_.display_woke();
+            inhibit(manual, command == 'P');
+        } else {
+            try {
+                agent_.controls(now_ms(), bind_wake_route(read_config(profile_.c_str()), port_));
+                update();
+            } catch (const std::exception&) {}
         }
     }
 
@@ -434,6 +453,7 @@ public:
             detach();
         });
         watch(NSWorkspaceWillSleepNotification, true, ^{ inhibit(sleeping, true); });
+        watch(NSWorkspaceScreensDidWakeNotification, true, ^{ agent_.display_woke(); update(); });
         watch(NSWorkspaceDidWakeNotification, true, ^{ inhibit(sleeping, false); });
         watch(NSWorkspaceSessionDidResignActiveNotification, true, ^{ inhibit(inactive, true); });
         watch(NSWorkspaceSessionDidBecomeActiveNotification, true, ^{ inhibit(inactive, false); });
@@ -471,7 +491,7 @@ private:
 
     void menu() {
         commands_ = [PresSenseCommands new];
-        commands_.togglePause = ^{ inhibit(manual, !(holds_ & manual)); };
+        commands_.togglePause = ^{ desktop_control(holds_ & manual ? 'R' : 'P'); };
         commands_.reloadProfile = ^{ reload(); };
         commands_.openProfile = ^{
             auto* url = [NSURL fileURLWithFileSystemRepresentation:profile_.c_str()
@@ -622,6 +642,7 @@ private:
     MacDisplay display_;
     NativePresenceActions power_;
     PresenceActions actions_;
+    MacCameraProbe camera_;
     DisplayFleet agent_;
     SensorSession<DisplayFleet> sensor_;
     DesktopBridge& bridge_;
@@ -670,6 +691,10 @@ int live(const char* port, const char* config, const char* display, const char* 
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         MacHost host(port, config, display, group_path, bind_wake_route(read_config(config), port), bridge);
         host.start();
+        bridge.on_control([&host](char command) {
+            auto* target = &host;
+            dispatch_async(dispatch_get_main_queue(), ^{ target->desktop_control(command); });
+        });
         bridge.on_stop([] {
             dispatch_async(dispatch_get_main_queue(), ^{
                 [NSApp stop:nil];
@@ -679,6 +704,7 @@ int live(const char* port, const char* config, const char* display, const char* 
             });
         });
         [NSApp run];
+        bridge.on_control({});
         bridge.on_stop({});
     }
     return 0;

@@ -66,6 +66,10 @@ jobs:
           $extracted = Join-Path $PWD "build/extracted"
           New-Item -ItemType Directory $package, $extracted | Out-Null
           Copy-Item "$nativeDir/pressense$ext", "desktop/target/release/pressense-desktop$ext", "config.example.conf", "docs/START-HERE.md" $package
+          if ($IsMacOS) {
+            bash .github/scripts/package-macos.sh "$package"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           if ($IsWindows) {
             Compress-Archive -Path $package -DestinationPath "PresSense-windows-x64.zip"
             Expand-Archive -Path "PresSense-windows-x64.zip" -DestinationPath $extracted
@@ -76,7 +80,8 @@ jobs:
             tar -xzf "PresSense-$platform.tar.gz" -C $extracted
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          $application = Join-Path $extracted "PresSense-portable/pressense-desktop$ext"
+          $relativeApp = if ($IsMacOS) { "PresSense-portable/PresSense.app/Contents/MacOS/pressense-desktop" } else { "PresSense-portable/pressense-desktop$ext" }
+          $application = Join-Path $extracted $relativeApp
           $arguments = "--portable `"$scratchProfile`" --self-test --pipe-fixture `"$fixture`""
           $test = Start-Process -FilePath $application -ArgumentList $arguments -Wait -PassThru
           if ($test.ExitCode -ne 0) { exit $test.ExitCode }

@@ -37,7 +37,8 @@ public:
     DisplayFleet(Config defaults, Display& primary, std::vector<DisplayBinding> bindings,
                  const OpenDisplay& open, bool force_reduced_motion = false,
                  PresenceActions* actions = nullptr, DisplayPower* power = nullptr,
-                 const char* primary_id = nullptr);
+                 const char* primary_id = nullptr, CameraProbe* camera = nullptr,
+                 CameraGate::Report camera_report = {});
     ~DisplayFleet();
     DisplayFleet(const DisplayFleet&) = delete;
     DisplayFleet& operator=(const DisplayFleet&) = delete;
@@ -48,6 +49,9 @@ public:
     void reset(Millis now, Reason reason);
     void pause(Millis now, bool value);
     void session_locked(Millis now, bool value);
+    void display_woke();
+    void manual_pause(Millis now, bool value);
+    void controls(Millis now, const Config& config);
     std::optional<Millis> deadline() const;
     bool display_ok() const;
     bool paused() const { return primary_.paused(); }
@@ -71,12 +75,14 @@ private:
     PresenceActions* actions_;
     DisplayPower* power_;
     Config defaults_;
+    CameraGate camera_;
     std::vector<Output> outputs_;
     std::vector<std::string> selected_;
     bool locked_ = false;
     bool armed_ = false;
     bool attempted_ = false;
     bool pre_sleep_ = false;
+    bool suppress_effect_ = false;
     bool sleeping_ = false;
     bool fallback_ = false;
     bool backend_failed_ = false;

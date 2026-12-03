@@ -313,6 +313,170 @@ void lock_grace_keeps_return_cancellable() {
     check(power.wakes == 1 && lock.attempts == 1);
 }
 
+class FakeCamera final : public CameraProbe {
+public:
+    bool start(std::string_view device, unsigned sensitivity) override {
+        check(device == "test-camera" && !open);
+        ++starts;
+        level = sensitivity;
+        open = true;
+        return true;
+    }
+    std::optional<CameraResult> take_result() override { return result; }
+    void cancel() override {
+        if (open) ++closes;
+        open = false;
+        result.reset();
+    }
+
+    std::optional<CameraResult> result;
+    unsigned level = 0;
+    unsigned starts = 0;
+    unsigned closes = 0;
+    bool open = false;
+};
+
+Config camera_config(bool sleep, bool wake) {
+    Config config;
+    config.absence_ms = 1000;
+    config.stale_ms = 2000;
+    config.wake_route_port = "replay";
+    config.camera.master = true;
+    config.camera.device = "test-camera";
+    config.camera.before_sleep = sleep;
+    config.camera.before_wake = wake;
+    config.camera.sleep_sensitivity = 73;
+    config.camera.wake_sensitivity = 39;
+    return config;
+}
+
+void camera_veto_and_cancellation() {
+    auto config = camera_config(true, false);
+    FakeCamera probe;
+    MockDisplay desk;
+    ScreenPower power;
+    std::vector<std::pair<CameraResult, Millis>> reports;
+    DisplayFleet fleet(config, desk, {}, {}, false, nullptr, &power, "desk", &probe,
+        [&](Millis, CameraPhase phase, CameraResult result, Millis elapsed) {
+            check(phase == CameraPhase::sleep);
+            reports.emplace_back(result, elapsed);
+        });
+    departure(fleet, 0);
+    check(probe.starts == 0);
+    fleet.observe(1100, {});
+    check(probe.open && probe.level == 73 && !power.sleeps);
+    probe.result = CameraResult::person;
+    fleet.tick(1170);
+    check(!probe.open && !power.sleeps && reports.size() == 1);
+    check(reports.back() == std::pair{CameraResult::person, Millis{70}});
+    for (Millis now = 2000; now <= 16100; now += 1000) fleet.observe(now, {});
+    check(probe.starts == 1);
+    fleet.tick(16170);
+    check(probe.starts == 2 && probe.open);
+    probe.result = CameraResult::person;
+    fleet.tick(16200);
+    for (Millis now = 17000; now <= 39000; now += 1000) fleet.observe(now, {});
+    check(probe.starts == 2 && probe.closes == 2 && !power.sleeps && !fleet.display_ok());
+
+    departure(fleet, 40000);
+    fleet.observe(41100, {});
+    check(probe.open);
+    fleet.observe(41120, occupied());
+    check(!probe.open && reports.size() == 2);
+    fleet.observe(41210, occupied());
+    departure(fleet, 45000);
+    fleet.observe(46100, {});
+    check(probe.open);
+    fleet.reset(46120, Reason::disconnected);
+    check(!probe.open && !fleet.deadline() && !power.sleeps);
+}
+
+void camera_wake_cannot_trap() {
+    auto config = camera_config(false, true);
+    FakeCamera probe;
+    MockDisplay desk;
+    ScreenPower power;
+    std::optional<CameraResult> last;
+    DisplayFleet fleet(config, desk, {}, {}, false, nullptr, &power, "desk", &probe,
+        [&](Millis, CameraPhase phase, CameraResult result, Millis) {
+            check(phase == CameraPhase::wake);
+            last = result;
+        });
+    departure(fleet, 0);
+    fleet.observe(1100, {});
+    check(power.sleeps == 1 && !probe.starts);
+    fleet.observe(1200, occupied());
+    check(!probe.open && !power.wakes);
+    fleet.observe(1280, occupied());
+    check(probe.open && probe.level == 39);
+    probe.result = CameraResult::clear;
+    fleet.tick(1300);
+    check(last == CameraResult::clear && !power.wakes && !probe.open);
+    fleet.tick(2299);
+    check(!power.wakes);
+    fleet.tick(2300);
+    check(power.wakes == 1 && probe.starts == 1);
+
+    departure(fleet, 4800);
+    fleet.observe(5900, {});
+    fleet.observe(6000, occupied());
+    fleet.observe(6080, occupied());
+    check(probe.open && power.sleeps == 2);
+    probe.result = CameraResult::denied;
+    fleet.tick(6120);
+    check(power.wakes == 2 && last == CameraResult::denied);
+
+    departure(fleet, 28000);
+    fleet.observe(29100, {});
+    fleet.observe(29200, occupied());
+    fleet.observe(29280, occupied());
+    check(probe.open);
+    fleet.manual_pause(29300, true);
+    check(fleet.paused() && !probe.open && power.wakes == 2 && !fleet.deadline());
+    fleet.observe(29400, occupied());
+    fleet.tick(31000);
+    check(power.wakes == 2);
+    fleet.manual_pause(31001, false);
+    check(fleet.presence().state() == State::unknown && power.wakes == 2);
+
+    departure(fleet, 32000);
+    fleet.observe(33100, {});
+    fleet.observe(33200, occupied());
+    fleet.observe(33280, occupied());
+    check(probe.open);
+    fleet.display_woke(); // Ordinary keyboard/user wake cancels a pending confirmation.
+    check(!probe.open);
+    fleet.tick(35090);
+    check(power.wakes == 2);
+}
+
+void camera_failures_and_independent_switches() {
+    FakeCamera probe;
+    auto settings = camera_config(true, true).camera;
+    std::vector<CameraResult> reports;
+    CameraGate gate(&probe, [&](Millis, CameraPhase, CameraResult result, Millis) { reports.push_back(result); });
+    check(gate.check(0, CameraPhase::sleep, settings) == CameraDecision::waiting);
+    check(gate.check(1800, CameraPhase::sleep, settings) == CameraDecision::os_idle);
+    check(reports.back() == CameraResult::timeout && !probe.open);
+    check(gate.check(2000, CameraPhase::wake, settings) == CameraDecision::proceed);
+    check(reports.back() == CameraResult::limited && probe.starts == 1);
+    for (auto result : {CameraResult::dark, CameraResult::busy, CameraResult::missing, CameraResult::uncertain}) {
+        const auto now = 22000 * (reports.size() + 1);
+        check(gate.check(now, CameraPhase::sleep, settings) == CameraDecision::waiting);
+        probe.result = result;
+        check(gate.check(now + 20, CameraPhase::sleep, settings) == CameraDecision::os_idle);
+        check(reports.back() == result && !probe.open);
+    }
+    settings.master = false;
+    check(gate.check(200000, CameraPhase::sleep, settings) == CameraDecision::proceed);
+    check(gate.check(200001, CameraPhase::wake, settings) == CameraDecision::proceed);
+    check(settings.before_sleep && settings.before_wake);
+    settings.master = true;
+    check(gate.check(200010, CameraPhase::wake, settings) == CameraDecision::waiting);
+    gate.cancel();
+    check(!probe.open && !gate.deadline());
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -321,4 +485,7 @@ int main(int argc, char** argv) {
     reversible_sleep(argv[1]);
     transient_group_and_fail_open();
     lock_grace_keeps_return_cancellable();
+    camera_veto_and_cancellation();
+    camera_wake_cannot_trap();
+    camera_failures_and_independent_switches();
 }

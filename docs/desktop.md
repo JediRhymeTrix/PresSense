@@ -15,6 +15,7 @@ Use the `.exe` suffix on Windows. The Visual Studio generator places the agent u
 
 ## Operate
 
+- [Camera presence checks and keyboard shortcuts](camera-presence.md) cover optional confirmation, consent, and live pause.
 - **Live telemetry** shows presence, USB ownership, gate energies and the display status. Only its focused, visible view subscribes. Changing tabs, unfocusing, minimizing, hiding, or closing ends the stream. A new subscription receives a current link snapshot and waits for a fresh valid sample. The pipe carries no serial IDs or persistent samples.
 - **Effects** edits the local preset. Opacity, motion reduction, curves, and black point affect the optional pre-sleep SDR transition. New profiles use no transition. The overlay clears before sleep. Preview uses an artificial ramp and preserves display calibration. Distance mode adds near and far gate controls.
 - **Devices & updates** discovers supported USB data ports, guides initial setup, and offers redacted local troubleshooting. The USB ID cannot establish the board variant or prove a firmware version. First installation follows the [manual firmware guide](getting-started.md). Establish a fresh radar heartbeat before enabling display sleep.

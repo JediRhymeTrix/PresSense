@@ -10,12 +10,16 @@ pub const SUPPORTED: bool = cfg!(any(windows, target_os = "macos"));
 pub enum Action {
     Open,
     Restore,
+    CameraSettings,
+    Shortcut(usize),
     Quit,
 }
 
 #[cfg(any(windows, target_os = "macos"))]
 pub struct Tray {
-    _native: tray_icon::TrayIcon,
+    native: tray_icon::TrayIcon,
+    pause: tray_icon::menu::CheckMenuItem,
+    camera: tray_icon::menu::CheckMenuItem,
 }
 #[cfg(not(any(windows, target_os = "macos")))]
 pub struct Tray;
@@ -29,6 +33,8 @@ impl Tray {
                 let action = match event.id.0.as_str() {
                     "pressense.open" => Action::Open,
                     "pressense.pause" => Action::Restore,
+                    "pressense.camera" => Action::Shortcut(1),
+                    "pressense.camera.settings" => Action::CameraSettings,
                     "pressense.quit" => Action::Quit,
                     _ => return,
                 };
@@ -44,13 +50,29 @@ impl Tray {
     #[cfg(any(windows, target_os = "macos"))]
     pub fn open() -> Result<Self, String> {
         use tray_icon::{
-            menu::{Menu, MenuItem},
+            menu::{CheckMenuItem, Menu, MenuItem},
             Icon, TrayIconBuilder,
         };
         let menu = Menu::new();
+        let pause = CheckMenuItem::with_id(
+            "pressense.pause",
+            "Pause presence monitoring",
+            true,
+            false,
+            None,
+        );
+        let camera = CheckMenuItem::with_id(
+            "pressense.camera",
+            "Use camera for presence checks",
+            cfg!(target_os = "macos"),
+            false,
+            None,
+        );
         menu.append_items(&[
             &MenuItem::with_id("pressense.open", "Open PresSense", true, None),
-            &MenuItem::with_id("pressense.pause", "Restore and pause", true, None),
+            &pause,
+            &camera,
+            &MenuItem::with_id("pressense.camera.settings", "Camera settings…", true, None),
             &MenuItem::with_id("pressense.quit", "Quit PresSense", true, None),
         ])
         .map_err(|error| error.to_string())?;
@@ -73,9 +95,23 @@ impl Tray {
             .with_tooltip("PresSense")
             .with_icon_as_template(cfg!(target_os = "macos"))
             .build()
-            .map(|native| Self { _native: native })
+            .map(|native| Self {
+                native,
+                pause,
+                camera,
+            })
             .map_err(|error| error.to_string())
     }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn status(&self, paused: bool, camera: bool, text: &str) {
+        self.pause.set_checked(paused);
+        self.camera.set_checked(cfg!(target_os = "macos") && camera);
+        let _ = self.native.set_tooltip(Some(text));
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub fn status(&self, _: bool, _: bool, _: &str) {}
 
     #[cfg(not(any(windows, target_os = "macos")))]
     pub fn open() -> Result<Self, String> {

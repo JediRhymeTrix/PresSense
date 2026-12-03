@@ -495,6 +495,7 @@ struct Control {
     bool manual = false;
     bool reset = false;
     bool reload = false;
+    bool feature_reload = false;
     bool status = false;
     bool calibrate = false;
 
@@ -545,6 +546,13 @@ LRESULT CALLBACK control_proc(HWND window, UINT message, WPARAM wparam, LPARAM l
         return TRUE;
     case WM_SETTINGCHANGE:
         controls->reload = true;
+        return 0;
+    case WM_APP + 6:
+        if (wparam == 'C') controls->feature_reload = true;
+        else {
+            controls->manual = wparam == 'P';
+            controls->reset = true;
+        }
         return 0;
     case WM_HOTKEY:
         if (wparam == pause_key) { controls->manual = !controls->manual; controls->reset = true; }
@@ -660,6 +668,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
         return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0) && !animations;
     };
     auto config = bind_wake_route(read_config(config_path), port);
+    config.camera.master = false;
     if ((monitor_path || group_path) && !SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
         system_error("enabling per-monitor DPI awareness");
     }
@@ -689,10 +698,10 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                                                      DEVICE_NOTIFY_WINDOW_HANDLE);
     if (!notifications.com && !bridge.enabled()) std::cerr << "COM arrival notifications unavailable.\n";
     constexpr UINT modifiers = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
-    if (!RegisterHotKey(control.value, pause_key, modifiers, VK_F9) ||
+    if (!bridge.enabled() && (!RegisterHotKey(control.value, pause_key, modifiers, VK_F9) ||
         !RegisterHotKey(control.value, reload_key, modifiers, VK_F10) ||
         !RegisterHotKey(control.value, status_key, modifiers, VK_F11) ||
-        !RegisterHotKey(control.value, calibration_key, modifiers, VK_F8)) {
+        !RegisterHotKey(control.value, calibration_key, modifiers, VK_F8))) {
         system_error("registering Ctrl+Alt+F8 through F11");
     }
 
@@ -702,6 +711,9 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
     DisplayFleet agent(config, display, group_path ? read_display_groups(group_path) : std::vector<DisplayBinding>{},
         [&](const char* id) { return std::make_unique<NativeDisplay>(id, !bridge.enabled()); },
         system_reduced_motion(), &actions, &power, monitor_path);
+    bridge.on_control([window = control.value](char command) {
+        PostMessageW(window, WM_APP + 6, static_cast<WPARAM>(command), 0);
+    });
     bridge.on_stop([window = control.value] { PostMessageW(window, WM_CLOSE, 0, 0); });
     SensorSession sensor(agent);
     std::uint64_t generation = 0;
@@ -766,6 +778,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 DispatchMessageW(&message);
             }
             if (controls.quit) {
+                bridge.on_control({});
                 bridge.on_stop({});
                 release();
                 return 0;
@@ -795,7 +808,8 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
             }
             if (controls.reset) {
                 calibration.reset();
-                agent.pause(GetTickCount64(), controls.paused());
+                if (controls.manual) agent.manual_pause(GetTickCount64(), true);
+                else agent.pause(GetTickCount64(), controls.paused());
                 bridge.event(GetTickCount64(), agent.paused() ? Link::hold : serial ? Link::resumed : Link::lost);
                 trace_state();
                 sensor.flush();
@@ -810,10 +824,19 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 controls.acquire = false;
                 if (!serial) acquire();
             }
+            if (controls.feature_reload) {
+                controls.feature_reload = false;
+                try {
+                    auto candidate = bind_wake_route(read_config(config_path), port);
+                    candidate.camera.master = false;
+                    agent.controls(GetTickCount64(), candidate);
+                } catch (const std::exception&) {}
+            }
             if (controls.reload) {
                 controls.reload = false;
                 try {
                     auto candidate = bind_wake_route(read_config(config_path), port);
+                    candidate.camera.master = false;
                     agent.reconfigure(GetTickCount64(), candidate, system_reduced_motion());
                     config = candidate;
                     calibration.reset();

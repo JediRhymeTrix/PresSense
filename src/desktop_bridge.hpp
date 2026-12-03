@@ -26,11 +26,17 @@ class DesktopBridge {
         bool display_ok;
         Sample sample;
     };
+    struct CameraReading {
+        CameraPhase phase;
+        CameraResult verdict;
+        Millis elapsed;
+    };
     struct Record {
         std::uint64_t epoch;
         Millis timestamp;
         Link link;
         std::optional<Reading> reading;
+        std::optional<CameraReading> camera;
     };
 
 public:
@@ -51,14 +57,29 @@ public:
         if (stop_handler_) stop_handler_();
     }
 
+    void on_control(std::function<void(char)> callback) {
+        const std::lock_guard lock(mutex_);
+        control_handler_ = std::move(callback);
+        if (manual_ && control_handler_) control_handler_(*manual_);
+        if (controls_changed_ && control_handler_) control_handler_('C');
+    }
+
+    void control(char command) {
+        const std::lock_guard lock(mutex_);
+        if (command != 'C') manual_ = command;
+        else controls_changed_ = true;
+        if (control_handler_) control_handler_(command);
+    }
+
     void subscribe(std::uint64_t epoch) {
         const std::lock_guard lock(mutex_);
         epoch_.store(epoch, std::memory_order_release);
         status_.reset();
         reading_.reset();
+        camera_.reset();
         last_.reset();
         if (epoch) {
-            status_ = Record{epoch, timestamp_, link_, std::nullopt};
+            status_ = Record{epoch, timestamp_, link_, std::nullopt, std::nullopt};
             ready_.notify_one();
         }
     }
@@ -70,8 +91,9 @@ public:
         timestamp_ = time;
         const auto epoch = epoch_.load(std::memory_order_relaxed);
         if (!epoch) return;
-        status_ = Record{epoch, time, event, std::nullopt};
+        status_ = Record{epoch, time, event, std::nullopt, std::nullopt};
         reading_.reset();
+        camera_.reset();
         last_.reset();
         ready_.notify_one();
     }
@@ -83,8 +105,17 @@ public:
         if (epoch != epoch_.load(std::memory_order_relaxed) || (last_ && time - *last_ < 125)) return;
         const auto& presence = agent.presence();
         reading_ = Record{epoch, time, link_, Reading{
-            presence.state(), presence.gate().value_or(-1), agent.display_ok(), sample}};
+            presence.state(), presence.gate().value_or(-1), agent.display_ok(), sample}, std::nullopt};
         last_ = time;
+        ready_.notify_one();
+    }
+
+    void camera(Millis time, CameraPhase phase, CameraResult verdict, Millis elapsed) {
+        const auto epoch = epoch_.load(std::memory_order_acquire);
+        if (!epoch) return;
+        const std::lock_guard lock(mutex_);
+        if (epoch != epoch_.load(std::memory_order_relaxed)) return;
+        camera_ = Record{epoch, time, link_, std::nullopt, CameraReading{phase, verdict, elapsed}};
         ready_.notify_one();
     }
 
@@ -102,8 +133,8 @@ public:
 private:
     std::optional<Record> next(bool wait) {
         std::unique_lock lock(mutex_);
-        if (wait) ready_.wait(lock, [&] { return stopping() || status_ || reading_; });
-        auto& slot = status_ ? status_ : reading_;
+        if (wait) ready_.wait(lock, [&] { return stopping() || status_ || camera_ || reading_; });
+        auto& slot = status_ ? status_ : camera_ ? camera_ : reading_;
         auto record = slot;
         slot.reset();
         return record;
@@ -116,6 +147,8 @@ private:
             out << "frame " << name(value->state) << ' ' << value->gate << ' ' << value->display_ok;
             for (auto energy : value->sample.motion) out << ' ' << int(energy);
             for (auto energy : value->sample.still) out << ' ' << int(energy);
+        } else if (const auto& camera = record.camera) {
+            out << "camera " << name(camera->phase) << ' ' << name(camera->verdict) << ' ' << camera->elapsed;
         } else {
             out << link_labels[static_cast<std::size_t>(record.link)];
         }
@@ -126,6 +159,9 @@ private:
     std::atomic<std::uint64_t> epoch_{0};
     std::atomic<bool> stop_requested_{false};
     std::function<void()> stop_handler_;
+    std::function<void(char)> control_handler_;
+    std::optional<char> manual_;
+    bool controls_changed_ = false;
     std::mutex mutex_;
     std::condition_variable ready_;
     Link link_ = Link::lost;
@@ -133,6 +169,7 @@ private:
     std::optional<Millis> last_;
     std::optional<Record> status_;
     std::optional<Record> reading_;
+    std::optional<Record> camera_;
 };
 
 inline void start_desktop_io(std::shared_ptr<DesktopBridge> bridge) {
@@ -147,6 +184,7 @@ inline void start_desktop_io(std::shared_ptr<DesktopBridge> bridge) {
                 continue;
             }
             if (length == 1 && line[0] == 'U') bridge->subscribe(0);
+            if (length == 1 && (line[0] == 'P' || line[0] == 'R' || line[0] == 'C')) bridge->control(line[0]);
             if (length > 2 && length < line.size() && line[0] == 'S' && line[1] == ' ') {
                 std::uint64_t epoch = 0;
                 const auto end = line.data() + length;

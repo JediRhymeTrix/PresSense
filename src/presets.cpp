@@ -67,6 +67,12 @@ void config_text(std::ostream& out, const Config& config) {
         << "\nkeep_awake_system=" << (config.power.system ? "true" : "false")
         << "\naway_action=" << (config.away_action == AwayAction::sleep ? "sleep" : "os_idle")
         << "\nwake_route_port=" << config.wake_route_port
+        << "\ncamera_master=" << (config.camera.master ? "true" : "false")
+        << "\ncamera_device=" << config.camera.device
+        << "\ncamera_pre_sleep=" << (config.camera.before_sleep ? "true" : "false")
+        << "\ncamera_pre_wake=" << (config.camera.before_wake ? "true" : "false")
+        << "\ncamera_sleep_sensitivity=" << config.camera.sleep_sensitivity
+        << "\ncamera_wake_sensitivity=" << config.camera.wake_sensitivity
         << "\nauto_lock_ms=" << config.power.lock_ms << '\n';
 }
 

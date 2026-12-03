@@ -3,6 +3,7 @@
 mod app;
 mod native;
 mod platform;
+mod shortcuts;
 mod telemetry;
 mod updates;
 
@@ -110,7 +111,7 @@ fn pipe_test(path: &Path) -> Result<(), String> {
                 .recv_timeout(timeout)
                 .map_err(|error| error.to_string())?;
             if status.0 != epoch
-                || status.2 != Event::Attached
+                || !matches!(status.2, Event::Attached | Event::Resumed)
                 || data.0 != epoch
                 || !matches!(data.2, Event::Sample(_))
             {
@@ -121,7 +122,28 @@ fn pipe_test(path: &Path) -> Result<(), String> {
             Ok(())
         };
         subscribe(stdin, 1)?;
-        writeln!(stdin, "U").map_err(|error| error.to_string())?;
+        let expect = |event: Event| -> Result<(), String> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let record = receive
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .map_err(|_| format!("Missing native pipe event {event:?}"))?;
+                if record.2 == event {
+                    return Ok(());
+                }
+            }
+        };
+        writeln!(stdin, "P").map_err(|error| error.to_string())?;
+        expect(Event::Held)?;
+        writeln!(stdin, "R").map_err(|error| error.to_string())?;
+        expect(Event::Resumed)?;
+        writeln!(stdin, "C").map_err(|error| error.to_string())?;
+        expect(Event::Camera(telemetry::CameraCheck {
+            phase: "sleep",
+            result: "dark",
+            elapsed: 73,
+        }))?;
+        writeln!(stdin, "U\nC").map_err(|error| error.to_string())?;
         std::thread::sleep(short);
         while receive.try_recv().is_ok() {}
         if !quiet() {
@@ -149,7 +171,7 @@ fn pipe_test(path: &Path) -> Result<(), String> {
     }
     let _ = reader.join();
     if result.is_ok() {
-        println!("Real native pipe passed subscribe, unsubscribe, new-epoch and EOF checks");
+        println!("Real native pipe passed pause, resume, camera status, subscribe, unsubscribe, new-epoch and EOF checks");
     }
     result
 }

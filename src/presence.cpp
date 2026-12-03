@@ -105,6 +105,23 @@ void setting(Config& config, std::string_view key, std::string_view value) {
         if (value == "sleep") config.away_action = AwayAction::sleep;
         else if (value == "os_idle") config.away_action = AwayAction::os_idle;
         else throw std::runtime_error("away_action must be sleep or os_idle");
+    } else if (key == "camera_device") {
+        value = trim(value);
+        if (!value.empty() && (value.size() != 64 || std::any_of(value.begin(), value.end(), [](char c) {
+            return !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f');
+        }))) throw std::runtime_error("select a camera ID returned by pressense cameras");
+        config.camera.device = value;
+    } else if (key == "camera_master") {
+        value = trim(value);
+        if (value != "true" && value != "false") throw std::runtime_error("camera_master must be true or false");
+        config.camera.master = value == "true";
+    } else if (key == "camera_pre_sleep" || key == "camera_pre_wake") {
+        value = trim(value);
+        if (value != "true" && value != "false") throw std::runtime_error("camera check must be true or false");
+        (key == "camera_pre_sleep" ? config.camera.before_sleep : config.camera.before_wake) = value == "true";
+    } else if (key == "camera_sleep_sensitivity" || key == "camera_wake_sensitivity") {
+        (key == "camera_sleep_sensitivity" ? config.camera.sleep_sensitivity : config.camera.wake_sensitivity) =
+            static_cast<unsigned>(number(value, 1, 100));
     } else if (key == "wake_route_port") {
         value = trim(value);
         if (value.size() > 128 || std::any_of(value.begin(), value.end(), [](unsigned char byte) {

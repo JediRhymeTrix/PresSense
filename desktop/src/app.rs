@@ -7,6 +7,7 @@ use eframe::egui::{self, Color32, Frame, RichText, Sense, Stroke, Vec2};
 use crate::{
     native::{self, Live, Paths, Preferences, DEFAULT_PROFILE},
     platform::{self, Action, Tray},
+    shortcuts::{self, Shortcuts},
     telemetry::{Event, Frame as Reading, Link, Presence, Sensor, View},
     updates::{self, Candidate, Channel},
 };
@@ -158,6 +159,12 @@ pub struct Desktop {
     displays: String,
     tray: Option<Tray>,
     tray_rx: mpsc::Receiver<Action>,
+    action_tx: mpsc::Sender<Action>,
+    registered_keys: Option<Shortcuts>,
+    active_keys: std::collections::BTreeMap<String, String>,
+    cameras: Vec<(String, String)>,
+    camera_task: Option<mpsc::Receiver<String>>,
+    jump_to_camera: bool,
     hidden: bool,
     closing: bool,
     login: bool,
@@ -257,7 +264,7 @@ impl Desktop {
             DEFAULT_PROFILE.into()
         }));
         let (send, tray_rx) = mpsc::channel();
-        Tray::bind(ctx, send);
+        Tray::bind(ctx, send.clone());
         let login = !paths.portable && platform::login_enabled();
         let mut app = Self {
             paths,
@@ -267,6 +274,12 @@ impl Desktop {
             login,
             notice,
             tray_rx,
+            action_tx: send,
+            registered_keys: None,
+            active_keys: Default::default(),
+            cameras: Vec::new(),
+            camera_task: None,
+            jump_to_camera: false,
             page: Page::Live,
             live: None,
             replay: None,
@@ -286,6 +299,8 @@ impl Desktop {
             check: None,
         };
         app.apply_tray();
+        app.apply_shortcuts(ctx);
+        app.refresh_tray();
         if demo {
             app.demo();
         } else {
@@ -322,6 +337,243 @@ impl Desktop {
             }
         } else {
             self.tray = None;
+        }
+    }
+
+    fn apply_shortcuts(&mut self, ctx: &egui::Context) -> bool {
+        if self.prefs.shortcuts == self.active_keys {
+            return true;
+        }
+        self.registered_keys = None;
+        match Shortcuts::register(&self.prefs.shortcuts, ctx, self.action_tx.clone()) {
+            Ok(keys) => {
+                self.active_keys.clone_from(&self.prefs.shortcuts);
+                self.registered_keys = keys;
+                true
+            }
+            Err(error) => {
+                self.notice = error;
+                self.registered_keys =
+                    Shortcuts::register(&self.active_keys, ctx, self.action_tx.clone())
+                        .unwrap_or(None);
+                false
+            }
+        }
+    }
+
+    fn refresh_tray(&self) {
+        if let Some(tray) = &self.tray {
+            let profile = Profile(
+                local_profile(&self.paths.profile).unwrap_or_else(|_| DEFAULT_PROFILE.into()),
+            );
+            tray.status(
+                self.prefs.paused || self.live.is_none(),
+                profile.value("camera_master") == "true",
+                if self.notice.is_empty() {
+                    "PresSense"
+                } else {
+                    &self.notice
+                },
+            );
+        }
+    }
+
+    fn toggle_presence(&mut self, ctx: &egui::Context) {
+        if self.live.is_none() {
+            self.prefs.paused = false;
+            self.start(ctx);
+            self.refresh_tray();
+            return;
+        }
+        let pause = !self.prefs.paused;
+        if let Some(live) = &mut self.live {
+            if let Err(error) = live.control(if pause { 'P' } else { 'R' }) {
+                self.notice = error;
+                self.refresh_tray();
+                return;
+            }
+        }
+        self.prefs.paused = pause;
+        self.notice = match self.save_preferences() {
+            Ok(()) if pause => "Presence monitoring paused.".into(),
+            Ok(()) => "Presence monitoring resumed. Waiting for fresh radar data.".into(),
+            Err(error) => error,
+        };
+        self.refresh_tray();
+    }
+
+    fn toggle_feature(&mut self, index: usize, ctx: &egui::Context) {
+        if !shortcuts::supported(index) {
+            return;
+        }
+        if index == 0 {
+            self.toggle_presence(ctx);
+            return;
+        }
+        let (key, title) = shortcuts::FEATURES[index];
+        // Apply only the chosen saved setting. Keep other unsaved edits in the Settings view.
+        let mut saved =
+            Profile(local_profile(&self.paths.profile).unwrap_or_else(|_| DEFAULT_PROFILE.into()));
+        let (enabled, value) = match key {
+            "away_action" => {
+                let enable = saved.value(key) != "sleep";
+                (enable, if enable { "sleep" } else { "os_idle" }.into())
+            }
+            "auto_lock_ms" => {
+                let duration = saved.number(key);
+                if duration > 0 {
+                    self.prefs.lock_grace_ms = duration;
+                    (false, "0".into())
+                } else {
+                    let grace = if self.prefs.lock_grace_ms > 0 {
+                        self.prefs.lock_grace_ms
+                    } else {
+                        30000
+                    };
+                    (true, grace.to_string())
+                }
+            }
+            _ => {
+                let enable = saved.value(key) != "true";
+                (enable, enable.to_string())
+            }
+        };
+        saved.set(key, &value);
+        let result = native::save_profile(&self.paths, &saved.0).and_then(|()| {
+            self.profile.set(key, &value);
+            if let Some(live) = &mut self.live {
+                live.control('C')?;
+                live.screen_sleep = saved.screen_sleep(&self.prefs);
+            }
+            self.save_preferences()
+        });
+        self.notice = match result {
+            Ok(()) => format!(
+                "{} {}.",
+                title.trim_start_matches("Toggle "),
+                if enabled { "on" } else { "off" }
+            ),
+            Err(error) => error,
+        };
+        self.refresh_tray();
+    }
+
+    fn camera_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let heading = ui.strong("Camera presence checks");
+        if self.jump_to_camera {
+            self.jump_to_camera = false;
+            heading.scroll_to_me(Some(egui::Align::TOP));
+        }
+        if !cfg!(target_os = "macos") {
+            muted(ui, "Live camera checks are currently available on macOS. Radar and ordinary display wake still work on this platform.");
+            return;
+        }
+        muted(ui, "The camera stays closed between checks. PresSense checks for a person locally without recording or identifying anyone.");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Find cameras").clicked() {
+                match native::camera_devices(&self.paths.agent) {
+                    Ok(cameras) => {
+                        self.notice = if cameras.is_empty() { "No cameras found. Connect a data-capable camera and check System Settings.".into() } else { "Choose a camera, then grant access and test it.".into() };
+                        self.cameras = cameras;
+                    }
+                    Err(error) => self.notice = error,
+                }
+            }
+            if ui.add_enabled(self.camera_task.is_none(), egui::Button::new("Grant camera access")).clicked() {
+                self.begin_camera_task(ctx, true);
+            }
+            if ui.add_enabled(self.camera_task.is_none() && (self.live.is_none() || self.prefs.paused) && !self.profile.value("camera_device").is_empty(), egui::Button::new("Test camera")).clicked() {
+                self.begin_camera_task(ctx, false);
+            }
+        });
+        let mut choice = self.profile.value("camera_device").to_owned();
+        let title = self
+            .cameras
+            .iter()
+            .find(|(id, _)| *id == choice)
+            .map(|(_, label)| label.as_str())
+            .unwrap_or(if choice.is_empty() {
+                "Select a camera"
+            } else {
+                "Saved camera"
+            });
+        egui::ComboBox::from_id_salt("presence-camera")
+            .selected_text(title)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut choice, String::new(), "No camera");
+                for (id, label) in &self.cameras {
+                    ui.selectable_value(&mut choice, id.clone(), label);
+                }
+            });
+        if choice != self.profile.value("camera_device") {
+            self.profile.set("camera_device", &choice);
+        }
+
+        let mut master = self.profile.value("camera_master") == "true";
+        if ui
+            .checkbox(&mut master, "Use camera for presence checks")
+            .changed()
+        {
+            self.profile.set("camera_master", master);
+        }
+        for (key, sensitivity, label) in [
+            (
+                "camera_pre_sleep",
+                "camera_sleep_sensitivity",
+                "Check before display sleep",
+            ),
+            (
+                "camera_pre_wake",
+                "camera_wake_sensitivity",
+                "Check before display wake",
+            ),
+        ] {
+            let mut enabled = self.profile.value(key) == "true";
+            if ui
+                .add_enabled(master, egui::Checkbox::new(&mut enabled, label))
+                .changed()
+            {
+                self.profile.set(key, enabled);
+            }
+            ui.add_enabled_ui(master && enabled, |ui| {
+                self.profile.slider(ui, sensitivity, "Sensitivity", 1..=100)
+            });
+        }
+        muted(ui, "Allow PresSense in System Settings → Privacy & Security → Camera. Pause monitoring to test in normal lighting, including while leaning back. Higher sensitivity accepts more possible detections.");
+    }
+
+    fn begin_camera_task(&mut self, ctx: &egui::Context, permission: bool) {
+        let agent = self.paths.agent.clone();
+        let selected = self.profile.value("camera_device").to_owned();
+        let level = self
+            .profile
+            .number("camera_sleep_sensitivity")
+            .clamp(1, 100);
+        let wake_level = self.profile.number("camera_wake_sensitivity").clamp(1, 100);
+        let (send, receive) = mpsc::channel();
+        let repaint = ctx.clone();
+        let launched = std::thread::Builder::new()
+            .name("pressense-camera-setup".into())
+            .spawn(move || {
+                let message = if permission {
+                    native::camera_permission(&agent)
+                } else {
+                    native::test_camera(&agent, &selected, level, wake_level)
+                };
+                let _ = send.send(message);
+                repaint.request_repaint();
+            });
+        match launched {
+            Ok(_) => {
+                self.camera_task = Some(receive);
+                self.notice = if permission {
+                    "Waiting for macOS camera consent…"
+                } else {
+                    "Checking the selected camera…"
+                }
+                .into();
+            }
+            Err(error) => self.notice = error.to_string(),
         }
     }
 
@@ -383,7 +635,13 @@ impl Desktop {
             )
         })();
         match result {
-            Ok(live) => {
+            Ok(mut live) => {
+                if self.prefs.paused {
+                    if let Err(error) = live.control('P') {
+                        self.notice = error;
+                        return;
+                    }
+                }
                 self.live = Some(live);
                 self.notice.clear();
             }
@@ -392,6 +650,9 @@ impl Desktop {
     }
 
     fn save(&mut self, ctx: &egui::Context) {
+        if !self.apply_shortcuts(ctx) {
+            return;
+        }
         if !self.prefs.overlay.is_empty() && !self.prefs.groups.is_empty() {
             self.notice = "Choose a single display or a group manifest.".into();
             return;
@@ -421,6 +682,7 @@ impl Desktop {
                     }
                 }
                 self.notice = "Profile saved on this computer.".into();
+                self.refresh_tray();
             }
             Err(error) => self.notice = error,
         }
@@ -506,9 +768,33 @@ impl Desktop {
                 }
             });
             muted(ui, description);
+            if view {
+                let camera = self
+                    .live
+                    .as_ref()
+                    .and_then(|live| live.inbox.lock().ok()?.sensor.camera);
+                if let Some(check) = camera {
+                    muted(
+                        ui,
+                        &format!(
+                            "Camera before {} · {} · {} ms",
+                            check.phase, check.result, check.elapsed
+                        ),
+                    );
+                }
+            }
             ui.horizontal_wrapped(|ui| {
-                if running {
-                    if action(ui, "Restore & pause") {
+                if self.live.is_some() {
+                    let label = if self.prefs.paused {
+                        "Resume presence"
+                    } else {
+                        "Pause presence"
+                    };
+                    if action(ui, label) {
+                        self.toggle_presence(ctx);
+                    }
+                } else if demo {
+                    if action(ui, "Stop demo") {
                         self.restore();
                     }
                 } else {
@@ -519,7 +805,7 @@ impl Desktop {
                         .add_enabled(platform::SUPPORTED, egui::Button::new("Start monitoring"))
                         .clicked()
                     {
-                        self.start(ctx);
+                        self.toggle_presence(ctx);
                     }
                 }
                 if ui.button("Device setup").clicked() {
@@ -769,14 +1055,19 @@ impl Desktop {
                     self.refresh();
                 }
                 if self.live.is_some() {
-                    if ui.button("Restore & pause").clicked() {
-                        self.restore();
+                    let label = if self.prefs.paused {
+                        "Resume presence"
+                    } else {
+                        "Pause presence"
+                    };
+                    if ui.button(label).clicked() {
+                        self.toggle_presence(ctx);
                     }
                 } else if ui
                     .add_enabled(platform::SUPPORTED, egui::Button::new("Start monitoring"))
                     .clicked()
                 {
-                    self.start(ctx);
+                    self.toggle_presence(ctx);
                 }
             });
             muted(
@@ -1115,6 +1406,43 @@ impl Desktop {
             }
         });
         card(ui, |ui| {
+            let label = if self.prefs.paused || self.live.is_none() {
+                "Resume presence monitoring"
+            } else {
+                "Pause presence monitoring"
+            };
+            if ui
+                .add_enabled(platform::SUPPORTED, egui::Button::new(label))
+                .clicked()
+            {
+                self.toggle_presence(ctx);
+            }
+            self.camera_settings(ui, ctx);
+        });
+        card(ui, |ui| {
+            ui.strong("Keyboard Shortcuts");
+            if platform::SUPPORTED {
+                muted(ui, "Leave an entry empty to disable it. Use combinations such as Ctrl+Alt+F9. Save settings to register shortcuts.");
+                for (index, (key, label)) in shortcuts::FEATURES.iter().enumerate() {
+                    if !shortcuts::supported(index) {
+                        continue;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(*label);
+                        ui.add(
+                            egui::TextEdit::singleline(
+                                self.prefs.shortcuts.entry((*key).into()).or_default(),
+                            )
+                            .desired_width(130.)
+                            .char_limit(32),
+                        );
+                    });
+                }
+            } else {
+                muted(ui, "Global shortcuts are available on Windows and macOS.");
+            }
+        });
+        card(ui, |ui| {
             ui.strong("Background & login");
             if ui
                 .add_enabled(
@@ -1170,18 +1498,29 @@ impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         while let Ok(event) = self.tray_rx.try_recv() {
             match event {
-                Action::Open => {
+                Action::Open | Action::CameraSettings => {
+                    if matches!(event, Action::CameraSettings) {
+                        self.page = Page::Settings;
+                        self.jump_to_camera = true;
+                    }
                     self.hidden = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                Action::Restore => self.restore(),
+                Action::Restore => self.toggle_presence(ctx),
+                Action::Shortcut(index) => self.toggle_feature(index, ctx),
                 Action::Quit => {
                     self.closing = true;
                     self.restore();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+            }
+        }
+        if let Some(task) = &self.camera_task {
+            if let Ok(result) = task.try_recv() {
+                self.camera_task = None;
+                self.notice = result;
             }
         }
         if ctx.input(|input| input.viewport().close_requested()) {
@@ -1277,11 +1616,14 @@ impl eframe::App for Desktop {
                     if self.paths.portable {
                         ui.label(RichText::new("Portable profile").color(MINT));
                     }
-                    if self.page != Page::Live
-                        && self.live.is_some()
-                        && ui.button("Restore & pause").clicked()
+                    let label = if self.prefs.paused {
+                        "Resume presence"
+                    } else {
+                        "Pause presence"
+                    };
+                    if self.page != Page::Live && self.live.is_some() && ui.button(label).clicked()
                     {
-                        self.restore();
+                        self.toggle_presence(ctx);
                     }
                 });
             });

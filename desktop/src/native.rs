@@ -23,6 +23,9 @@ pub struct Preferences {
     pub overlay: String,
     pub groups: String,
     pub tray: bool,
+    pub paused: bool,
+    pub shortcuts: std::collections::BTreeMap<String, String>,
+    pub lock_grace_ms: u64,
     #[serde(alias = "start_monitoring")]
     pub start_at_login: bool,
 }
@@ -204,6 +207,64 @@ pub fn discover() -> Result<Vec<String>, String> {
     Ok(list)
 }
 
+pub fn camera_devices(agent: &Path) -> Result<Vec<(String, String)>, String> {
+    let out = output(command(agent).arg("cameras"))?;
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .take(32)
+        .filter_map(|line| {
+            let (id, label) = line.split_once('\t')?;
+            (id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .then(|| (id.into(), label.into()))
+        })
+        .collect())
+}
+
+pub fn camera_permission(agent: &Path) -> String {
+    match command(agent).arg("camera-permission").status() {
+        Ok(status) if status.success() => "Camera access granted. Select the camera and run Test camera.".into(),
+        _ => "Camera access has not been granted. Open System Settings → Privacy & Security → Camera, allow PresSense, and try again.".into(),
+    }
+}
+
+pub fn test_camera(agent: &Path, device: &str, sleep: u64, wake: u64) -> String {
+    let start = Instant::now();
+    let run = |level: u64| {
+        command(agent)
+            .args(["camera-test", device, &level.to_string()])
+            .status()
+            .ok()
+            .and_then(|status| status.code())
+    };
+    let describe = |status| match status {
+        Some(40) => "person detected",
+        Some(41) => "no person detected",
+        Some(42) => "too dark. Open the shutter or improve lighting",
+        Some(43) => "uncertain. Check seating, framing and sensitivity",
+        Some(44) => {
+            "access denied. Allow PresSense in System Settings → Privacy & Security → Camera"
+        }
+        Some(45) => "busy. Close other apps using the selected camera",
+        Some(46) => "camera missing. Reconnect it and choose it again",
+        Some(47) => "camera timed out. Check the data connection or use another camera",
+        _ => "camera unavailable",
+    };
+    let status = run(sleep);
+    let elapsed = start.elapsed().as_millis();
+    if sleep != wake && matches!(status, Some(40..=43)) {
+        let start_wake = Instant::now();
+        let second = run(wake);
+        format!(
+            "Sleep check ({elapsed} ms) — {}. Wake check ({} ms) — {}.",
+            describe(status),
+            start_wake.elapsed().as_millis(),
+            describe(second)
+        )
+    } else {
+        format!("Camera test ({elapsed} ms) — {}.", describe(status))
+    }
+}
+
 pub struct Live {
     child: Child,
     pub inbox: Arc<Mutex<Inbox>>,
@@ -281,6 +342,15 @@ impl Live {
             stale,
             screen_sleep,
         })
+    }
+
+    pub fn control(&mut self, command: char) -> Result<(), String> {
+        let pipe = self
+            .child
+            .stdin
+            .as_mut()
+            .ok_or("Control pipe already closed")?;
+        writeln!(pipe, "{command}").map_err(|error| error.to_string())
     }
 
     pub fn view(&mut self, active: bool) -> Result<(), String> {

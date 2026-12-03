@@ -1,5 +1,6 @@
 #pragma once
 
+#include "camera_presence.hpp"
 #include "effects.hpp"
 #include "radar.hpp"
 
@@ -11,8 +12,6 @@
 #include <string_view>
 
 namespace pressense {
-
-using Millis = std::uint64_t;
 
 // Zero disables a gate; enabled thresholds are energies from 1 to 100.
 using Thresholds = std::array<int, gate_count>;
@@ -50,6 +49,7 @@ struct Config {
     PowerPolicy power;
     AwayAction away_action = AwayAction::sleep;
     std::string wake_route_port;
+    CameraSettings camera;
 };
 
 enum class State { unknown, present, pending, away };

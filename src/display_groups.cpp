@@ -95,7 +95,7 @@ Config display_config(const DisplayBinding& binding, Config config, bool force_r
         if (path.empty()) return;
         config = read_config(path, config);
         if (config.power != global.power || config.away_action != global.away_action ||
-            config.wake_route_port != global.wake_route_port) {
+            config.wake_route_port != global.wake_route_port || config.camera != global.camera) {
             throw std::runtime_error("configure presence and display power actions only in the global profile");
         }
     };
@@ -117,9 +117,10 @@ bool all_outputs_selected(std::span<const std::string> active, std::span<const s
 
 DisplayFleet::DisplayFleet(Config defaults, Display& primary, std::vector<DisplayBinding> bindings,
                            const OpenDisplay& open, bool force_reduced_motion, PresenceActions* actions,
-                           DisplayPower* power, const char* primary_id)
+                           DisplayPower* power, const char* primary_id, CameraProbe* camera,
+                           CameraGate::Report camera_report)
     : primary_(system_motion(defaults, force_reduced_motion), primary, power != nullptr),
-      actions_(actions), power_(power), defaults_(defaults) {
+      actions_(actions), power_(power), defaults_(defaults), camera_(camera, std::move(camera_report)) {
     if (primary_id) selected_.emplace_back(primary_id);
     outputs_.reserve(bindings.size());
     for (auto& binding : bindings) {
@@ -132,7 +133,34 @@ DisplayFleet::DisplayFleet(Config defaults, Display& primary, std::vector<Displa
     }
 }
 
-DisplayFleet::~DisplayFleet() { wake(); }
+DisplayFleet::~DisplayFleet() {
+    camera_.cancel();
+    wake();
+}
+
+void DisplayFleet::display_woke() {
+    if (!sleeping_) return;
+    camera_.cancel();
+    sleeping_ = false;
+}
+
+void DisplayFleet::manual_pause(Millis now, bool value) {
+    if (value) display_woke(); // Leave an already dark screen to ordinary OS input.
+    pause(now, value);
+}
+
+void DisplayFleet::controls(Millis now, const Config& config) {
+    if (defaults_.camera != config.camera) camera_.cancel();
+    if (defaults_.power != config.power && actions_) actions_->configure(config.power);
+    if (defaults_.away_action != config.away_action) {
+        camera_.cancel();
+        stop_effect(now);
+        if (config.away_action == AwayAction::os_idle) display_woke();
+    }
+    defaults_.camera = config.camera;
+    defaults_.power = config.power;
+    defaults_.away_action = config.away_action;
+}
 
 void DisplayFleet::reconfigure(Millis now, Config defaults, bool force_reduced_motion) {
     std::vector<Config> profiles;
@@ -182,6 +210,7 @@ void DisplayFleet::session_locked(Millis now, bool value) {
         reset(now, Reason::resumed);
         return;
     }
+    if (!sleeping_) camera_.cancel();
     stop_effect(now);
     armed_ = false;
     update_actions(now);
@@ -217,7 +246,9 @@ bool DisplayFleet::sleep_eligible() const {
 
 void DisplayFleet::update_power(Millis now, bool just_locked) {
     if (!power_) return;
+    if (just_locked) suppress_effect_ = true;
     if (!power_->healthy()) {
+        camera_.cancel();
         fallback_ = backend_failed_ = true;
         stop_effect(now);
         wake();
@@ -226,12 +257,25 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
     const bool all_away = state == State::away && std::all_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
         return output.engine.presence().state() == State::away;
     });
-    if (!all_away || has_return_evidence()) {
+    const bool return_evidence = has_return_evidence();
+    if (sleeping_ && defaults_.camera.master && defaults_.camera.before_wake && state != State::unknown) {
+        const bool confirmed = state == State::present || std::any_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
+            return output.engine.presence().state() == State::present;
+        });
+        if (!confirmed) {
+            camera_.cancel();
+            return;
+        }
+        if (camera_.check(now, CameraPhase::wake, defaults_.camera) == CameraDecision::waiting) return;
+    }
+    if (!all_away || return_evidence) {
+        camera_.cancel();
         stop_effect(now);
         wake();
         if (state == State::unknown || state == State::present) {
             armed_ = state == State::present && !locked_;
             attempted_ = false;
+            suppress_effect_ = false;
             fallback_ = backend_failed_;
         }
         return;
@@ -241,12 +285,19 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
     if (!pre_sleep_) {
         // Let an opted-in lock finish its grace period before display sleep.
         if (actions_ && actions_->deadline()) return;
-        attempted_ = true;
-        if (!sleep_eligible()) {
+        if (!camera_.active() && !sleep_eligible()) {
+            attempted_ = true;
             fallback_ = defaults_.away_action == AwayAction::sleep;
             return;
         }
-        if (!just_locked) {
+        const auto camera = camera_.check(now, CameraPhase::sleep, defaults_.camera);
+        if (camera == CameraDecision::waiting) return;
+        attempted_ = true;
+        if (camera == CameraDecision::os_idle) {
+            fallback_ = true;
+            return;
+        }
+        if (!suppress_effect_ && !locked_) {
             pre_sleep_ = true;
             if (outputs_.empty()) primary_.pre_sleep(now, true);
             for (auto& output : outputs_) output.engine.pre_sleep(now, true);
@@ -270,6 +321,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
 
 std::optional<Millis> DisplayFleet::deadline() const {
     auto result = primary_.deadline();
+    if (const auto next = camera_.deadline(); next && (!result || *next < *result)) result = next;
     if (actions_) {
         const auto next = actions_->deadline();
         if (next && (!result || *next < *result)) result = next;

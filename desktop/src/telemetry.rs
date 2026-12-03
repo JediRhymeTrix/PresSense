@@ -25,6 +25,14 @@ pub enum Event {
     Resumed,
     Lost,
     Sample(Frame),
+    Camera(CameraCheck),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CameraCheck {
+    pub phase: &'static str,
+    pub result: &'static str,
+    pub elapsed: u64,
 }
 
 pub fn parse(line: &[u8]) -> Option<(u64, u64, Event)> {
@@ -42,6 +50,33 @@ pub fn parse(line: &[u8]) -> Option<(u64, u64, Event)> {
         "hold" => Event::Held,
         "resumed" => Event::Resumed,
         "lost" => Event::Lost,
+        "camera" => {
+            let value = fields.next()?;
+            let phase = ["sleep", "wake"]
+                .into_iter()
+                .find(|&phase| phase == value)?;
+            let value = fields.next()?;
+            let result = [
+                "person",
+                "clear",
+                "dark",
+                "uncertain",
+                "denied",
+                "busy",
+                "missing",
+                "timeout",
+                "unavailable",
+                "limited",
+            ]
+            .into_iter()
+            .find(|&result| result == value)?;
+            let elapsed = fields.next()?.parse().ok()?;
+            Event::Camera(CameraCheck {
+                phase,
+                result,
+                elapsed,
+            })
+        }
         "frame" => {
             let presence = match fields.next()? {
                 "unknown" => Presence::Unknown,
@@ -118,6 +153,7 @@ pub enum Link {
 pub struct Sensor {
     link: Link,
     latest: Option<(Instant, Frame)>,
+    pub camera: Option<CameraCheck>,
 }
 
 impl Sensor {
@@ -125,10 +161,12 @@ impl Sensor {
         match event {
             Event::Attached | Event::Resumed => {
                 self.latest = None;
+                self.camera = None;
                 self.link = Link::Validating;
             }
             Event::Held => {
                 self.latest = None;
+                self.camera = None;
                 self.link = Link::Held;
             }
             Event::Lost => *self = Self::default(),
@@ -136,7 +174,10 @@ impl Sensor {
                 self.link = Link::Tracking;
                 self.latest = Some((now, value));
             }
-            Event::Sample(_) => {}
+            Event::Camera(check) if matches!(self.link, Link::Validating | Link::Tracking) => {
+                self.camera = Some(check)
+            }
+            Event::Sample(_) | Event::Camera(_) => {}
         }
     }
 
@@ -205,6 +246,31 @@ mod tests {
         parse(b"PS2 1 100 frame present 2 1 0 4 90 0 0 0 0 0 0 0 0 70 0 0 0 0 0 0")
             .unwrap()
             .2
+    }
+
+    #[test]
+    fn camera_result_is_bounded_to_the_active_view() {
+        let now = Instant::now();
+        let event = parse(b"PS2 1 940 camera sleep denied 72").unwrap().2;
+        assert_eq!(
+            event,
+            Event::Camera(CameraCheck {
+                phase: "sleep",
+                result: "denied",
+                elapsed: 72
+            })
+        );
+        assert!(parse(b"PS2 1 940 camera after sleep denied 72").is_none());
+        assert!(parse(b"PS2 1 940 camera sleep denied 72 extra").is_none());
+        let mut inbox = Inbox::default();
+        assert!(!inbox.accept(1, now, event));
+        assert_eq!(inbox.set_view(true), Some(1));
+        assert!(inbox.accept(1, now, Event::Attached));
+        assert!(inbox.accept(1, now, event));
+        assert!(inbox.sensor.camera.is_some());
+        assert_eq!(inbox.set_view(false), Some(0));
+        assert!(inbox.sensor.camera.is_none());
+        assert!(!inbox.accept(1, now, event));
     }
 
     #[test]
