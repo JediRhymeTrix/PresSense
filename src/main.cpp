@@ -220,16 +220,12 @@ int main(int argc, char** argv) {
         const bool snapshot = false;
 #endif
         if (argc == 4 && (snapshot || argv[1] == "camera-test"sv)) {
-            const std::string_view id = argv[2], level = argv[3];
-            unsigned sensitivity = 0;
-            const auto parsed = std::from_chars(level.begin(), level.end(), sensitivity);
-            if (id.size() != 64 || id.find_first_not_of("0123456789abcdef") != id.npos ||
-                parsed.ec != std::errc{} || parsed.ptr != level.end() || sensitivity < 1 || sensitivity > 100)
-                return 2;
+            const auto sensitivity = camera_sensitivity(argv[2], argv[3]);
+            if (!sensitivity) return 2;
 #ifdef __APPLE__
-            if (snapshot) return camera_exit_code(camera_snapshot(id, sensitivity));
+            if (snapshot) return camera_exit_code(camera_snapshot(argv[2], *sensitivity));
 #endif
-            return camera_exit_code(camera_test(id, sensitivity));
+            return camera_exit_code(camera_test(argv[2], *sensitivity));
         }
 #endif
         if (argc == 3 && argv[1] == "preview"sv) return preview_preset(argv[2]);

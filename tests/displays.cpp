@@ -529,6 +529,12 @@ void camera_clear_vetoes_repeated_source_presence() {
 }
 
 void camera_failures_and_independent_switches() {
+    const std::string device_id(64, 'a');
+    check(camera_sensitivity(device_id, "1") == 1 && camera_sensitivity(device_id, "100") == 100);
+    for (const auto invalid : {"", "0", "101", "65x", "4294967296"}) {
+        check(!camera_sensitivity(device_id, invalid));
+    }
+    check(!camera_sensitivity(std::string(64, 'A'), "65"));
     FakeCamera probe;
     auto settings = camera_config(true, true).camera;
     std::vector<CameraResult> reports;

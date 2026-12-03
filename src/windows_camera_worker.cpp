@@ -14,7 +14,6 @@
 #include <array>
 #include <bit>
 #include <cstdlib>
-#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -355,13 +354,9 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 4 && std::string_view(argv[1]) == "snapshot") {
-            const std::string_view id = argv[2], level = argv[3];
-            unsigned sensitivity = 0;
-            const auto parsed = std::from_chars(level.begin(), level.end(), sensitivity);
-            if (id.size() == 64 && id.find_first_not_of("0123456789abcdef") == id.npos &&
-                parsed.ec == std::errc{} && parsed.ptr == level.end() && sensitivity >= 1 && sensitivity <= 100) {
+            if (const auto sensitivity = camera_sensitivity(argv[2], argv[3])) {
                 const Hash hash;
-                return camera_exit_code(verify(id, sensitivity, hash));
+                return camera_exit_code(verify(argv[2], *sensitivity, hash));
             }
         }
     } catch (HRESULT code) {

@@ -1,6 +1,7 @@
 #include "camera_presence.hpp"
 
 #include <array>
+#include <charconv>
 
 namespace pressense {
 namespace {
@@ -20,6 +21,17 @@ int camera_exit_code(CameraResult result) { return 40 + static_cast<int>(result)
 CameraResult camera_result_from_exit(int code) {
     if (code < 40 || code >= 40 + static_cast<int>(outcomes.size())) return CameraResult::unavailable;
     return static_cast<CameraResult>(code - 40);
+}
+
+std::optional<unsigned> camera_sensitivity(std::string_view id, std::string_view level) {
+    if (id.size() != 64 || id.find_first_not_of("0123456789abcdef") != id.npos || level.empty())
+        return std::nullopt;
+    unsigned sensitivity = 0;
+    const auto* end = level.data() + level.size();
+    const auto parsed = std::from_chars(level.data(), end, sensitivity);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || sensitivity < 1 || sensitivity > 100)
+        return std::nullopt;
+    return sensitivity;
 }
 
 void CameraGate::cancel() {

@@ -29,6 +29,7 @@ std::string_view name(CameraPhase phase);
 std::string_view name(CameraResult result);
 int camera_exit_code(CameraResult result);
 CameraResult camera_result_from_exit(int code);
+std::optional<unsigned> camera_sensitivity(std::string_view id, std::string_view level);
 
 enum class VerifierConsent { platform_prompt, privacy_settings, synthetic };
 
