@@ -6,6 +6,7 @@ use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::firmware::Board;
 use crate::native;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
@@ -76,10 +77,10 @@ pub fn verify(
     let limit = match channel {
         Channel::App if manifest.target == host && manifest.board.is_none() => 64 * 1024 * 1024,
         Channel::Firmware
-            if manifest.target == "esp32c3"
+            if Board::from_target(&manifest.target).is_some()
                 && manifest.board.as_deref() == Some("supermini-4m") =>
         {
-            4 * 1024 * 1024
+            1024 * 1024
         }
         _ => return Err("Manifest target or board variant mismatch.".into()),
     };
@@ -108,6 +109,11 @@ pub fn verify(
     if bytes.len() as u64 != manifest.size || Sha256::digest(&bytes)[..] != hash {
         return Err("Artifact size or checksum mismatch.".into());
     }
+    if channel == Channel::Firmware
+        && !Board::from_target(&manifest.target).is_some_and(|board| board.verify_app(&bytes, &version.to_string()))
+    {
+        return Err("Firmware image chip, project, or embedded version disagrees with the signed manifest.".into());
+    }
     Ok(Candidate {
         version,
         channel,
@@ -117,71 +123,14 @@ pub fn verify(
     })
 }
 
-// The prototype exercises this contract with an injected backend. The live
-// desktop never wraps an unverified flasher or guesses a board from its VID/PID.
-#[cfg(test)]
-mod flash {
-    use super::*;
-
-    pub struct Target {
-        pub bootloader: bool,
-        pub esp32_c3: bool,
-        pub flash_mib: u8,
-    }
-
-    pub trait Device {
-        fn verify_selected_identity(&mut self) -> Result<(), String>;
-        fn probe(&mut self) -> Result<Target, String>;
-        fn write(&mut self, image: &[u8], progress: &mut dyn FnMut(u8)) -> Result<(), String>;
-        fn fresh_version(&mut self) -> Result<Version, String>;
-    }
-
-    pub fn write_verified(
-        device: &mut impl Device,
-        artifact: &Candidate,
-        released: bool,
-        board_confirmed: bool,
-        user_confirmed: bool,
-        progress: &mut dyn FnMut(u8),
-    ) -> Result<(), String> {
-        if !released
-            || !board_confirmed
-            || !user_confirmed
-            || artifact.channel != Channel::Firmware
-            || artifact.target != "esp32c3"
-        {
-            return Err("Release the port and confirm the board and exact write.".into());
-        }
-        device.verify_selected_identity()?;
-        let target = device.probe()?;
-        if !target.bootloader {
-            return Err("Hold BOOT, tap RESET, then select the re-enumerated device.".into());
-        }
-        if !target.esp32_c3 || target.flash_mib != 4 {
-            return Err("Probed chip or flash size mismatch.".into());
-        }
-        device.write(&artifact.bytes, progress)?;
-        if device.fresh_version()? != artifact.version {
-            return Err("Post-reset firmware version mismatch.".into());
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
-    fn feed(channel: Channel) -> (tempfile::TempDir, String) {
+    fn feed(channel: Channel, target: &str, bytes: &[u8]) -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
-        let bytes = b"synthetic fixture";
         let firmware = channel == Channel::Firmware;
-        let target = if firmware {
-            "esp32c3".into()
-        } else {
-            format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
-        };
         let manifest = serde_json::to_vec(&serde_json::json!({
             "schema":1, "channel":if firmware {"firmware"} else {"app"},
             "version":"3.1.4","target":target,"board":firmware.then_some("supermini-4m"),
@@ -201,7 +150,8 @@ mod tests {
 
     #[test]
     fn validates_signature_channel_version_and_artifact_bytes() {
-        let (dir, key) = feed(Channel::App);
+        let target = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+        let (dir, key) = feed(Channel::App, &target, b"synthetic fixture");
         let check = |channel, current: Option<&Version>| verify(dir.path(), &key, channel, current);
         assert!(check(Channel::App, Some(&Version::new(2, 0, 0))).is_ok());
         assert!(check(Channel::App, Some(&Version::new(3, 1, 4))).is_err());
@@ -211,76 +161,28 @@ mod tests {
         assert!(check(Channel::App, None).is_err());
     }
 
-    struct Mock {
-        seen: bool,
-        bootloader: bool,
-        capacity: u8,
-        writes: u8,
-        version: Option<Version>,
-    }
-
-    impl flash::Device for Mock {
-        fn verify_selected_identity(&mut self) -> Result<(), String> {
-            self.seen
-                .then_some(())
-                .ok_or("Selected USB identity disappeared".into())
-        }
-        fn probe(&mut self) -> Result<flash::Target, String> {
-            Ok(flash::Target {
-                bootloader: self.bootloader,
-                esp32_c3: true,
-                flash_mib: self.capacity,
-            })
-        }
-        fn write(&mut self, _: &[u8], progress: &mut dyn FnMut(u8)) -> Result<(), String> {
-            self.writes += 1;
-            progress(76);
-            Ok(())
-        }
-        fn fresh_version(&mut self) -> Result<Version, String> {
-            self.version
-                .clone()
-                .ok_or("The bridge did not return".into())
-        }
-    }
-
     #[test]
-    fn flash_requires_confirmation_identity_rom_target_and_return_version() {
-        let (dir, key) = feed(Channel::Firmware);
-        let candidate = verify(dir.path(), &key, Channel::Firmware, None).unwrap();
-        let mut device = Mock {
-            seen: true,
-            bootloader: false,
-            capacity: 4,
-            writes: 0,
-            version: None,
-        };
-        let run = |device: &mut Mock, released, board, confirmed| {
-            flash::write_verified(device, &candidate, released, board, confirmed, &mut |_| {})
-        };
-        assert!(run(&mut device, false, true, true).is_err());
-        assert!(run(&mut device, true, false, true).is_err());
-        assert!(run(&mut device, true, true, false).is_err());
-        assert!(run(&mut device, true, true, true).is_err());
-        device.bootloader = true;
-        device.capacity = 8;
-        assert!(run(&mut device, true, true, true).is_err());
-        device.capacity = 4;
-        device.seen = false;
-        assert!(run(&mut device, true, true, true).is_err());
-        assert_eq!(device.writes, 0);
-        device.seen = true;
-        assert!(run(&mut device, true, true, true).is_err());
-        device.version = Some(Version::new(2, 0, 0));
-        assert!(run(&mut device, true, true, true).is_err());
-        device.version = Some(candidate.version.clone());
-        let mut progress = 0;
-        assert!(
-            flash::write_verified(&mut device, &candidate, true, true, true, &mut |value| {
-                progress = value
-            })
-            .is_ok()
-        );
-        assert_eq!(progress, 76);
+    fn firmware_signatures_cover_both_targets_and_embedded_identity() {
+        use crate::firmware::Board;
+        for (target, id) in [("esp32s3", 9u16), ("esp32c3", 5u16)] {
+            let mut app = vec![0u8; 256];
+            app[0] = 0xe9;
+            app[1] = 1;
+            app[12..14].copy_from_slice(&id.to_le_bytes());
+            app[32..36].copy_from_slice(&0xABCD5432u32.to_le_bytes());
+            app[80..96].copy_from_slice(b"pressense_bridge");
+            app[48..53].copy_from_slice(b"3.1.4");
+            let board = Board::from_target(target).unwrap();
+            assert!(board.verify_app(&app, "3.1.4"));
+            let (dir, key) = feed(Channel::Firmware, target, &app);
+            assert!(verify(dir.path(), &key, Channel::Firmware, Some(&Version::new(3, 1, 3))).is_ok());
+            assert!(verify(dir.path(), &key, Channel::Firmware, Some(&Version::new(3, 1, 4))).is_err());
+            let wrong_target = if id == 9 { "esp32c3" } else { "esp32s3" };
+            let (dir, key) = feed(Channel::Firmware, wrong_target, &app);
+            assert!(verify(dir.path(), &key, Channel::Firmware, None).is_err());
+            app[48..53].copy_from_slice(b"3.1.5");
+            let (dir, key) = feed(Channel::Firmware, target, &app);
+            assert!(verify(dir.path(), &key, Channel::Firmware, None).is_err());
+        }
     }
 }

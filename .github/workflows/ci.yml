@@ -94,7 +94,7 @@ jobs:
           $package = Join-Path $PWD "PresSense-portable"
           $extracted = Join-Path $PWD "build/extracted"
           New-Item -ItemType Directory $package, $extracted | Out-Null
-          Copy-Item "$nativeDir/pressense$ext", "desktop/target/release/pressense-desktop$ext", "config.example.conf", "docs/START-HERE.md" $package
+          Copy-Item "$nativeDir/pressense$ext", "desktop/target/release/pressense-desktop$ext", "config.example.conf", "docs/START-HERE.md", "docs/compatibility.md", "docs/FIRMWARE-START-HERE.md" $package
           if ($IsMacOS) {
             bash .github/scripts/package-macos.sh "$package"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -152,6 +152,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   firmware:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [esp32s3, esp32c3]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     container: espressif/idf:v5.4.4
@@ -159,32 +163,48 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build ESP32-C3 bridge
+      - name: Build default USB bridge
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           source /opt/esp/idf/export.sh
           test "$(git -C /opt/esp/idf rev-parse HEAD)" = 296b6eab9445fd720e71aecab961e2d3fbca9944
-          idf.py -C firmware -DIDF_TARGET=esp32c3 build
+          idf.py -C firmware -B "$PWD/firmware/build-$TARGET" -DIDF_TARGET="$TARGET" \
+            "-DSDKCONFIG=$PWD/firmware/build-$TARGET/sdkconfig" build
       - name: Build Bluetooth commissioning variant
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           source /opt/esp/idf/export.sh
-          idf.py -C firmware -B "$PWD/firmware/build-commissioning" -DIDF_TARGET=esp32c3 \
-            -DSDKCONFIG=build-commissioning/sdkconfig \
+          idf.py -C firmware -B "$PWD/firmware/build-commissioning-$TARGET" -DIDF_TARGET="$TARGET" \
+            "-DSDKCONFIG=$PWD/firmware/build-commissioning-$TARGET/sdkconfig" \
             -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.commissioning" build
-
-      - name: Package default USB firmware and inspect ESP32-C3 images
+      - name: Run firmware safeguards and package target-checked images
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           source /opt/esp/idf/export.sh
-          esptool.py --chip esp32c3 image_info firmware/build/bootloader/bootloader.bin
-          esptool.py --chip esp32c3 image_info firmware/build/pressense_bridge.bin
-          python .github/scripts/package-firmware.py firmware/build PresSense-esp32c3-super-mini.zip
+          python -m unittest discover -s tools/firmware -v
+          if python -I tools/firmware/pressense_flash.py probe --port pressense-no-physical-device > /tmp/pressense-probe.json; then
+            echo "A non-device unexpectedly passed the ROM check"
+            exit 1
+          fi
+          python -c 'import json; from pathlib import Path; result=json.loads(Path("/tmp/pressense-probe.json").read_text()); assert "Connect exactly one" in result["error"] or "no longer matches" in result["error"], result'
+          esptool.py --chip "$TARGET" image_info "firmware/build-$TARGET/bootloader/bootloader.bin"
+          esptool.py --chip "$TARGET" image_info "firmware/build-$TARGET/pressense_bridge.bin"
+          python .github/scripts/package-firmware.py "firmware/build-$TARGET" \
+            "PresSense-$TARGET-super-mini.zip" --target "$TARGET"
+          mkdir "firmware/package-$TARGET"
+          python -m zipfile -e "PresSense-$TARGET-super-mini.zip" "firmware/package-$TARGET"
+          PYTHONPATH=tools/firmware python -c 'from pathlib import Path; from sys import argv; from pressense_flash import read_package; read_package(Path(argv[1]), argv[2])' "firmware/package-$TARGET" "$TARGET"
       - name: Retain verified default firmware
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: PresSense-firmware
-          path: PresSense-esp32c3-super-mini.zip
+          name: PresSense-firmware-${{ matrix.target }}
+          path: PresSense-${{ matrix.target }}-super-mini.zip
           if-no-files-found: error
           retention-days: 14

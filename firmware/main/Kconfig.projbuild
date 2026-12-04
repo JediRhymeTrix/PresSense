@@ -1,14 +1,16 @@
 menu "PresSense bridge"
 
 config PRESSENSE_RX
-    int "ESP32-C3 UART1 RX GPIO (connect radar TX)"
+    int "UART1 RX GPIO (connect radar TX)"
     default 4
-    range 0 21
+    range 1 13 if IDF_TARGET_ESP32S3
+    range 0 21 if IDF_TARGET_ESP32C3
 
 config PRESSENSE_TX
-    int "ESP32-C3 UART1 TX GPIO (connect radar RX)"
+    int "UART1 TX GPIO (connect radar RX)"
     default 5
-    range 0 21
+    range 1 13 if IDF_TARGET_ESP32S3
+    range 0 21 if IDF_TARGET_ESP32C3
 
 config PRESSENSE_DISABLE_RADAR_BLUETOOTH
     bool "Commissioning only: disable radar Bluetooth and restart the radar"

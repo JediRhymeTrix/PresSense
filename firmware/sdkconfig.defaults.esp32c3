@@ -1,0 +1,2 @@
+# Preserve the legacy image's logical flash size on the 4 MiB Super Mini.
+CONFIG_ESPTOOLPY_FLASHSIZE_2MB=y

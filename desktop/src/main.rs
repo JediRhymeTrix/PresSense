@@ -6,6 +6,7 @@ mod platform;
 mod shortcuts;
 mod telemetry;
 mod updates;
+mod firmware;
 
 use eframe::egui;
 use std::path::{Path, PathBuf};

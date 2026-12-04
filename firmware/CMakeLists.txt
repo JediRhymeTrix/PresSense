@@ -1,4 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
+set(SUPPORTED_TARGETS esp32s3 esp32c3)
+if(NOT DEFINED IDF_TARGET AND NOT DEFINED ENV{IDF_TARGET} AND
+   NOT EXISTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig")
+    set(IDF_TARGET esp32s3 CACHE STRING "PresSense bridge default target")
+endif()
+set(PROJECT_VER "0.2.0-alpha.5")
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 set(COMPONENTS main)
 project(pressense_bridge)

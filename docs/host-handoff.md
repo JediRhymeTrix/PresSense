@@ -6,10 +6,10 @@ Install and configure each host separately. Keep each profile in its own user di
 
 | Setup | Behavior |
 | --- | --- |
-| Single host | Connect the ESP32-C3 directly to that host or its dedicated USB hub. This is the simplest baseline for dry-run and hardware debugging. It cannot move the sensor between two computers. |
-| AW3926QW linked KVM | For a shared single-input display, put the ESP32-C3 on a monitor downstream USB port and configure the USB upstream paired with each video input. Switch video and USB together. The Dell manual describes these assignments. Host-side re-enumeration and USB power continuity are bench checks. |
+| Single host | Connect the ESP32 bridge directly to that host or its dedicated USB hub. This is the simplest baseline for dry-run and hardware debugging. It cannot move the sensor between two computers. |
+| AW3926QW linked KVM | For a shared single-input display, put the ESP32 bridge on a monitor downstream USB port and configure the USB upstream paired with each video input. Switch video and USB together. The Dell manual describes these assignments. Host-side re-enumeration and USB power continuity are bench checks. |
 | External KVM | A KVM that switches both the selected display input and USB to exactly one host can use the same architecture. Confirm that it switches the data path and preserves the intended monitor mode. A USB-only switch is suitable for the prototype only when the selected monitor input and USB ownership stay aligned. |
-| PIP/PBP or a split USB path | The prototype requires one visible host. These modes need separate validation and explicit ownership before use. A native ESP32-C3 USB endpoint does not serve two hosts concurrently. |
+| PIP/PBP or a split USB path | The prototype requires one visible host. These modes need separate validation and explicit ownership before use. A native ESP32 USB Serial/JTAG endpoint does not serve two hosts concurrently. |
 
 [Alienware AW3926QW USB and KVM assignment](https://dl.dell.com/content/manual37488095-alienware-39-5k-oled-gaming-monitor-aw3926qw-user-s-guide.pdf?language=en-us#page=58) · [Espressif native USB Serial/JTAG behavior](https://docs.espressif.com/projects/esp-idf/en/v5.4.4/esp32c3/api-guides/usb-serial-jtag-console.html)
 

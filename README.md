@@ -2,13 +2,13 @@
 
 **Step away and your displays can sleep. Come back and they wake.** PresSense uses a USB desk radar to run display and idle actions locally on Windows, macOS, and KDE Plasma Wayland. Display sleep requires every active output to be selected and a verified USB wake route.
 
-[**Download the private preview**](https://github.com/JediRhymeTrix/PresSense/releases) · [Quick start](#quick-start) · [Compatible hardware](docs/hardware.md) · [Build status](https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml) · [Changelog](CHANGELOG.md)
+[**Download v0.2.0-alpha.5**](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.5) · [Quick start](#quick-start) · [Board and platform compatibility](docs/compatibility.md) · [Build status](https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml) · [Changelog](CHANGELOG.md)
 
 ![PresSense desktop Live Telemetry view with synthetic radar gate values and presence status](docs/media/desktop-replay.png)
 
 *PresSense desktop running its built-in replay with synthetic readings, recorded in alpha.1.*
 
-The current preview adds opt-in USB camera verification on KDE Plasma Wayland.
+Start a new sensor build with the **ESP32-S3 Super Mini** and an **LD2410C**. Use the separate ESP32-C3 image for an existing C3 setup. The desktop supports both through native USB Serial/JTAG.
 
 ## Quick start
 
@@ -27,7 +27,7 @@ The current preview adds opt-in USB camera verification on KDE Plasma Wayland.
    ./pressense-desktop --demo
    ```
 
-3. In **Live telemetry**, watch the replay switch between presence and absence. Open **Effects** to preview presets. To use your own hardware, follow [the wiring and firmware setup](docs/hardware.md), select the bridge in **Devices & updates**, and verify its live heartbeat, then follow the [display sleep setup](docs/display-controls.md#setup-and-migration). **Restore & pause** immediately clears PresSense effects and stops monitoring.
+3. In **Live telemetry**, watch the replay switch between presence and absence. Open **Effects** to preview presets. To use your own hardware, identify the chip with the [firmware guide](docs/FIRMWARE-START-HERE.md), wire the sensor using the [board matrix](docs/compatibility.md#wire-and-power-the-radar), then select the bridge in **Devices & updates**, and verify its live heartbeat, then follow the [display sleep setup](docs/display-controls.md#setup-and-migration). **Restore & pause** immediately clears PresSense effects and stops monitoring.
 
 Use `--portable ./profile` if you want settings beside the extracted app. Portable mode disables login-launch changes. Packages are unsigned and distributed only inside this private repository.
 
@@ -50,7 +50,7 @@ Optional local camera checks run on Windows 11 x64, macOS, and KDE Plasma Waylan
 | Windows x64 | Native desktop, headless agent, tray, portable settings, keep-awake and delayed lock | Experimental display-only sleep and wake |
 | macOS Apple silicon | Native desktop, headless agent, menu bar, portable settings, keep-awake and opt-in delayed lock | Experimental display-only sleep and wake |
 | Linux x64 | Live radar, PowerDevil idle inhibition, and optional V4L2 USB camera checks on KDE Plasma Wayland. Replay and preset preview elsewhere. | KWin DPMS requires explicit opt-in. Tray and global shortcuts are outside this alpha. |
-| ESP32-C3 Super Mini + Hi-Link LD2410C | Default USB bridge image and separate source-only commissioning variant | Check your board and wiring before flashing. The Alienware AW3926QW is the reference setup. |
+| ESP32-S3 Super Mini or ESP32-C3 Super Mini + Hi-Link LD2410C | Separate USB firmware archives with target manifests and guarded ROM identification. S3 comes first in setup. | 4 MiB physical SPI flash and native USB Serial/JTAG. See the [board and enclosure matrix](docs/compatibility.md#choose-your-board). |
 
 PresSense requires all active displays to be selected for direct display power. Partial selections and unverified USB routes leave display timing to OS idle. The host must stay awake to read radar data. Dell’s OLED care and the OS sign-in screen remain under their own controls. Physical display sleep, USB and KVM behavior still require bench validation. See [display controls](docs/display-controls.md), [presence actions](docs/presence-actions.md) and the [KVM setup](docs/host-handoff.md).
 

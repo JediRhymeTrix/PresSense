@@ -31,7 +31,7 @@ Use the same GPU, cable, port, monitor firmware and Windows build you intend to 
 
 | Exercise | Verify |
 | --- | --- |
-| UART and native USB | Repeated engineering reports, successful startup from both devices cold, and Bluetooth stays off. Unplug the ESP32-C3, confirm an immediate clear or the stale-data deadline, then verify re-enumeration and automatic reacquisition on the configured port. Confirm that stale fragments never arm display sleep. |
+| UART and native USB | Repeated engineering reports, successful startup from both devices cold, and Bluetooth stays off. Unplug the ESP32 bridge, confirm an immediate clear or the stale-data deadline, then verify re-enumeration and automatic reacquisition on the configured port. Confirm that stale fragments never arm display sleep. |
 | Seated and still | Typical postures stay present, outside motion does not arm return, and long pauses do not cause false away |
 | Overlay in SDR | Only the selected output fades, pointer and keyboard work, and layout and audio remain in place. Exercise each animation and cancel midway. |
 | Return and override | Requested sleep reverses on return, manual pause, unplug, data silence or suspend. An optional shade clears before sleep or on cancellation. A locked session remains locked after display wake. |
@@ -52,7 +52,7 @@ Measure present-edge to visible wake with an external high-frame-rate recording 
 
 ## Display sleep bench sequence
 
-1. Keep the host awake, connect the ESP32-C3 directly, use one display, and leave animation off. Put the display to sleep through the OS and confirm the radar still delivers valid frames. Recover manually if necessary before enabling the PresSense route.
+1. Keep the host awake, connect the ESP32 bridge directly, use one display, and leave animation off. Put the display to sleep through the OS and confirm the radar still delivers valid frames. Recover manually if necessary before enabling the PresSense route.
 2. Select the exact display and USB port. Sit long enough to establish presence, leave through the dwell, and return without using a keyboard. Repeat at the lock screen with auto-lock enabled. Check that native authentication still applies and that canceling the grace period skips the lock.
 3. Repeat with two outputs and only one selected. Confirm the default OS policy still controls both. Then try a complete group with mixed SDR and HDR. Check hotplug and HDR changes during an optional pre-sleep animation.
 4. Test full host suspend separately. Test KVM display sleep, USB loss and re-enumeration only after direct USB succeeds. Keep KVM in OS idle fallback unless the monitor power state consistently preserves the bridge’s data path.

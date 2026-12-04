@@ -1,7 +1,7 @@
 # Architecture
 
 ```text
-HLK-LD2410C --> ESP32-C3 UART1 --> USB Serial/JTAG --> Windows COM / macOS callout
+HLK-LD2410C --> ESP32-S3 / ESP32-C3 UART1 --> USB Serial/JTAG --> Windows COM / macOS callout / Linux tty
                                                           |
                                                  bounded radar parser
                                                           |

@@ -20,7 +20,7 @@ With a lock delay configured, qualifying return evidence, a stale or dropped lin
 
 BLEUnlock documents a BLE proximity workflow that stores a login password in Keychain and requires Accessibility for its unlock path. PresSense uses radar as a presence signal and leaves authentication to the OS. [BLEUnlock documentation](https://github.com/ts1/BLEUnlock)
 
-The ESP32-C3 bridge runs through native USB CDC/JTAG. The app has no supported integration that starts Windows Hello or lets a radar event wake a host in S3 or full suspend. Compatible Windows Human Presence Sensors use a separate OS and driver integration. [Microsoft wake on approach](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/sensors-presence-wake-on-approach) · [Espressif native USB](https://docs.espressif.com/projects/esp-idf/en/v5.4.4/esp32c3/api-guides/usb-serial-jtag-console.html)
+The ESP32-S3 or ESP32-C3 bridge runs through native USB CDC/JTAG. The app has no supported integration that starts Windows Hello or lets a radar event wake a host in S3 or full suspend. Compatible Windows Human Presence Sensors use a separate OS and driver integration. [Microsoft wake on approach](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/sensors-presence-wake-on-approach) · [Espressif native USB](https://docs.espressif.com/projects/esp-idf/en/v5.4.4/esp32c3/api-guides/usb-serial-jtag-console.html)
 
 ## Dry run
 

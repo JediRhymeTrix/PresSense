@@ -1,6 +1,6 @@
 # Roadmap
 
-1. Bench the ESP32-C3 bridge and LD2410C with native USB. Verify the radar's Bluetooth setting, engineering report variants, startup latency, power draw and COM behavior on reconnect.
+1. Bench both ESP32 bridge variants and LD2410C with native USB. Verify the radar's Bluetooth setting, engineering report variants, startup latency, power draw and COM behavior on reconnect.
 2. Validate display-only sleep and wake on the AW3926QW, starting with direct USB and animations off. Check mixed DPI, multiple monitors, input click-through, audio, mode changes and accidental display selection. Run the same matrix with HDR enabled to confirm the guard.
 3. Run the read-only DDC probe. Record physical brightness and mode behavior on the chosen cable path, with no automatic writes.
 4. Evaluate a separately scoped per-monitor power backend only when documented capabilities, restoration, KVM routing, audio and topology can be validated.

@@ -63,8 +63,20 @@ bool send(std::uint8_t command, Bytes parameters = {}) {
 
 void configure_uart() {
     static_assert(CONFIG_PRESSENSE_RX != CONFIG_PRESSENSE_TX);
-    static_assert(CONFIG_PRESSENSE_RX != 18 && CONFIG_PRESSENSE_RX != 19);
-    static_assert(CONFIG_PRESSENSE_TX != 18 && CONFIG_PRESSENSE_TX != 19);
+    constexpr auto safe_radar_pin = [](int gpio) {
+#if CONFIG_IDF_TARGET_ESP32S3
+        // Exposed S3 header GPIO only. GPIO3 is a strap; USB uses 19 and 20.
+        return gpio >= 1 && gpio <= 13 && gpio != 3;
+#elif CONFIG_IDF_TARGET_ESP32C3
+        // Preserve UART routing outside the boot, USB and SPI flash pins.
+        return gpio >= 0 && gpio <= 21 && gpio != 2 && gpio != 8 && gpio != 9 &&
+               (gpio < 11 || gpio > 19);
+#else
+#error Unsupported PresSense bridge target
+#endif
+    };
+    static_assert(safe_radar_pin(CONFIG_PRESSENSE_RX) && safe_radar_pin(CONFIG_PRESSENSE_TX),
+                  "Radar UART must avoid USB, flash and boot strapping pins");
     uart_config_t uart{};
     uart.baud_rate = 256000;
     uart.data_bits = UART_DATA_8_BITS;

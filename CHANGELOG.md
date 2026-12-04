@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.0-alpha.5
+
+- Made ESP32-S3 Super Mini the recommended board for new builds. Retained ESP32-C3 compatibility, default GPIO4/5 wiring and the same radar reporting protocol.
+- Added separate native USB firmware packages and target manifests for both 4 MiB boards. The installer checks the ROM, geometry, image hashes and installed version before any flash write.
+- Added a board chooser, redacted read-only ROM diagnosis and explicitly confirmed updates from a signed local feed.
+- Added board-specific wiring, boot recovery and enclosure dimensions to the compatibility matrix. S3 CAD and fit-coupon checks are complete. Physical flashing, radar operation, USB routing and enclosure fit remain experimental.
+
 ## v0.2.0-alpha.4
 
 - Added opt-in V4L2 USB camera verification on signed-in KDE Plasma Wayland x64. Choose a camera in Settings and run Test camera before enabling the independent sleep and wake checks.

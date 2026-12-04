@@ -1,11 +1,11 @@
 # KDE Plasma on Wayland
 
-PresSense alpha.4 supports live USB radar on x64 KDE Plasma Wayland with systemd-logind and udev. Its native agent uses KWin's Wayland socket and PowerDevil's user D-Bus API. Direct display power is experimental and off by default. Replay and preview remain available on Linux without a Plasma session.
+PresSense alpha.5 supports live USB radar on x64 KDE Plasma Wayland with systemd-logind and udev. Its native agent uses KWin's Wayland socket and PowerDevil's user D-Bus API. Direct display power is experimental and off by default. Replay and preview remain available on Linux without a Plasma session.
 
 ## Start with radar and OS idle
 
-1. Sign in to Plasma on Wayland. Connect the ESP32-C3 to the PC with a data-capable USB cable. The existing PresSense USB firmware and LD2410 reporting protocol work here.
-2. Extract the archive and run `./pressense-desktop`. Open **Devices & updates**, refresh, and choose your stable port. **Follow a single C3** works if exactly one verified Espressif USB Serial/JTAG device is attached. Start monitoring and confirm fresh samples in Live telemetry.
+1. Sign in to Plasma on Wayland. Connect the ESP32-S3 or ESP32-C3 to the PC with a data-capable USB cable. The existing PresSense USB firmware and LD2410 reporting protocol work here.
+2. Extract the archive and run `./pressense-desktop`. Open **Devices & updates**, refresh, and choose your stable port. **Follow one Espressif bridge** works if exactly one verified Espressif USB Serial/JTAG device is attached. Start monitoring and confirm fresh samples in Live telemetry.
 3. Run `./pressense linux-probe` to check session, tty discovery, permissions and KWin capabilities. `./pressense serial-ports` lists stable `/dev/serial/by-id/` paths. The probe opens no tty and issues no display commands.
 4. If the tty is busy, close other serial readers. If access is denied, use your distro's existing device ACL or serial-group procedure, often `dialout` or `uucp`. Sign out and back in if group membership changed. The agent runs as your desktop user.
 

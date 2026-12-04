@@ -11,7 +11,7 @@ if [[ "$repo" != "JediRhymeTrix/PresSense" || "$GITHUB_REF" != "refs/heads/main"
 fi
 
 mkdir -p release-output
-for package in windows-x64.zip macos-arm64.tar.gz linux-x64.tar.gz esp32c3-super-mini.zip; do
+for package in windows-x64.zip macos-arm64.tar.gz linux-x64.tar.gz esp32s3-super-mini.zip esp32c3-super-mini.zip; do
   test -s "release-input/PresSense-$package"
   cp "release-input/PresSense-$package" "release-output/PresSense-$tag-$package"
 done
@@ -22,7 +22,7 @@ Source: $GITHUB_SERVER_URL/$repo/commit/$source_sha
 Build and smoke tests: $GITHUB_SERVER_URL/$repo/actions/runs/$GITHUB_RUN_ID
 Build attempt: $GITHUB_RUN_ATTEMPT
 Desktop targets: Windows x64, macOS arm64, Linux x64
-Firmware target: ESP32-C3 Super Mini (default USB bridge)
+Firmware targets: ESP32-S3 Super Mini (recommended) and ESP32-C3 Super Mini (legacy), default USB bridge
 Signing: unsigned
 Physical hardware validation: pending
 INFO
