@@ -64,11 +64,14 @@ struct Controls {
     std::atomic<bool> reload{false};
     void signal() const {
         const std::uint64_t increment = 1;
-        if (notify.value >= 0) (void)::write(notify.value, &increment, sizeof(increment));
+        if (notify.value < 0) return;
+        while (::write(notify.value, &increment, sizeof(increment)) < 0 && errno == EINTR) {}
+        // EAGAIN means a wakeup is already queued.
     }
     void consume() const {
         std::uint64_t pending = 0;
-        if (notify.value >= 0) (void)::read(notify.value, &pending, sizeof(pending));
+        if (notify.value < 0) return;
+        while (::read(notify.value, &pending, sizeof(pending)) < 0 && errno == EINTR) {}
     }
 };
 
