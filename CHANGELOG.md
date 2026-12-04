@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.0-alpha.3
+
+- Added live ESP32-C3 radar monitoring on KDE Plasma Wayland for Linux x64 with stable udev device selection and hotplug.
+- Added experimental KWin display-only sleep and wake. Direct Linux power is off by default and requires an active local session, all active outputs selected, and a verified USB standby route. Unavailable controls leave displays to OS idle.
+- Added Plasma PowerDevil keep-awake while present and released inhibitors on absence. Linux camera inference, direct lock, tray and global shortcuts are outside this alpha.
+- Includes the Windows x64 camera backend, cross-platform no-person wake veto, and built-in presence-source and verifier contracts.
+- Private unsigned alpha. Physical radar, idle inhibition, webcam consent, display power and KVM behavior remain bench-validation items.
+
 ## v0.2.0-alpha.2
 
 - New profiles choose display-only sleep and wake with transitions off. Native commands require every active display to be selected and an explicitly verified sensor port.

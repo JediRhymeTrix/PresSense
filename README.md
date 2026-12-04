@@ -49,10 +49,12 @@ Opt-in camera presence checks and global shortcuts are available on Windows 11 x
 | --- | --- | --- |
 | Windows x64 | Native desktop, headless agent, tray, portable settings, keep-awake and delayed lock | Experimental display-only sleep and wake |
 | macOS Apple silicon | Native desktop, headless agent, menu bar, portable settings, keep-awake and opt-in delayed lock | Experimental display-only sleep and wake |
-| Linux x64 | Native desktop, replay, effect preview, headless validation | Linux compositor control remains future work |
+| Linux x64 | Live radar and PowerDevil idle inhibition on KDE Plasma Wayland. Replay, preset preview and validation elsewhere. | KWin DPMS behind explicit opt-in. Camera, tray and global shortcuts are outside this alpha. |
 | ESP32-C3 Super Mini + Hi-Link LD2410C | Default USB bridge image and separate source-only commissioning variant | Check your board and wiring before flashing. The Alienware AW3926QW is the reference setup. |
 
 PresSense uses session-wide display commands, with OS idle as the fallback for partial selections or an unverified route. The host must stay awake to read radar data. Dell’s OLED care and the OS sign-in screen remain under their own controls. Physical display sleep, USB and KVM behavior still require bench validation. See [display controls](docs/display-controls.md), [presence actions](docs/presence-actions.md) and the [KVM setup](docs/host-handoff.md).
+
+Linux setup, runtime dependencies and camera scope are documented in the [Plasma Wayland guide](docs/linux-plasma.md).
 
 ## Privacy and support
 

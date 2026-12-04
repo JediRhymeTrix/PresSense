@@ -1,6 +1,6 @@
 # Camera presence checks
 
-Camera checks are opt-in on **Windows 11 x64** and **macOS**. Each check starts an isolated worker. The camera stays closed between checks. The worker discards the startup sample and uses up to three low-resolution frames. The parent gives a check 1.8 seconds including launch. Windows uses Media Foundation and the OpenCV Zoo MediaPipe Person Detector on CPU. macOS uses AVFoundation and Apple Vision. PresSense keeps no frames, recordings, faces, identities, or audio. Linux remains replay-only.
+Camera checks are opt-in on **Windows 11 x64** and **macOS**. Each check starts an isolated worker. The camera stays closed between checks. The worker discards the startup sample and uses up to three low-resolution frames. The parent gives a check 1.8 seconds including launch. Windows uses Media Foundation and the OpenCV Zoo MediaPipe Person Detector on CPU. macOS uses AVFoundation and Apple Vision. PresSense keeps no frames, recordings, faces, identities, or audio. Camera verification is unavailable on Linux.
 
 ## Setup
 

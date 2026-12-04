@@ -96,6 +96,7 @@ impl Profile {
 
     fn screen_sleep(&self, prefs: &Preferences) -> bool {
         self.value("away_action") == "sleep"
+            && (!cfg!(target_os = "linux") || self.value("linux_experimental_dpms") == "true")
             && !prefs.port.is_empty()
             && prefs.port != "auto"
             && self.value("wake_route_port") == prefs.port
@@ -186,6 +187,7 @@ pub struct Desktop {
     preview_index: usize,
     playing: Option<Instant>,
     doctor: bool,
+    platform_report: String,
     feed: String,
     key: String,
     channel: Channel,
@@ -306,6 +308,7 @@ impl Desktop {
             preview_index: 0,
             playing: None,
             doctor: false,
+            platform_report: String::new(),
             feed: String::new(),
             key: String::new(),
             channel: Channel::App,
@@ -330,7 +333,7 @@ impl Desktop {
     }
 
     fn refresh(&mut self) {
-        match native::discover() {
+        match native::discover(&self.paths.agent) {
             Ok(ports) => {
                 if self.prefs.port.is_empty() && ports.len() == 1 {
                     self.prefs.port = ports[0].clone();
@@ -679,8 +682,11 @@ impl Desktop {
         }
         self.replay = None;
         let result = (|| {
-            if !platform::SUPPORTED || self.prefs.port.is_empty() {
-                return Err("Select a USB serial data port on Windows or macOS first.".into());
+            if !platform::live_supported() {
+                return Err("Live monitoring on Linux requires KDE Plasma on Wayland.".into());
+            }
+            if self.prefs.port.is_empty() {
+                return Err("Select a USB serial data port in Devices first.".into());
             }
             if !self.paths.profile.is_file() {
                 native::save_profile(&self.paths, &self.profile.0)?;
@@ -864,7 +870,10 @@ impl Desktop {
                         self.demo();
                     }
                     if ui
-                        .add_enabled(platform::SUPPORTED, egui::Button::new("Start monitoring"))
+                        .add_enabled(
+                            platform::live_supported(),
+                            egui::Button::new("Start monitoring"),
+                        )
                         .clicked()
                     {
                         self.toggle_presence(ctx);
@@ -1105,7 +1114,7 @@ impl Desktop {
                                 format!("Espressif Serial/JTAG · USB {}", index + 1),
                             );
                         }
-                        if cfg!(target_os = "macos") {
+                        if cfg!(any(target_os = "macos", target_os = "linux")) {
                             ui.selectable_value(
                                 &mut self.prefs.port,
                                 "auto".into(),
@@ -1126,7 +1135,10 @@ impl Desktop {
                         self.toggle_presence(ctx);
                     }
                 } else if ui
-                    .add_enabled(platform::SUPPORTED, egui::Button::new("Start monitoring"))
+                    .add_enabled(
+                        platform::live_supported(),
+                        egui::Button::new("Start monitoring"),
+                    )
                     .clicked()
                 {
                     self.toggle_presence(ctx);
@@ -1150,6 +1162,14 @@ impl Desktop {
                 ui.strong("Doctor");
                 if ui.button("Run local checks").clicked() {
                     self.refresh();
+                    if cfg!(target_os = "linux") {
+                        self.platform_report = match native::output(
+                            native::command(&self.paths.agent).arg("linux-probe"),
+                        ) {
+                            Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
+                            Err(error) => error,
+                        };
+                    }
                     self.doctor = true;
                 }
             });
@@ -1207,7 +1227,10 @@ impl Desktop {
                     ui.strong(label);
                     muted(ui, value);
                 }
-                muted(ui, "Checks stay local and omit serial IDs.");
+                if !self.platform_report.is_empty() {
+                    ui.monospace(&self.platform_report);
+                }
+                muted(ui, "Checks stay local.");
             }
         });
         card(ui, |ui| {
@@ -1360,7 +1383,7 @@ impl Desktop {
                 explicit_port && self.profile.value("wake_route_port") == self.prefs.port;
             if ui
                 .add_enabled(
-                    platform::SUPPORTED && away && explicit_port,
+                    platform::live_supported() && away && explicit_port,
                     egui::Checkbox::new(
                         &mut verified,
                         "This USB port stays connected while the display sleeps",
@@ -1377,6 +1400,19 @@ impl Desktop {
                     },
                 );
             }
+            if cfg!(target_os = "linux") {
+                let mut enabled = self.profile.value("linux_experimental_dpms") == "true";
+                if ui
+                    .add_enabled(
+                        platform::live_supported() && away,
+                        egui::Checkbox::new(&mut enabled, "Enable experimental KWin display power"),
+                    )
+                    .changed()
+                {
+                    self.profile.set("linux_experimental_dpms", enabled);
+                }
+                muted(ui, "Select the Wayland output names from List displays. Direct power is off by default. Plasma handles OS idle when the protocol, session, or selected outputs cannot be verified.");
+            }
             muted(ui, "Use a direct host USB port for first setup. Recheck when moving to a hub or monitor KVM. An unverified route uses OS idle without shading.");
             ui.add(
                 egui::TextEdit::singleline(&mut self.prefs.overlay)
@@ -1384,7 +1420,10 @@ impl Desktop {
                     .desired_width(f32::INFINITY),
             );
             if ui
-                .add_enabled(platform::SUPPORTED, egui::Button::new("List displays"))
+                .add_enabled(
+                    platform::live_supported(),
+                    egui::Button::new("List displays"),
+                )
                 .clicked()
             {
                 match native::output(native::command(&self.paths.agent).arg("monitors")) {
@@ -1436,13 +1475,16 @@ impl Desktop {
                 let mut enabled = self.profile.value(key) == "true";
                 if ui
                     .add_enabled(
-                        platform::SUPPORTED,
+                        platform::live_supported(),
                         egui::Checkbox::new(&mut enabled, label),
                     )
                     .changed()
                 {
                     self.profile.set(key, enabled);
                 }
+            }
+            if cfg!(target_os = "linux") {
+                muted(ui, "KDE’s display-idle inhibition also inhibits Plasma’s automatic suspend. The system setting alone inhibits Plasma’s idle-suspend policy. Manual OS sleep remains under desktop control.");
             }
             let mut lock = self.profile.number("auto_lock_ms") > 0;
             if ui
@@ -1474,7 +1516,7 @@ impl Desktop {
                 "Pause presence monitoring"
             };
             if ui
-                .add_enabled(platform::SUPPORTED, egui::Button::new(label))
+                .add_enabled(platform::live_supported(), egui::Button::new(label))
                 .clicked()
             {
                 self.toggle_presence(ctx);
@@ -1822,6 +1864,7 @@ mod profile_tests {
         assert_eq!(profile.value("away_action"), "sleep");
         assert_eq!(profile.value("animation"), "instant");
         profile.set("wake_route_port", "COM7");
+        profile.set("linux_experimental_dpms", true);
         assert!(!profile.screen_sleep(&prefs));
         prefs.overlay = "selected".into();
         assert!(profile.screen_sleep(&prefs));

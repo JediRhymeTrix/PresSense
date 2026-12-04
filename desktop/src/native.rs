@@ -184,11 +184,20 @@ pub fn preview(agent: &Path, profile: &str) -> Result<Vec<Vec<Vec<u8>>>, String>
     Ok(frames)
 }
 
-pub fn discover() -> Result<Vec<String>, String> {
-    #[cfg(target_os = "linux")]
-    if !Path::new("/sys/class/tty").is_dir() {
-        return Err("The host tty sysfs mount is unavailable.".into());
-    }
+#[cfg(target_os = "linux")]
+pub fn discover(agent: &Path) -> Result<Vec<String>, String> {
+    let listing = output(command(agent).arg("serial-ports"))?;
+    let text = String::from_utf8_lossy(&listing.stdout);
+    Ok(text
+        .lines()
+        .take(32)
+        .filter(|line| line.starts_with("/dev/serial/by-id/"))
+        .map(str::to_owned)
+        .collect())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn discover(_: &Path) -> Result<Vec<String>, String> {
     let mut list: Vec<_> = serialport::available_ports()
         .map_err(|error| format!("USB discovery failed ({:?})", error.kind))?
         .into_iter()
@@ -311,8 +320,8 @@ impl Live {
         screen_sleep: bool,
         ctx: &egui::Context,
     ) -> Result<Self, String> {
-        if !cfg!(any(windows, target_os = "macos")) {
-            return Err("Use replay on this platform.".into());
+        if !crate::platform::live_supported() {
+            return Err("Live monitoring on Linux requires a KDE Plasma Wayland login. Replay is available here.".into());
         }
         if prefs.port.is_empty() {
             return Err("Select a serial data port in Devices.".into());

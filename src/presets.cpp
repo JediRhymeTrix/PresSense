@@ -65,6 +65,7 @@ void config_text(std::ostream& out, const Config& config) {
     values(out, config.effect_curve);
     out << "keep_awake_display=" << (config.power.display ? "true" : "false")
         << "\nkeep_awake_system=" << (config.power.system ? "true" : "false")
+        << "\nlinux_experimental_dpms=" << (config.linux_experimental_dpms ? "true" : "false")
         << "\naway_action=" << (config.away_action == AwayAction::sleep ? "sleep" : "os_idle")
         << "\nwake_route_port=" << config.wake_route_port
         << "\ncamera_master=" << (config.camera.master ? "true" : "false")

@@ -8,7 +8,7 @@ Keep the two executables together. With the archive unpacked, open a terminal in
 | macOS Apple silicon | `./pressense-desktop --demo` |
 | Linux x64 | `./pressense-desktop --demo` |
 
-No sensor is needed for the demo. Try **Effects** for animation previews. In **Settings**, select your display and configure presence actions. **Restore & pause** stops monitoring and releases PresSense display actions. Linux is for replay, effect previews and headless validation.
+No sensor is needed for the demo. Try **Effects** for animation previews. In **Settings**, select your display and configure presence actions. **Restore & pause** stops monitoring and releases PresSense display actions. Linux also offers live radar on KDE Plasma Wayland.
 
 Use `--portable ./profile` for a local settings folder and no OS login-launch changes. Otherwise, the app uses the current user's profile. Login launch and background operation are opt-in. Pressing the app window close button hides it only if you opted into background operation.
 
@@ -17,3 +17,5 @@ For live sensing, open **Devices & updates** first. Confirm the bridge offers a 
 These are unsigned, experimental builds. Use the [release page](https://github.com/JediRhymeTrix/PresSense/releases) to verify checksums and the [hardware guide](https://github.com/JediRhymeTrix/PresSense/blob/main/docs/hardware.md) for firmware, wiring, and a first-use checklist.
 
 On macOS, CI archives that include `PresSense.app` support launching from Finder. For the demo, run `./PresSense.app/Contents/MacOS/pressense-desktop --demo`. Camera setup belongs in the signed-in app window. [Camera and shortcut setup](camera-presence.md)
+
+KDE Plasma Wayland users can run `./pressense linux-probe`, then select the stable ESP32-C3 port in **Devices & updates**. Direct KWin power is explicitly opt-in. See the [Plasma guide](linux-plasma.md) in the Linux archive.

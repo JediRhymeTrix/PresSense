@@ -5,6 +5,8 @@
 #include "camera_mac.hpp"
 #elif defined(_WIN32)
 #include "camera_windows.hpp"
+#elif defined(__linux__)
+#include "linux_host.hpp"
 #endif
 
 #include <charconv>
@@ -14,7 +16,7 @@
 #include <stdexcept>
 #include <string>
 
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
 int live(const char* port, const char* config, const char* monitor, const char* groups, pressense::DesktopBridge& bridge);
 int monitors();
 #endif
@@ -193,6 +195,9 @@ void usage() {
 #elif defined(__APPLE__)
         "  pressense monitors\n"
         "  pressense live auto|/dev/cu.PORT CONFIG [--display DISPLAY_UUID | --display-groups FILE]\n"
+#elif defined(__linux__)
+        "  pressense linux-probe | serial-ports | monitors\n"
+        "  pressense live auto|/dev/serial/by-id/ID CONFIG [--display WAYLAND_OUTPUT | --display-groups FILE]\n"
 #endif
         "  pressense --help\n";
 }
@@ -255,7 +260,11 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
         if (argc == 3 && argv[1] == "probe"sv) return probe_monitor(argv[2]);
 #endif
-#if defined(_WIN32) || defined(__APPLE__)
+#ifdef __linux__
+        if (argc == 2 && argv[1] == "linux-probe"sv) return pressense::linux_probe();
+        if (argc == 2 && argv[1] == "serial-ports"sv) return pressense::linux_ports();
+#endif
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
         if (argc == 2 && argv[1] == "monitors"sv) return monitors();
         if (argc >= 4 && argv[1] == "live"sv) {
             const bool desktop = argv[argc - 1] == "--telemetry"sv;
@@ -263,6 +272,9 @@ int main(int argc, char** argv) {
             const bool overlay = fields == 6 && (argv[4] == "--display"sv || argv[4] == "--overlay"sv);
             const bool groups = fields == 6 && argv[4] == "--display-groups"sv;
             if (fields == 4 || overlay || groups) {
+#ifdef __linux__
+                pressense::linux_block_exit_signals();
+#endif
                 auto bridge = std::make_shared<DesktopBridge>(desktop);
                 if (desktop) {
 #ifdef SIGPIPE

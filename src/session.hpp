@@ -20,12 +20,12 @@ public:
         return ++generation_;
     }
 
-    void disconnect(Millis now) {
+    void disconnect(Millis now, Reason reason = Reason::disconnected) {
         active_ = false;
         identity_.clear();
         last_delivery_.reset();
         source_.reset();
-        agent_.reset(now, Reason::disconnected);
+        agent_.reset(now, reason);
     }
 
     void flush() { source_.reset(); }

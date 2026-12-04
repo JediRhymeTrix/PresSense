@@ -30,8 +30,12 @@ jobs:
           persist-credentials: false
       - if: runner.os == 'macOS'
         run: test "$(uname -m)" = arm64
-      - if: runner.os == 'Linux'
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Install Linux Wayland build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libwayland-bin libsystemd-dev libudev-dev plasma-wayland-protocols
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - name: Stage pinned Windows camera dependencies
         if: runner.os == 'Windows'
         shell: pwsh
@@ -43,6 +47,20 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
       - run: cmake --build build --config Release --parallel
       - run: ctest --test-dir build -C Release --output-on-failure
+      - name: Exercise a nested Plasma 6 KWin Wayland compositor
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          docker run --rm \
+            -v "$PWD/build:/fixture/build:ro" -v "$PWD/.github/scripts:/fixture/scripts:ro" \
+            debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 \
+            bash -euc '
+              apt-get update
+              apt-get install -y --no-install-recommends kwin-wayland kwin-common dbus-daemon libgl1-mesa-dri
+              useradd --create-home --uid 1000 tester
+              runuser -u tester -- dbus-run-session -- bash /fixture/scripts/test-kde-wayland.sh \
+                /fixture/build/pressense /fixture/build/pressense_kde_wire_tests
+            '
       - name: Test Rust desktop
         working-directory: desktop
         run: cargo test --locked
@@ -77,6 +95,9 @@ jobs:
             bash .github/scripts/package-macos.sh "$package"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+          if ($IsLinux) {
+            Copy-Item "docs/linux-plasma.md" $package
+          }
           if ($IsWindows) {
             Copy-Item "$nativeDir/camera" -Destination $package -Recurse
             Copy-Item "docs/camera-presence.md" $package
@@ -97,6 +118,13 @@ jobs:
             & $packagedAgent camera-status
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & $packagedAgent camera-self-test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if ($IsLinux) {
+            $packagedAgent = Join-Path $extracted "PresSense-portable/pressense"
+            & $packagedAgent linux-probe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $packagedAgent serial-ports
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           $test = Start-Process -FilePath $application -ArgumentList $arguments -Wait -PassThru

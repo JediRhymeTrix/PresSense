@@ -79,6 +79,24 @@ elseif(APPLE)
   target_link_options(pressense PRIVATE "LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_SOURCE_DIR}/src/CameraUsage.plist")
   set_property(TARGET pressense APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/CameraUsage.plist")
   target_link_libraries(pressense PRIVATE ${APPKIT} ${COREGRAPHICS} ${COLORSYNC} ${IOKIT})
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  enable_language(C)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(LINUX_KDE REQUIRED IMPORTED_TARGET wayland-client libsystemd libudev)
+  find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
+  find_file(KDE_DPMS_XML dpms.xml PATHS /usr/share/plasma-wayland-protocols
+    ${CMAKE_SYSROOT}/usr/share/plasma-wayland-protocols REQUIRED)
+  set(KDE_GENERATED "${CMAKE_CURRENT_BINARY_DIR}/wayland-kde")
+  file(MAKE_DIRECTORY "${KDE_GENERATED}")
+  add_custom_command(
+    OUTPUT "${KDE_GENERATED}/kde-dpms.h" "${KDE_GENERATED}/kde-dpms.c"
+    COMMAND "${WAYLAND_SCANNER}" client-header "${KDE_DPMS_XML}" "${KDE_GENERATED}/kde-dpms.h"
+    COMMAND "${WAYLAND_SCANNER}" private-code "${KDE_DPMS_XML}" "${KDE_GENERATED}/kde-dpms.c"
+    DEPENDS "${KDE_DPMS_XML}" VERBATIM)
+  target_sources(pressense PRIVATE src/linux.cpp src/linux_session.cpp src/linux_dpms.cpp src/linux_serial.cpp
+    "${KDE_GENERATED}/kde-dpms.h" "${KDE_GENERATED}/kde-dpms.c")
+  target_include_directories(pressense PRIVATE "${KDE_GENERATED}")
+  target_link_libraries(pressense PRIVATE PkgConfig::LINUX_KDE)
 endif()
 install(TARGETS pressense RUNTIME DESTINATION bin)
 
@@ -104,6 +122,20 @@ if(BUILD_TESTING)
     target_link_libraries(pressense_posix_tests PRIVATE presence)
     strict_warnings(pressense_posix_tests)
     add_test(NAME serial-emulator COMMAND pressense_posix_tests)
+  endif()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    pkg_check_modules(KDE_TEST_SERVER REQUIRED IMPORTED_TARGET wayland-server)
+    add_custom_command(OUTPUT "${KDE_GENERATED}/kde-dpms-server.h"
+      COMMAND "${WAYLAND_SCANNER}" server-header "${KDE_DPMS_XML}" "${KDE_GENERATED}/kde-dpms-server.h"
+      DEPENDS "${KDE_DPMS_XML}" VERBATIM)
+    add_executable(pressense_kde_wire_tests tests/kde_wire.cpp src/linux_dpms.cpp
+      "${KDE_GENERATED}/kde-dpms.h" "${KDE_GENERATED}/kde-dpms.c" "${KDE_GENERATED}/kde-dpms-server.h")
+    target_include_directories(pressense_kde_wire_tests PRIVATE "${KDE_GENERATED}")
+    target_link_libraries(pressense_kde_wire_tests PRIVATE presence Threads::Threads PkgConfig::LINUX_KDE PkgConfig::KDE_TEST_SERVER)
+    strict_warnings(pressense_kde_wire_tests)
+    add_test(NAME kde-dpms-state COMMAND pressense_kde_wire_tests --state)
+    add_test(NAME kde-wayland-wire COMMAND pressense_kde_wire_tests)
+    set_tests_properties(kde-wayland-wire PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
   endif()
   add_test(NAME replay COMMAND ${CMAKE_COMMAND}
     -DAPP=$<TARGET_FILE:pressense> -DFIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures

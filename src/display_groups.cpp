@@ -95,7 +95,8 @@ Config display_config(const DisplayBinding& binding, Config config, bool force_r
         if (path.empty()) return;
         config = read_config(path, config);
         if (config.power != global.power || config.away_action != global.away_action ||
-            config.wake_route_port != global.wake_route_port || config.camera != global.camera) {
+            config.wake_route_port != global.wake_route_port || config.camera != global.camera ||
+            config.linux_experimental_dpms != global.linux_experimental_dpms) {
             throw std::runtime_error("configure presence and display power actions only in the global profile");
         }
     };

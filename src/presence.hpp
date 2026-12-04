@@ -47,6 +47,7 @@ struct Config {
     int distance_opacity = 35;
     Millis distance_debounce_ms = 250;
     PowerPolicy power;
+    bool linux_experimental_dpms = false;
     AwayAction away_action = AwayAction::sleep;
     std::string wake_route_port;
     CameraSettings camera;

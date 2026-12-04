@@ -101,6 +101,10 @@ void setting(Config& config, std::string_view key, std::string_view value) {
         value = trim(value);
         if (value != "true" && value != "false") throw std::runtime_error("keep-awake setting must be true or false");
         (key == "keep_awake_display" ? config.power.display : config.power.system) = value == "true";
+    } else if (key == "linux_experimental_dpms") {
+        value = trim(value);
+        if (value != "true" && value != "false") throw std::runtime_error("linux_experimental_dpms must be true or false");
+        config.linux_experimental_dpms = value == "true";
     } else if (key == "away_action") {
         value = trim(value);
         if (value == "sleep") config.away_action = AwayAction::sleep;

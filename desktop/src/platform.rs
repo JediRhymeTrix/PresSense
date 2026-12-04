@@ -5,6 +5,19 @@ use eframe::egui;
 
 pub const SUPPORTED: bool = cfg!(any(windows, target_os = "macos"));
 
+pub fn live_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
+            && std::env::var("XDG_CURRENT_DESKTOP")
+                .is_ok_and(|value| value.split(':').any(|name| name == "KDE"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        SUPPORTED
+    }
+}
+
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
 pub enum Action {
