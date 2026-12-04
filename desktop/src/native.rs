@@ -225,7 +225,7 @@ pub fn camera_devices(agent: &Path) -> Result<Vec<(String, String)>, String> {
         return Err(match out.status.code() {
             Some(44) => camera_denied(),
             Some(45) => "Camera busy. Close other camera apps and try again.",
-            _ if cfg!(windows) => "Windows camera helper is unavailable. Keep the camera subfolder with the extracted PresSense executables.",
+            _ if cfg!(windows) || cfg!(target_os = "linux") => "Camera helper is unavailable. Keep the camera subfolder with the extracted PresSense executables.",
             _ => "Could not list cameras. Check the native helper and system camera settings.",
         }.into());
     }
@@ -243,8 +243,10 @@ pub fn camera_devices(agent: &Path) -> Result<Vec<(String, String)>, String> {
 fn camera_denied() -> &'static str {
     if cfg!(windows) {
         "Camera access was denied. Check Camera access and Let desktop apps access your camera in Windows Settings → Privacy & security → Camera."
-    } else {
+    } else if cfg!(target_os = "macos") {
         "Camera access was denied. Allow PresSense in System Settings → Privacy & Security → Camera."
+    } else {
+        "Camera access was denied. Use an unlocked local Plasma Wayland session and check your video-device ACL or video group."
     }
 }
 
@@ -278,13 +280,12 @@ pub fn test_camera(agent: &Path, device: &str, sleep: u64, wake: u64) -> String 
         Some(41) => "no person detected",
         Some(42) => "too dark. Open the shutter or improve lighting",
         Some(43) => "uncertain. Check seating, framing and sensitivity",
-        Some(44) => {
-            "access denied. Allow PresSense in System Settings → Privacy & Security → Camera"
-        }
+        Some(44) => camera_denied().trim_end_matches('.'),
         Some(45) => "busy. Close other apps using the selected camera",
         Some(46) => "camera missing. Reconnect it and choose it again",
         Some(47) => "camera timed out. Check the data connection or use another camera",
         _ if cfg!(windows) => "camera or detector unavailable. Check the connection and keep the camera subfolder with the extracted app",
+        _ if cfg!(target_os = "linux") => "camera or detector unavailable. Use a USB V4L2 camera with YUYV streaming and keep the camera subfolder with the extracted app",
         _ => "camera unavailable",
     }
     };

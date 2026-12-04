@@ -6,7 +6,7 @@
 | --- | --- |
 | `windows-x64.zip` | Windows desktop and native agent |
 | `macos-arm64.tar.gz` | Apple silicon desktop and native agent |
-| `linux-x64.tar.gz` | Linux desktop and native agent for replay and preview |
+| `linux-x64.tar.gz` | Linux desktop and native agent with live radar and optional USB camera checks on KDE Plasma Wayland |
 | `esp32c3-super-mini.zip` | Default USB bridge bootloader, partition table, application and flash plan |
 | `SHA256SUMS` | SHA-256 for the packages and build record |
 | `BUILDINFO.txt` | Exact Git commit, hosted workflow run and attempt, targets and signing status |

@@ -1,17 +1,19 @@
 # Camera presence checks
 
-Camera checks are opt-in on **Windows 11 x64** and **macOS**. Each check starts an isolated worker. The camera stays closed between checks. The worker discards the startup sample and uses up to three low-resolution frames. The parent gives a check 1.8 seconds including launch. Windows uses Media Foundation and the OpenCV Zoo MediaPipe Person Detector on CPU. macOS uses AVFoundation and Apple Vision. PresSense keeps no frames, recordings, faces, identities, or audio. Camera verification is unavailable on Linux.
+Camera checks are opt-in on **Windows 11 x64**, **macOS**, and **KDE Plasma Wayland x64**. Each check starts an isolated worker. The camera stays closed between checks. The worker discards the startup sample and uses up to three low-resolution frames. The parent gives a check 1.8 seconds including launch. Windows uses Media Foundation and the OpenCV Zoo MediaPipe Person Detector on CPU. macOS uses AVFoundation and Apple Vision. Plasma uses V4L2 USB capture and the same CPU detector as Windows. PresSense retains no frames after the check and collects no recordings, faces, identities, or audio.
 
 ## Setup
 
 1. Open **Settings → Camera presence checks** or choose **Camera settings…** in the menu bar. Select **Find cameras**, then choose the device.
-2. While signed in, check camera permissions. On Windows, choose **Open camera privacy settings** and check **Camera access** and **Let desktop apps access your camera**. On macOS, choose **Grant camera access** and respond to the system prompt. Only that macOS button initiates a request. Windows capture honors Media Foundation authorization and PresSense never changes either platform's privacy settings.
+2. While signed in, check camera permissions. On Windows, choose **Open camera privacy settings** and check **Camera access** and **Let desktop apps access your camera**. On macOS, choose **Grant camera access** and respond to the system prompt. Only that macOS button initiates a request. Windows capture honors Media Foundation authorization. On Linux, use an unlocked local Plasma Wayland session and the existing video-device ACL or group. PresSense leaves OS privacy and device permissions in place.
 3. Pause presence if it is running, then choose **Test camera**. Test while seated, leaning back and out of frame. Keep your upper body in view and use your normal lighting. The test shows a result and elapsed time for the configured sensitivity, or both sensitivities when they differ.
 4. Enable **Use camera for presence checks**, choose either check or both and save. Higher sensitivity accepts lower-confidence person detections. The camera switch in the menu bar preserves the two individual preferences. The Live tab can show the latest transition result and duration during an active subscription. Changing tabs or minimizing clears that view data.
 
 Windows archives carry the detector, helper, runtime and notices in the `camera` subfolder. Keep it next to the desktop and agent executables. The x64 ONNX Runtime requires the supported Microsoft Visual C++ v14 runtime. If the helper reports unavailable with all files present, try `pressense.exe camera-self-test` and check the Microsoft runtime. PresSense does not install system prerequisites. [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
 
 Recent CI macOS archives contain `PresSense.app`. Open it from Finder for setup so the app and its bundled helper have a consistent launch path. The package has the `local.pressense.desktop` app identity and a `local.pressense.agent` helper with their own usage descriptions. These unsandboxed, ad-hoc signed experimental binaries use standard macOS camera consent and carry no Camera entitlement, Developer ID signature, or notarization. If installing a new build, moving the app, or replacing the helper changes which requester macOS lists, return to Settings and retest. Permission revocation, exact consent attribution and camera indicators require a physical Mac validation. [Apple camera usage description](https://developer.apple.com/documentation/bundleresources/information-property-list/nscamerausagedescription) · [Apple Vision upper-body requests](https://developer.apple.com/documentation/vision/vndetecthumanrectanglesrequest/upperbodyonly)
+
+For Plasma, **Find cameras** reads udev's USB capture metadata without opening a stream. PresSense saves an opaque identifier. A camera with a unique serial can retain its selection across replug. Without a serial, its identifier expires on disconnect or reboot. Re-select that camera explicitly. Duplicate identifiers are skipped and a missing selection never switches to another camera. A camera listed by udev can still lack the required single-planar YUYV capture format. Run **Test camera** to check the format, lighting, and access under KDE. [Linux V4L2 capture documentation](https://docs.kernel.org/userspace-api/media/v4l/mmap.html)
 
 ## Behavior
 
@@ -33,6 +35,8 @@ The global pause, tray or menu-bar action and desktop buttons cancel ongoing cam
 
 ## Bench checks
 
+- On Plasma, test a denied or busy USB camera, disconnect it during a check, and reconnect it. Verify explicit reselection for an unserialized device, camera indicator shutdown, and normal keyboard or mouse wake.
+
 - On macOS, verify first consent while signed in, denial, revocation, a shuttered camera, a disconnected or busy camera, and that the green indicator goes out after completion or cancellation.
 - Verify initial silence and no camera indicator while idle or during radar churn. Test a seated user beyond radar range, then remove the person through the one allowed retry. Confirm OS display idle on a second positive.
 - Return during a check and during a wake veto, wake manually, then try USB/KVM loss and pause. Confirm the indicator goes out, no stale result acts on the previous session, and the configured lock policy remains in effect.
@@ -51,3 +55,19 @@ cmake --build build --config Release
 ```
 
 The self-test loads the packaged runtime and pinned model, runs real CPU inference on a neutral tensor, and uses no camera. Media Foundation reports denied, preempted or busy, and missing devices when the driver supplies those errors. Other media or driver errors become unavailable or timeout.
+
+## Linux detector package and build
+
+The private Linux x64 archive includes the pinned model, its Apache 2.0 license, the ONNX Runtime CPU library under MIT and the upstream notices. The agent waits for the one-shot process through a Linux pidfd. The worker verifies the model, discards the startup sample, reads at most three more bounded frames, closes the camera, classifies the resulting tensors on one CPU thread, then exits. It discards the results if the action is canceled. There is no camera process, inference model, capture handle, or camera timer while idle. The documented wake and sleep fallback continues to apply.
+
+Install the native Wayland build dependencies from the [Plasma guide](linux-plasma.md) and the OpenSSL 3 development headers, then run these commands from the checkout.
+
+```sh
+bash .github/scripts/stage-linux-camera.sh build/camera-deps
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DPRESSENSE_CAMERA_DEPS=$PWD/build/camera-deps"
+cmake --build build --parallel
+./build/pressense camera-status
+./build/pressense camera-self-test
+```
+
+The synthetic self-test exercises padded YUYV frames through real inference and verifies dark-frame rejection, exact device selection, and distinct errors without opening a camera. The process test checks cancellation, a fresh run after cancellation and absence of a resident child descriptor at idle. The physical camera indicator, busy access, exposure behavior and cold-start latency still require on-device testing.

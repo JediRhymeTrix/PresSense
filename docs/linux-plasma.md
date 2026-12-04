@@ -1,6 +1,6 @@
 # KDE Plasma on Wayland
 
-PresSense alpha.3 supports live USB radar on x64 KDE Plasma Wayland with systemd-logind and udev. Its native agent uses KWin's Wayland socket and PowerDevil's user D-Bus API. Direct display power is experimental and off by default. Replay and preview remain available on Linux without a Plasma session.
+PresSense alpha.4 supports live USB radar on x64 KDE Plasma Wayland with systemd-logind and udev. Its native agent uses KWin's Wayland socket and PowerDevil's user D-Bus API. Direct display power is experimental and off by default. Replay and preview remain available on Linux without a Plasma session.
 
 ## Start with radar and OS idle
 
@@ -29,7 +29,13 @@ Direct sleep requires **Enable experimental KWin display power**, **Sleep & wake
 
 The backend checks for a local active session, KWin protocol v1, named outputs, advertised per-output support and an initial on-state. It requests display-only off and waits for the compositor's readback. Missing readback, unsupported outputs, a mixed set or an absent opt-in leave screen timing to KDE. Only PresSense-owned outputs are restored on return, pause, disconnect, topology change or exit. If seat ownership has already moved away, PresSense defers restoration until that same session is active again. Ordinary keyboard and mouse wake remain controlled by the compositor. [KWin DPMS protocol](https://wayland.app/protocols/kde-dpms)
 
-The Linux alpha has no camera verification, automatic lock, tray integration, global shortcuts, or SDR overlays. It does not control system suspend, does not wake a suspended host, and uses no XWayland power fallback. Direct DPMS remains off by default even when a nested compositor test passes. Verify physical output readback, manual wake, session and KVM transfer, serial re-enumeration and idle behavior on your own hardware.
+The Linux alpha leaves system suspend, automatic lock and manual display wake to the desktop. Tray integration, global shortcuts and SDR overlays are outside its scope. Display power uses native KWin Wayland. Direct DPMS remains off by default even when a nested compositor test passes. Verify physical output readback, manual wake, session and KVM transfer, serial re-enumeration and idle behavior on your own hardware.
+
+## USB camera verification
+
+Open **Settings → Camera presence checks**, choose **Find cameras**, select your USB camera, and run **Test camera** in an unlocked local Plasma Wayland session. After checking normal seating and lighting, enable **Use camera for presence checks** and the desired sleep or wake checks. These checks apply only to display power PresSense owns. They preserve the verified radar wake route and all KWin display guards.
+
+The native helper uses V4L2 capture with a USB camera that offers single-planar YUYV streaming. The device access check uses the desktop user's existing video ACL or distribution video group. The app requests no privileges and changes no permissions. Keep the extracted `camera` directory beside the agent. The worker additionally needs the system's OpenSSL 3 `libcrypto.so.3`. Portal, PipeWire-only, sandboxed, non-USB and MJPEG-only cameras are outside this alpha. See the [camera setup and outcomes](camera-presence.md) for recovery and build instructions.
 
 ## Validation
 

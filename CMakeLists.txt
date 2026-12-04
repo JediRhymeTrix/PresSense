@@ -93,10 +93,35 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     COMMAND "${WAYLAND_SCANNER}" client-header "${KDE_DPMS_XML}" "${KDE_GENERATED}/kde-dpms.h"
     COMMAND "${WAYLAND_SCANNER}" private-code "${KDE_DPMS_XML}" "${KDE_GENERATED}/kde-dpms.c"
     DEPENDS "${KDE_DPMS_XML}" VERBATIM)
-  target_sources(pressense PRIVATE src/linux.cpp src/linux_session.cpp src/linux_dpms.cpp src/linux_serial.cpp
+  target_sources(pressense PRIVATE src/linux.cpp src/linux_camera.cpp src/linux_camera_child.cpp
+    src/linux_session.cpp src/linux_dpms.cpp src/linux_serial.cpp
     "${KDE_GENERATED}/kde-dpms.h" "${KDE_GENERATED}/kde-dpms.c")
   target_include_directories(pressense PRIVATE "${KDE_GENERATED}")
   target_link_libraries(pressense PRIVATE PkgConfig::LINUX_KDE)
+  set(PRESSENSE_CAMERA_DEPS "" CACHE PATH "Pinned Linux camera dependency directory")
+  if(PRESSENSE_CAMERA_DEPS)
+    find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
+    add_executable(pressense-camera src/linux_camera_worker.cpp src/linux_v4l2.cpp src/human_detector.cpp)
+    target_link_libraries(pressense-camera PRIVATE presence PkgConfig::LINUX_KDE OpenSSL::Crypto ${CMAKE_DL_LIBS})
+    target_include_directories(pressense-camera SYSTEM PRIVATE "${PRESSENSE_CAMERA_DEPS}/ort/include")
+    strict_warnings(pressense-camera)
+    set(camera_output "${CMAKE_CURRENT_BINARY_DIR}/camera")
+    set_target_properties(pressense-camera PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${camera_output}")
+    set(camera_assets
+      "${PRESSENSE_CAMERA_DEPS}/person.onnx"
+      "${PRESSENSE_CAMERA_DEPS}/License-person.txt"
+      "${PRESSENSE_CAMERA_DEPS}/License-onnxruntime.txt"
+      "${PRESSENSE_CAMERA_DEPS}/ThirdPartyNotices-onnxruntime.txt"
+      "${PRESSENSE_CAMERA_DEPS}/ort/libonnxruntime.so"
+      "${PRESSENSE_CAMERA_DEPS}/ort/libonnxruntime_providers_shared.so")
+    add_custom_target(pressense_camera_assets ALL
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${camera_output}"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${camera_assets} "${camera_output}"
+      VERBATIM)
+    add_dependencies(pressense pressense-camera pressense_camera_assets)
+    install(TARGETS pressense-camera RUNTIME DESTINATION bin/camera)
+    install(FILES ${camera_assets} DESTINATION bin/camera)
+  endif()
 endif()
 install(TARGETS pressense RUNTIME DESTINATION bin)
 
@@ -124,6 +149,15 @@ if(BUILD_TESTING)
     add_test(NAME serial-emulator COMMAND pressense_posix_tests)
   endif()
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(pressense_linux_camera_process_tests tests/linux_camera_process.cpp src/linux_camera_child.cpp)
+    target_link_libraries(pressense_linux_camera_process_tests PRIVATE presence)
+    strict_warnings(pressense_linux_camera_process_tests)
+    add_test(NAME linux-camera-process COMMAND pressense_linux_camera_process_tests)
+    set_tests_properties(linux-camera-process PROPERTIES TIMEOUT 6)
+    if(TARGET pressense-camera)
+      add_test(NAME linux-camera-inference COMMAND pressense camera-self-test)
+      set_tests_properties(linux-camera-inference PROPERTIES TIMEOUT 12)
+    endif()
     pkg_check_modules(KDE_TEST_SERVER REQUIRED IMPORTED_TARGET wayland-server)
     add_custom_command(OUTPUT "${KDE_GENERATED}/kde-dpms-server.h"
       COMMAND "${WAYLAND_SCANNER}" server-header "${KDE_DPMS_XML}" "${KDE_GENERATED}/kde-dpms-server.h"

@@ -18,4 +18,4 @@ These are unsigned, experimental builds. Use the [release page](https://github.c
 
 On macOS, CI archives that include `PresSense.app` support launching from Finder. For the demo, run `./PresSense.app/Contents/MacOS/pressense-desktop --demo`. Camera setup belongs in the signed-in app window. [Camera and shortcut setup](camera-presence.md)
 
-KDE Plasma Wayland users can run `./pressense linux-probe`, then select the stable ESP32-C3 port in **Devices & updates**. Direct KWin power is explicitly opt-in. See the [Plasma guide](linux-plasma.md) in the Linux archive.
+KDE Plasma Wayland users can run `./pressense linux-probe`, then select the stable ESP32-C3 port in **Devices & updates**. Direct KWin power is explicitly opt-in. To try the optional USB camera check, use **Settings → Camera presence checks → Find cameras**, select a device and choose **Test camera**. See the [Plasma guide](linux-plasma.md) in the Linux archive.

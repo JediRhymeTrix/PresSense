@@ -7,6 +7,7 @@
 #include "camera_windows.hpp"
 #elif defined(__linux__)
 #include "linux_host.hpp"
+#include "linux_camera.hpp"
 #endif
 
 #include <charconv>
@@ -197,6 +198,8 @@ void usage() {
         "  pressense live auto|/dev/cu.PORT CONFIG [--display DISPLAY_UUID | --display-groups FILE]\n"
 #elif defined(__linux__)
         "  pressense linux-probe | serial-ports | monitors\n"
+        "  pressense cameras | camera-status | camera-self-test\n"
+        "  pressense camera-test CAMERA_ID SENSITIVITY\n"
         "  pressense live auto|/dev/serial/by-id/ID CONFIG [--display WAYLAND_OUTPUT | --display-groups FILE]\n"
 #endif
         "  pressense --help\n";
@@ -231,6 +234,15 @@ int main(int argc, char** argv) {
             if (snapshot) return camera_exit_code(camera_snapshot(argv[2], *sensitivity));
 #endif
             return camera_exit_code(camera_test(argv[2], *sensitivity));
+        }
+#endif
+#ifdef __linux__
+        if (argc == 2 && argv[1] == "cameras"sv) return linux_camera_list();
+        if (argc == 2 && argv[1] == "camera-status"sv) return linux_camera_status();
+        if (argc == 2 && argv[1] == "camera-self-test"sv) return linux_camera_self_test();
+        if (argc == 4 && argv[1] == "camera-test"sv) {
+            const auto sensitivity = camera_sensitivity(argv[2], argv[3]);
+            return sensitivity ? camera_exit_code(linux_camera_test(argv[2], *sensitivity)) : 2;
         }
 #endif
         if (argc == 3 && argv[1] == "preview"sv) return preview_preset(argv[2]);

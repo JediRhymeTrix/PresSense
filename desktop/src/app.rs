@@ -493,8 +493,8 @@ impl Desktop {
             self.jump_to_camera = false;
             heading.scroll_to_me(Some(egui::Align::TOP));
         }
-        if !platform::SUPPORTED {
-            muted(ui, "Live camera checks are available on macOS and Windows. Radar replay still works on this platform.");
+        if !platform::live_supported() {
+            muted(ui, "Live camera checks are available on Windows, macOS, and a signed-in KDE Plasma Wayland desktop.");
             return;
         }
         muted(ui, "The camera stays closed between checks. PresSense checks for a person locally without recording or identifying anyone.");
@@ -508,7 +508,7 @@ impl Desktop {
             {
                 self.begin_camera_task(ctx, CameraSetup::Find);
             }
-            if ui
+            if platform::SUPPORTED && ui
                 .add_enabled(
                     self.camera_task.is_none(),
                     egui::Button::new(if cfg!(windows) {
@@ -588,11 +588,13 @@ impl Desktop {
         }
         if cfg!(windows) {
             muted(ui, "In Windows Settings → Privacy & security → Camera, check Camera access and Let desktop apps access your camera. Your organization may manage these settings.");
-        } else {
+        } else if cfg!(target_os = "macos") {
             muted(
                 ui,
                 "Allow PresSense in System Settings → Privacy & Security → Camera.",
             );
+        } else {
+            muted(ui, "Select a USB camera and run Test camera. Linux uses your session’s existing video-device permissions. If access is denied, sign in locally and check your distribution’s video ACL or group.");
         }
         muted(ui, "Pause monitoring to test in normal lighting, including while leaning back. Higher sensitivity accepts more possible detections.");
     }
@@ -1640,7 +1642,15 @@ impl eframe::App for Desktop {
                     CameraSetupResult::Devices(devices) => {
                         self.cameras = devices;
                         if self.cameras.is_empty() {
-                            "No cameras found. Check the camera connection, shutter and system privacy settings.".into()
+                            if cfg!(target_os = "linux") {
+                                "No eligible USB camera found. Reconnect it and check that KDE recognizes its video device.".into()
+                            } else {
+                                "No cameras found. Check the camera connection, shutter and system privacy settings.".into()
+                            }
+                        } else if !self.profile.value("camera_device").is_empty()
+                            && !self.cameras.iter().any(|(id, _)| id == self.profile.value("camera_device"))
+                        {
+                            "The saved camera is missing. Reconnect it or explicitly select and test a camera.".into()
                         } else {
                             "Choose a camera, check camera permissions, and test it.".into()
                         }

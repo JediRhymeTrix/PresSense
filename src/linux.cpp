@@ -1,6 +1,7 @@
 #include "linux_host.hpp"
 
 #include "desktop_bridge.hpp"
+#include "linux_camera.hpp"
 #include "linux_dpms.hpp"
 #include "linux_serial.hpp"
 #include "linux_session.hpp"
@@ -108,7 +109,12 @@ public:
         : instance_(acquire_instance()), port_(port), profile_(profile), bridge_(bridge),
           defaults_(bind_wake_route(read_config(profile_), port_)), actions_(defaults_.power, session_),
           agent_(defaults_, no_overlay_, groups ? read_display_groups(groups) : std::vector<DisplayBinding>{},
-                 [](const char*) { return std::make_unique<NoOverlay>(); }, true, &actions_, &power_, target),
+                 [](const char*) { return std::make_unique<NoOverlay>(); }, true, &actions_, &power_, target,
+                 &camera_, [&bridge](Millis time, CameraPhase phase, CameraResult result, Millis elapsed) {
+                     if (bridge.enabled()) bridge.camera(time, phase, result, elapsed);
+                     else std::cout << "camera " << name(phase) << ' ' << name(result) << ' '
+                                    << elapsed << "ms" << std::endl;
+                 }),
           sensor_(agent_) {
         if (port_ != "auto" && !stable_linux_radar_route(port_))
             throw std::runtime_error("on Linux, use auto or a PresSense /dev/serial/by-id path from serial-ports");
@@ -157,6 +163,7 @@ public:
             }
             const auto now = linux_now();
             power_.tick(now);
+            camera_.reap_canceled();
             agent_.tick(now);
             trace();
             wait();
@@ -292,7 +299,7 @@ private:
 
     void wait() {
         const auto wayland_events = power_.prepare_wait();
-        std::array<pollfd, 10> fds{{
+        std::array<pollfd, 11> fds{{
             {controls_->notify.value, POLLIN, 0}, {signal_.value, POLLIN, 0},
             {session_.session_fd(), POLLIN, 0}, {radar_.fd(), POLLIN, 0},
             {held_ ? -1 : serial_.value, POLLIN, 0}, {power_.fd(), wayland_events, 0},
@@ -311,6 +318,7 @@ private:
             if (sd_bus_get_timeout(buses[index], &time) >= 0 && time != UINT64_MAX)
                 earlier(next, time / 1000 + (time % 1000 != 0));
         }
+        fds.back() = {camera_.fd(), POLLIN, 0};
         const auto polled_generation = generation_;
         const auto result = poll(fds.data(), fds.size(), timeout(next));
         const auto error = errno;
@@ -345,6 +353,7 @@ private:
     LinuxDpms power_;
     NoOverlay no_overlay_;
     PresenceActions actions_;
+    LinuxCameraProbe camera_;
     DisplayFleet agent_;
     SensorSession<DisplayFleet> sensor_;
     Descriptor serial_;

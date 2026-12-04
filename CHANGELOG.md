@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.0-alpha.4
+
+- Added opt-in V4L2 USB camera verification on signed-in KDE Plasma Wayland x64. Choose a camera in Settings and run Test camera before enabling the independent sleep and wake checks.
+- Uses the same pinned CPU person detector as Windows in a bounded one-shot worker. The camera closes before inference, and the worker exits after the decision. No capture or model stays active while idle.
+- A confirmed no-person result vetoes radar wake. Camera failure follows the documented fallback and ordinary input can wake the display. Experimental KWin display power still requires its separate opt-in and verified USB wake route.
+- Private unsigned alpha. The package checks real inference on synthetic frames. Physical webcam consent, exposure, latency, monitor power and KVM behavior remain bench items.
+
 ## v0.2.0-alpha.3
 
 - Added live ESP32-C3 radar monitoring on KDE Plasma Wayland for Linux x64 with stable udev device selection and hotplug.

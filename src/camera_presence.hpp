@@ -31,7 +31,7 @@ int camera_exit_code(CameraResult result);
 CameraResult camera_result_from_exit(int code);
 std::optional<unsigned> camera_sensitivity(std::string_view id, std::string_view level);
 
-enum class VerifierConsent { platform_prompt, privacy_settings, synthetic };
+enum class VerifierConsent { platform_prompt, privacy_settings, device_access, synthetic };
 
 struct VerifierCapabilities {
     std::string_view adapter;

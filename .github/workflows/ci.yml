@@ -34,8 +34,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwayland-dev libwayland-bin libsystemd-dev libudev-dev plasma-wayland-protocols
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          sudo apt-get install -y libwayland-dev libwayland-bin libsystemd-dev libudev-dev libssl-dev plasma-wayland-protocols
+          bash .github/scripts/stage-linux-camera.sh build/camera-deps
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DPRESSENSE_CAMERA_DEPS=$PWD/build/camera-deps"
       - name: Stage pinned Windows camera dependencies
         if: runner.os == 'Windows'
         shell: pwsh
@@ -99,7 +100,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           if ($IsLinux) {
-            Copy-Item "docs/linux-plasma.md" $package
+            Copy-Item "$nativeDir/camera" -Destination $package -Recurse
+            Copy-Item "docs/linux-plasma.md", "docs/camera-presence.md" $package
           }
           if ($IsWindows) {
             Copy-Item "$nativeDir/camera" -Destination $package -Recurse
@@ -128,6 +130,12 @@ jobs:
             & $packagedAgent linux-probe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & $packagedAgent serial-ports
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $packagedAgent camera-status
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $packagedAgent cameras
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $packagedAgent camera-self-test
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           $test = Start-Process -FilePath $application -ArgumentList $arguments -Wait -PassThru
