@@ -57,6 +57,9 @@ jobs:
             bash -euc '
               apt-get update
               apt-get install -y --no-install-recommends kwin-wayland kwin-common dbus-daemon libgl1-mesa-dri
+              # The package requests realtime privileges, which this container does not grant.
+              # Drop the optional scheduling capability from the disposable test binary.
+              setcap -r /usr/bin/kwin_wayland
               useradd --create-home --uid 1000 tester
               runuser -u tester -- dbus-run-session -- bash /fixture/scripts/test-kde-wayland.sh \
                 /fixture/build/pressense /fixture/build/pressense_kde_wire_tests
