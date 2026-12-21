@@ -144,11 +144,13 @@ def exercise(target, package):
     opened = SimpleNamespace(port="COM42", open=forbid, close=forbid)
     loader = {"esp32s3": esptool.targets.ESP32S3ROM,
               "esp32c3": esptool.targets.ESP32C3ROM}[target].STUB_CLASS
-    for outcome in ("success", "interrupted", "manual"):
+    for outcome in ("success", "interrupted", "manual", "api_error"):
         interrupted = outcome == "interrupted"
         restart = create_autospec(loader.hard_reset)
         if outcome == "manual":
             restart.side_effect = SerialException("Synthetic disconnect")
+        elif outcome == "api_error":
+            restart.side_effect = TypeError("Synthetic restart API error")
         # Supply a distinct fresh ROM object for the reconnection after the
         # read-only inspection. Preserve only the physical chip identity.
         inspected = Rom(target, opened)
@@ -184,7 +186,7 @@ def exercise(target, package):
                 assert not interrupted and observed["version"] == version
                 assert diagnostic.write_state == "verified"
                 assert confirmed.begin_count == 3
-                assert diagnostic.phase == ("restart_manual" if outcome == "manual" else "restart")
+                assert diagnostic.phase == ("restart_manual" if outcome != "success" else "restart")
                 assert restart.call_count == 1
                 assert restart.call_args.args[0].rom is confirmed
                 assert restart.call_args.kwargs == ({"uses_usb": True} if target == "esp32c3" else {})

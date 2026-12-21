@@ -375,7 +375,7 @@ def maintenance(esptool, opened, port_check, operation, target=None, version=Non
                     stub.hard_reset()
                 else:
                     stub.hard_reset(uses_usb=True)
-            except (OSError, RuntimeError, ValueError):
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
                 diagnostic.mark("restart_manual")
     return {"target": detected, "version": version, "flash_mib": 4}
 

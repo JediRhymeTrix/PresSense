@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.0-alpha.9
+
+- Fixed the ESP32-S3 restart after successful firmware readback. The ESP32-C3 retains its USB reset sequence.
+- If automatic restart fails after verification, Setup keeps the verified result and prompts for a manual RESET. It never retries the write automatically.
+- Added memory-only restart and interruption checks for both boards. A healthy alpha.8 bridge can keep running without a firmware update.
+
 ## v0.2.0-alpha.8
 
 - Fixed the wizard's Windows serial-open line settings. The confirmed write now uses the successful inspection's automatic or manual ROM entry mode and rechecks the exact USB interface, physical chip, flash geometry and factory state.
