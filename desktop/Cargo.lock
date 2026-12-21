@@ -2914,7 +2914,7 @@ dependencies = [
 
 [[package]]
 name = "pressense-desktop"
-version = "0.2.0-alpha.9"
+version = "0.2.0-alpha.10"
 dependencies = [
  "directories",
  "ed25519-dalek",

@@ -2,7 +2,7 @@
 
 **Step away and your displays can sleep. Come back and they wake.** PresSense uses a USB desk radar to run display and idle actions locally on Windows, macOS, and KDE Plasma Wayland. Display sleep requires every active output to be selected and a verified USB wake route.
 
-[**Download v0.2.0-alpha.9**](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.9) · [Quick start](#quick-start) · [Board and platform compatibility](docs/compatibility.md) · [Build status](https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml) · [Changelog](CHANGELOG.md)
+[**Download v0.2.0-alpha.10**](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.10) · [Quick start](#quick-start) · [Board and platform compatibility](docs/compatibility.md) · [Build status](https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml) · [Changelog](CHANGELOG.md)
 
 ![PresSense desktop Live Telemetry view with synthetic radar gate values and presence status](docs/media/desktop-replay.png)
 

@@ -185,8 +185,12 @@ int replay(const char* path, Config config, bool record_steps, bool desktop, boo
 
 void usage() {
     std::cout <<
-        "PresSense\n"
-        "  pressense replay FILE [CONFIG] [--trace-power | --trace-actions | --trace-fade]\n"
+        "PresSense " PRESSENSE_VERSION "\n"
+        "  pressense --version\n"
+        "  pressense doctor [CONFIG]  (offline checks only)\n"
+        "  pressense validate CONFIG\n"
+        "  pressense preview-strip CONFIG\n"
+        "  pressense replay FILE [CONFIG] [--trace-power | --trace-actions | --trace-fade | --telemetry]\n"
         "  pressense presets CONFIG [NEW_CONFIG]\n"
         "  pressense preview CONFIG\n"
         "  pressense display-plan CONFIG GROUPS\n"
@@ -205,7 +209,15 @@ void usage() {
         "  pressense camera-test CAMERA_ID SENSITIVITY\n"
         "  pressense live auto|/dev/serial/by-id/ID CONFIG [--display WAYLAND_OUTPUT | --display-groups FILE]\n"
 #endif
-        "  pressense --help\n";
+#if defined(_WIN32) || defined(__APPLE__)
+        "  pressense cameras | camera-permission\n"
+        "  pressense camera-test CAMERA_ID SENSITIVITY\n"
+#ifdef _WIN32
+        "  pressense camera-status | camera-self-test\n"
+#endif
+#endif
+        "  pressense --help\n"
+        "Replay, previews and doctor never control displays. Live and monitor-input can affect hardware.\n";
 }
 
 } // namespace
@@ -213,7 +225,21 @@ void usage() {
 int main(int argc, char** argv) {
     using namespace std::literals;
     try {
-        if (argc == 2 && argv[1] == "--help"sv) {
+        if (argc == 2 && argv[1] == "--version"sv) {
+            std::cout << "PresSense " PRESSENSE_VERSION "\n";
+            return 0;
+        }
+        if ((argc == 2 || argc == 3) && argv[1] == "doctor"sv) {
+            const auto config = argc == 3 ? read_config(argv[2]) : Config{};
+            std::cout << "PresSense " PRESSENSE_VERSION " | Offline checks\n"
+                      << (argc == 3 ? "Configuration valid" : "Built-in defaults")
+                      << "\nAway policy: " << (config.away_action == AwayAction::sleep ? "display sleep requested" : "OS idle")
+                      << "\nAbsence delay: " << config.absence_ms << " ms"
+                      << "\nHeartbeat timeout: " << config.stale_ms << " ms\n"
+                      << "Hardware was not accessed. In Devices & updates, open Radar setup and select Validate bridge & radar for a live check.\n";
+            return 0;
+        }
+        if (argc == 2 && (argv[1] == "--help"sv || argv[1] == "-h"sv)) {
             usage();
             return 0;
         }
@@ -262,6 +288,12 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc >= 3 && argc <= 5 && argv[1] == "replay"sv) {
+            if (argc >= 4 && std::string_view(argv[3]).starts_with("--") &&
+                (argc == 5 || (argv[3] != "--trace-fade"sv && argv[3] != "--telemetry"sv &&
+                               argv[3] != "--trace-actions"sv && argv[3] != "--trace-power"sv))) {
+                std::cerr << "pressense: expected one replay option after the optional config. See --help.\n";
+                return 2;
+            }
             const bool detailed = argv[argc - 1] == "--trace-fade"sv;
             const bool desktop = argv[argc - 1] == "--telemetry"sv;
             const bool actions = argv[argc - 1] == "--trace-actions"sv;
@@ -303,7 +335,7 @@ int main(int argc, char** argv) {
             }
         }
 #endif
-        usage();
+        std::cerr << "pressense: unknown command or invalid arguments. Run pressense --help for usage.\n";
         return 2;
     } catch (const std::exception& error) {
         std::cerr << "pressense: " << error.what() << '\n';

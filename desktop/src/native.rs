@@ -16,7 +16,7 @@ use crate::telemetry::{self, Event, Inbox};
 
 pub const DEFAULT_PROFILE: &str = include_str!("../../config.example.conf");
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
     pub port: String,
@@ -30,6 +30,7 @@ pub struct Preferences {
     pub start_at_login: bool,
 }
 
+#[derive(Clone)]
 pub struct Paths {
     pub profile: PathBuf,
     pub prefs: PathBuf,

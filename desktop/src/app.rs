@@ -166,6 +166,7 @@ pub struct Desktop {
     paths: Paths,
     executable: PathBuf,
     prefs: Preferences,
+    shortcut_draft: std::collections::BTreeMap<String, String>,
     profile: Profile,
     page: Page,
     live: Option<Live>,
@@ -212,7 +213,10 @@ fn theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(10., 9.);
     style.spacing.button_padding = Vec2::new(12., 8.);
-    style.spacing.interact_size.y = 27.;
+    style.spacing.interact_size.y = 30.;
+    for role in [egui::TextStyle::Body, egui::TextStyle::Button] {
+        style.text_styles.insert(role, egui::FontId::proportional(14.));
+    }
     style.visuals = egui::Visuals::dark();
     style.visuals.panel_fill = BACK;
     style.visuals.window_fill = PANEL;
@@ -257,6 +261,42 @@ fn header(ui: &mut egui::Ui, page: Page, subtitle: &str) {
     ui.label(RichText::new(page.label()).size(32.).strong());
     muted(ui, subtitle);
     ui.add_space(10.);
+}
+
+fn save_settings(
+    paths: &Paths,
+    profile: &str,
+    prefs: &Preferences,
+    validate: impl FnOnce(&Path, &str) -> Result<(), String>,
+    mut register: impl FnMut(bool) -> Result<(), String>,
+) -> Result<(), String> {
+    if !prefs.overlay.is_empty() && !prefs.groups.is_empty() {
+        return Err("Choose a single display or a group manifest.".into());
+    }
+    native::with_profile(profile, |file| validate(file, &prefs.groups))?;
+    let bytes = serde_json::to_vec_pretty(prefs).map_err(|e| e.to_string())?;
+    if bytes.len() > 4096 || profile.len() > 8192 {
+        return Err("Settings exceed the profile size limit. Shorten paths or remove unused entries.".into());
+    }
+    let original = native::read(&paths.profile, 8192)?;
+    register(false)?;
+    let saved = native::save_file(&paths.profile, profile.as_bytes()).and_then(|()| {
+        native::save_file(&paths.prefs, &bytes).map_err(|error| {
+            let undo = match original {
+                Some(old) => native::save_file(&paths.profile, &old),
+                None => std::fs::remove_file(&paths.profile).map_err(|e| e.to_string()),
+            };
+            match undo {
+                Ok(()) => error,
+                Err(reason) => format!("{error} Could not restore the profile. {reason}"),
+            }
+        })
+    });
+    if let Err(error) = saved {
+        register(true).map_err(|reason| format!("Save failed. {error} Could not restore shortcuts. {reason}"))?;
+        return Err(format!("Settings were not saved. {error}"));
+    }
+    Ok(())
 }
 
 fn local_preferences(path: &Path) -> Result<Preferences, String> {
@@ -306,6 +346,7 @@ impl Desktop {
         let mut app = Self {
             paths,
             executable,
+            shortcut_draft: prefs.shortcuts.clone(),
             prefs,
             profile,
             login,
@@ -406,7 +447,8 @@ impl Desktop {
         epoch: u64,
         ctx: &egui::Context,
     ) -> bool {
-        if keys == self.active_keys && epoch == self.shortcut_epoch {
+        if keys == self.active_keys && epoch == self.shortcut_epoch &&
+            (keys.is_empty() || self.registered_keys.is_some()) {
             return true;
         }
         self.registered_keys = None;
@@ -422,7 +464,10 @@ impl Desktop {
             }
             Err(error) => {
                 self.notice = error;
-                self.registered_keys = register(&self.active_keys, self.shortcut_epoch).unwrap_or(None);
+                match register(&self.active_keys, self.shortcut_epoch) {
+                    Ok(previous) => self.registered_keys = previous,
+                    Err(reason) => self.notice.push_str(&format!(" Could not restore previous shortcuts. {reason}")),
+                }
                 false
             }
         }
@@ -842,31 +887,35 @@ impl Desktop {
     }
 
     fn save(&mut self, ctx: &egui::Context) {
-        if !self.apply_shortcuts(ctx) {
-            return;
-        }
-        if !self.prefs.overlay.is_empty() && !self.prefs.groups.is_empty() {
-            self.notice = "Choose a single display or a group manifest.".into();
-            return;
-        }
-        if !self.prefs.groups.is_empty() {
-            let validated = native::with_profile(&self.profile.0, |file| {
-                native::output(
-                    native::command(&self.paths.agent)
-                        .arg("display-plan")
-                        .arg(file)
-                        .arg(&self.prefs.groups),
-                )
-            });
-            if let Err(error) = validated {
-                self.notice = error;
-                return;
-            }
-        }
-        match native::save_profile(&self.paths, &self.profile.0)
-            .and_then(|()| self.save_preferences())
-        {
+        let previous = self.active_keys.clone();
+        let proposed = inputs::bindings(&self.shortcut_draft, &self.input_targets);
+        let paths = self.paths.clone();
+        let profile = self.profile.0.clone();
+        let mut prefs = self.prefs.clone();
+        prefs.shortcuts.clone_from(&self.shortcut_draft);
+        let result = save_settings(
+            &paths, &profile, &prefs,
+            |file, groups| {
+                let mut command = native::command(&paths.agent);
+                if groups.is_empty() {
+                    command.arg("validate").arg(file);
+                } else {
+                    command.arg("display-plan").arg(file).arg(groups);
+                }
+                native::output(&mut command).map(|_| ())
+            },
+            |restore| {
+                let keys = if restore { &previous } else { &proposed };
+                if self.replace_shortcuts(keys.clone(), self.input_epoch, ctx) {
+                    Ok(())
+                } else {
+                    Err(self.notice.clone())
+                }
+            },
+        );
+        match result {
             Ok(()) => {
+                self.prefs.shortcuts = prefs.shortcuts;
                 if self.live.take().is_some() {
                     self.start(ctx);
                     if self.live.is_none() {
@@ -938,10 +987,14 @@ impl Desktop {
                 "Absence pending",
                 "The configured absence timer is running.",
             ),
-            (_, Some(Presence::Away)) => ("Away", "The configured absence effect is active."),
+            (_, Some(Presence::Away)) => ("Away", "The absence delay has elapsed."),
             (Link::Validating | Link::Tracking, _) => (
                 "Waiting for presence",
                 "A fresh validated sample establishes local ownership.",
+            ),
+            _ if demo => (
+                "Simulated disconnect",
+                "The replay will reconnect automatically. No sensor is needed.",
             ),
             _ if running => (
                 "Waiting for sensor",
@@ -953,8 +1006,8 @@ impl Desktop {
             ),
         };
         card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(headline).strong().size(29.));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(headline).strong().size(27.));
                 if demo {
                     ui.label(RichText::new("Replay").color(AMBER));
                 }
@@ -1033,7 +1086,8 @@ impl Desktop {
                     }
                 }
                 Some(_) => "OS idle fallback",
-                None => "Replay / inactive",
+                None if demo => "Simulated",
+                None => "Inactive",
             };
             metric(&mut columns[2], "Display", display);
         });
@@ -1216,14 +1270,14 @@ impl Desktop {
             "Set up a radar bridge, run local checks, or manage signed updates.",
         );
         card(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.strong("Radar setup");
                 if !self.wizard.open && ui.add_enabled(!self.input_demo && self.input_task.is_none(),
                     egui::Button::new("Set up & validate radar")).clicked()
                 {
                     self.restore();
                     self.refresh();
-                    self.wizard.start(&self.executable, &self.paths.root, &self.ports, ctx);
+                    self.wizard.start(&self.ports);
                 }
                 if self.wizard.open && ui.add_enabled(!self.wizard.busy(),
                     egui::Button::new("Close setup")).clicked()
@@ -1247,7 +1301,7 @@ impl Desktop {
                     self.refresh();
                 }
             } else {
-                muted(ui, "Identify an S3 or C3, install the bundled firmware, and verify fresh radar data. The first run prepares private setup tools in the app profile.");
+                muted(ui, "Check a running bridge or install firmware. Opening setup pauses monitoring. The first check prepares tools in your profile.");
             }
         });
         card(ui, |ui| {
@@ -1342,7 +1396,7 @@ impl Desktop {
                         if self.live.is_some() {
                             "Open Live telemetry to confirm exclusive ownership and a fresh report."
                         } else {
-                            "Start monitoring to check serial permissions and heartbeat. Close other serial readers if the port is busy."
+                            self.wizard.last_check()
                         },
                     ),
                     (
@@ -1355,7 +1409,7 @@ impl Desktop {
                     ),
                     (
                         "Firmware",
-                        "Use Radar setup to check the ROM, installed version and fresh radar reports.",
+                        "In Radar setup, select Validate bridge & radar to check live firmware and reports without entering BOOT.",
                     ),
                     (
                         "Login",
@@ -1384,7 +1438,7 @@ impl Desktop {
                 if !self.platform_report.is_empty() {
                     ui.monospace(&self.platform_report);
                 }
-                muted(ui, "Checks stay local.");
+                muted(ui, "Local checks do not open the serial port or change display power.");
             }
         });
         card(ui, |ui| {
@@ -1560,7 +1614,7 @@ impl Desktop {
         header(
             ui,
             Page::Settings,
-            "Tune radar thresholds and choose where PresSense runs.",
+            "Adjust presence timing, display behavior and shortcuts. Save settings in the sidebar.",
         );
         card(ui, |ui| {
             ui.strong("Presence timing");
@@ -1773,7 +1827,7 @@ impl Desktop {
                         ui.label(*label);
                         ui.add(
                             egui::TextEdit::singleline(
-                                self.prefs.shortcuts.entry((*key).into()).or_default(),
+                                self.shortcut_draft.entry((*key).into()).or_default(),
                             )
                             .desired_width(130.)
                             .char_limit(32),
@@ -1829,9 +1883,6 @@ impl Desktop {
                     ui,
                     "Tray and login support are available on Windows and macOS.",
                 );
-            }
-            if action(ui, "Save settings") {
-                self.save(ctx);
             }
         });
     }
@@ -2004,6 +2055,13 @@ impl eframe::App for Desktop {
                     }
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    muted(ui, concat!("v", env!("CARGO_PKG_VERSION")));
+                    if self.page == Page::Settings {
+                        ui.add_space(6.);
+                        if action(ui, "Save settings") {
+                            self.save(ctx);
+                        }
+                    }
                     if self.paths.portable {
                         ui.label(RichText::new("Portable profile").color(MINT));
                     }
@@ -2022,7 +2080,12 @@ impl eframe::App for Desktop {
             egui::TopBottomPanel::bottom("notice")
                 .frame(Frame::new().fill(PANEL).inner_margin(10))
                 .show(ctx, |ui| {
-                    ui.label(&self.notice);
+                    ui.horizontal_top(|ui| {
+                        if ui.button("Dismiss").clicked() {
+                            self.notice.clear();
+                        }
+                        ui.add(egui::Label::new(&self.notice).wrap());
+                    });
                 });
         }
         egui::CentralPanel::default()
@@ -2108,6 +2171,30 @@ fn graph(ui: &mut egui::Ui, reading: Option<Reading>) {
 #[cfg(test)]
 mod profile_tests {
     use super::*;
+
+    #[test]
+    fn rejected_settings_keep_shortcuts_and_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new("unused".into(), dir.path().into(), true);
+        let prefs = Preferences { groups: "invalid.groups".into(), ..Default::default() };
+        std::fs::write(&paths.profile, "old").unwrap();
+        let mut calls = vec![];
+        let error = save_settings(&paths, "new", &prefs,
+            |_, groups| { assert_eq!(groups, "invalid.groups"); Err("bad groups".into()) },
+            |undo| { calls.push(undo); Ok(()) }).unwrap_err();
+        assert_eq!(error, "bad groups");
+        assert!(calls.is_empty());
+        let prefs = Preferences::default();
+        assert!(save_settings(&paths, "new", &prefs, |_, _| Ok(()),
+            |_| Err("already registered".into())).is_err());
+        assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), "old");
+        // A directory at the preference path forces a real second-file save failure.
+        std::fs::create_dir(&paths.prefs).unwrap();
+        assert!(save_settings(&paths, "new", &prefs, |_, _| Ok(()),
+            |undo| { calls.push(undo); Ok(()) }).is_err());
+        assert_eq!(calls, [false, true]);
+        assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), "old");
+    }
 
     #[test]
     fn old_profiles_use_os_idle_and_keep_their_settings() {

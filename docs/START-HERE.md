@@ -5,8 +5,10 @@ Keep the two executables together. With the archive unpacked, open a terminal in
 | Platform | Try the built-in demo |
 | --- | --- |
 | Windows x64 (PowerShell) | `.\pressense-desktop.exe --demo` |
-| macOS Apple silicon | `./pressense-desktop --demo` |
+| macOS Apple silicon | `./PresSense.app/Contents/MacOS/pressense-desktop --demo` |
 | Linux x64 | `./pressense-desktop --demo` |
+
+Both programs accept `--help` and `--version`. Use `pressense doctor [CONFIG]` for offline profile checks.
 
 No sensor is needed for the demo. For live setup, launch the desktop without the demo flag and choose **Devices & updates → Set up & validate radar**. Keep the complete setup folder beside the extracted desktop. See the [board matrix](compatibility.md) and [setup wizard guide](FIRMWARE-START-HERE.md). Try **Effects** for animation previews. In **Settings**, select your display and configure presence actions. **Restore & pause** stops monitoring and releases PresSense display actions. Linux also offers live radar on KDE Plasma Wayland.
 

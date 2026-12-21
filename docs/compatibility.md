@@ -1,8 +1,8 @@
-# PresSense compatibility · v0.2.0-alpha.9
+# PresSense compatibility · v0.2.0-alpha.10
 
 Use the **ESP32-S3 Super Mini** for a new build. A working ESP32-C3 setup can keep its hardware and profile. Both report the same radar data to the desktop. The board label, connector and USB ID are clues. Use the ROM result to choose the firmware.
 
-[Private downloads](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.9) · [Verify downloads](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.9/docs/releases.md#verify-a-download) · [Identify and install firmware](FIRMWARE-START-HERE.md) · [Bench checks](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.9/docs/validation.md)
+[Private downloads](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.10) · [Verify downloads](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.10/docs/releases.md#verify-a-download) · [Identify and install firmware](FIRMWARE-START-HERE.md) · [Bench checks](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.10/docs/validation.md)
 
 ## Choose your board
 
@@ -40,7 +40,7 @@ Wire with power disconnected. This is **3.3 V UART**, 256000 baud, 8N1. Keep 5 V
 | Linux x64 · KDE Plasma Wayland | Extract, run `./pressense-desktop`, and choose the stable port. Use `./pressense linux-probe` to check udev, session and permissions. | Live radar, PowerDevil, optional V4L2 YUYV USB camera checks. Direct KWin power is separately opt-in. |
 | Other desktops and hardware | Use supported packages for demo/replay where applicable. | Full-system suspend wake, cross-desktop Linux display automation, and simultaneous USB ownership by two hosts are outside the preview. |
 
-Start with **Devices & updates → Set up & validate radar**. Connect the board directly by USB and leave the radar disconnected until instructed. Setup attempts automatic BOOT entry, identifies the actual ROM chip and selects the bundled 4 MiB board profile. Read the confirmation before flashing. After readback, check wiring with power disconnected, then reconnect and validate the bridge and fresh radar reports from the same screen. Keep display control in OS-idle mode during initial validation. [Wizard and platform caveats](FIRMWARE-START-HERE.md) · [KVM routing](host-handoff.md)
+Start with **Devices & updates → Set up & validate radar**. Connect the board directly by USB and leave the radar disconnected until instructed. Selecting **Identify and check board** attempts automatic BOOT entry, identifies the actual ROM chip and selects the bundled 4 MiB board profile. Read the confirmation before flashing. After readback, check wiring with power disconnected, then reconnect and validate the bridge and fresh radar reports from the same screen. Keep display control in OS-idle mode during initial validation. [Wizard and platform caveats](FIRMWARE-START-HERE.md) · [KVM routing](host-handoff.md)
 
 ## Choose and check an enclosure
 

@@ -49,11 +49,20 @@ pub struct Wizard {
 }
 
 impl Wizard {
+    pub fn last_check(&self) -> &'static str {
+        match self.health {
+            Some(true) => "Last setup check passed. The bridge sent a heartbeat and fresh radar reports.",
+            Some(false) => "Last setup check failed. Check the bridge, wiring and radar mode before retrying.",
+            None if self.busy() => "Setup is in progress. See the current step above.",
+            None => "Choose Validate bridge & radar in setup to check the live connection.",
+        }
+    }
+
     pub fn busy(&self) -> bool {
         self.task.is_some()
     }
 
-    pub fn start(&mut self, executable: &Path, root: &Path, ports: &[String], ctx: &egui::Context) {
+    pub fn start(&mut self, ports: &[String]) {
         *self = Self::default();
         self.open = true;
         self.started = Some(Instant::now());
@@ -61,7 +70,6 @@ impl Wizard {
             env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH, ports.len()));
         if let [only] = ports {
             self.port.clone_from(only);
-            self.inspect(executable, root, true, ctx);
         }
     }
 
@@ -259,18 +267,30 @@ impl Wizard {
             if selected.is_none() && ports.len() == 1 {
                 self.port.clone_from(&ports[0]);
             }
-            if previous != self.port {
+            *refresh = ui.button("Refresh USB devices").clicked();
+            if previous != self.port || *refresh {
                 self.known = None;
                 self.confirmed = false;
                 self.health = None;
-                self.bridge_missing = false;
-            }
-            if ui.button("Refresh USB devices").clicked() {
-                *refresh = true;
-                self.confirmed = false;
-                self.known = None;
+                self.message.clear();
+                if previous != self.port {
+                    self.bridge_missing = false;
+                    self.expected = None;
+                    self.manual_boot = false;
+                }
             }
         });
+        if !busy && self.known.is_none() && !self.write_unresolved && self.health.is_none() {
+            if ports.is_empty() {
+                ui.strong("No compatible USB device found. Check the cable and refresh USB devices.");
+            } else {
+                ui.strong("Already running PresSense?");
+                ui.label("Validate the bridge and radar to check live reports without restarting the board.");
+            }
+        }
+        if !busy && !ports.is_empty() {
+            ui.label("Identify and check board enters BOOT mode and pauses radar reports.");
+        }
         if self.manual_boot && !busy && self.known.is_none() {
             ui.label("If automatic BOOT entry did not work, hold BOOT, tap RESET, release BOOT, then refresh and retry.");
         }
@@ -293,7 +313,12 @@ impl Wizard {
             }
         }
         if !self.message.is_empty() {
-            ui.label(&self.message);
+            let color = match self.health {
+                Some(true) => egui::Color32::from_rgb(123, 228, 198),
+                Some(false) => egui::Color32::from_rgb(249, 196, 122),
+                None => ui.visuals().text_color(),
+            };
+            ui.label(egui::RichText::new(&self.message).strong().color(color));
         }
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(selected && !busy, egui::Button::new("Identify and check board")).clicked() {
@@ -352,7 +377,7 @@ impl Wizard {
                 };
             }
             ui.label("The report excludes USB identifiers, file paths and raw radar readings.");
-            ui.monospace(report);
+            ui.add(egui::Label::new(egui::RichText::new(report).monospace()).wrap());
         });
         if ui.add_enabled(!busy, egui::Button::new("Reset setup tools")).clicked() {
             self.message = match crate::setup_runtime::reset(root) {
@@ -392,6 +417,18 @@ mod tests {
     }
 
     #[test]
+    fn setup_selects_a_unique_port_without_starting_rom_entry() {
+        let mut wizard = Wizard::default();
+        wizard.start(&["one".into()]);
+        assert_eq!(wizard.port, "one");
+        assert!(wizard.open && !wizard.busy() && !wizard.manual_boot);
+        wizard.start(&["one".into(), "two".into()]);
+        assert!(wizard.port.is_empty() && !wizard.busy());
+        wizard.start(&[]);
+        assert!(wizard.port.is_empty() && !wizard.busy());
+    }
+
+    #[test]
     fn failed_restart_preserves_verified_write_and_requests_reset() {
         let (send, events) = mpsc::channel();
         let write = firmware::VerifiedWrite { version: "0.2.0-alpha.8".into(), manual_reset: true };
@@ -426,7 +463,9 @@ mod tests {
         assert_eq!(wizard.health, Some(false));
         assert!(wizard.health_result(reading(true, 0, Some("esp32s3"))).contains("engineering mode"));
         assert_eq!(wizard.health, Some(false));
+        assert!(wizard.last_check().contains("failed"));
         assert!(wizard.health_result(reading(true, 2, Some("esp32s3"))).contains("fresh radar reports"));
         assert_eq!(wizard.health, Some(true));
+        assert!(wizard.last_check().contains("passed"));
     }
 }

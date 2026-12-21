@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.0-alpha.10
+
+- Validate running bridges without automatically entering BOOT. Report the last health result in diagnostics.
+- Keep Save settings visible, explain simulated disconnects, and preserve shortcuts on rejected settings.
+- Add offline doctor and consistent help, version and invalid argument handling to the portable tools.
+- Retain the verified-write restart fix from alpha.9. No reflash is needed for desktop improvements.
+
 ## v0.2.0-alpha.9
 
 - Fixed the ESP32-S3 restart after successful firmware readback. The ESP32-C3 retains its USB reset sequence.

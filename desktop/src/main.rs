@@ -26,22 +26,69 @@ struct Args {
     portable: Option<PathBuf>,
 }
 
-fn options() -> Result<Args, String> {
+const USAGE: &str = "pressense-desktop [--portable DIR] [--native FILE] [--demo | --background | --self-test [--pipe-fixture FILE] | --setup-self-test]\npressense-desktop --help | --version";
+
+fn options(input: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Option<Args>, String> {
+    let mut input = input.into_iter().peekable();
     let mut args = Args::default();
-    let mut input = std::env::args_os().skip(1);
+    let mut seen = std::collections::HashSet::new();
+    let mut mode = false;
     while let Some(piece) = input.next() {
-        match piece.to_str() {
-            Some("--demo")=>args.demo=true,
-            Some("--background")=>args.background=true,
-            Some("--self-test")=>args.test=true,
-            Some("--setup-self-test")=>args.setup_test=true,
-            Some("--native")=>args.agent=Some(input.next().ok_or("--native needs a path")?.into()),
-            Some("--portable")=>args.portable=Some(input.next().ok_or("--portable needs a directory")?.into()),
-            Some("--pipe-fixture")=>args.fixture=Some(input.next().ok_or("--pipe-fixture needs a path")?.into()),
-            _=>return Err("Arguments are --demo, --native FILE, --portable DIR, --background, and --self-test [--pipe-fixture FILE].".into()),
+        let flag = piece.to_str().ok_or("Invalid option. Use --help.")?;
+        if !seen.insert(piece.clone()) {
+            return Err("Duplicate option. Use --help.".into());
+        }
+        if matches!(flag, "--help" | "-h" | "--version") {
+            if seen.len() != 1 || input.peek().is_some() {
+                return Err("Use --help or --version on its own.".into());
+            }
+            if flag == "--version" {
+                println!("PresSense {}", env!("CARGO_PKG_VERSION"));
+            } else {
+                println!("{USAGE}");
+            }
+            return Ok(None);
+        }
+        if matches!(flag, "--demo" | "--background" | "--self-test" | "--setup-self-test") {
+            if mode { return Err(format!("Choose one startup mode.\n{USAGE}")); }
+            mode = true;
+        }
+        let mut path = || input.next().filter(|arg| !arg.is_empty() && !arg.to_string_lossy().starts_with("--"))
+            .map(PathBuf::from).ok_or_else(|| format!("{flag} needs a path."));
+        match flag {
+            "--demo" => args.demo = true,
+            "--background" => args.background = true,
+            "--self-test" => args.test = true,
+            "--setup-self-test" => args.setup_test = true,
+            "--native" => args.agent = Some(path()?),
+            "--portable" => args.portable = Some(path()?),
+            "--pipe-fixture" => args.fixture = Some(path()?),
+            _ => return Err(format!("Unknown option.\n{USAGE}")),
         }
     }
-    Ok(args)
+    if args.fixture.is_some() && !args.test {
+        return Err("--pipe-fixture requires --self-test.".into());
+    }
+    Ok(Some(args))
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn reject_ambiguous_modes_before_launch() {
+        for line in ["--self-test --setup-self-test", "--demo --background", "--portable --demo",
+                     "--pipe-fixture sample", "--version --demo", "--demo --demo", "--bad", "--native"] {
+            assert!(options(line.split_whitespace().map(Into::into)).is_err(), "{line}");
+        }
+        for flag in ["--help", "--version"] {
+            assert!(options([flag.into()]).unwrap().is_none());
+        }
+        let args = options(["--self-test", "--portable", "a b", "--pipe-fixture", "fixture"].map(Into::into))
+            .unwrap().unwrap();
+        assert!(args.test && args.fixture.is_some());
+    }
 }
 
 fn smoke(paths: &native::Paths, fixture: Option<&Path>) -> Result<(), String> {
@@ -183,8 +230,7 @@ fn pipe_test(path: &Path) -> Result<(), String> {
     result
 }
 
-fn run() -> Result<(), String> {
-    let args = options()?;
+fn run(args: Args) -> Result<(), String> {
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let agent = args.agent.unwrap_or_else(|| {
         executable.with_file_name(format!("pressense{}", std::env::consts::EXE_SUFFIX))
@@ -229,7 +275,15 @@ fn run() -> Result<(), String> {
 }
 
 fn main() {
-    if let Err(error) = run() {
+    let args = match options(std::env::args_os().skip(1)) {
+        Ok(Some(args)) => args,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("PresSense desktop. {error}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(error) = run(args) {
         eprintln!("PresSense desktop. {error}");
         std::process::exit(1);
     }
