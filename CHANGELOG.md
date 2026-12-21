@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.0-alpha.8
+
+- Fixed the wizard's Windows serial-open line settings. The confirmed write now uses the successful inspection's automatic or manual ROM entry mode and rechecks the exact USB interface, physical chip, flash geometry and factory state.
+- Let the pinned Espressif tool start its RAM loader once on the checked serial handle. Preserve the vendor's flash verification, disable automatic reconnect-and-rewrite, and verify the installed app before rebooting.
+- Added redacted stage diagnostics that distinguish ROM entry, loader startup, transfer, and readback. The wizard directs a failed or unverified write back to inspection before radar validation.
+- Packaged setup tests run the pinned Espressif write command against synthetic S3 and C3 transports, including a simulated interruption and confirmation that only one write is attempted. Physical USB and flash testing is still pending.
+
 ## v0.2.0-alpha.7
 
 - Added a guided desktop setup flow for ESP32-S3 and ESP32-C3. It detects native USB serial, verifies the actual ROM and installed factory app, and makes the matching initial install or app-only update available after explicit confirmation.

@@ -31,6 +31,72 @@ class Refused(ValueError):
     """A redacted, actionable firmware check failure."""
 
 
+class Diagnostic:
+    def __init__(self):
+        self.started = time.monotonic()
+        self.phase = "package"
+        self.write_state = "not_started"
+        self.steps = []
+
+    def mark(self, phase):
+        self.phase = phase
+        self.steps.append({"phase": phase, "ms": round((time.monotonic() - self.started) * 1000)})
+
+    def record(self, reason=None):
+        return {"phase": self.phase, "reason": reason, "write_state": self.write_state, "steps": self.steps}
+
+
+def failure(problem, phase):
+    # Derive a fixed code and message. Never copy raw vendor exceptions, which
+    # can contain paths, COM names, MAC addresses and arbitrary serial bytes.
+    if isinstance(problem, Refused):
+        return "guard_refused", str(problem)
+    if isinstance(problem, ImportError):
+        return "runtime_missing", "The managed tool is missing a dependency. Reset setup tools and prepare them again."
+    message = str(problem).casefold()
+    errno = getattr(problem, "errno", None)
+    if type(problem).__name__ == "SerialTimeoutException":
+        if phase == "heartbeat":
+            return "heartbeat_timeout", "The bridge did not accept the health request. Check that it has verified firmware and has booted normally before checking the radar."
+        return "serial_timeout", "The selected board did not accept a serial write. Check its USB connection and BOOT state."
+    if phase == "open_port" and (errno in (1, 5, 13, 16) or "access is denied" in message or "permission denied" in message):
+        return "port_busy_or_denied", "Close other serial tools and check USB accessory permissions."
+    if phase in ("usb_select", "open_port", "usb_recheck") and (
+        errno in (2, 6, 19) or "cannot find the file" in message or "could not open port" in message
+    ):
+        return "port_unavailable", "Refresh the USB list and identify the selected board again."
+    if "wrong boot mode" in message:
+        return "wrong_boot_mode", "Hold BOOT, tap RESET, then identify the selected board again."
+    if "no serial data received" in message or "no sync reply" in message or "failed to connect" in message:
+        return "rom_unreachable", "The ROM did not respond. Use BOOT and RESET, then identify the board again."
+    if "failed to start stub" in message or "overlap" in message and "stub" in message:
+        return "ram_loader_failed", "The ROM could not start the RAM loader. Re-enter BOOT mode and identify the board again."
+    if "requires chip revision" in message:
+        return "chip_revision_unsupported", "The verified package requires a different chip revision."
+    if "md5" in message or "does not match" in message and phase == "flash_verify":
+        return "flash_verify_failed", "The flash checksum did not match the staged image. Inspect the board again before another write."
+    if "secure download" in message or "secure boot" in message or "flash encryption" in message:
+        return "flash_protected", "Espressif reported a flash protection. Keep the board unchanged."
+    if "packet" in message or "stopiteration" == type(problem).__name__.casefold():
+        return "serial_protocol_error", "Serial communication was interrupted. Check the direct USB data connection and identify the board again."
+    return "tool_error", "Espressif did not complete this stage. Identify the same board again before further maintenance."
+
+
+def open_serial(serial, port, platform=None):
+    # Passing a pre-opened port to detect_chip bypasses esptool's Windows
+    # preparation. Set both active-low outputs inactive before opening, as
+    # ESPLoader does for a port name.
+    windows = (sys.platform if platform is None else platform) == "win32"
+    opened = serial.Serial(port=None, baudrate=115200, timeout=1,
+                           exclusive=None if windows else True)
+    if windows:
+        opened.rts = False
+        opened.dtr = False
+    opened.port = port
+    opened.open()
+    return opened
+
+
 def version_key(version):
     # An older IDF build can prefix a tag with v and append Git description metadata.
     version = re.sub(r"-[0-9]+-g[0-9a-f]+(?:-dirty)?$", "", version.lstrip("v"))
@@ -197,47 +263,116 @@ def device_key(esp, salt):
     return salt + "." + hashlib.sha256(bytes.fromhex(salt) + mac).hexdigest()
 
 
+def usb_key(identity, salt):
+    return hashlib.sha256(bytes.fromhex(salt) + json.dumps(identity, ensure_ascii=True).encode()).hexdigest()
+
+
+def invoke_write(esptool, esp, opened, port_check, args, diagnostic):
+    # esptool 4.9.0 main(esp=...) expects the connected ROM and loads the stub
+    # itself, even if passed an existing stub. Capture its single RAM loader
+    # without replacing the vendor flash, compatibility, or verify logic.
+    rom_run_stub = esp.run_stub
+    stub = None
+
+    def load_once():
+        nonlocal stub
+        diagnostic.mark("ram_loader")
+        if stub is not None:
+            raise Refused("The flasher attempted to start another RAM loader.")
+        stub = rom_run_stub()
+        if not stub.IS_STUB or stub._port is not opened:
+            raise Refused("The RAM loader did not retain the checked serial handle.")
+        stub.WRITE_FLASH_ATTEMPTS = 1
+
+        def track_write(method):
+            def begin(size, *arguments, **keywords):
+                if size:
+                    if diagnostic.write_state == "not_started":
+                        diagnostic.mark("usb_recheck")
+                        port_check()
+                    diagnostic.write_state = "may_have_started"
+                    diagnostic.mark("flash_write")
+                return method(size, *arguments, **keywords)
+            return begin
+
+        flash_md5sum = stub.flash_md5sum
+
+        def verify(*arguments, **keywords):
+            diagnostic.mark("flash_verify")
+            return flash_md5sum(*arguments, **keywords)
+
+        stub.flash_begin = track_write(stub.flash_begin)
+        stub.flash_defl_begin = track_write(stub.flash_defl_begin)
+        stub.flash_md5sum = verify
+        diagnostic.mark("usb_recheck")
+        port_check()
+        diagnostic.mark("flash_preflight")
+        return stub
+
+    if getattr(esp, "stub_is_disabled", False):
+        raise Refused("Espressif disabled the RAM loader for this chip configuration.")
+    diagnostic.mark("flash_preflight")
+    esp.run_stub = load_once
+    try:
+        esptool.main(args, esp=esp)
+    finally:
+        del esp.run_stub
+    if stub is None or diagnostic.write_state != "may_have_started":
+        raise Refused("Expected flash operations were not reported. Inspect the board again before retrying.")
+    return stub
+
+
 def maintenance(esptool, opened, port_check, operation, target=None, version=None, images=None,
-                initial=False, auto=False, expected_device=None, expected_state=None, reset=False):
+                initial=False, auto=False, expected_device=None, expected_state=None, reset=False,
+                diagnostic=None):
+    diagnostic = diagnostic if diagnostic is not None else Diagnostic()
     # Each write is authorized again against this same open serial handle.
+    diagnostic.mark("rom_auto" if auto else "rom_manual")
     esp = esptool.detect_chip(opened, connect_mode="default_reset" if auto else "no_reset",
                              connect_attempts=2)
+    diagnostic.mark("chip_flash")
     detected = chip(esp)
     if operation == "probe":
         return {"target": detected, "flash_mib": 4}
     if operation == "inspect":
+        diagnostic.mark("factory_read")
         state, installed = installed_state(esp, detected)
         port_check()
         return {"target": detected, "flash_mib": 4, "version": installed,
                 "state": state, "device": device_key(esp, secrets.token_hex(16))}
     if target != detected:
         raise Refused(f"ROM identified {detected.upper()}. The selected {target.upper()} image was refused.")
+    diagnostic.mark("physical_identity")
     if expected_device is not None and device_key(esp, expected_device.split(".")[0]) != expected_device:
         raise Refused("A different physical chip answered after inspection. No flash was written.")
+    diagnostic.mark("factory_read")
     state = update_policy(esp, target, version, initial, len(images) == len(FILES), expected_state)
     # Existing PresSense installs use an app-only write even if the bundle contains all images.
     if operation == "provision" and state == "pressense":
         images = {APP_OFFSET: images[APP_OFFSET]}
+    diagnostic.mark("usb_recheck")
     port_check()
     # Preserve the image's verified mode, size and frequency. Do not force writes or erase all.
     with tempfile.TemporaryDirectory(prefix="pressense-images-") as temporary:
-        args = ["--chip", target, "--before", "no_reset", "--after", "no_reset_stub",
+        args = ["--chip", target, "--port", opened.port, "--before", "no_reset", "--after", "no_reset_stub",
                 "write_flash", "--flash_mode", "keep", "--flash_freq", "keep", "--flash_size", "keep"]
         for offset, image in sorted(images.items()):
             path = Path(temporary) / f"image-{offset:x}.bin"
             path.write_bytes(image)
             args += [hex(offset), str(path)]
-        stub = esp.run_stub()
-        esptool.main(args, esp=stub)
+        stub = invoke_write(esptool, esp, opened, port_check, args, diagnostic)
+        diagnostic.mark("app_readback")
         readback = stub.read_flash(APP_OFFSET, 256)
         if image_identity(readback) != (TARGETS[target][0], PROJECT, version):
             raise Refused("The write returned, but the app descriptor failed readback. Keep the board in BOOT mode and check the package.")
+        diagnostic.write_state = "verified"
         if reset:
+            diagnostic.mark("restart")
             # A confirmed write stays successful if this board needs a manual RESET.
             try:
                 stub.hard_reset(uses_usb=True)
             except (OSError, RuntimeError, ValueError):
-                pass
+                diagnostic.mark("restart_manual")
     return {"target": detected, "version": version, "flash_mib": 4}
 
 
@@ -304,9 +439,12 @@ def main():
     parser.add_argument("--auto-boot", action="store_true")
     parser.add_argument("--resume-bridge", action="store_true")
     parser.add_argument("--expected-device")
+    parser.add_argument("--expected-usb")
     parser.add_argument("--expected-state", choices=("blank", "foreign", "pressense"))
     parser.add_argument("--expected-version")
     args = parser.parse_args()
+    diagnostic = Diagnostic()
+    diagnostic.mark("package")
     try:
         version, images = None, None
         write = args.operation in ("install", "update", "provision")
@@ -327,8 +465,8 @@ def main():
         import esptool
         import serial
         from serial.tools import list_ports
-        if not re.fullmatch(r"4\.\d+\.\d+", esptool.__version__) or tuple(map(int, esptool.__version__.split("."))) < (4, 9, 0):
-            raise Refused("Use an ESP-IDF 5.4 environment with Espressif esptool 4.9 or newer in the 4.x series.")
+        if esptool.__version__ != "4.9.0":
+            raise Refused("Use the app-managed Espressif esptool 4.9.0 runtime.")
         if args.operation == "runtime-check":
             if (sys.version_info[:3] != (3, 12, 16) or esptool.__version__ != "4.9.0"
                     or serial.VERSION != "3.5"):
@@ -341,18 +479,27 @@ def main():
         if args.operation == "provision" or (args.operation == "update" and args.expected_device):
             if not args.expected_device or not re.fullmatch(r"[a-f0-9]{32}\.[a-f0-9]{64}", args.expected_device):
                 raise Refused("Identify the chip in Setup before confirming a firmware write.")
+            if not args.expected_usb or not re.fullmatch(r"[a-f0-9]{64}", args.expected_usb):
+                raise Refused("Identify the selected USB interface in Setup before confirming a firmware write.")
             if not args.expected_state or ((args.expected_state == "pressense") != bool(args.expected_version)):
                 raise Refused("Inspect the installed firmware in Setup before confirming a firmware write.")
             expected_state = [args.expected_state, args.expected_version]
+        diagnostic.mark("usb_select")
         identity = selected_port(list_ports.comports(), args.port)
+        if expected_state is not None and usb_key(identity, args.expected_device.split(".")[0]) != args.expected_usb:
+            raise Refused("The USB interface changed after inspection. Refresh the list and identify the board again.")
+
         def still_selected():
             if selected_port(list_ports.comports(), args.port) != identity:
                 raise Refused("The selected port changed during setup. Re-identify it before trying again.")
         # The tool's diagnostic output can include MAC and USB paths. Emit only our redacted result.
+        diagnostic.mark("open_port")
         with contextlib.redirect_stdout(io.StringIO()):
-            with serial.Serial(identity[0], 115200, timeout=1, exclusive=True if os.name != "nt" else None) as opened:
+            with contextlib.closing(open_serial(serial, identity[0])) as opened:
+                diagnostic.mark("usb_recheck")
                 still_selected()
                 if args.operation == "health":
+                    diagnostic.mark("heartbeat")
                     opened.timeout = 0.2
                     opened.write_timeout = 0.5
                     opened.reset_input_buffer()
@@ -361,22 +508,15 @@ def main():
                 else:
                     result = maintenance(esptool, opened, still_selected, args.operation, args.target,
                                          version, images, args.initial_install, args.auto_boot,
-                                         args.expected_device, expected_state, args.resume_bridge)
+                                         args.expected_device, expected_state, args.resume_bridge, diagnostic)
+                    if args.operation == "inspect":
+                        result["usb"] = usb_key(identity, result["device"].split(".")[0])
+        result["diagnostic"] = diagnostic.record()
         print(json.dumps(result))
         return 0
-    except ImportError:
-        error = "The firmware runtime is missing esptool or its serial dependencies. Prepare it again in Setup."
-    except Refused as problem:
-        error = str(problem)
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as problem:
-        if getattr(problem, "errno", None) in (1, 5, 13):
-            error = "Serial access was denied or the port is busy. Check system accessory permissions and close other serial apps."
-        elif getattr(problem, "errno", None) in (2, 6, 19):
-            error = "The USB data device disappeared. Connect it directly and refresh the board list."
-        else:
-            error = ("Firmware operation could not complete (" + type(problem).__name__ +
-                     "). Check the cable and port. If ROM needs manual entry, hold BOOT and tap RESET.")
-    print(json.dumps({"error": error}))
+    except (ImportError, OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, StopIteration) as problem:
+        reason, error = failure(problem, diagnostic.phase)
+    print(json.dumps({"error": error, "diagnostic": diagnostic.record(reason)}))
     return 1
 
 

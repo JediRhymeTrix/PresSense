@@ -70,11 +70,63 @@ pub struct Observed {
     pub version: Option<String>,
     pub state: Option<String>,
     pub device: Option<String>,
+    pub usb: Option<String>,
+    pub diagnostic: Option<Diagnostic>,
     pub error: Option<String>,
     pub runtime: Option<String>,
     pub bridge: Option<bool>,
     pub radar_mode: Option<String>,
     pub reports: Option<u16>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct Diagnostic {
+    phase: String,
+    reason: Option<String>,
+    write_state: String,
+    steps: Vec<Step>,
+}
+
+#[derive(Clone, Deserialize)]
+struct Step {
+    phase: String,
+    ms: u64,
+}
+
+fn phase_title(phase: &str) -> &'static str {
+    match phase {
+        "package" => "Package and tool checks",
+        "usb_select" => "Select the inspected USB interface",
+        "open_port" => "Open the serial port",
+        "usb_recheck" => "Verify USB interface continuity",
+        "rom_auto" => "Enter and synchronize with ROM automatically",
+        "rom_manual" => "Synchronize with ROM in manual BOOT mode",
+        "chip_flash" => "Check chip, security and flash geometry",
+        "physical_identity" => "Recheck physical chip identity",
+        "factory_read" => "Read factory firmware and partitions",
+        "ram_loader" => "Start the RAM loader",
+        "flash_preflight" => "Validate the pending flash command",
+        "flash_write" => "Erase or write the selected flash region",
+        "flash_verify" => "Compare the flash checksum",
+        "app_readback" => "Verify the flashed app descriptor",
+        "restart" => "Restart the verified bridge",
+        "restart_manual" => "Tap RESET to start the verified bridge",
+        "heartbeat" => "Request the running bridge heartbeat",
+        _ => "Unrecognized setup stage",
+    }
+}
+
+impl Diagnostic {
+    fn failure(&self, error: &str) -> String {
+        let write = match self.write_state.as_str() {
+            "not_started" => "No flash write was started.",
+            "may_have_started" => "A write may have started. Identify the board again before any retry.",
+            "verified" => "The firmware write passed readback.",
+            _ => "The write state is unknown. Identify the board again before any retry.",
+        };
+        let reason = self.reason.as_deref().unwrap_or("tool_error");
+        format!("{} [{reason}]. {error} {write}", phase_title(&self.phase))
+    }
 }
 
 #[derive(Clone)]
@@ -83,6 +135,8 @@ pub struct Inspect {
     pub state: String,
     pub version: Option<String>,
     device: String,
+    usb: String,
+    auto_boot: bool,
 }
 
 impl Inspect {
@@ -97,6 +151,7 @@ fn request(
     args: &[&str],
     limit: Duration,
     cancel: &AtomicBool,
+    mut report: Option<&mut dyn FnMut(&str)>,
 ) -> Result<Observed, String> {
     let mut helper = tempfile::Builder::new().suffix(".py").tempfile()
         .map_err(|_| "Could not stage the firmware helper.")?;
@@ -107,13 +162,30 @@ fn request(
     let mut config = tempfile::NamedTempFile::new().map_err(|_| "Could not stage the flash configuration.")?;
     config.write_all(b"[esptool]\n").map_err(|_| "Could not stage the flash configuration.")?;
     let mut invocation = setup_runtime::local_command(python);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().to_ascii_uppercase().starts_with("ESPTOOL_") {
+            invocation.env_remove(key);
+        }
+    }
     let child = invocation.env("ESPTOOL_CFGFILE", config.path()).arg("-I").arg("-B").arg(helper.path())
         .arg(operation).args(args).stdout(Stdio::from(output_handle))
         .spawn().map_err(|_| "The app-managed firmware helper could not start.")?;
     let status = setup_runtime::wait(child, limit, cancel)?;
-    let data = native::read(output.path(), 8192).ok().flatten().ok_or("The firmware helper returned no result.")?;
+    let data = native::read(output.path(), 8192).ok().flatten().ok_or(
+        "The helper returned no result. Identify the board again before another write."
+    )?;
     let result: Observed = serde_json::from_slice(&data)
-        .map_err(|_| "The firmware helper stopped without a valid result.")?;
+        .map_err(|_| "The helper stopped without a valid result. Identify the board again before another write.")?;
+    if let Some(diagnostic) = &result.diagnostic {
+        if let Some(emit) = report.as_mut() {
+            for step in diagnostic.steps.iter().take(40) {
+                (*emit)(&format!("Helper +{} ms · {}", step.ms, phase_title(&step.phase)));
+            }
+        }
+        if let Some(error) = &result.error {
+            return Err(diagnostic.failure(error));
+        }
+    }
     if let Some(error) = &result.error {
         return Err(error.clone());
     }
@@ -124,14 +196,16 @@ fn request(
 }
 
 pub fn runtime_check(python: &Path, cancel: &AtomicBool) -> Result<(), String> {
-    let result = request(python, "runtime-check", &[], Duration::from_secs(10), cancel)?;
+    let result = request(python, "runtime-check", &[], Duration::from_secs(10), cancel, None)?;
     if result.runtime.as_deref() != Some("ready") {
         return Err("The app-managed firmware helper failed its version check.".into());
     }
     Ok(())
 }
 
-pub fn inspect(python: &Path, port: &str, auto: bool, cancel: &AtomicBool) -> Result<Inspect, String> {
+pub fn inspect(
+    python: &Path, port: &str, auto: bool, cancel: &AtomicBool, report: &mut dyn FnMut(&str),
+) -> Result<Inspect, String> {
     // Never pass automatic names or option-shaped arguments to external processes.
     if port.is_empty() || port == "auto" || port.starts_with('-') {
         return Err("Select one physical native USB port.".into());
@@ -140,14 +214,17 @@ pub fn inspect(python: &Path, port: &str, auto: bool, cancel: &AtomicBool) -> Re
     if auto {
         args.push("--auto-boot");
     }
-    let checked = request(python, "inspect", &args, Duration::from_secs(30), cancel)?;
+    let checked = request(python, "inspect", &args, Duration::from_secs(30), cancel, Some(report))?;
     let board = checked.target.as_deref().and_then(Board::from_target).ok_or("Unsupported chip in ROM.")?;
     let state = checked.state.ok_or("The installed firmware could not be identified.")?;
     if checked.flash_mib != Some(4) || !["blank", "foreign", "pressense"].contains(&state.as_str()) {
         return Err("The ROM did not confirm the expected 4 MiB flash and factory state.".into());
     }
     Ok(Inspect { board, state, version: checked.version,
-        device: checked.device.ok_or("The ROM did not confirm a physical device identity.")? })
+        device: checked.device.ok_or("The ROM did not confirm a physical device identity.")?,
+        usb: checked.usb.ok_or("The helper did not confirm the selected USB interface.")?,
+        auto_boot: auto,
+    })
 }
 
 pub fn program(
@@ -157,9 +234,13 @@ pub fn program(
     package: &Path,
     signed: Option<&Candidate>,
     cancel: &AtomicBool,
+    report: &mut dyn FnMut(&str),
 ) -> Result<String, String> {
     let mut args = vec!["--port", port, "--target", known.board.target(), "--expected-device", &known.device,
-        "--expected-state", &known.state, "--confirm-write", "--resume-bridge"];
+        "--expected-usb", &known.usb, "--expected-state", &known.state, "--confirm-write", "--resume-bridge"];
+    if known.auto_boot {
+        args.push("--auto-boot");
+    }
     if let Some(installed) = &known.version {
         args.extend(["--expected-version", installed]);
     }
@@ -189,7 +270,7 @@ pub fn program(
         }
         operation = "provision";
     }
-    let result = request(python, operation, &args, Duration::from_secs(175), cancel)?;
+    let result = request(python, operation, &args, Duration::from_secs(175), cancel, Some(report))?;
     if result.version.as_deref() != Some(version.as_str())
         || result.target.as_deref() != Some(known.board.target()) || result.flash_mib != Some(4)
     {
@@ -198,6 +279,27 @@ pub fn program(
     Ok(version)
 }
 
-pub fn health(python: &Path, port: &str, cancel: &AtomicBool) -> Result<Observed, String> {
-    request(python, "health", &["--port", port], Duration::from_secs(12), cancel)
+pub fn health(
+    python: &Path, port: &str, cancel: &AtomicBool, report: &mut dyn FnMut(&str),
+) -> Result<Observed, String> {
+    request(python, "health", &["--port", port], Duration::from_secs(12), cancel, Some(report))
+}
+
+pub fn contract_test(
+    python: &Path, s3: &Path, c3: &Path, cancel: &AtomicBool,
+) -> Result<(), String> {
+    let stage = tempfile::tempdir().map_err(|_| "Could not stage the flash contract fixture.")?;
+    let helper = stage.path().join("pressense_flash.py");
+    let fixture = stage.path().join("test_esptool_contract.py");
+    std::fs::write(helper, include_bytes!("../../tools/firmware/pressense_flash.py"))
+        .and_then(|()| std::fs::write(&fixture, include_bytes!("../../tools/firmware/test_esptool_contract.py")))
+        .map_err(|_| "Could not stage the flash contract fixture.")?;
+    let mut command = setup_runtime::local_command(python);
+    command.args(["-I", "-B"]).arg(fixture).arg(s3).arg(c3);
+    // This fixture prints only synthetic values. Preserve stderr here for CI.
+    command.stderr(Stdio::inherit());
+    setup_runtime::run(&mut command, Duration::from_secs(25), cancel,
+        "The packaged Espressif API contract test failed.")?;
+    println!("Pinned Espressif firmware API contract passed for both targets");
+    Ok(())
 }

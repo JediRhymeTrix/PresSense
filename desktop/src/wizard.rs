@@ -42,6 +42,8 @@ pub struct Wizard {
     messages: Vec<String>,
     message: String,
     manual_boot: bool,
+    bridge_missing: bool,
+    write_unresolved: bool,
     confirmed: bool,
     health: Option<bool>,
 }
@@ -89,15 +91,15 @@ impl Wizard {
                 report("Verified setup index against the packaged desktop.");
                 let python = assets.python(&root, &pending, &mut report)?;
                 match job {
-                    Job::Inspect { port, auto } => firmware::inspect(&python, &port, auto, &pending)
+                    Job::Inspect { port, auto } => firmware::inspect(&python, &port, auto, &pending, &mut report)
                         .map(ResultKind::Inspected),
                     Job::Install { port, known, signed } => {
                         let files = assets.stage_firmware(known.board)?;
                         report("Verified selected firmware resources. Rechecking this chip, flash size and factory state.");
-                        let version = firmware::program(&python, &port, &known, files.path(), signed.as_ref(), &pending)?;
+                        let version = firmware::program(&python, &port, &known, files.path(), signed.as_ref(), &pending, &mut report)?;
                         Ok(ResultKind::Installed(known.board, version))
                     }
-                    Job::Health { port } => firmware::health(&python, &port, &pending).map(ResultKind::Health),
+                    Job::Health { port } => firmware::health(&python, &port, &pending, &mut report).map(ResultKind::Health),
                 }
             })();
             let _ = send.send(Event::Done(Box::new(result)));
@@ -124,6 +126,9 @@ impl Wizard {
     }
 
     fn validate(&mut self, executable: &Path, root: &Path, ctx: &egui::Context) {
+        if self.bridge_missing || self.write_unresolved {
+            return;
+        }
         self.confirmed = false;
         self.health = None;
         self.message = "Waiting for a new bridge heartbeat and fresh LD2410C reports.".into();
@@ -136,6 +141,8 @@ impl Wizard {
             return;
         }
         let Some(known) = self.known.take() else { return };
+        self.write_unresolved = true;
+        self.health = None;
         self.confirmed = false;
         self.message = "Writing and verifying firmware. Keep the USB data cable connected.".into();
         let version = candidate.as_ref().map(|item| item.version.to_string())
@@ -161,7 +168,12 @@ impl Wizard {
             self.task = None;
             self.log(&format!("Step finished after {elapsed} ms."));
             self.message = match result {
-                Err(error) => error,
+                Err(error) => {
+                    if self.write_unresolved {
+                        self.manual_boot = true;
+                    }
+                    error
+                }
                 Ok(ResultKind::Inspected(known)) => {
                     let message = format!("ROM verified {} · 4 MiB · {}.", known.board.label(),
                         match (known.state.as_str(), &known.version) {
@@ -169,11 +181,15 @@ impl Wizard {
                             ("blank", _) => "blank factory app".into(),
                             _ => "different firmware".into(),
                         });
+                    self.bridge_missing = known.state != "pressense";
+                    self.write_unresolved = false;
                     self.known = Some(known);
                     self.manual_boot = false;
                     message
                 }
                 Ok(ResultKind::Installed(board, version)) => {
+                    self.bridge_missing = false;
+                    self.write_unresolved = false;
                     self.expected = Some((board, version.clone()));
                     format!("Firmware {version} passed flash readback. Reconnect the radar safely, then validate.")
                 }
@@ -242,6 +258,7 @@ impl Wizard {
                 self.known = None;
                 self.confirmed = false;
                 self.health = None;
+                self.bridge_missing = false;
             }
             if ui.button("Refresh USB devices").clicked() {
                 *refresh = true;
@@ -255,6 +272,11 @@ impl Wizard {
         let selected = ports.contains(&self.port);
         if self.expected.is_some() && !busy {
             ui.label("Unplug power before reconnecting radar wiring. Apply power after checking GPIO4 RX, GPIO5 TX, common ground and a stable 5 V radar supply. Tap RESET if the board stayed in BOOT mode.");
+        }
+        if self.write_unresolved && !busy {
+            ui.label("The last write was not verified. Identify the board again before writing or testing the radar.");
+        } else if self.bridge_missing && !busy {
+            ui.label("The inspected board has no PresSense bridge firmware. Complete the firmware install before testing the radar.");
         }
         let mut use_port = None;
         if let Some(task) = &self.task {
@@ -275,7 +297,8 @@ impl Wizard {
             if self.manual_boot && ui.add_enabled(selected && !busy, egui::Button::new("Retry in BOOT mode")).clicked() {
                 self.inspect(executable, root, false, ctx);
             }
-            if ui.add_enabled(selected && !busy, egui::Button::new("Validate bridge & radar")).clicked() {
+            if ui.add_enabled(selected && !busy && !self.bridge_missing && !self.write_unresolved,
+                egui::Button::new("Validate bridge & radar")).clicked() {
                 self.validate(executable, root, ctx);
             }
             if self.health == Some(true) && ui.add_enabled(selected && !busy, egui::Button::new("Use this bridge")).clicked() {
@@ -340,13 +363,13 @@ impl Wizard {
 
 pub fn packaged_smoke(executable: &Path, root: &Path) -> Result<(), String> {
     let assets = Assets::open(executable)?;
-    for board in [Board::S3, Board::C3] {
-        assets.stage_firmware(board)?;
-    }
+    let s3 = assets.stage_firmware(Board::S3)?;
+    let c3 = assets.stage_firmware(Board::C3)?;
     let cancel = AtomicBool::new(false);
     let python = assets.python(root, &cancel, &mut |note| println!("{note}"))?;
     firmware::runtime_check(&python, &cancel)?;
-    println!("Packaged setup verified both firmware targets and its independent runtime");
+    firmware::contract_test(&python, s3.path(), c3.path(), &cancel)?;
+    println!("Packaged setup verified both firmware targets, its runtime and the Espressif flash contract");
     Ok(())
 }
 
@@ -358,7 +381,7 @@ mod tests {
         Observed {
             target: target.map(str::to_owned), flash_mib: None,
             version: Some("0.2.0-alpha.7".into()), state: None, device: None,
-            error: None, runtime: None, bridge: Some(bridge),
+            usb: None, diagnostic: None, error: None, runtime: None, bridge: Some(bridge),
             radar_mode: Some("waiting".into()), reports: Some(reports),
         }
     }

@@ -36,6 +36,7 @@ class Rom:
         self.protected = False
         self.port = True
         self.mac = (1, 2, 3, 4, 5, 6)
+        self.stub_starts = 0
 
     def uses_usb_jtag_serial(self):
         return self.port
@@ -67,24 +68,54 @@ class Rom:
         return self.mac
 
     def run_stub(self):
-        return self
+        self.stub_starts += 1
+        return Stub(self)
+
+
+class Stub:
+    IS_STUB = True
+    WRITE_FLASH_ATTEMPTS = 2
+
+    def __init__(self, rom):
+        self._port = rom._port
+        self.rom = rom
+
+    def flash_begin(self, size, *args):
+        pass
+
+    def flash_defl_begin(self, size, *args):
+        pass
+
+    def flash_md5sum(self, *args):
+        pass
+
+    def read_flash(self, offset, length):
+        return self.rom.read_flash(offset, length)
 
 
 class Tool:
     def __init__(self, rom):
         self.rom = rom
+        self.rom._port = self
+        self.port = 'COM42'
+        self.modes = []
         self.writes = 0
         self.bad_readback = False
         self.offsets = []
 
     def detect_chip(self, opened, **settings):
-        if opened is not self or settings != {"connect_mode": "no_reset", "connect_attempts": 2}:
+        if opened is not self or settings["connect_attempts"] != 2:
             raise AssertionError("The operation must use the pre-opened ROM port")
+        self.modes.append(settings["connect_mode"])
         return self.rom
 
     def main(self, args, *, esp):
         if esp is not self.rom or "--force" in args or "--erase-all" in args:
             raise AssertionError("Unsafe flash invocation")
+        stub = esp.run_stub()
+        if stub.WRITE_FLASH_ATTEMPTS != 1:
+            raise AssertionError("The vendor must not reconnect after a write")
+        stub.flash_defl_begin(256, 12, fw.APP_OFFSET)
         self.writes += 1
         self.offsets = [arg for arg in args if arg.startswith("0x")]
         if not self.bad_readback:
@@ -107,6 +138,36 @@ class Safety(unittest.TestCase):
                                         "0.2.0-alpha.5", {fw.APP_OFFSET: app(target)})
                 self.assertEqual(result["version"], "0.2.0-alpha.5")
                 self.assertEqual(tool.writes, 1)
+
+    def test_windows_open_and_reentry(self):
+        class Serial:
+            def __init__(self, **options):
+                self.port = options["port"]
+                self.rts = self.dtr = True
+
+            def open(self):
+                if (self.port, self.rts, self.dtr) != ("COM42", False, False):
+                    raise AssertionError("Windows opened the port before deasserting DTR/RTS")
+
+        self.assertEqual(fw.open_serial(SimpleNamespace(Serial=Serial), "COM42", "win32").port, "COM42")
+        for proceed_automatically in (True, False):
+            tool = Tool(Rom("esp32s3"))
+            seen = fw.maintenance(tool, tool, lambda: None, "inspect", auto=proceed_automatically)
+            check = fw.Diagnostic()
+            fw.maintenance(tool, tool, lambda: None, "provision", "esp32s3", "0.2.0-alpha.5",
+                           {fw.APP_OFFSET: app("esp32s3")}, auto=proceed_automatically,
+                           expected_device=seen["device"], expected_state=[seen["state"], seen["version"]],
+                           diagnostic=check)
+            self.assertEqual(tool.modes, ["default_reset" if proceed_automatically else "no_reset"] * 2)
+            self.assertEqual(tool.rom.stub_starts, 1)
+            self.assertEqual(check.write_state, "verified")
+
+    def test_diagnostics_do_not_echo_exception_data(self):
+        problem = RuntimeError("Could not connect: No serial data received. COM81 /Users/example")
+        reason, message = fw.failure(problem, "rom_auto")
+        self.assertEqual(reason, "rom_unreachable")
+        self.assertNotIn("COM81", message)
+        self.assertNotIn("example", message)
 
     def test_refuses_ambiguity_geometry_target_and_downgrade(self):
         name = "/dev/cu.fixture"
