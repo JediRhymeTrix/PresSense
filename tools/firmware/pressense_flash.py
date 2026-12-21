@@ -465,8 +465,12 @@ def main():
         import esptool
         import serial
         from serial.tools import list_ports
-        if esptool.__version__ != "4.9.0":
-            raise Refused("Use the app-managed Espressif esptool 4.9.0 runtime.")
+        # Only writes depend on the pinned callback contract. Retain the
+        # supported ESP-IDF 4.x read-only probe used by the build and bench.
+        if write and esptool.__version__ != "4.9.0":
+            raise Refused("Use the app-managed Espressif esptool 4.9.0 runtime for writes.")
+        if not re.fullmatch(r"4\.\d+\.\d+", esptool.__version__) or tuple(map(int, esptool.__version__.split("."))) < (4, 9, 0):
+            raise Refused("The read-only check requires Espressif esptool 4.9 or newer in the 4.x series.")
         if args.operation == "runtime-check":
             if (sys.version_info[:3] != (3, 12, 16) or esptool.__version__ != "4.9.0"
                     or serial.VERSION != "3.5"):
