@@ -5,7 +5,7 @@ import io
 from pathlib import Path
 import sys
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import create_autospec, patch
 import zlib
 
 # -I ignores PYTHONPATH. Only the staged, desktop-embedded helper is imported.
@@ -142,7 +142,13 @@ def forbid(*args, **kwargs):
 def exercise(target, package):
     version, images = fw.read_package(package, target)
     opened = SimpleNamespace(port="COM42", open=forbid, close=forbid)
-    for interrupted in (False, True):
+    loader = {"esp32s3": esptool.targets.ESP32S3ROM,
+              "esp32c3": esptool.targets.ESP32C3ROM}[target].STUB_CLASS
+    for outcome in ("success", "interrupted", "manual"):
+        interrupted = outcome == "interrupted"
+        restart = create_autospec(loader.hard_reset)
+        if outcome == "manual":
+            restart.side_effect = SerialException("Synthetic disconnect")
         # Supply a distinct fresh ROM object for the reconnection after the
         # read-only inspection. Preserve only the physical chip identity.
         inspected = Rom(target, opened)
@@ -155,18 +161,21 @@ def exercise(target, package):
             return next(roms)
 
         diagnostic = fw.Diagnostic()
-        with patch.object(esptool, "detect_chip", detect):
+        with patch.object(esptool, "detect_chip", detect), patch.object(
+            Stub, "hard_reset", restart, create=True
+        ):
             known = fw.maintenance(esptool, opened, lambda: None, "inspect", auto=True)
             assert inspected.load_count == inspected.begin_count == 0
             confirmed.interrupt = interrupted
             try:
                 observed = fw.maintenance(
                     esptool, opened, lambda: None, "provision", target, version, images,
-                    initial=True, auto=True, expected_device=known["device"],
+                    initial=True, auto=True, reset=True, expected_device=known["device"],
                     expected_state=[known["state"], known["version"]], diagnostic=diagnostic,
                 )
             except SerialException as failure:
                 assert interrupted
+                restart.assert_not_called()
                 assert diagnostic.write_state == "may_have_started"
                 assert diagnostic.phase == "flash_write"
                 assert confirmed.begin_count == 1
@@ -175,6 +184,10 @@ def exercise(target, package):
                 assert not interrupted and observed["version"] == version
                 assert diagnostic.write_state == "verified"
                 assert confirmed.begin_count == 3
+                assert diagnostic.phase == ("restart_manual" if outcome == "manual" else "restart")
+                assert restart.call_count == 1
+                assert restart.call_args.args[0].rom is confirmed
+                assert restart.call_args.kwargs == ({"uses_usb": True} if target == "esp32c3" else {})
                 for address, data in images.items():
                     assert confirmed.flash[address][:len(data)] == data
             assert confirmed.load_count == 1

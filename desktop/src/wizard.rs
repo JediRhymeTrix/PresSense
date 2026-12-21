@@ -15,7 +15,7 @@ enum Job {
 
 enum ResultKind {
     Inspected(Inspect),
-    Installed(Board, String),
+    Installed(Board, firmware::VerifiedWrite),
     Health(Observed),
 }
 
@@ -96,8 +96,8 @@ impl Wizard {
                     Job::Install { port, known, signed } => {
                         let files = assets.stage_firmware(known.board)?;
                         report("Verified selected firmware resources. Rechecking this chip, flash size and factory state.");
-                        let version = firmware::program(&python, &port, &known, files.path(), signed.as_ref(), &pending, &mut report)?;
-                        Ok(ResultKind::Installed(known.board, version))
+                        let write = firmware::program(&python, &port, &known, files.path(), signed.as_ref(), &pending, &mut report)?;
+                        Ok(ResultKind::Installed(known.board, write))
                     }
                     Job::Health { port } => firmware::health(&python, &port, &pending, &mut report).map(ResultKind::Health),
                 }
@@ -187,11 +187,16 @@ impl Wizard {
                     self.manual_boot = false;
                     message
                 }
-                Ok(ResultKind::Installed(board, version)) => {
+                Ok(ResultKind::Installed(board, write)) => {
+                    let version = write.version;
                     self.bridge_missing = false;
                     self.write_unresolved = false;
                     self.expected = Some((board, version.clone()));
-                    format!("Firmware {version} passed flash readback. Reconnect the radar safely, then validate.")
+                    if write.manual_reset {
+                        format!("Firmware {version} passed flash readback. Automatic restart failed. Tap RESET without holding BOOT, then validate the bridge and radar. No rewrite is needed.")
+                    } else {
+                        format!("Firmware {version} passed flash readback. Reconnect the radar safely, then validate.")
+                    }
                 }
                 Ok(ResultKind::Health(observed)) => self.health_result(observed),
             };
@@ -384,6 +389,29 @@ mod tests {
             usb: None, diagnostic: None, error: None, runtime: None, bridge: Some(bridge),
             radar_mode: Some("waiting".into()), reports: Some(reports),
         }
+    }
+
+    #[test]
+    fn failed_restart_preserves_verified_write_and_requests_reset() {
+        let (send, events) = mpsc::channel();
+        let write = firmware::VerifiedWrite { version: "0.2.0-alpha.8".into(), manual_reset: true };
+        send.send(Event::Done(Box::new(Ok(ResultKind::Installed(Board::S3, write))))).unwrap();
+        let mut wizard = Wizard {
+            write_unresolved: true,
+            bridge_missing: true,
+            task: Some(Task {
+                events,
+                cancel: Arc::new(AtomicBool::new(false)),
+                writing: true,
+                started: Instant::now(),
+            }),
+            ..Wizard::default()
+        };
+        wizard.advance();
+        assert!(!wizard.write_unresolved && !wizard.bridge_missing && !wizard.confirmed);
+        assert_eq!(wizard.expected, Some((Board::S3, "0.2.0-alpha.8".into())));
+        assert!(wizard.message.contains("Tap RESET"));
+        assert!(wizard.health.is_none());
     }
 
     #[test]

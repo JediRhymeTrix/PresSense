@@ -370,7 +370,11 @@ def maintenance(esptool, opened, port_check, operation, target=None, version=Non
             diagnostic.mark("restart")
             # A confirmed write stays successful if this board needs a manual RESET.
             try:
-                stub.hard_reset(uses_usb=True)
+                # esptool 4.9's S3 override handles boot flags and USB mode itself.
+                if detected == "esp32s3":
+                    stub.hard_reset()
+                else:
+                    stub.hard_reset(uses_usb=True)
             except (OSError, RuntimeError, ValueError):
                 diagnostic.mark("restart_manual")
     return {"target": detected, "version": version, "flash_mib": 4}

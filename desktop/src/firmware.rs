@@ -227,6 +227,11 @@ pub fn inspect(
     })
 }
 
+pub struct VerifiedWrite {
+    pub version: String,
+    pub manual_reset: bool,
+}
+
 pub fn program(
     python: &Path,
     port: &str,
@@ -235,7 +240,7 @@ pub fn program(
     signed: Option<&Candidate>,
     cancel: &AtomicBool,
     report: &mut dyn FnMut(&str),
-) -> Result<String, String> {
+) -> Result<VerifiedWrite, String> {
     let mut args = vec!["--port", port, "--target", known.board.target(), "--expected-device", &known.device,
         "--expected-usb", &known.usb, "--expected-state", &known.state, "--confirm-write", "--resume-bridge"];
     if known.auto_boot {
@@ -276,7 +281,8 @@ pub fn program(
     {
         return Err("Flash readback did not return the expected board and firmware version.".into());
     }
-    Ok(version)
+    let manual_reset = result.diagnostic.is_some_and(|d| d.phase == "restart_manual");
+    Ok(VerifiedWrite { version, manual_reset })
 }
 
 pub fn health(
