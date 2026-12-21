@@ -157,6 +157,11 @@ def installed_state(esp, target):
     if len(header) != 256:
         raise Refused("Could not read the current factory firmware.")
     if header == b"\xff" * 256:
+        table = esp.read_flash(PARTITION_OFFSET, 0xC00)
+        if len(table) != 0xC00:
+            raise Refused("Could not read the existing partition map.")
+        if table != b"\xff" * len(table):
+            check_partitions(table)
         return "blank", None
     got_chip, project, installed = image_identity(header)
     if got_chip != TARGETS[target][0]:
@@ -230,7 +235,7 @@ def maintenance(esptool, opened, port_check, operation, target=None, version=Non
         if reset:
             # A confirmed write stays successful if this board needs a manual RESET.
             try:
-                stub.hard_reset()
+                stub.hard_reset(uses_usb=True)
             except (OSError, RuntimeError, ValueError):
                 pass
     return {"target": detected, "version": version, "flash_mib": 4}

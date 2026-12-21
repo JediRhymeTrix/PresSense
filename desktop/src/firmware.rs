@@ -104,8 +104,10 @@ fn request(
         .map_err(|_| "Could not stage the firmware helper.")?;
     let output = tempfile::NamedTempFile::new().map_err(|_| "Could not create a local result channel.")?;
     let output_handle = output.reopen().map_err(|_| "Could not open the local result channel.")?;
+    let mut config = tempfile::NamedTempFile::new().map_err(|_| "Could not stage the flash configuration.")?;
+    config.write_all(b"[esptool]\n").map_err(|_| "Could not stage the flash configuration.")?;
     let mut invocation = setup_runtime::local_command(python);
-    let child = invocation.arg("-I").arg("-B").arg(helper.path())
+    let child = invocation.env("ESPTOOL_CFGFILE", config.path()).arg("-I").arg("-B").arg(helper.path())
         .arg(operation).args(args).stdout(Stdio::from(output_handle))
         .spawn().map_err(|_| "The app-managed firmware helper could not start.")?;
     let status = setup_runtime::wait(child, limit, cancel)?;

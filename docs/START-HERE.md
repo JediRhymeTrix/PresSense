@@ -8,7 +8,7 @@ Keep the two executables together. With the archive unpacked, open a terminal in
 | macOS Apple silicon | `./pressense-desktop --demo` |
 | Linux x64 | `./pressense-desktop --demo` |
 
-No sensor is needed for the demo. For live setup, start with the [board matrix](compatibility.md) and [firmware guide](FIRMWARE-START-HERE.md). Try **Effects** for animation previews. In **Settings**, select your display and configure presence actions. **Restore & pause** stops monitoring and releases PresSense display actions. Linux also offers live radar on KDE Plasma Wayland.
+No sensor is needed for the demo. For live setup, launch the desktop without the demo flag and choose **Devices & updates → Set up & validate radar**. Keep the complete setup folder beside the extracted desktop. See the [board matrix](compatibility.md) and [setup wizard guide](FIRMWARE-START-HERE.md). Try **Effects** for animation previews. In **Settings**, select your display and configure presence actions. **Restore & pause** stops monitoring and releases PresSense display actions. Linux also offers live radar on KDE Plasma Wayland.
 
 Use `--portable ./profile` for a local settings folder and no OS login-launch changes. Otherwise, the app uses the current user's profile. Login launch and background operation are opt-in. Pressing the app window close button hides it only if you opted into background operation.
 
