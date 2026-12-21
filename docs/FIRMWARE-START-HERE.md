@@ -1,33 +1,23 @@
-# Install the PresSense USB bridge
+# Set up a radar bridge in PresSense
 
-Start with the **ESP32-S3 Super Mini** image for an identified S3. Use the separate **ESP32-C3 Super Mini** image for an identified C3. Both supported profiles require **4 MiB of physical SPI flash** and native USB Serial/JTAG. Clone labels, USB charging and the shared USB VID/PID do not establish chip identity. Verify the extracted archive against the [same private release's checksums](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.6). See the [board and wiring matrix](compatibility.md).
+Use the complete portable desktop archive for your platform. It includes both factory firmware packages and a verified setup launcher. Use a native-USB **ESP32-S3 Super Mini** on new builds, or the **ESP32-C3 Super Mini** for an existing C3 setup. Both require 4 MiB of physical SPI flash. Check [board wiring and fit](compatibility.md) and [private release checksums](releases.md#verify-a-download).
 
-## Identify the board without writing flash
+1. Disconnect radar wiring with power off. Connect just the board directly to the host with a USB **data** cable. Open PresSense normally and choose **Devices & updates → Set up & validate radar**. Setup stops PresSense monitoring and releases its serial port.
+2. Setup downloads pinned tools on its first use, including a user-private Python runtime and Espressif esptool. It needs access to GitHub's upstream Python downloads and PyPI. It never installs a global Python, ESP-IDF, driver or system service. A prepared runtime can be used offline with the bundled firmware. If the download stops, retry after restoring network access. **Reset setup tools** clears the local environment for this build so it can be prepared again.
+3. If several boards appear, choose one and select **Identify and check board**. USB enumeration alone does not tell S3 from C3. Setup tries automatic BOOT entry and reads the chip, flash geometry and factory firmware. If it needs manual entry, hold BOOT, tap RESET, release BOOT, refresh the port list and choose **Retry in BOOT mode**. This step does not write flash.
+4. Review the detected board and the offered version. Read and check the confirmation, then select **Write bundled version**. For an existing PresSense bridge the update writes only the factory app. For a blank board or an identified different factory app, initial install writes the bootloader, partition table and factory app. Replacing a different app discards it. Unknown layouts or protection states are refused. Setup rechecks the **same physical chip**, current factory state, image hashes and version before writing. Leave USB connected through readback.
+5. After verified readback, disconnect power before wiring the radar. Check the crossed 3.3 V UART, common ground and stable 5 V radar supply. Support loose headers so they cannot short. Avoid feeding USB VBUS backwards from an external supply. Reconnect one data host and select **Validate bridge & radar**. If the board remains in ROM, tap RESET. A passing check requires the running firmware to answer a fresh challenge and at least two fresh engineering reports. **Use this bridge** selects the port without starting presence automation or exercising display settings.
+6. Try **Live telemetry** after setup to check arrival and departure. Use **Copy redacted report** or **Save redacted report** in the wizard for support. It includes timings, expected and observed checks, board target and versions. It omits raw readings, identifiers, local paths and usernames.
 
-1. Install and activate [Espressif ESP-IDF v5.4.4](https://docs.espressif.com/projects/esp-idf/en/v5.4.4/esp32s3/get-started/index.html). Its Python environment provides esptool 4.x and pySerial. PresSense monitoring runs without Python.
-2. Disconnect the radar while the board is unpowered. Connect only one Espressif Serial/JTAG board using direct host USB. Stop monitoring and close other serial readers. Hold BOOT, tap RESET, then release BOOT. Refresh and select the enumerated port. Windows uses a port such as `COM7`, macOS uses `/dev/cu.usbmodem…`, and Linux can use the stable `/dev/serial/by-id/…` path.
-3. From the extracted firmware folder, run the read-only probe with the actual port.
+## Troubleshoot
 
-   ```sh
-   python -I pressense_flash.py probe --port PORT
-   ```
+| What Setup found | What to check |
+| --- | --- |
+| No USB data port | Try a short direct data cable, approve the accessory if prompted, and check that the KVM routes data to this host. Power LEDs do not indicate a data connection. |
+| Port busy or access denied | Close other serial tools. On macOS unlock the Mac before accessory approval. On Windows confirm normal USB device enumeration. On Linux use a session whose account already has access to the serial device. The wizard does not change udev rules, group membership or OS privacy settings. |
+| ROM cannot be reached | Refresh ports after the BOOT/RESET sequence. Choose the board again if the port changes. |
+| Flash or readback interrupted | Keep the chip connected. Inspect again in ROM before retrying. A mismatched chip, unknown factory layout, protected flash, wrong size, or same/older offered version cannot be forced from the wizard. |
+| Firmware verified, no bridge heartbeat | Select the correct USB data port and tap RESET if needed. Older bridge firmware may forward radar reports without the wizard heartbeat. |
+| Bridge responds, radar reports missing | Check radar power and common ground. Power down before reseating leads, then inspect GPIO4 RX, GPIO5 TX and the crossed UART. Recheck the engineering-mode status. |
 
-   Expect `esp32s3` or `esp32c3` and `flash_mib` 4. If you need Espressif's independent diagnostic, use `esptool.py --chip auto --port PORT --before no_reset --after no_reset --no-stub flash_id`. A port conflict, USB-OTG interface, wrong geometry or active flash protection needs investigation before any write. On Apple silicon, unlock and approve the accessory. On Linux, check the existing serial ACL or group. The desktop offers the same read-only check under **Devices & updates → Board and firmware**. If it needs the Python path, run `python -c "import sys; print(sys.executable)"` from the activated ESP-IDF shell.
-
-## Choose an explicit install or update
-
-Back up any firmware or data you need. This command is for a first install on a confirmed **S3**. Use `esp32c3` only with the separately extracted C3 package and a confirmed C3 ROM.
-
-```sh
-python -I pressense_flash.py install --port PORT --target esp32s3 --package . --initial-install --confirm-write
-```
-
-The installer checks the manifest's target, sizes, addresses and image hashes. It re-identifies the same open device in ROM and checks flash geometry and the current app before writing. `--initial-install` permits replacing a blank or identifiable non-PresSense factory app. A recognized PresSense app must be older. A corrupt, incompatible or unknown PresSense version is refused. The tool emits only a redacted result and leaves the board in download mode after app readback.
-
-For an existing PresSense installation, use **Local update feed → Radar firmware** in the desktop when you have a signed app-only feed and trusted public key. Select the same board and a verified ROM port, check the feed and explicitly confirm the update. The updater checks the installed factory layout and requires a newer embedded version before writing only the app. The private prerelease archives use SHA-256 and are unsigned. A signed local feed is a separate distribution mechanism. [Signed feed format](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.6/docs/desktop.md#signed-local-updates)
-
-## Return to monitoring
-
-Tap RESET with BOOT released. Power down before wiring the LD2410C, apply stable radar power, and reconnect. Select the normal USB serial port in PresSense and confirm a fresh heartbeat and plausible gate readings. Keep OS idle selected during the first seated/away/return check. A successful flash readback verifies the written application descriptor. Live telemetry after reset verifies that the bridge boots and talks to the radar.
-
-If a write is interrupted, return to BOOT mode, check the exact target and port, and inspect the installed state before retrying. If the guarded installer cannot establish the current version, keep the board in BOOT mode and use the chip-specific Espressif recovery documentation for diagnosis. The release omits the separate source-built radar Bluetooth commissioning variant. Physical flashing, radar operation and enclosure fit remain bench checks.
+The private archives are checksummed and unsigned. For a separately supplied signed firmware update, use [the trusted local feed](desktop.md#signed-local-updates), verify it first, then use **Apply verified signed update** in the same wizard. Live monitor control on Linux remains scoped to KDE Plasma Wayland. Physical flash, KVM, USB consent and wiring still need bench verification.

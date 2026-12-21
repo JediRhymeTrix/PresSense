@@ -1,0 +1,1 @@
+esptool==4.9.0 --hash=sha256:f636b4552f3873cdf94cfaf2d5c37f5407f1f33df73643efee513867310b6a8e

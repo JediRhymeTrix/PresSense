@@ -1,0 +1,381 @@
+use std::path::Path;
+use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc};
+use std::time::Instant;
+
+use eframe::egui;
+use semver::Version;
+
+use crate::{firmware::{self, Board, Inspect, Observed}, native, setup_runtime::Assets, updates::Candidate};
+
+enum Job {
+    Inspect { port: String, auto: bool },
+    Install { port: String, known: Inspect, signed: Option<Candidate> },
+    Health { port: String },
+}
+
+enum ResultKind {
+    Inspected(Inspect),
+    Installed(Board, String),
+    Health(Observed),
+}
+
+enum Event {
+    Note(String),
+    Done(Box<Result<ResultKind, String>>),
+}
+
+struct Task {
+    events: mpsc::Receiver<Event>,
+    cancel: Arc<AtomicBool>,
+    writing: bool,
+    started: Instant,
+}
+
+#[derive(Default)]
+pub struct Wizard {
+    pub open: bool,
+    pub port: String,
+    known: Option<Inspect>,
+    expected: Option<(Board, String)>,
+    task: Option<Task>,
+    started: Option<Instant>,
+    messages: Vec<String>,
+    message: String,
+    manual_boot: bool,
+    confirmed: bool,
+    health: Option<bool>,
+}
+
+impl Wizard {
+    pub fn busy(&self) -> bool {
+        self.task.is_some()
+    }
+
+    pub fn start(&mut self, executable: &Path, root: &Path, ports: &[String], ctx: &egui::Context) {
+        *self = Self::default();
+        self.open = true;
+        self.started = Some(Instant::now());
+        self.log(&format!("PresSense {}; {} {}; {} matching USB data interfaces.",
+            env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH, ports.len()));
+        if let [only] = ports {
+            self.port.clone_from(only);
+            self.inspect(executable, root, true, ctx);
+        }
+    }
+
+    fn log(&mut self, message: &str) {
+        let elapsed = self.started.map(|started| started.elapsed().as_millis()).unwrap_or_default();
+        if self.messages.len() == 64 {
+            self.messages.remove(1);
+        }
+        self.messages.push(format!("{elapsed:>7} ms  {message}"));
+    }
+
+    fn run(&mut self, job: Job, executable: &Path, root: &Path, ctx: &egui::Context) {
+        let writing = matches!(job, Job::Install { .. });
+        let (send, events) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pending = Arc::clone(&cancel);
+        let repaint = ctx.clone();
+        let executable = executable.to_owned();
+        let root = root.to_owned();
+        let spawn = std::thread::Builder::new().name("pressense-setup".into()).spawn(move || {
+            let mut report = |message: &str| {
+                let _ = send.send(Event::Note(message.to_owned()));
+                repaint.request_repaint();
+            };
+            let result = (|| {
+                let assets = Assets::open(&executable)?;
+                report("Verified setup index against the packaged desktop.");
+                let python = assets.python(&root, &pending, &mut report)?;
+                match job {
+                    Job::Inspect { port, auto } => firmware::inspect(&python, &port, auto, &pending)
+                        .map(ResultKind::Inspected),
+                    Job::Install { port, known, signed } => {
+                        let files = assets.stage_firmware(known.board)?;
+                        report("Verified selected firmware resources. Rechecking this chip, flash size and factory state.");
+                        let version = firmware::program(&python, &port, &known, files.path(), signed.as_ref(), &pending)?;
+                        Ok(ResultKind::Installed(known.board, version))
+                    }
+                    Job::Health { port } => firmware::health(&python, &port, &pending).map(ResultKind::Health),
+                }
+            })();
+            let _ = send.send(Event::Done(Box::new(result)));
+            repaint.request_repaint();
+        });
+        if spawn.is_ok() {
+            self.task = Some(Task { events, cancel, writing, started: Instant::now() });
+        } else {
+            self.message = "Could not start the local setup worker.".into();
+            self.log("Could not start the local setup worker.");
+        }
+    }
+
+    fn inspect(&mut self, executable: &Path, root: &Path, auto: bool, ctx: &egui::Context) {
+        self.known = None;
+        self.expected = None;
+        self.health = None;
+        self.confirmed = false;
+        self.manual_boot = true;
+        self.message = "Preparing tools and reading the ROM. No firmware is written in this step.".into();
+        self.log(if auto { "Read-only ROM inspection requested with automatic BOOT entry." }
+            else { "Read-only ROM inspection retry in existing BOOT mode." });
+        self.run(Job::Inspect { port: self.port.clone(), auto }, executable, root, ctx);
+    }
+
+    fn validate(&mut self, executable: &Path, root: &Path, ctx: &egui::Context) {
+        self.confirmed = false;
+        self.health = None;
+        self.message = "Waiting for a new bridge heartbeat and fresh LD2410C reports.".into();
+        self.log("Expected a matching bridge heartbeat and at least two fresh engineering reports.");
+        self.run(Job::Health { port: self.port.clone() }, executable, root, ctx);
+    }
+
+    fn install(&mut self, candidate: Option<Candidate>, executable: &Path, root: &Path, ctx: &egui::Context) {
+        if !self.confirmed || self.port.is_empty() {
+            return;
+        }
+        let Some(known) = self.known.take() else { return };
+        self.confirmed = false;
+        self.message = "Writing and verifying firmware. Keep the USB data cable connected.".into();
+        let version = candidate.as_ref().map(|item| item.version.to_string())
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").into());
+        self.log(&format!("Owner confirmed write to {}. Expected readback {version}.", known.board.label()));
+        self.run(Job::Install { port: self.port.clone(), known, signed: candidate }, executable, root, ctx);
+    }
+
+    pub fn advance(&mut self) {
+        loop {
+            let Some(task) = self.task.as_ref() else { return };
+            let result = match task.events.try_recv() {
+                Ok(Event::Note(note)) => {
+                    self.message.clone_from(&note);
+                    self.log(&note);
+                    continue;
+                }
+                Ok(Event::Done(result)) => *result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => Err("The setup worker closed before returning a result.".into()),
+            };
+            let elapsed = task.started.elapsed().as_millis();
+            self.task = None;
+            self.log(&format!("Step finished after {elapsed} ms."));
+            self.message = match result {
+                Err(error) => error,
+                Ok(ResultKind::Inspected(known)) => {
+                    let message = format!("ROM verified {} · 4 MiB · {}.", known.board.label(),
+                        match (known.state.as_str(), &known.version) {
+                            ("pressense", Some(version)) => format!("installed PresSense {version}"),
+                            ("blank", _) => "blank factory app".into(),
+                            _ => "different firmware".into(),
+                        });
+                    self.known = Some(known);
+                    self.manual_boot = false;
+                    message
+                }
+                Ok(ResultKind::Installed(board, version)) => {
+                    self.expected = Some((board, version.clone()));
+                    format!("Firmware {version} passed flash readback. Reconnect the radar safely, then validate.")
+                }
+                Ok(ResultKind::Health(observed)) => self.health_result(observed),
+            };
+            let message = self.message.clone();
+            self.log(&message);
+        }
+    }
+
+    fn health_result(&mut self, observed: Observed) -> String {
+        let count = observed.reports.unwrap_or(0);
+        let Some(target) = observed.target.as_deref().and_then(Board::from_target) else {
+            self.health = Some(false);
+            return format!("No bridge heartbeat. Observed {count} valid radar reports. If the device is in BOOT mode, tap RESET. Check the USB data path and firmware version.");
+        };
+        let Some(version) = observed.version.filter(|value| Version::parse(value).is_ok()) else {
+            self.health = Some(false);
+            return "Bridge replied with an unrecognized firmware version.".into();
+        };
+        if self.expected.as_ref().is_some_and(|value| value != &(target, version.clone())) {
+            self.health = Some(false);
+            return format!("Unexpected bridge. Observed {} firmware {version}. Select the board just set up.", target.label());
+        }
+        let ready = observed.bridge == Some(true) && count >= 2;
+        self.health = Some(ready);
+        if ready {
+            format!("Verified {} firmware {version} and {count} fresh radar reports. Display settings were not exercised.", target.label())
+        } else {
+            let reason = if observed.radar_mode.as_deref() == Some("waiting") {
+                "The radar has not acknowledged engineering mode. Check its power and crossed UART connections."
+            } else {
+                "Radar reports are missing or stale. Check radar power, data wiring and shared ground."
+            };
+            format!("Bridge {} firmware {version} is responding. Observed {count} fresh reports. {reason}", target.label())
+        }
+    }
+
+    pub fn draw(
+        &mut self, ui: &mut egui::Ui, ctx: &egui::Context, executable: &Path, root: &Path,
+        ports: &[String], signed: &mut Option<Candidate>, refresh: &mut bool,
+    ) -> Option<String> {
+        if !self.open { return None; }
+        let busy = self.busy();
+        ui.label(if cfg!(target_os = "macos") {
+            "Use a direct USB data cable and approve the accessory while your Mac is unlocked."
+        } else if cfg!(target_os = "linux") {
+            "Use a direct USB data cable. If access is denied, your account must already have permission to open the serial device."
+        } else {
+            "Use a direct USB data cable. Close other serial tools and check Windows recognizes the USB device."
+        });
+        ui.add_enabled_ui(!busy, |ui| {
+            let previous = self.port.clone();
+            let selected = ports.iter().position(|port| *port == self.port);
+            egui::ComboBox::from_id_salt("wizard-port")
+                .selected_text(selected.map_or("Select an Espressif board".into(), |index| format!("Espressif USB {}", index + 1)))
+                .show_ui(ui, |ui| {
+                    for (index, port) in ports.iter().enumerate() {
+                        ui.selectable_value(&mut self.port, port.clone(), format!("Espressif USB {}", index + 1));
+                    }
+                });
+            if selected.is_none() && ports.len() == 1 {
+                self.port.clone_from(&ports[0]);
+            }
+            if previous != self.port {
+                self.known = None;
+                self.confirmed = false;
+                self.health = None;
+            }
+            if ui.button("Refresh USB devices").clicked() {
+                *refresh = true;
+                self.confirmed = false;
+                self.known = None;
+            }
+        });
+        if self.manual_boot && !busy && self.known.is_none() {
+            ui.label("If automatic BOOT entry did not work, hold BOOT, tap RESET, release BOOT, then refresh and retry.");
+        }
+        let selected = ports.contains(&self.port);
+        if self.expected.is_some() && !busy {
+            ui.label("Unplug power before reconnecting radar wiring. Apply power after checking GPIO4 RX, GPIO5 TX, common ground and a stable 5 V radar supply. Tap RESET if the board stayed in BOOT mode.");
+        }
+        let mut use_port = None;
+        if let Some(task) = &self.task {
+            ui.spinner();
+            if task.writing {
+                ui.label("A write may be in progress. Leave the board connected until readback completes.");
+            } else if ui.button("Cancel check").clicked() {
+                task.cancel.store(true, Ordering::Release);
+            }
+        }
+        if !self.message.is_empty() {
+            ui.label(&self.message);
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(selected && !busy, egui::Button::new("Identify and check board")).clicked() {
+                self.inspect(executable, root, true, ctx);
+            }
+            if self.manual_boot && ui.add_enabled(selected && !busy, egui::Button::new("Retry in BOOT mode")).clicked() {
+                self.inspect(executable, root, false, ctx);
+            }
+            if ui.add_enabled(selected && !busy, egui::Button::new("Validate bridge & radar")).clicked() {
+                self.validate(executable, root, ctx);
+            }
+            if self.health == Some(true) && ui.add_enabled(selected && !busy, egui::Button::new("Use this bridge")).clicked() {
+                use_port = Some(self.port.clone());
+            }
+        });
+        if let Some(known) = &self.known {
+            let bundled = Version::parse(env!("CARGO_PKG_VERSION")).expect("desktop manifest version");
+            let installed = known.installed();
+            let is_update = known.state == "pressense";
+            let begun = !is_update || installed.as_ref().is_some_and(|version| version < &bundled);
+            let signed_available = signed.as_ref().is_some_and(|item|
+                item.channel == crate::updates::Channel::Firmware && item.target == known.board.target() &&
+                installed.as_ref().is_some_and(|version| version < &item.version));
+            ui.label(match known.state.as_str() {
+                "blank" => "Initial install writes the bootloader, factory partition table and bridge app.",
+                "foreign" => "Initial install replaces the existing factory firmware. Copy it with its own tools first if you need to preserve it.",
+                _ => "An update replaces only the PresSense factory app. The layout and current version are verified again.",
+            });
+            if begun || signed_available {
+                ui.add_enabled(!busy, egui::Checkbox::new(&mut self.confirmed,
+                    "I confirm this board and firmware write. The radar is disconnected and the USB connection is secure."));
+            } else {
+                ui.label("The installed version is equal or newer. Tap RESET and validate without writing.");
+            }
+            if begun && ui.add_enabled(self.confirmed && selected && !busy,
+                egui::Button::new(format!("Write bundled {bundled}"))).clicked()
+            {
+                self.install(None, executable, root, ctx);
+            }
+            if signed_available && ui.add_enabled(self.confirmed && selected && !busy,
+                egui::Button::new("Apply verified signed update")).clicked()
+            {
+                self.install(signed.take(), executable, root, ctx);
+            }
+        }
+        ui.collapsing("Setup report", |ui| {
+            let report = format!("PresSense setup\n{}\n", self.messages.join("\n"));
+            if ui.button("Copy redacted report").clicked() {
+                ctx.copy_text(report.clone());
+            }
+            if ui.button("Save redacted report").clicked() {
+                self.message = match native::save_file(&root.join("setup-report.txt"), report.as_bytes()) {
+                    Ok(()) => "Saved setup-report.txt in the local PresSense profile.".into(),
+                    Err(_) => "The setup report could not be saved. Copy it from this screen instead.".into(),
+                };
+            }
+            ui.label("The report excludes USB identifiers, file paths and raw radar readings.");
+            ui.monospace(report);
+        });
+        if ui.add_enabled(!busy, egui::Button::new("Reset setup tools")).clicked() {
+            self.message = match crate::setup_runtime::reset(root) {
+                Ok(()) => "The app-managed environment was reset. The next check will prepare it again.".into(),
+                Err(error) => error,
+            };
+            self.known = None;
+            self.confirmed = false;
+        }
+        use_port
+    }
+}
+
+pub fn packaged_smoke(executable: &Path, root: &Path) -> Result<(), String> {
+    let assets = Assets::open(executable)?;
+    for board in [Board::S3, Board::C3] {
+        assets.stage_firmware(board)?;
+    }
+    let cancel = AtomicBool::new(false);
+    let python = assets.python(root, &cancel, &mut |note| println!("{note}"))?;
+    firmware::runtime_check(&python, &cancel)?;
+    println!("Packaged setup verified both firmware targets and its independent runtime");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reading(bridge: bool, reports: u16, target: Option<&str>) -> Observed {
+        Observed {
+            target: target.map(str::to_owned), flash_mib: None,
+            version: Some("0.2.0-alpha.7".into()), state: None, device: None,
+            error: None, runtime: None, bridge: Some(bridge),
+            radar_mode: Some("waiting".into()), reports: Some(reports),
+        }
+    }
+
+    #[test]
+    fn setup_reports_bridge_and_radar_as_separate_outcomes() {
+        let mut wizard = Wizard {
+            expected: Some((Board::S3, "0.2.0-alpha.7".into())),
+            ..Wizard::default()
+        };
+        assert!(wizard.health_result(reading(false, 3, None)).contains("No bridge heartbeat"));
+        assert_eq!(wizard.health, Some(false));
+        assert!(wizard.health_result(reading(true, 3, Some("esp32c3"))).contains("Unexpected bridge"));
+        assert_eq!(wizard.health, Some(false));
+        assert!(wizard.health_result(reading(true, 0, Some("esp32s3"))).contains("engineering mode"));
+        assert_eq!(wizard.health, Some(false));
+        assert!(wizard.health_result(reading(true, 2, Some("esp32s3"))).contains("fresh radar reports"));
+        assert_eq!(wizard.health, Some(true));
+    }
+}

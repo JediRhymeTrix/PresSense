@@ -11,6 +11,8 @@ import re
 import struct
 import sys
 import tempfile
+import time
+import secrets
 
 # Native USB Serial/JTAG identifies an ESP interface, not the attached chip.
 USB = (0x303A, 0x1001)
@@ -122,11 +124,12 @@ def selected_port(inventory, port):
         return name.upper() if os.name == "nt" else os.path.realpath(name)
     candidates = [item for item in inventory if (item.vid, item.pid) == USB
                   and (sys.platform != "darwin" or item.device.startswith("/dev/cu."))]
-    if len(candidates) != 1:
-        raise Refused("Connect exactly one native Espressif USB Serial/JTAG board. Refresh the ports.")
-    only = candidates[0]
-    if key(only.device) != key(port):
-        raise Refused("The selected port no longer matches the attached board. Refresh and select it again.")
+    matches = [item for item in candidates if key(item.device) == key(port)]
+    if len(matches) != 1:
+        raise Refused("The selected native USB data port no longer matches. Refresh and select the board again.")
+    only = matches[0]
+    if len(candidates) > 1 and not (only.serial_number or only.location):
+        raise Refused("The selected USB interface cannot be distinguished. Disconnect the other boards and refresh.")
     return only.device, only.serial_number, only.location
 
 
@@ -149,35 +152,67 @@ def chip(esp):
     return target
 
 
-def update_policy(esp, target, offered, initial, full_install):
+def installed_state(esp, target):
     header = esp.read_flash(APP_OFFSET, 256)
     if len(header) != 256:
         raise Refused("Could not read the current factory firmware.")
     if header == b"\xff" * 256:
-        if initial and full_install:
-            return
-        raise Refused("Factory app region is blank. Use the full package's explicit initial-install flow.")
+        return "blank", None
     got_chip, project, installed = image_identity(header)
     if got_chip != TARGETS[target][0]:
         raise Refused("The installed image chip disagrees with the connected ROM.")
     if project != PROJECT:
+        return "foreign", None
+    version_key(installed)
+    check_partitions(esp.read_flash(PARTITION_OFFSET, 0xC00))
+    return "pressense", installed
+
+
+def update_policy(esp, target, offered, initial, full_install, expected=None):
+    state, installed = installed_state(esp, target)
+    if expected is not None and [state, installed] != expected:
+        raise Refused("The installed firmware changed after inspection. Identify the board again.")
+    if state == "blank":
         if initial and full_install:
-            return
+            return state
+        raise Refused("Factory app region is blank. Use the full package's explicit initial-install flow.")
+    if state == "foreign":
+        if initial and full_install:
+            return state
         raise Refused("Different firmware is installed. Initial installation requires explicit replacement.")
     if version_key(offered) <= version_key(installed):
         raise Refused("The installed PresSense firmware is the same version or newer.")
-    check_partitions(esp.read_flash(PARTITION_OFFSET, 0xC00))
+    return state
 
 
-def maintenance(esptool, opened, port_check, operation, target=None, version=None, images=None, initial=False):
-    # The official tool uses this same open serial handle for identification, reads and writes.
-    esp = esptool.detect_chip(opened, connect_mode="no_reset", connect_attempts=2)
+def device_key(esp, salt):
+    mac = bytes(esp.read_mac())
+    if len(mac) != 6 or not any(mac) or mac == b"\xff" * 6:
+        raise Refused("The connected ROM did not provide a device identity.")
+    return salt + "." + hashlib.sha256(bytes.fromhex(salt) + mac).hexdigest()
+
+
+def maintenance(esptool, opened, port_check, operation, target=None, version=None, images=None,
+                initial=False, auto=False, expected_device=None, expected_state=None, reset=False):
+    # Each write is authorized again against this same open serial handle.
+    esp = esptool.detect_chip(opened, connect_mode="default_reset" if auto else "no_reset",
+                             connect_attempts=2)
     detected = chip(esp)
     if operation == "probe":
         return {"target": detected, "flash_mib": 4}
+    if operation == "inspect":
+        state, installed = installed_state(esp, detected)
+        port_check()
+        return {"target": detected, "flash_mib": 4, "version": installed,
+                "state": state, "device": device_key(esp, secrets.token_hex(16))}
     if target != detected:
         raise Refused(f"ROM identified {detected.upper()}. The selected {target.upper()} image was refused.")
-    update_policy(esp, target, version, initial, len(images) == len(FILES))
+    if expected_device is not None and device_key(esp, expected_device.split(".")[0]) != expected_device:
+        raise Refused("A different physical chip answered after inspection. No flash was written.")
+    state = update_policy(esp, target, version, initial, len(images) == len(FILES), expected_state)
+    # Existing PresSense installs use an app-only write even if the bundle contains all images.
+    if operation == "provision" and state == "pressense":
+        images = {APP_OFFSET: images[APP_OFFSET]}
     port_check()
     # Preserve the image's verified mode, size and frequency. Do not force writes or erase all.
     with tempfile.TemporaryDirectory(prefix="pressense-images-") as temporary:
@@ -192,13 +227,68 @@ def maintenance(esptool, opened, port_check, operation, target=None, version=Non
         readback = stub.read_flash(APP_OFFSET, 256)
         if image_identity(readback) != (TARGETS[target][0], PROJECT, version):
             raise Refused("The write returned, but the app descriptor failed readback. Keep the board in BOOT mode and check the package.")
+        if reset:
+            # A confirmed write stays successful if this board needs a manual RESET.
+            try:
+                stub.hard_reset()
+            except (OSError, RuntimeError, ValueError):
+                pass
     return {"target": detected, "version": version, "flash_mib": 4}
+
+
+def radar_frames(buffer):
+    count = 0
+    for start in range(max(0, len(buffer) - 42)):
+        if buffer[start:start + 4] != b"\xf4\xf3\xf2\xf1":
+            continue
+        length = int.from_bytes(buffer[start + 4:start + 6], "little")
+        if length not in (33, 35) or len(buffer) < start + length + 10:
+            continue
+        body = buffer[start + 6:start + 6 + length]
+        if (body[:2] == b"\x01\xaa" and body[2] <= 3 and max(body[11:13]) < 9
+                and max(body[13:31]) <= 100 and body[-2:] == b"\x55\x00"
+                and buffer[start + 6 + length:start + 10 + length] == b"\xf8\xf7\xf6\xf5"):
+            count += 1
+    return count
+
+
+def health_stream(opened, read_window=6.0):
+    nonce = secrets.token_hex(4)
+    pattern = re.compile(rb"PSH1 " + nonce.encode() + rb" (esp32s3|esp32c3) ([0-9A-Za-z.+-]{1,31}) (ready|waiting)\n")
+    deadline = time.monotonic() + read_window
+    next_query = 0.0
+    tail = b""
+    heartbeat = None
+    count = 0
+    while time.monotonic() < deadline:
+        now = time.monotonic()
+        if now >= next_query:
+            opened.write(f"PSH? {nonce}\n".encode())
+            next_query = now + 0.75
+        chunk = opened.read(256)
+        if chunk:
+            data = tail + chunk
+            words = pattern.search(data)
+            if words:
+                heartbeat = [value.decode("ascii") for value in words.groups()]
+            # Count only complete frames ending in this chunk. Keep enough context for
+            # both the longest report and a fragmented heartbeat.
+            end = len(tail)
+            count += radar_frames(data) - radar_frames(data[:end])
+            tail = data[-128:]
+        if heartbeat and count >= 2:
+            break
+    if heartbeat:
+        target, version, radar_mode = heartbeat
+        return {"target": target, "version": version, "bridge": True,
+                "radar_mode": radar_mode, "reports": min(count, 999)}
+    return {"bridge": False, "reports": min(count, 999)}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("probe", "install", "update"))
-    parser.add_argument("--port", required=True)
+    parser.add_argument("operation", choices=("probe", "inspect", "install", "provision", "update", "health", "runtime-check"))
+    parser.add_argument("--port")
     parser.add_argument("--target", choices=TARGETS)
     parser.add_argument("--package", type=Path)
     parser.add_argument("--image", type=Path)
@@ -206,13 +296,19 @@ def main():
     parser.add_argument("--sha256")
     parser.add_argument("--initial-install", action="store_true")
     parser.add_argument("--confirm-write", action="store_true")
+    parser.add_argument("--auto-boot", action="store_true")
+    parser.add_argument("--resume-bridge", action="store_true")
+    parser.add_argument("--expected-device")
+    parser.add_argument("--expected-state", choices=("blank", "foreign", "pressense"))
+    parser.add_argument("--expected-version")
     args = parser.parse_args()
     try:
         version, images = None, None
-        if args.operation != "probe":
+        write = args.operation in ("install", "update", "provision")
+        if write:
             if not args.confirm_write or not args.target:
                 raise Refused("Confirm the selected target and explicit firmware write.")
-            if args.operation == "install" and args.package:
+            if args.operation in ("install", "provision") and args.package:
                 version, images = read_package(args.package, args.target)
             elif args.operation == "update" and args.image and args.version and args.sha256:
                 version = args.version
@@ -228,6 +324,21 @@ def main():
         from serial.tools import list_ports
         if not re.fullmatch(r"4\.\d+\.\d+", esptool.__version__) or tuple(map(int, esptool.__version__.split("."))) < (4, 9, 0):
             raise Refused("Use an ESP-IDF 5.4 environment with Espressif esptool 4.9 or newer in the 4.x series.")
+        if args.operation == "runtime-check":
+            if (sys.version_info[:3] != (3, 12, 16) or esptool.__version__ != "4.9.0"
+                    or serial.VERSION != "3.5"):
+                raise Refused("The app-managed flasher does not match its pinned versions.")
+            print(json.dumps({"runtime": "ready", "esptool": esptool.__version__}))
+            return 0
+        if not args.port or args.port.startswith("-"):
+            raise Refused("Select the native USB data port in Setup.")
+        expected_state = None
+        if args.operation == "provision" or (args.operation == "update" and args.expected_device):
+            if not args.expected_device or not re.fullmatch(r"[a-f0-9]{32}\.[a-f0-9]{64}", args.expected_device):
+                raise Refused("Identify the chip in Setup before confirming a firmware write.")
+            if not args.expected_state or ((args.expected_state == "pressense") != bool(args.expected_version)):
+                raise Refused("Inspect the installed firmware in Setup before confirming a firmware write.")
+            expected_state = [args.expected_state, args.expected_version]
         identity = selected_port(list_ports.comports(), args.port)
         def still_selected():
             if selected_port(list_ports.comports(), args.port) != identity:
@@ -236,17 +347,30 @@ def main():
         with contextlib.redirect_stdout(io.StringIO()):
             with serial.Serial(identity[0], 115200, timeout=1, exclusive=True if os.name != "nt" else None) as opened:
                 still_selected()
-                result = maintenance(esptool, opened, still_selected, args.operation, args.target,
-                                     version, images, args.initial_install)
+                if args.operation == "health":
+                    opened.timeout = 0.2
+                    opened.write_timeout = 0.5
+                    opened.reset_input_buffer()
+                    result = health_stream(opened)
+                    still_selected()
+                else:
+                    result = maintenance(esptool, opened, still_selected, args.operation, args.target,
+                                         version, images, args.initial_install, args.auto_boot,
+                                         args.expected_device, expected_state, args.resume_bridge)
         print(json.dumps(result))
         return 0
     except ImportError:
-        error = "The selected Python environment needs Espressif esptool and its serial dependencies. Activate ESP-IDF 5.4 first."
+        error = "The firmware runtime is missing esptool or its serial dependencies. Prepare it again in Setup."
     except Refused as problem:
         error = str(problem)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as problem:
-        error = ("Firmware operation could not complete (" + type(problem).__name__ +
-                 "). Check the data cable, standard serial permissions, busy ports and BOOT/RESET mode.")
+        if getattr(problem, "errno", None) in (1, 5, 13):
+            error = "Serial access was denied or the port is busy. Check system accessory permissions and close other serial apps."
+        elif getattr(problem, "errno", None) in (2, 6, 19):
+            error = "The USB data device disappeared. Connect it directly and refresh the board list."
+        else:
+            error = ("Firmware operation could not complete (" + type(problem).__name__ +
+                     "). Check the cable and port. If ROM needs manual entry, hold BOOT and tap RESET.")
     print(json.dumps({"error": error}))
     return 1
 

@@ -35,6 +35,7 @@ class Rom:
         self.octal = 0
         self.protected = False
         self.port = True
+        self.mac = (1, 2, 3, 4, 5, 6)
 
     def uses_usb_jtag_serial(self):
         return self.port
@@ -62,6 +63,9 @@ class Rom:
         data = self.existing if offset == fw.APP_OFFSET else self.table
         return data.ljust(length, b"\xff")[:length]
 
+    def read_mac(self):
+        return self.mac
+
     def run_stub(self):
         return self
 
@@ -71,6 +75,7 @@ class Tool:
         self.rom = rom
         self.writes = 0
         self.bad_readback = False
+        self.offsets = []
 
     def detect_chip(self, opened, **settings):
         if opened is not self or settings != {"connect_mode": "no_reset", "connect_attempts": 2}:
@@ -81,6 +86,7 @@ class Tool:
         if esp is not self.rom or "--force" in args or "--erase-all" in args:
             raise AssertionError("Unsafe flash invocation")
         self.writes += 1
+        self.offsets = [arg for arg in args if arg.startswith("0x")]
         if not self.bad_readback:
             self.rom.existing = Path(args[args.index("0x10000") + 1]).read_bytes()
 
@@ -105,7 +111,8 @@ class Safety(unittest.TestCase):
     def test_refuses_ambiguity_geometry_target_and_downgrade(self):
         name = "/dev/cu.fixture"
         self.assertEqual(fw.selected_port([port(name)], name)[0], name)
-        for inventory in [[], [port(name), port("/dev/cu.other", "other")], [port("/dev/cu.other")]]:
+        self.assertEqual(fw.selected_port([port(name), port("/dev/cu.other", "other")], name)[0], name)
+        for inventory in [[], [port(name), port(name, "other")], [port("/dev/cu.other")]]:
             with self.assertRaises(fw.Refused):
                 fw.selected_port(inventory, name)
         for variant in ["different chip", "geometry", "octal", "security", "wrong USB", "downgrade", "changed port"]:
@@ -144,6 +151,65 @@ class Safety(unittest.TestCase):
         with self.assertRaises(fw.Refused):
             fw.maintenance(tool, tool, lambda: None, "install", target, "0.2.0-alpha.5", images, True)
         self.assertEqual(tool.writes, 1)
+
+    def test_wizard_binds_chip_and_factory_state_and_uses_app_only_for_updates(self):
+        for target in fw.TARGETS:
+            for initial in (True, False):
+                with self.subTest(target=target, initial=initial):
+                    tool = Tool(Rom(target, existing=b"\xff" * 256 if initial else None))
+                    inspect = fw.maintenance(tool, tool, lambda: None, "inspect")
+                    self.assertEqual(tool.writes, 0)
+                    images = {0: b"boot fixture", fw.PARTITION_OFFSET: partition(), fw.APP_OFFSET: app(target)}
+                    expected = [inspect["state"], inspect["version"]]
+                    mac = tool.rom.mac
+                    tool.rom.mac = (7, 8, 9, 10, 11, 12)
+                    with self.assertRaises(fw.Refused):
+                        fw.maintenance(tool, tool, lambda: None, "provision", target, "0.2.0-alpha.5",
+                                       images, initial, expected_device=inspect["device"], expected_state=expected)
+                    self.assertEqual(tool.writes, 0)
+                    tool.rom.mac = mac
+                    with self.assertRaises(fw.Refused):
+                        fw.maintenance(tool, tool, lambda: None, "provision", target, "0.2.0-alpha.5",
+                                       images, initial, expected_device=inspect["device"],
+                                       expected_state=["foreign", None])
+                    self.assertEqual(tool.writes, 0)
+                    got = fw.maintenance(tool, tool, lambda: None, "provision", target, "0.2.0-alpha.5",
+                                         images, initial, expected_device=inspect["device"], expected_state=expected)
+                    self.assertEqual(got["target"], target)
+                    self.assertEqual(tool.offsets, ["0x0", "0x8000", "0x10000"] if initial else ["0x10000"])
+
+    def test_health_reports_are_fresh_and_distinct_from_bridge_only(self):
+        body = bytearray(33)
+        body[:2] = b"\x01\xaa"
+        body[-2:] = b"\x55\x00"
+        radar = b"\xf4\xf3\xf2\xf1\x21\x00" + body + b"\xf8\xf7\xf6\xf5"
+        self.assertEqual(fw.radar_frames(radar), 1)
+        self.assertEqual(fw.radar_frames(radar[:-1]), 0)
+
+        class Bridge:
+            def __init__(self, mode, frames, wrong_nonce=False):
+                self.buffer = []
+                self.mode = mode
+                self.frames = frames
+                self.wrong_nonce = wrong_nonce
+
+            def write(self, request):
+                nonce = b"00000000" if self.wrong_nonce else request.split()[1]
+                data = b"PSH1 " + nonce + b" esp32s3 0.2.0-alpha.5 " + self.mode + b"\n"
+                self.buffer.extend([data[:7], data[7:] + self.frames[:19], self.frames[19:]])
+
+            def read(self, size):
+                return self.buffer.pop(0) if self.buffer else b""
+
+        live = fw.health_stream(Bridge(b"ready", radar + radar), read_window=0.03)
+        self.assertTrue(live["bridge"])
+        self.assertEqual(live["reports"], 2)
+        idle = fw.health_stream(Bridge(b"waiting", b""), read_window=0.03)
+        self.assertTrue(idle["bridge"])
+        self.assertEqual(idle["reports"], 0)
+        ignored = fw.health_stream(Bridge(b"ready", radar, wrong_nonce=True), read_window=0.03)
+        self.assertFalse(ignored["bridge"])
+        self.assertEqual(ignored["reports"], 1)
 
     def test_package_checks_each_target_hash_offset_and_version(self):
         for target in fw.TARGETS:

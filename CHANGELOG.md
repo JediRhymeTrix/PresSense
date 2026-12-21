@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.0-alpha.7
+
+- Added a guided desktop setup flow for ESP32-S3 and ESP32-C3. It detects native USB serial, verifies the actual ROM and installed factory app, and makes the matching initial install or app-only update available after explicit confirmation.
+- The first setup prepares hash-pinned tooling in the local profile from upstream sources. Verified firmware images are bundled. Windows x64, macOS arm64 and Linux x64 packages exercise the isolated runtime without a user-installed Python or ESP-IDF.
+- A new on-demand USB heartbeat distinguishes a working bridge from missing or stale radar reports. Validation does not write to display controls. The wizard can export a detailed redacted setup report.
+- The private packages are unsigned. Physical flash, data routing, accessory approvals and radar power/wiring still need bench validation.
+
 ## v0.2.0-alpha.6
 
 - Added up to six labeled monitor-input targets. Switch from Settings, the Windows taskbar tray, the macOS menu bar, or an optional global shortcut. Targets run independently of presence automation.

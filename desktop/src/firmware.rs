@@ -1,12 +1,12 @@
-use std::io::{Seek, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
-use crate::native;
+use crate::{native, setup_runtime};
 use crate::updates::{Candidate, Channel};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -63,97 +63,139 @@ impl Board {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Observed {
     pub target: Option<String>,
     pub flash_mib: Option<u8>,
     pub version: Option<String>,
+    pub state: Option<String>,
+    pub device: Option<String>,
     pub error: Option<String>,
+    pub runtime: Option<String>,
+    pub bridge: Option<bool>,
+    pub radar_mode: Option<String>,
+    pub reports: Option<u16>,
 }
 
-pub fn run(
+#[derive(Clone)]
+pub struct Inspect {
+    pub board: Board,
+    pub state: String,
+    pub version: Option<String>,
+    device: String,
+}
+
+impl Inspect {
+    pub fn installed(&self) -> Option<semver::Version> {
+        self.version.as_deref().and_then(|value| semver::Version::parse(value.trim_start_matches('v')).ok())
+    }
+}
+
+fn request(
+    python: &Path,
+    operation: &str,
+    args: &[&str],
+    limit: Duration,
+    cancel: &AtomicBool,
+) -> Result<Observed, String> {
+    let mut helper = tempfile::Builder::new().suffix(".py").tempfile()
+        .map_err(|_| "Could not stage the firmware helper.")?;
+    helper.write_all(include_bytes!("../../tools/firmware/pressense_flash.py"))
+        .map_err(|_| "Could not stage the firmware helper.")?;
+    let output = tempfile::NamedTempFile::new().map_err(|_| "Could not create a local result channel.")?;
+    let output_handle = output.reopen().map_err(|_| "Could not open the local result channel.")?;
+    let mut invocation = setup_runtime::local_command(python);
+    let child = invocation.arg("-I").arg("-B").arg(helper.path())
+        .arg(operation).args(args).stdout(Stdio::from(output_handle))
+        .spawn().map_err(|_| "The app-managed firmware helper could not start.")?;
+    let status = setup_runtime::wait(child, limit, cancel)?;
+    let data = native::read(output.path(), 8192).ok().flatten().ok_or("The firmware helper returned no result.")?;
+    let result: Observed = serde_json::from_slice(&data)
+        .map_err(|_| "The firmware helper stopped without a valid result.")?;
+    if let Some(error) = &result.error {
+        return Err(error.clone());
+    }
+    if !status.success() {
+        return Err("The firmware helper did not complete. Check the selected board and retry.".into());
+    }
+    Ok(result)
+}
+
+pub fn runtime_check(python: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    let result = request(python, "runtime-check", &[], Duration::from_secs(10), cancel)?;
+    if result.runtime.as_deref() != Some("ready") {
+        return Err("The app-managed firmware helper failed its version check.".into());
+    }
+    Ok(())
+}
+
+pub fn inspect(python: &Path, port: &str, auto: bool, cancel: &AtomicBool) -> Result<Inspect, String> {
+    // Never pass automatic names or option-shaped arguments to external processes.
+    if port.is_empty() || port == "auto" || port.starts_with('-') {
+        return Err("Select one physical native USB port.".into());
+    }
+    let mut args = vec!["--port", port];
+    if auto {
+        args.push("--auto-boot");
+    }
+    let checked = request(python, "inspect", &args, Duration::from_secs(30), cancel)?;
+    let board = checked.target.as_deref().and_then(Board::from_target).ok_or("Unsupported chip in ROM.")?;
+    let state = checked.state.ok_or("The installed firmware could not be identified.")?;
+    if checked.flash_mib != Some(4) || !["blank", "foreign", "pressense"].contains(&state.as_str()) {
+        return Err("The ROM did not confirm the expected 4 MiB flash and factory state.".into());
+    }
+    Ok(Inspect { board, state, version: checked.version,
+        device: checked.device.ok_or("The ROM did not confirm a physical device identity.")? })
+}
+
+pub fn program(
     python: &Path,
     port: &str,
-    board: Board,
-    update: Option<&Candidate>,
-) -> Result<Observed, String> {
-    if !python.is_absolute() || !python.is_file() {
-        return Err("Choose the absolute path to Python in your ESP-IDF 5.4 environment.".into());
+    known: &Inspect,
+    package: &Path,
+    signed: Option<&Candidate>,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let mut args = vec!["--port", port, "--target", known.board.target(), "--expected-device", &known.device,
+        "--expected-state", &known.state, "--confirm-write", "--resume-bridge"];
+    if let Some(installed) = &known.version {
+        args.extend(["--expected-version", installed]);
     }
-    if port.is_empty() || port == "auto" || port.starts_with('-') {
-        return Err("Refresh and select one explicit USB data port in ROM BOOT mode.".into());
-    }
-    let mut helper = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
-    helper
-        .write_all(include_bytes!("../../tools/firmware/pressense_flash.py"))
-        .map_err(|error| error.to_string())?;
-    let mut output = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
-    let output_handle = output.reopen().map_err(|error| error.to_string())?;
-    let mut command = native::command(python);
-    command.arg("-I").arg(helper.path()).stdout(Stdio::from(output_handle));
-    let mut image = None;
-    let limit = match update {
-        None => {
-            command.args(["probe", "--port", port]);
-            Duration::from_secs(25)
-        }
-        Some(candidate) => {
-            let version = candidate.version.to_string();
-            if candidate.channel != Channel::Firmware
-                || candidate.target != board.target()
-                || !board.verify_app(&candidate.bytes, &version)
-            {
-                return Err("The candidate image does not match the selected board and version.".into());
-            }
-            let mut file = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
-            file.write_all(&candidate.bytes).map_err(|error| error.to_string())?;
-            command
-                .args(["update", "--port", port, "--target", board.target(), "--version", &version])
-                .arg("--image")
-                .arg(file.path())
-                .args(["--sha256", &hex::encode(Sha256::digest(&candidate.bytes)), "--confirm-write"]);
-            image = Some(file);
-            Duration::from_secs(150)
-        }
-    };
-    let mut child = command.spawn().map_err(|error| error.to_string())?;
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-            break status;
-        }
-        if started.elapsed() >= limit {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(if update.is_some() {
-                "Firmware maintenance timed out. Verify the board in BOOT mode before retrying."
-            } else {
-                "No ROM response. Close other serial readers, hold BOOT and tap RESET, then refresh ports."
-            }.into());
-        }
-        // The helper exists only during explicit firmware maintenance.
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    drop(image);
-    output.as_file_mut().rewind().map_err(|error| error.to_string())?;
-    let bytes = native::read(output.path(), 4096)?.ok_or("The firmware helper returned no result.")?;
-    let observed: Observed = serde_json::from_slice(&bytes)
-        .map_err(|_| "The firmware helper failed. Check the ESP-IDF Python environment and ROM port.")?;
-    if let Some(error) = observed.error {
-        return Err(error);
-    }
-    if !status.success()
-        || observed.flash_mib != Some(4)
-        || observed.target.as_deref().and_then(Board::from_target).is_none()
-    {
-        return Err("The ROM did not confirm a supported chip and flash size.".into());
-    }
-    if let Some(candidate) = update {
-        if observed.target.as_deref() != Some(board.target())
-            || observed.version.as_deref() != Some(candidate.version.to_string().as_str())
+    let image;
+    let checksum;
+    let version;
+    let operation;
+    if let Some(candidate) = signed {
+        version = candidate.version.to_string();
+        if candidate.channel != Channel::Firmware || candidate.target != known.board.target() ||
+            known.state != "pressense" || !known.board.verify_app(&candidate.bytes, &version)
         {
-            return Err("The firmware write did not return the expected target and version.".into());
+            return Err("The signed image does not match the inspected PresSense board and version.".into());
         }
+        image = Some(tempfile::NamedTempFile::new().map_err(|_| "Could not stage the signed image.")?);
+        image.as_ref().ok_or("Missing signed image.")?.as_file().write_all(&candidate.bytes)
+            .map_err(|_| "Could not stage the signed image.")?;
+        checksum = setup_runtime::sha(&candidate.bytes);
+        args.extend(["--image", image.as_ref().and_then(|file| file.path().to_str())
+            .ok_or("The signed image path could not be represented.")?, "--version", &version, "--sha256", &checksum]);
+        operation = "update";
+    } else {
+        version = env!("CARGO_PKG_VERSION").to_owned();
+        args.extend(["--package", package.to_str().ok_or("Invalid firmware staging path.")?]);
+        if known.state != "pressense" {
+            args.push("--initial-install");
+        }
+        operation = "provision";
     }
-    Ok(observed)
+    let result = request(python, operation, &args, Duration::from_secs(175), cancel)?;
+    if result.version.as_deref() != Some(version.as_str())
+        || result.target.as_deref() != Some(known.board.target()) || result.flash_mib != Some(4)
+    {
+        return Err("Flash readback did not return the expected board and firmware version.".into());
+    }
+    Ok(version)
+}
+
+pub fn health(python: &Path, port: &str, cancel: &AtomicBool) -> Result<Observed, String> {
+    request(python, "health", &["--port", port], Duration::from_secs(12), cancel)
 }

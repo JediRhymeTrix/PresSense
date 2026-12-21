@@ -2,7 +2,7 @@
 
 **Step away and your displays can sleep. Come back and they wake.** PresSense uses a USB desk radar to run display and idle actions locally on Windows, macOS, and KDE Plasma Wayland. Display sleep requires every active output to be selected and a verified USB wake route.
 
-[**Download v0.2.0-alpha.6**](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.6) · [Quick start](#quick-start) · [Board and platform compatibility](docs/compatibility.md) · [Build status](https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml) · [Changelog](CHANGELOG.md)
+[**Download v0.2.0-alpha.7**](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.7) · [Quick start](#quick-start) · [Board and platform compatibility](docs/compatibility.md) · [Build status](https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml) · [Changelog](CHANGELOG.md)
 
 ![PresSense desktop Live Telemetry view with synthetic radar gate values and presence status](docs/media/desktop-replay.png)
 
@@ -27,7 +27,7 @@ Start a new sensor build with the **ESP32-S3 Super Mini** and an **LD2410C**. Us
    ./pressense-desktop --demo
    ```
 
-3. In **Live telemetry**, watch the replay switch between presence and absence. Open **Effects** to preview presets. To use your own hardware, identify the chip with the [firmware guide](docs/FIRMWARE-START-HERE.md), wire the sensor using the [board matrix](docs/compatibility.md#wire-and-power-the-radar), then select the bridge in **Devices & updates**, and verify its live heartbeat, then follow the [display sleep setup](docs/display-controls.md#setup-and-migration). **Restore & pause** immediately clears PresSense effects and stops monitoring.
+3. In **Live telemetry**, try the built-in replay. To set up hardware, launch the app normally and select **Devices & updates → Set up & validate radar**. The wizard identifies your board, prepares its own flashing tools, offers matching firmware and checks the bridge and radar separately. [Setup guide](docs/FIRMWARE-START-HERE.md) · [Board wiring](docs/compatibility.md#wire-and-power-the-radar)
 
 Use `--portable ./profile` if you want settings beside the extracted app. Portable mode disables login-launch changes. Packages are unsigned and distributed only inside this private repository.
 

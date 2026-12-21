@@ -16,12 +16,13 @@ concurrency:
 
 jobs:
   host:
+    needs: firmware
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2022, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
@@ -65,6 +66,178 @@ jobs:
               runuser -u tester -- dbus-run-session -- bash /fixture/scripts/test-kde-wayland.sh \
                 /fixture/build/pressense /fixture/build/pressense_kde_wire_tests
             '
+      - name: Get verified firmware inputs for desktop setup
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: build/setup-firmware
+          pattern: PresSense-firmware-*
+          merge-multiple: true
+      - name: Stage firmware and pinned setup launcher
+        shell: pwsh
+        run: |
+          $python = if ($IsWindows) { "python" } else { "python3" }
+          $hash = & $python .github/scripts/stage-setup.py build/setup-firmware build/desktop-setup
+          if ($LASTEXITCODE -ne 0 -or $hash -notmatch '^[0-9a-f]{64}
+        working-directory: desktop
+        run: cargo test --locked
+      - name: Build Rust desktop
+        working-directory: desktop
+        run: cargo build --locked --release
+      - name: Test the Windows bench harness offline
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tools/bench -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/bench/bench.py regression --build build --exe build/Release/pressense.exe --desktop desktop/target/release/pressense-desktop.exe --out build/bench-regression
+          $status = $LASTEXITCODE
+          Get-Content build/bench-regression/regression.json
+          if ($status -ne 0) {
+            Get-ChildItem build/bench-regression -Filter '*.txt' | Get-Content
+            exit $status
+          }
+      - name: Package and smoke-test extracted desktop
+        shell: pwsh
+        run: |
+          $nativeDir = if ($IsWindows) { "build/Release" } else { "build" }
+          $ext = if ($IsWindows) { ".exe" } else { "" }
+          $fixture = Join-Path $PWD "$nativeDir/pressense_desktop_pipe_fixture$ext"
+          $scratchProfile = Join-Path $PWD "build/portable-unused"
+          $package = Join-Path $PWD "PresSense-portable"
+          $extracted = Join-Path $PWD "build/extracted"
+          New-Item -ItemType Directory $package, $extracted | Out-Null
+          Copy-Item "$nativeDir/pressense$ext", "desktop/target/release/pressense-desktop$ext", "config.example.conf", "docs/START-HERE.md", "docs/compatibility.md", "docs/FIRMWARE-START-HERE.md" $package
+          Copy-Item "build/desktop-setup" -Destination "$package/setup" -Recurse
+          if ($IsMacOS) {
+            bash .github/scripts/package-macos.sh "$package"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if ($IsLinux) {
+            Copy-Item "$nativeDir/camera" -Destination $package -Recurse
+            Copy-Item "docs/linux-plasma.md", "docs/camera-presence.md" $package
+          }
+          if ($IsWindows) {
+            Copy-Item "$nativeDir/camera" -Destination $package -Recurse
+            Copy-Item "docs/camera-presence.md" $package
+            Compress-Archive -Path $package -DestinationPath "PresSense-windows-x64.zip"
+            Expand-Archive -Path "PresSense-windows-x64.zip" -DestinationPath $extracted
+          } else {
+            $platform = if ($IsMacOS) { "macos-arm64" } else { "linux-x64" }
+            tar -czf "PresSense-$platform.tar.gz" PresSense-portable
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            tar -xzf "PresSense-$platform.tar.gz" -C $extracted
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $relativeApp = if ($IsMacOS) { "PresSense-portable/PresSense.app/Contents/MacOS/pressense-desktop" } else { "PresSense-portable/pressense-desktop$ext" }
+          $application = Join-Path $extracted $relativeApp
+          $arguments = "--portable `"$scratchProfile`" --self-test --pipe-fixture `"$fixture`""
+          if ($IsWindows) {
+            $packagedAgent = Join-Path $extracted "PresSense-portable/pressense.exe"
+            & $packagedAgent camera-status
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $packagedAgent camera-self-test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if ($IsLinux) {
+            $packagedAgent = Join-Path $extracted "PresSense-portable/pressense"
+            & $packagedAgent linux-probe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $packagedAgent serial-ports
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $packagedAgent camera-status
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $packagedAgent cameras
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $packagedAgent camera-self-test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $test = Start-Process -FilePath $application -ArgumentList $arguments -Wait -PassThru
+          if ($test.ExitCode -ne 0) { exit $test.ExitCode }
+          if (Test-Path $scratchProfile) { throw "Portable self-test unexpectedly wrote settings" }
+          $wizardProfile = Join-Path $PWD "build/setup-test-profile"
+          $originalPath = $env:PATH
+          try {
+            $env:PATH = ""
+            $env:IDF_PATH = $null
+            $env:IDF_PYTHON_ENV_PATH = $null
+            $env:VIRTUAL_ENV = $null
+            $setup = Start-Process -FilePath $application -ArgumentList "--portable `"$wizardProfile`" --setup-self-test" -Wait -PassThru
+            if ($setup.ExitCode -ne 0) { exit $setup.ExitCode }
+            $setup = Start-Process -FilePath $application -ArgumentList "--portable `"$wizardProfile`" --setup-self-test" -Wait -PassThru
+            if ($setup.ExitCode -ne 0) { exit $setup.ExitCode }
+          } finally {
+            $env:PATH = $originalPath
+          }
+      - name: Retain verified portable build
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: PresSense-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            PresSense-windows-x64.zip
+            PresSense-*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+  firmware:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [esp32s3, esp32c3]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container: espressif/idf:v5.4.4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build default USB bridge
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          source /opt/esp/idf/export.sh
+          test "$(git -C /opt/esp/idf rev-parse HEAD)" = 296b6eab9445fd720e71aecab961e2d3fbca9944
+          idf.py -C firmware -B "$PWD/firmware/build-$TARGET" -DIDF_TARGET="$TARGET" \
+            "-DSDKCONFIG=$PWD/firmware/build-$TARGET/sdkconfig" build
+      - name: Build Bluetooth commissioning variant
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          source /opt/esp/idf/export.sh
+          idf.py -C firmware -B "$PWD/firmware/build-commissioning-$TARGET" -DIDF_TARGET="$TARGET" \
+            "-DSDKCONFIG=$PWD/firmware/build-commissioning-$TARGET/sdkconfig" \
+            -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.commissioning" build
+      - name: Run firmware safeguards and package target-checked images
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          source /opt/esp/idf/export.sh
+          python -m unittest discover -s tools/firmware -v
+          if python -I tools/firmware/pressense_flash.py probe --port pressense-no-physical-device > /tmp/pressense-probe.json; then
+            echo "A non-device unexpectedly passed the ROM check"
+            exit 1
+          fi
+          python -c 'import json; from pathlib import Path; result=json.loads(Path("/tmp/pressense-probe.json").read_text()); assert "Connect exactly one" in result["error"] or "no longer matches" in result["error"], result'
+          esptool.py --chip "$TARGET" image_info "firmware/build-$TARGET/bootloader/bootloader.bin"
+          esptool.py --chip "$TARGET" image_info "firmware/build-$TARGET/pressense_bridge.bin"
+          python .github/scripts/package-firmware.py "firmware/build-$TARGET" \
+            "PresSense-$TARGET-super-mini.zip" --target "$TARGET"
+          mkdir "firmware/package-$TARGET"
+          python -m zipfile -e "PresSense-$TARGET-super-mini.zip" "firmware/package-$TARGET"
+          PYTHONPATH=tools/firmware python -c 'from pathlib import Path; from sys import argv; from pressense_flash import read_package; read_package(Path(argv[1]), argv[2])' "firmware/package-$TARGET" "$TARGET"
+      - name: Retain verified default firmware
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: PresSense-firmware-${{ matrix.target }}
+          path: PresSense-${{ matrix.target }}-super-mini.zip
+          if-no-files-found: error
+          retention-days: 14
+) {
+            throw "Could not stage the verified setup bundle"
+          }
+          "PRESSENSE_SETUP_INDEX=$hash" >> $env:GITHUB_ENV
       - name: Test Rust desktop
         working-directory: desktop
         run: cargo test --locked

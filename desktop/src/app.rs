@@ -1,4 +1,4 @@
-use crate::firmware::{self, Board};
+use crate::wizard::Wizard;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering, mpsc};
 use std::time::{Duration, Instant};
@@ -205,11 +205,7 @@ pub struct Desktop {
     channel: Channel,
     candidate: Option<Candidate>,
     check: Option<mpsc::Receiver<Result<Candidate, String>>>,
-    firmware_python: String,
-    firmware_board: Board,
-    probe: Option<(String, Board)>,
-    firmware_task: Option<mpsc::Receiver<Result<(String, firmware::Observed, bool), String>>>,
-    confirm_firmware: bool,
+    wizard: Wizard,
 }
 
 fn theme(ctx: &egui::Context) {
@@ -349,16 +345,7 @@ impl Desktop {
             key: String::new(),
             channel: Channel::App,
             candidate: None,
-            firmware_python: std::env::var_os("IDF_PYTHON_ENV_PATH")
-                .map(PathBuf::from)
-                .map(|root| root.join(if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" }))
-                .filter(|path| path.is_file())
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            firmware_board: Board::default(),
-            probe: None,
-            firmware_task: None,
-            confirm_firmware: false,
+            wizard: Wizard::default(),
             check: None,
         };
         app.apply_tray();
@@ -379,7 +366,6 @@ impl Desktop {
     }
 
     fn refresh(&mut self) {
-        self.probe = None;
         match native::discover(&self.paths.agent) {
             Ok(ports) => {
                 if self.prefs.port.is_empty() && ports.len() == 1 {
@@ -497,7 +483,7 @@ impl Desktop {
     }
 
     fn switch_input(&mut self, epoch: u64, slot: usize, ctx: &egui::Context) {
-        if self.input_demo || self.input_task.is_some() || self.closing ||
+        if self.input_demo || self.input_task.is_some() || self.closing || self.wizard.busy() ||
             self.input_last_request.is_some_and(|last| last.elapsed() < Duration::from_millis(700))
         {
             return;
@@ -537,8 +523,8 @@ impl Desktop {
     }
 
     fn toggle_presence(&mut self, ctx: &egui::Context) {
-        if self.firmware_task.is_some() {
-            self.notice = "Wait for the read-only board check to release the serial port.".into();
+        if self.wizard.open {
+            self.notice = "Close Setup before starting presence monitoring.".into();
             return;
         }
         if self.live.is_none() {
@@ -815,7 +801,7 @@ impl Desktop {
     }
 
     fn start(&mut self, ctx: &egui::Context) {
-        if self.live.is_some() {
+        if self.live.is_some() || self.wizard.open {
             return;
         }
         self.replay = None;
@@ -1224,12 +1210,46 @@ impl Desktop {
     }
 
     fn devices(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let maintenance_target = (self.prefs.port.clone(), self.firmware_board);
         header(
             ui,
             Page::Devices,
-            "USB setup, local diagnostics and signed updates.",
+            "Set up a radar bridge, run local checks, or manage signed updates.",
         );
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Radar setup");
+                if !self.wizard.open && ui.add_enabled(!self.input_demo && self.input_task.is_none(),
+                    egui::Button::new("Set up & validate radar")).clicked()
+                {
+                    self.restore();
+                    self.refresh();
+                    self.wizard.start(&self.executable, &self.paths.root, &self.ports, ctx);
+                }
+                if self.wizard.open && ui.add_enabled(!self.wizard.busy(),
+                    egui::Button::new("Close setup")).clicked()
+                {
+                    self.wizard.open = false;
+                }
+            });
+            if self.wizard.open {
+                let mut refresh = false;
+                if let Some(port) = self.wizard.draw(ui, ctx, &self.executable, &self.paths.root,
+                    &self.ports, &mut self.candidate, &mut refresh)
+                {
+                    self.prefs.port = port;
+                    self.notice = match self.save_preferences() {
+                        Ok(()) => "Verified bridge selected. Start monitoring when ready.".into(),
+                        Err(error) => error,
+                    };
+                    self.wizard.open = false;
+                }
+                if refresh {
+                    self.refresh();
+                }
+            } else {
+                muted(ui, "Identify an S3 or C3, install the bundled firmware, and verify fresh radar data. The first run prepares private setup tools in the app profile.");
+            }
+        });
         card(ui, |ui| {
             ui.strong("Radar bridge");
             ui.horizontal_wrapped(|ui| {
@@ -1291,10 +1311,6 @@ impl Desktop {
                 muted(ui,"Unlock Apple silicon laptops to approve a new accessory. A powered board may have no serial data.");
             }
         });
-        card(ui, |ui| self.firmware_setup(ui, ctx));
-        if maintenance_target != (self.prefs.port.clone(), self.firmware_board) {
-            self.confirm_firmware = false;
-        }
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong("Doctor");
@@ -1339,11 +1355,7 @@ impl Desktop {
                     ),
                     (
                         "Firmware",
-                        if self.firmware_matches_port() {
-                            "Selected chip and 4 MiB flash verified in ROM. Firmware installation checks these again."
-                        } else {
-                            "USB identifies the interface only. Use Identify chip in ROM before choosing a firmware image."
-                        },
+                        "Use Radar setup to check the ROM, installed version and fresh radar reports.",
                     ),
                     (
                         "Login",
@@ -1383,8 +1395,7 @@ impl Desktop {
                 ui.selectable_value(&mut self.channel, Channel::Firmware, "Radar firmware");
             });
             if self.channel != previous {
-                self.confirm_firmware = false;
-                self.candidate = None;
+                        self.candidate = None;
             }
             ui.label("Feed directory");
             let folder = ui.add(
@@ -1399,8 +1410,7 @@ impl Desktop {
                     .desired_width(f32::INFINITY),
             );
             if folder.changed() || key.changed() {
-                self.confirm_firmware = false;
-                self.candidate = None;
+                        self.candidate = None;
                 self.check = None;
             }
             if ui
@@ -1431,105 +1441,13 @@ impl Desktop {
                         Err(error)=>error,
                     };
                 } else if candidate.channel == Channel::Firmware {
-                    let can_stage = candidate.target == self.firmware_board.target() && self.firmware_matches_port()
-                        && self.firmware_task.is_none() && self.live.is_none();
-                    if ui.add_enabled(can_stage, egui::Button::new("Stage board-matched firmware")).clicked() {
-                        let stage = self.paths.root.join("staged").join(self.firmware_board.target())
-                            .join(candidate.version.to_string()).join(&candidate.asset);
-                        self.notice = match native::save_file(&stage, &candidate.bytes) {
-                            Ok(()) => format!("Signed image staged at {}. Follow the Firmware guide for the explicit write.", stage.display()),
-                            Err(error) => error,
-                        };
-                    }
-                    ui.add_enabled(can_stage, egui::Checkbox::new(&mut self.confirm_firmware,
-                        "I confirm the selected board and signed firmware update"));
-                    if ui.add_enabled(can_stage && self.confirm_firmware,
-                        egui::Button::new("Apply signed firmware update")).clicked()
-                    {
-                        let artifact = self.candidate.take();
-                        self.start_firmware_task(ctx, artifact);
-                    }
-                    muted(ui, "The updater re-identifies the selected chip and checks its installed version. For initial installation use the full package and setup guide.");
+                    muted(ui, "Use Radar setup to identify this board and apply the verified signed update.");
                 }
             }
         });
     }
 
-    fn firmware_matches_port(&self) -> bool {
-        self.ports.len() == 1 && self.probe.as_ref().is_some_and(|(port, board)|
-            port == &self.prefs.port && *board == self.firmware_board)
-    }
-
-    fn firmware_setup(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.strong("Board and firmware");
-        ui.add_enabled_ui(self.firmware_task.is_none(), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.firmware_board, Board::S3, "ESP32-S3 Super Mini · recommended");
-                ui.selectable_value(&mut self.firmware_board, Board::C3, "ESP32-C3 Super Mini");
-            });
-            muted(ui, "Select the PCB model. Both boards can present the same USB ID. The read-only ROM check confirms chip and flash.");
-            ui.label("ESP-IDF Python executable");
-            if ui.add(egui::TextEdit::singleline(&mut self.firmware_python)
-                .hint_text("Absolute path in the ESP-IDF 5.4 environment")
-                .desired_width(f32::INFINITY)).changed() {
-                self.probe = None;
-                self.confirm_firmware = false;
-            }
-            if self.live.is_some() && ui.button("Stop monitoring and release serial port").clicked() {
-                self.restore();
-                self.notice = "Serial port released. Close other serial tools before entering BOOT mode.".into();
-            }
-            if ui.add_enabled(self.live.is_none() && self.ports.len() == 1
-                && self.ports.first() == Some(&self.prefs.port),
-                egui::Button::new("Identify chip in ROM")).clicked()
-            {
-                self.start_firmware_task(ctx, None);
-            }
-        });
-        if let Some((port, detected)) = &self.probe {
-            if port == &self.prefs.port {
-                let text = if *detected == self.firmware_board {
-                    format!("ROM confirmed {} with 4 MiB flash.", detected.label())
-                } else {
-                    format!("ROM reports {}. Choose that board and its package.", detected.label())
-                };
-                ui.label(text);
-            }
-        }
-        if self.firmware_task.is_some() {
-            ui.spinner();
-        }
-        muted(ui, "Hold BOOT, tap RESET, release BOOT, refresh ports, and select the newly enumerated USB connection.");
-        ui.hyperlink_to("Board, wiring and installation guide",
-            "https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.5/docs/compatibility.md");
-    }
-
-    fn start_firmware_task(&mut self, ctx: &egui::Context, artifact: Option<Candidate>) {
-        self.probe = None;
-        self.confirm_firmware = false;
-        let (send, receive) = mpsc::channel();
-        let python = PathBuf::from(&self.firmware_python);
-        let port = self.prefs.port.clone();
-        let board = self.firmware_board;
-        let repaint = ctx.clone();
-        let update = artifact.is_some();
-        match std::thread::Builder::new().name("pressense-firmware".into()).spawn(move || {
-            let result = firmware::run(&python, &port, board, artifact.as_ref());
-            let _ = send.send(result.map(|observed| (port, observed, update)));
-            repaint.request_repaint();
-        }) {
-            Ok(_) => {
-                self.firmware_task = Some(receive);
-                self.notice = if update {
-                    "Checking the connected board and installed version before updating. Keep USB connected."
-                } else { "Identifying the chip and flash through the ROM." }.into();
-            }
-            Err(error) => self.notice = error.to_string(),
-        }
-    }
-
     fn check_feed(&mut self, ctx: &egui::Context) {
-        self.confirm_firmware = false;
         self.candidate = None;
         let (send, receive) = mpsc::channel();
         let directory = PathBuf::from(&self.feed);
@@ -1947,6 +1865,9 @@ impl eframe::App for Desktop {
                 Action::Restore => self.toggle_presence(ctx),
                 Action::Shortcut(index) => self.toggle_feature(index, ctx),
                 Action::Input(epoch, slot) => self.switch_input(epoch, slot, ctx),
+                Action::Quit if self.wizard.busy() => {
+                    self.notice = "Wait for the setup operation to finish before quitting.".into();
+                }
                 Action::Quit => {
                     self.closing = true;
                     self.restore();
@@ -1989,32 +1910,9 @@ impl eframe::App for Desktop {
                 };
             }
         }
-        if let Some(task) = &self.firmware_task {
-            match task.try_recv() {
-                Ok(result) => {
-                    self.firmware_task = None;
-                    self.notice = match result {
-                        Ok((_, observed, true)) => format!("Signed firmware {} verified by flash readback. Tap RESET and check Live telemetry.",
-                            observed.version.as_deref().unwrap_or("unknown")),
-                        Ok((port, observed, false)) => match observed.target.as_deref().and_then(Board::from_target) {
-                            Some(board) if port == self.prefs.port => {
-                                self.probe = Some((port, board));
-                                format!("ROM identified {} with 4 MiB flash. No flash was written.", board.label())
-                            }
-                            _ => "The selected port changed. Identify the board again.".into(),
-                        },
-                        Err(error) => error,
-                    };
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.firmware_task = None;
-                    self.notice = "The read-only board check ended early.".into();
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
+        self.wizard.advance();
         if ctx.input(|input| input.viewport().close_requested()) {
-            if self.firmware_task.is_some() {
+            if self.wizard.busy() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.notice = "Wait for firmware maintenance to finish before closing.".into();
             } else if !self.closing && self.tray.is_some() {

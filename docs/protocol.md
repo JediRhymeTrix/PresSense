@@ -6,6 +6,10 @@ PresSense accepts type `01` reports with the four-byte header `f4 f3 f2 f1`, a l
 
 The target state byte and summary distances do not drive PresSense policy. For example, motion outside enabled gates may leave the radar's target flag asserted even when the desk is empty. Gates are distance bands, and their physical size depends on the module's configured resolution. Verify them against the desk before editing a profile.
 
+## Setup heartbeat
+
+During an explicit local setup check the host can send `PSH? <8 lowercase hex digits>\n` over USB to a running bridge. A supported default firmware replies `PSH1 <same digits> <esp32s3|esp32c3> <version> <ready|waiting>\n`. A ready bridge has configured radar engineering mode. It can still have a broken or silent UART, so setup also requires fresh valid radar reports. The USB receive task blocks between requests and does not emit periodic messages. Existing monitoring continues using the same engineering reports.
+
 ## Replay
 
 Each line contains a nondecreasing millisecond timestamp (0 to 86,400,000), a space, and either an unspaced hexadecimal USB chunk or one of `tick`, `pause`, `resume`, `disconnect`, or `connect`. Replay starts with an attached link. Between disconnect and connect, sensor bytes are ignored. Blank lines and lines beginning with `#` are allowed. Chunks can split or concatenate reports. `tick` advances the watchdog and fade in virtual time. EOF resets the display. The supplied fixture is synthetic and contains errors and fragmented data on purpose.

@@ -4,17 +4,23 @@
 #include "driver/uart.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_log.h"
+#include "esp_app_desc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 
 #include <array>
+#include <atomic>
+#include <cstdio>
 #include <cstdint>
 
 namespace {
 
 using Bytes = std::span<const std::uint8_t>;
 constexpr auto radar_port = UART_NUM_1;
+#ifdef CONFIG_PRESSENSE_DISABLE_RADAR_BLUETOOTH
 constexpr char tag[] = "pressense";
+#endif
 
 bool ack(std::uint16_t expected) {
     constexpr std::uint32_t head = 0xfdfcfbfa;
@@ -90,6 +96,48 @@ void configure_uart() {
     ESP_ERROR_CHECK(uart_driver_install(radar_port, 512, 0, 0, nullptr, 0));
 }
 
+#ifndef CONFIG_PRESSENSE_DISABLE_RADAR_BLUETOOTH
+std::atomic<bool> radar_configured = false;
+SemaphoreHandle_t usb_tx = nullptr;
+
+void write_usb(const void* data, std::size_t length) {
+    if (!usb_serial_jtag_is_connected() ||
+        xSemaphoreTake(usb_tx, pdMS_TO_TICKS(15)) != pdTRUE) return;
+    usb_serial_jtag_write_bytes(data, length, pdMS_TO_TICKS(10));
+    xSemaphoreGive(usb_tx);
+}
+
+void health_replies(void*) {
+    std::array<char, 14> request{};
+    std::size_t used = 0;
+    bool overflow = false;
+    char byte = 0;
+    for (;;) {
+        if (usb_serial_jtag_read_bytes(&byte, 1, portMAX_DELAY) != 1) continue;
+        if (byte != '\n') {
+            if (used < request.size()) request[used++] = byte;
+            else overflow = true;
+            continue;
+        }
+        const auto hex = [](char ch) {
+            return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+        };
+        if (!overflow && used == 13 && std::equal(request.begin(), request.begin() + 5, "PSH? ") &&
+            std::all_of(request.begin() + 5, request.begin() + 13, hex)) {
+            std::array<char, 96> line{};
+            const auto count = std::snprintf(line.data(), line.size(), "PSH1 %.8s %s %.31s %s\n",
+                request.data() + 5, CONFIG_IDF_TARGET, esp_app_get_description()->version,
+                radar_configured ? "ready" : "waiting");
+            if (count > 0 && static_cast<std::size_t>(count) < line.size()) {
+                write_usb(line.data(), static_cast<std::size_t>(count));
+            }
+        }
+        used = 0;
+        overflow = false;
+    }
+}
+#endif
+
 } // namespace
 
 extern "C" void app_main() {
@@ -97,11 +145,11 @@ extern "C" void app_main() {
     // Let the radar finish booting if powered by the same connection.
     vTaskDelay(pdMS_TO_TICKS(750));
     constexpr std::array<std::uint8_t, 2> config_key{1, 0};
+#ifdef CONFIG_PRESSENSE_DISABLE_RADAR_BLUETOOTH
     if (!send(0xff, config_key)) {
         ESP_LOGE(tag, "radar did not enter configuration mode");
         return;
     }
-#ifdef CONFIG_PRESSENSE_DISABLE_RADAR_BLUETOOTH
     constexpr std::array<std::uint8_t, 2> off{0, 0};
     if (send(0xa4, off) && send(0xa3)) {
         ESP_LOGI(tag, "radar accepted the Bluetooth disable and restart commands");
@@ -109,17 +157,26 @@ extern "C" void app_main() {
         ESP_LOGE(tag, "radar Bluetooth commissioning failed");
     }
 #else
-    const auto engineering = send(0x62);
-    const auto ended = send(0xfe);
-    if (!engineering || !ended) {
-        ESP_LOGE(tag, "radar engineering mode unavailable");
-        return;
-    }
-
     usb_serial_jtag_driver_config_t usb{};
     usb.tx_buffer_size = 256;
     usb.rx_buffer_size = 256;
     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb));
+    usb_tx = xSemaphoreCreateMutex();
+    ESP_ERROR_CHECK(usb_tx ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreate(health_replies, "bridge-health", 3072, nullptr, 3, nullptr) ==
+                    pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+
+    // A bridge can answer health requests before the radar is wired or powered.
+    // Reconfigure only while waiting. Steady radar operation blocks on UART input.
+    for (;;) {
+        if (send(0xff, config_key)) {
+            const auto engineering = send(0x62);
+            const auto ended = send(0xfe);
+            if (engineering && ended) break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1500));
+    }
+    radar_configured = true;
     pressense::RadarParser parser;
     std::array<std::uint8_t, 128> input{};
     for (;;) {
@@ -134,8 +191,8 @@ extern "C" void app_main() {
         }
         const auto bytes = Bytes(input.data(), 1 + std::max(extra, 0));
         for (const auto byte : bytes) {
-            if (const auto report = parser.push(byte); report && usb_serial_jtag_is_connected()) {
-                usb_serial_jtag_write_bytes(report->wire.data(), report->wire.size(), pdMS_TO_TICKS(10));
+            if (const auto report = parser.push(byte)) {
+                write_usb(report->wire.data(), report->wire.size());
             }
         }
     }

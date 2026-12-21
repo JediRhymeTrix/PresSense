@@ -5,6 +5,8 @@ mod inputs;
 mod native;
 mod platform;
 mod shortcuts;
+mod setup_runtime;
+mod wizard;
 mod telemetry;
 mod updates;
 mod firmware;
@@ -18,6 +20,7 @@ struct Args {
     demo: bool,
     background: bool,
     test: bool,
+    setup_test: bool,
     fixture: Option<PathBuf>,
     agent: Option<PathBuf>,
     portable: Option<PathBuf>,
@@ -31,6 +34,7 @@ fn options() -> Result<Args, String> {
             Some("--demo")=>args.demo=true,
             Some("--background")=>args.background=true,
             Some("--self-test")=>args.test=true,
+            Some("--setup-self-test")=>args.setup_test=true,
             Some("--native")=>args.agent=Some(input.next().ok_or("--native needs a path")?.into()),
             Some("--portable")=>args.portable=Some(input.next().ok_or("--portable needs a directory")?.into()),
             Some("--pipe-fixture")=>args.fixture=Some(input.next().ok_or("--pipe-fixture needs a path")?.into()),
@@ -196,6 +200,9 @@ fn run() -> Result<(), String> {
     let paths = native::Paths::new(agent, root, portable);
     if args.test {
         return smoke(&paths, args.fixture.as_deref());
+    }
+    if args.setup_test {
+        return wizard::packaged_smoke(&executable, &paths.root);
     }
     let window = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
