@@ -1,6 +1,6 @@
 # Install the PresSense USB bridge
 
-Start with the **ESP32-S3 Super Mini** image for an identified S3. Use the separate **ESP32-C3 Super Mini** image for an identified C3. Both supported profiles require **4 MiB of physical SPI flash** and native USB Serial/JTAG. Clone labels, USB charging and the shared USB VID/PID do not establish chip identity. Verify the extracted archive against the [same private release's checksums](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.5). See the [board and wiring matrix](compatibility.md).
+Start with the **ESP32-S3 Super Mini** image for an identified S3. Use the separate **ESP32-C3 Super Mini** image for an identified C3. Both supported profiles require **4 MiB of physical SPI flash** and native USB Serial/JTAG. Clone labels, USB charging and the shared USB VID/PID do not establish chip identity. Verify the extracted archive against the [same private release's checksums](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.6). See the [board and wiring matrix](compatibility.md).
 
 ## Identify the board without writing flash
 
@@ -24,7 +24,7 @@ python -I pressense_flash.py install --port PORT --target esp32s3 --package . --
 
 The installer checks the manifest's target, sizes, addresses and image hashes. It re-identifies the same open device in ROM and checks flash geometry and the current app before writing. `--initial-install` permits replacing a blank or identifiable non-PresSense factory app. A recognized PresSense app must be older. A corrupt, incompatible or unknown PresSense version is refused. The tool emits only a redacted result and leaves the board in download mode after app readback.
 
-For an existing PresSense installation, use **Local update feed → Radar firmware** in the desktop when you have a signed app-only feed and trusted public key. Select the same board and a verified ROM port, check the feed and explicitly confirm the update. The updater checks the installed factory layout and requires a newer embedded version before writing only the app. The private prerelease archives use SHA-256 and are unsigned. A signed local feed is a separate distribution mechanism. [Signed feed format](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.5/docs/desktop.md#signed-local-updates)
+For an existing PresSense installation, use **Local update feed → Radar firmware** in the desktop when you have a signed app-only feed and trusted public key. Select the same board and a verified ROM port, check the feed and explicitly confirm the update. The updater checks the installed factory layout and requires a newer embedded version before writing only the app. The private prerelease archives use SHA-256 and are unsigned. A signed local feed is a separate distribution mechanism. [Signed feed format](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.6/docs/desktop.md#signed-local-updates)
 
 ## Return to monitoring
 

@@ -1,8 +1,8 @@
-# PresSense compatibility · v0.2.0-alpha.5
+# PresSense compatibility · v0.2.0-alpha.6
 
 Use the **ESP32-S3 Super Mini** for a new build. A working ESP32-C3 setup can keep its hardware and profile. Both report the same radar data to the desktop. The board label, connector and USB ID are clues. Use the ROM result to choose the firmware.
 
-[Private downloads](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.5) · [Verify downloads](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.5/docs/releases.md#verify-a-download) · [Identify and install firmware](FIRMWARE-START-HERE.md) · [Bench checks](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.5/docs/validation.md)
+[Private downloads](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.6) · [Verify downloads](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.6/docs/releases.md#verify-a-download) · [Identify and install firmware](FIRMWARE-START-HERE.md) · [Bench checks](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.6/docs/validation.md)
 
 ## Choose your board
 
@@ -40,7 +40,7 @@ Wire with power disconnected. This is **3.3 V UART**, 256000 baud, 8N1. Keep 5 V
 | Linux x64 · KDE Plasma Wayland | Extract, run `./pressense-desktop`, and choose the stable port. Use `./pressense linux-probe` to check udev, session and permissions. | Live radar, PowerDevil, optional V4L2 YUYV USB camera checks. Direct KWin power is separately opt-in. |
 | Other desktops and hardware | Use supported packages for demo/replay where applicable. | Full-system suspend wake, cross-desktop Linux display automation, and simultaneous USB ownership by two hosts are outside the preview. |
 
-Start with **Devices & updates → Board and firmware**. Enter BOOT mode, reselect the enumerated port, choose the PCB model and use **Identify chip in ROM**. Finish the first install with the matching package and [guarded installer](FIRMWARE-START-HERE.md). Reset the board into normal mode, wire and power the radar, then watch **Live telemetry** until connected reports arrive and track presence. Keep display control in OS-idle mode during initial validation. [Linux scope](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.5/docs/linux-plasma.md) · [Camera scope](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.5/docs/camera-presence.md) · [KVM routing](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.5/docs/host-handoff.md)
+Start with **Devices & updates → Board and firmware**. Enter BOOT mode, reselect the enumerated port, choose the PCB model and use **Identify chip in ROM**. Finish the first install with the matching package and [guarded installer](FIRMWARE-START-HERE.md). Reset the board into normal mode, wire and power the radar, then watch **Live telemetry** until connected reports arrive and track presence. Keep display control in OS-idle mode during initial validation. [Linux scope](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.6/docs/linux-plasma.md) · [Camera scope](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.6/docs/camera-presence.md) · [KVM routing](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.6/docs/host-handoff.md)
 
 ## Choose and check an enclosure
 

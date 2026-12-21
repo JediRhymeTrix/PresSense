@@ -2,7 +2,7 @@
 
 **Step away and your displays can sleep. Come back and they wake.** PresSense uses a USB desk radar to run display and idle actions locally on Windows, macOS, and KDE Plasma Wayland. Display sleep requires every active output to be selected and a verified USB wake route.
 
-[**Download v0.2.0-alpha.5**](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.5) · [Quick start](#quick-start) · [Board and platform compatibility](docs/compatibility.md) · [Build status](https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml) · [Changelog](CHANGELOG.md)
+[**Download v0.2.0-alpha.6**](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.6) · [Quick start](#quick-start) · [Board and platform compatibility](docs/compatibility.md) · [Build status](https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml) · [Changelog](CHANGELOG.md)
 
 ![PresSense desktop Live Telemetry view with synthetic radar gate values and presence status](docs/media/desktop-replay.png)
 
@@ -41,7 +41,7 @@ Optional local camera checks run on Windows 11 x64, macOS, and KDE Plasma Waylan
 | Different behavior on each screen | Assign displays to groups and override the optional transitions per display. If an active output is unselected, the OS keeps control of display power. |
 | A calmer animation | Preview a short SDR transition and adjust intensity, motion and effect-local black point. The overlay clears before the sleep request. |
 | Normal OS behavior when you leave | Optionally keep the display or system awake during presence. Optionally lock Windows or macOS after confirmed absence and a grace period. macOS requires Accessibility permission for the native agent. |
-| Switch your monitor between computers | Save labeled targets under **Settings → Monitor inputs**, then use the tray/menu bar or your own shortcuts. Available in current source after alpha.5. [Windows DDC/CI and macOS BetterDisplay setup](docs/monitor-inputs.md) |
+| Switch your monitor between computers | Save labeled targets under **Settings → Monitor inputs**, then use the tray/menu bar or your own shortcuts. [Windows DDC/CI and macOS BetterDisplay setup](docs/monitor-inputs.md) |
 | A dashboard you can put away | Keep sensor automation running in the Windows tray or macOS menu bar. Live readings stream into the app only while the Live telemetry view is visible and focused. |
 
 ## Platforms and hardware

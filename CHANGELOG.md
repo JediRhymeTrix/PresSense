@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.0-alpha.6
+
+- Added up to six labeled monitor-input targets. Switch from Settings, the Windows taskbar tray, the macOS menu bar, or an optional global shortcut. Targets run independently of presence automation.
+- Windows uses standard DDC/CI only for advertised inputs on the selected monitor. It distinguishes a confirmed input from a request sent before the control link drops.
+- macOS uses an Input Source action you configure with BetterDisplay in Shortcuts. KDE Plasma, Dolby Vision and Smart HDR preset control are outside input-switching support in this release.
+- The private experimental build includes unsigned desktop packages for Windows x64, macOS arm64 and Linux x64, plus separate S3 and C3 firmware bundles with checksums. AW3926QW input mapping, physical eGPU and KVM behavior, and live BetterDisplay handoff still require bench validation. See the [monitor input guide](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.6/docs/monitor-inputs.md).
+
 ## v0.2.0-alpha.5
 
 - Made ESP32-S3 Super Mini the recommended board for new builds. Retained ESP32-C3 compatibility, default GPIO4/5 wiring and the same radar reporting protocol.
