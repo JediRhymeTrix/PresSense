@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, Frame, RichText, Sense, Stroke, Vec2};
 
 use crate::{
+    inputs::{self, Targets},
     native::{self, Live, Paths, Preferences, DEFAULT_PROFILE},
     platform::{self, Action, Tray},
     shortcuts::{self, Shortcuts},
@@ -176,6 +177,16 @@ pub struct Desktop {
     action_tx: mpsc::Sender<Action>,
     registered_keys: Option<Shortcuts>,
     active_keys: std::collections::BTreeMap<String, String>,
+    input_path: PathBuf,
+    input_targets: Targets,
+    input_draft: Targets,
+    input_epoch: u64,
+    shortcut_epoch: u64,
+    input_slot: usize,
+    input_task: Option<mpsc::Receiver<Result<String, String>>>,
+    input_last_request: Option<Instant>,
+    input_demo: bool,
+    input_report: String,
     cameras: Vec<(String, String)>,
     camera_task: Option<mpsc::Receiver<CameraSetupResult>>,
     jump_to_camera: bool,
@@ -280,6 +291,15 @@ impl Desktop {
             notice = error;
             Preferences::default()
         });
+        let input_path = paths.root.join("monitor-inputs.json");
+        let input_targets = if demo || !platform::SUPPORTED {
+            Targets::default()
+        } else {
+            inputs::load(&input_path).unwrap_or_else(|error| {
+                notice = format!("Monitor input targets are disabled. {error}");
+                Targets::default()
+            })
+        };
         let profile = Profile(local_profile(&paths.profile).unwrap_or_else(|error| {
             notice = error;
             DEFAULT_PROFILE.into()
@@ -298,6 +318,16 @@ impl Desktop {
             action_tx: send,
             registered_keys: None,
             active_keys: Default::default(),
+            input_path,
+            input_draft: input_targets.clone(),
+            input_targets,
+            input_epoch: 1,
+            shortcut_epoch: 1,
+            input_slot: 0,
+            input_task: None,
+            input_last_request: None,
+            input_demo: demo,
+            input_report: String::new(),
             cameras: Vec::new(),
             camera_task: None,
             jump_to_camera: false,
@@ -365,7 +395,12 @@ impl Desktop {
         if self.prefs.tray && platform::SUPPORTED {
             if self.tray.is_none() {
                 match Tray::open() {
-                    Ok(tray) => self.tray = Some(tray),
+                    Ok(tray) => {
+                        if let Err(error) = tray.set_inputs(self.input_epoch, &self.input_targets) {
+                            self.notice = error;
+                        }
+                        self.tray = Some(tray);
+                    }
                     Err(error) => self.notice = error,
                 }
             }
@@ -375,24 +410,104 @@ impl Desktop {
     }
 
     fn apply_shortcuts(&mut self, ctx: &egui::Context) -> bool {
-        if self.prefs.shortcuts == self.active_keys {
+        let keys = inputs::bindings(&self.prefs.shortcuts, &self.input_targets);
+        self.replace_shortcuts(keys, self.input_epoch, ctx)
+    }
+
+    fn replace_shortcuts(
+        &mut self,
+        keys: std::collections::BTreeMap<String, String>,
+        epoch: u64,
+        ctx: &egui::Context,
+    ) -> bool {
+        if keys == self.active_keys && epoch == self.shortcut_epoch {
             return true;
         }
         self.registered_keys = None;
-        match Shortcuts::register(&self.prefs.shortcuts, ctx, self.action_tx.clone()) {
-            Ok(keys) => {
-                self.active_keys.clone_from(&self.prefs.shortcuts);
-                self.registered_keys = keys;
+        let register = |values, generation| {
+            Shortcuts::register(values, ctx, self.action_tx.clone(), generation)
+        };
+        match register(&keys, epoch) {
+            Ok(registered) => {
+                self.active_keys = keys;
+                self.shortcut_epoch = epoch;
+                self.registered_keys = registered;
                 true
             }
             Err(error) => {
                 self.notice = error;
-                self.registered_keys =
-                    Shortcuts::register(&self.active_keys, ctx, self.action_tx.clone())
-                        .unwrap_or(None);
+                self.registered_keys = register(&self.active_keys, self.shortcut_epoch).unwrap_or(None);
                 false
             }
         }
+    }
+
+    fn commit_inputs(&mut self, ctx: &egui::Context) {
+        if self.input_demo || !platform::SUPPORTED || self.input_targets == self.input_draft {
+            return;
+        }
+        for target in &self.input_draft {
+            if let Err(error) = target.validate() {
+                self.input_report = error;
+                return;
+            }
+        }
+        // Use the currently registered presence settings. Saving input targets must not
+        // activate unrelated edits waiting in the presence settings form.
+        let previous = self.active_keys.clone();
+        let keys = inputs::bindings(&previous, &self.input_draft);
+        let epoch = self.input_epoch + 1;
+        if !self.replace_shortcuts(keys, epoch, ctx) {
+            self.input_report.clone_from(&self.notice);
+            return;
+        }
+        if let Err(error) = inputs::save(&self.input_path, &self.input_draft) {
+            self.replace_shortcuts(previous, self.input_epoch, ctx);
+            self.input_report = error;
+            return;
+        }
+        self.input_targets.clone_from(&self.input_draft);
+        self.input_epoch = epoch;
+        self.input_report = "Monitor input targets saved on this computer.".into();
+        if let Some(tray) = &self.tray {
+            if let Err(error) = tray.set_inputs(epoch, &self.input_targets) {
+                self.input_report = error;
+            }
+        }
+    }
+
+    fn input_job(
+        &mut self,
+        ctx: &egui::Context,
+        job: impl FnOnce(&Path) -> Result<String, String> + Send + 'static,
+    ) {
+        if self.input_task.is_some() || self.input_demo || self.closing {
+            return;
+        }
+        let agent = self.paths.agent.clone();
+        let repaint = ctx.clone();
+        let (send, result) = mpsc::channel();
+        match std::thread::Builder::new().name("pressense-input".into()).spawn(move || {
+            let _ = send.send(job(&agent));
+            repaint.request_repaint();
+        }) {
+            Ok(_) => self.input_task = Some(result),
+            Err(error) => self.input_report = error.to_string(),
+        }
+    }
+
+    fn switch_input(&mut self, epoch: u64, slot: usize, ctx: &egui::Context) {
+        if self.input_demo || self.input_task.is_some() || self.closing ||
+            self.input_last_request.is_some_and(|last| last.elapsed() < Duration::from_millis(700))
+        {
+            return;
+        }
+        let Some(target) = inputs::selected(&self.input_targets, self.input_epoch, epoch, slot).cloned()
+        else {
+            return;
+        };
+        self.input_last_request = Some(Instant::now());
+        self.input_job(ctx, move |agent| inputs::perform(agent, &target));
     }
 
     fn refresh_tray(&self) {
@@ -1439,6 +1554,90 @@ impl Desktop {
         }
     }
 
+    fn input_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.strong("Monitor inputs");
+        if !platform::SUPPORTED {
+            muted(ui, "The KDE Wayland backend can manage display power. Input switching, tray, and app hotkeys are unavailable here.");
+            return;
+        }
+        if self.input_demo {
+            muted(ui, "Monitor controls are disabled in the hardware-free demo.");
+            return;
+        }
+        muted(ui, "Create a target for each display and input. Saved targets appear under Switch monitor input in the tray or menu bar. Leave the label blank to disable a target.");
+        if cfg!(windows) {
+            muted(ui, "Windows uses DDC/CI. Copy an exact monitor path and check its advertised input values before choosing a code.");
+        } else {
+            muted(ui, "On macOS, create and verify a BetterDisplay Input Source action in Shortcuts for each monitor and input. Enter the action’s unique shortcut name below.");
+        }
+        egui::ComboBox::from_id_salt("monitor-input-slot")
+            .selected_text(format!("Target {}", self.input_slot + 1))
+            .show_ui(ui, |ui| {
+                for (slot, entry) in self.input_draft.iter().enumerate() {
+                    ui.selectable_value(
+                        &mut self.input_slot,
+                        slot,
+                        if entry.active() {
+                            format!("{} · {}", slot + 1, entry.label.trim())
+                        } else {
+                            format!("Target {}", slot + 1)
+                        },
+                    );
+                }
+            });
+        let target = &mut self.input_draft[self.input_slot];
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Menu label");
+            ui.add(egui::TextEdit::singleline(&mut target.label)
+                .hint_text("AW3926QW → USB-C Mac").char_limit(80));
+        });
+        if cfg!(windows) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Monitor path");
+                ui.add(egui::TextEdit::singleline(&mut target.monitor).char_limit(480));
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(if cfg!(windows) { "VCP input code" } else { "macOS Shortcut name" });
+            ui.add(egui::TextEdit::singleline(&mut target.destination).char_limit(120));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Global shortcut");
+            ui.add(egui::TextEdit::singleline(&mut target.shortcut)
+                .hint_text("Optional, e.g. Ctrl+Alt+F9").char_limit(32));
+        });
+        let busy = self.input_task.is_some();
+        ui.horizontal_wrapped(|ui| {
+            if cfg!(windows) && ui.add_enabled(!busy, egui::Button::new("List active displays")).clicked() {
+                self.input_job(ctx, inputs::list_displays);
+            }
+            let check = if cfg!(windows) { "Check DDC/CI inputs" } else { "Check Shortcut exists" };
+            if ui.add_enabled(!busy, egui::Button::new(check)).clicked() {
+                let draft = self.input_draft[self.input_slot].clone();
+                self.input_job(ctx, move |agent| inputs::availability(agent, &draft));
+            }
+            if ui.add_enabled(!busy && self.input_targets != self.input_draft,
+                egui::Button::new("Save input targets")).clicked()
+            {
+                self.commit_inputs(ctx);
+            }
+            let slot = self.input_slot;
+            let saved = &self.input_targets[slot];
+            if ui.add_enabled(!busy && saved.active() && saved == &self.input_draft[slot],
+                egui::Button::new("Switch to saved input")).clicked()
+            {
+                self.switch_input(self.input_epoch, slot, ctx);
+            }
+        });
+        if busy {
+            muted(ui, "Checking monitor input control…");
+        }
+        if !self.input_report.is_empty() {
+            let mut report = self.input_report.as_str();
+            ui.add(egui::TextEdit::multiline(&mut report).desired_rows(3).font(egui::TextStyle::Monospace));
+        }
+    }
+
     fn settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         header(
             ui,
@@ -1667,6 +1866,7 @@ impl Desktop {
                 muted(ui, "Global shortcuts are available on Windows and macOS.");
             }
         });
+        card(ui, |ui| self.input_settings(ui, ctx));
         card(ui, |ui| {
             ui.strong("Background & login");
             if ui
@@ -1746,12 +1946,24 @@ impl eframe::App for Desktop {
                 }
                 Action::Restore => self.toggle_presence(ctx),
                 Action::Shortcut(index) => self.toggle_feature(index, ctx),
+                Action::Input(epoch, slot) => self.switch_input(epoch, slot, ctx),
                 Action::Quit => {
                     self.closing = true;
                     self.restore();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
+        }
+        if let Some(result) = self.input_task.as_ref().and_then(|task| match task.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("Monitor input worker closed unexpectedly.".into())),
+            Err(mpsc::TryRecvError::Empty) => None,
+        }) {
+            self.input_task = None;
+            self.input_report = result.unwrap_or_else(|error| error);
+            self.notice.clone_from(&self.input_report);
+            self.refresh_tray();
+            self.shortcut_feedback(ctx);
         }
         if let Some(task) = &self.camera_task {
             if let Ok(result) = task.try_recv() {

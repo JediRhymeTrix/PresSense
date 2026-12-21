@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod inputs;
 mod native;
 mod platform;
 mod shortcuts;
@@ -65,7 +66,8 @@ fn smoke(paths: &native::Paths, fixture: Option<&Path>) -> Result<(), String> {
     if paths.portable && paths.root.exists() {
         return Err("Expected a fresh portable self-test directory".into());
     }
-    println!("Desktop replay, presence ownership and native preset preview passed");
+    inputs::smoke(&paths.agent)?;
+    println!("Desktop replay, presence ownership, native preset preview and input guards passed");
     if let Some(fixture) = fixture {
         pipe_test(fixture)?;
     }

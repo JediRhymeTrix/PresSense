@@ -3,7 +3,7 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use crate::platform::Action;
+use crate::{inputs, platform::Action};
 
 pub const FEATURES: [(&str, &str); 8] = [
     ("pause", "Pause / resume presence monitoring"),
@@ -68,18 +68,23 @@ pub fn supported(index: usize) -> bool {
     crate::platform::SUPPORTED && index < FEATURES.len()
 }
 
+fn action_item(index: usize) -> (&'static str, &'static str) {
+    if index < FEATURES.len() { FEATURES[index] } else { inputs::BINDINGS[index - FEATURES.len()] }
+}
+
 fn validate_impl(
     values: &BTreeMap<String, String>,
     platform_only: bool,
 ) -> Result<Vec<(usize, Chord)>, String> {
     let mut seen = BTreeMap::new();
     let mut bindings = Vec::new();
-    for (index, (key, title)) in FEATURES.iter().enumerate() {
-        if platform_only && !supported(index) {
+    for index in 0..FEATURES.len() + inputs::SLOTS {
+        let (key, title) = action_item(index);
+        if platform_only && !crate::platform::SUPPORTED {
             continue;
         }
         let Some(value) = values
-            .get(*key)
+            .get(key)
             .map(|value| value.trim())
             .filter(|value| !value.is_empty())
         else {
@@ -103,6 +108,7 @@ impl Shortcuts {
         values: &BTreeMap<String, String>,
         ctx: &egui::Context,
         output: Sender<Action>,
+        input_epoch: u64,
     ) -> Result<Option<Self>, String> {
         let bindings = validate_impl(values, true)?;
         if bindings.is_empty() {
@@ -110,7 +116,12 @@ impl Shortcuts {
         }
         let repaint = ctx.clone();
         native::Registered::new(&bindings, move |id| {
-            let _ = output.send(Action::Shortcut(id));
+            let action = if id < FEATURES.len() {
+                Action::Shortcut(id)
+            } else {
+                Action::Input(input_epoch, id - FEATURES.len())
+            };
+            let _ = output.send(action);
             repaint.request_repaint();
         })
         .map(|native| Some(Self { _native: native }))
@@ -133,7 +144,7 @@ mod native {
 
 #[cfg(windows)]
 mod native {
-    use super::{Chord, FEATURES};
+    use super::{action_item, Chord};
     use std::{ffi::c_void, ptr, sync::mpsc, thread};
 
     #[repr(C)]
@@ -192,7 +203,7 @@ mod native {
                         {
                             let _ = send.send(Err(format!(
                                 "Windows could not register {}. Choose an unused combination.",
-                                FEATURES[index].1
+                                action_item(index).1
                             )));
                             for id in registered {
                                 UnregisterHotKey(window, id);
@@ -203,7 +214,7 @@ mod native {
                     }
                     if send.send(Ok(GetCurrentThreadId())).is_ok() {
                         while GetMessageW(&mut msg, window, 0, 0) > 0 {
-                            if msg.message == HOTKEY && msg.wparam < FEATURES.len() {
+                            if msg.message == HOTKEY && registered.contains(&(msg.wparam as i32)) {
                                 publish(msg.wparam);
                             }
                         }
@@ -230,7 +241,7 @@ mod native {
 
 #[cfg(target_os = "macos")]
 mod native {
-    use super::{Chord, FEATURES};
+    use super::{action_item, Chord};
     use std::{ffi::c_void, ptr};
 
     type CarbonRef = *mut c_void;
@@ -370,7 +381,7 @@ mod native {
                     {
                         return Err(format!(
                             "macOS could not register {}. Choose an unused combination.",
-                            FEATURES[index].1
+                            action_item(index).1
                         ));
                     }
                     registered.keys.push(native);
@@ -413,5 +424,10 @@ mod tests {
             assert!(Chord::parse(bad).is_err(), "{bad}");
         }
         assert!(Chord::parse("Cmd+Shift+1").is_ok());
+        values.remove("camera_master");
+        values.insert("input_1".into(), "Ctrl+Alt+F9".into());
+        assert!(validate_impl(&values, false).unwrap_err().contains("conflicts"));
+        values.remove("pause");
+        assert_eq!(validate_impl(&values, false).unwrap()[0].0, FEATURES.len());
     }
 }

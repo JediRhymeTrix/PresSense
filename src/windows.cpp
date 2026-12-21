@@ -1,15 +1,18 @@
 #include "camera_windows.hpp"
 #include "desktop_bridge.hpp"
 #include "display_groups.hpp"
+#include "monitor_input.hpp"
 #include "calibration.hpp"
 #include "session.hpp"
 
 #include <windows.h>
 #include <dbt.h>
 #include <highlevelmonitorconfigurationapi.h>
+#include <lowlevelmonitorconfigurationapi.h>
 #include <physicalmonitorenumerationapi.h>
 #include <wtsapi32.h>
 
+#include <algorithm>
 #include <array>
 #include <cwchar>
 #include <iostream>
@@ -640,6 +643,79 @@ int monitors() {
                    << (output.cloned ? L"cloned  " : L"") << output.path << L'\n';
     }
     return 0;
+}
+
+int monitor_input(const char* monitor_path, const char* requested) {
+    const auto input = requested ? input_code(requested) : std::nullopt;
+    if (requested && !input) throw std::runtime_error("enter a two-digit hexadecimal input value");
+    const auto path = parse_monitor_path(monitor_path);
+    const auto target = resolve_monitor(path, false);
+    DWORD count = 0;
+    if (!GetNumberOfPhysicalMonitorsFromHMONITOR(target.monitor, &count)) {
+        system_error("counting physical monitors");
+    }
+    if (count != 1) throw std::runtime_error("the selected output must have one physical monitor");
+    PHYSICAL_MONITOR physical{};
+    if (!GetPhysicalMonitorsFromHMONITOR(target.monitor, count, &physical)) {
+        system_error("opening physical monitor");
+    }
+    struct CloseMonitor {
+        HANDLE handle;
+        ~CloseMonitor() { DestroyPhysicalMonitor(handle); }
+    } close{physical.hPhysicalMonitor};
+
+    DWORD length = 0;
+    if (!GetCapabilitiesStringLength(close.handle, &length) || length < 2 || length > 65'536) {
+        throw std::runtime_error("DDC/CI capabilities unavailable for this display route");
+    }
+    std::string raw(length, '\0');
+    if (!CapabilitiesRequestAndCapabilitiesReply(close.handle, raw.data(), length) ||
+        raw.back() != '\0') {
+        throw std::runtime_error("could not read the DDC/CI capabilities string");
+    }
+    raw.resize(raw.find('\0'));
+    const auto codes = advertised_inputs(raw);
+    if (std::none_of(codes.begin(), codes.end(), [](bool code) { return code; })) {
+        throw std::runtime_error("the monitor did not advertise usable VCP 0x60 input values");
+    }
+
+    constexpr BYTE feature = 0x60;
+    const auto read = [&]() -> std::optional<DWORD> {
+        DWORD value = 0;
+        if (!GetVCPFeatureAndVCPFeatureReply(close.handle, feature, nullptr, &value, nullptr) ||
+            value == 0 || value > 255) return std::nullopt;
+        return value;
+    };
+    if (!requested) {
+        const auto current = read();
+        if (!current) throw std::runtime_error("the current input could not be read over DDC/CI");
+        std::cout << "Current input: " << std::hex << *current << "\nAdvertised VCP 0x60 values:";
+        for (std::size_t code = 1; code < codes.size(); ++code) {
+            if (codes[code]) std::cout << ' ' << (code < 16 ? "0" : "") << code;
+        }
+        std::cout << '\n';
+        return 0;
+    }
+    const auto write = [&](std::uint8_t value) {
+        const auto active = resolve_monitor(path, false);
+        if (active.monitor != target.monitor || active.source != target.source) {
+            throw std::runtime_error("display route changed before the request");
+        }
+        if (!GetNumberOfPhysicalMonitorsFromHMONITOR(active.monitor, &count) || count != 1) {
+            throw std::runtime_error("display topology changed before the request");
+        }
+        return SetVCPFeature(close.handle, feature, value) != FALSE;
+    };
+    switch (switch_input(codes, *input, read, write)) {
+        case InputSwitch::unchanged: std::cout << "unchanged\n"; return 0;
+        case InputSwitch::confirmed: std::cout << "confirmed\n"; return 0;
+        case InputSwitch::sent: std::cout << "sent\n"; return 0;
+        case InputSwitch::unavailable:
+            throw std::runtime_error("input not advertised or current input unavailable");
+        case InputSwitch::failed:
+            throw std::runtime_error("DDC/CI write was not acknowledged. Check the monitor before retrying");
+    }
+    throw std::runtime_error("unknown input status");
 }
 
 int probe_monitor(const char* monitor_path) {

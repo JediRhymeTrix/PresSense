@@ -25,6 +25,7 @@ pub enum Action {
     Restore,
     CameraSettings,
     Shortcut(usize),
+    Input(u64, usize),
     Quit,
 }
 
@@ -33,6 +34,7 @@ pub struct Tray {
     native: tray_icon::TrayIcon,
     pause: tray_icon::menu::CheckMenuItem,
     camera: tray_icon::menu::CheckMenuItem,
+    inputs: tray_icon::menu::Submenu,
 }
 #[cfg(not(any(windows, target_os = "macos")))]
 pub struct Tray;
@@ -49,7 +51,10 @@ impl Tray {
                     "pressense.camera" => Action::Shortcut(1),
                     "pressense.camera.settings" => Action::CameraSettings,
                     "pressense.quit" => Action::Quit,
-                    _ => return,
+                    id => match crate::inputs::menu_action(id) {
+                        Some((epoch, slot)) => Action::Input(epoch, slot),
+                        None => return,
+                    },
                 };
                 let _ = send.send(action);
                 repaint.request_repaint();
@@ -63,7 +68,7 @@ impl Tray {
     #[cfg(any(windows, target_os = "macos"))]
     pub fn open() -> Result<Self, String> {
         use tray_icon::{
-            menu::{CheckMenuItem, Menu, MenuItem},
+            menu::{CheckMenuItem, Menu, MenuItem, Submenu},
             TrayIconBuilder,
         };
         let menu = Menu::new();
@@ -81,11 +86,13 @@ impl Tray {
             false,
             None,
         );
+        let inputs = Submenu::new("Switch monitor input", false);
         menu.append_items(&[
             &MenuItem::with_id("pressense.open", "Open PresSense", true, None),
             &pause,
             &camera,
             &MenuItem::with_id("pressense.camera.settings", "Camera settings…", true, None),
+            &inputs,
             &MenuItem::with_id("pressense.quit", "Quit PresSense", true, None),
         ])
         .map_err(|error| error.to_string())?;
@@ -100,8 +107,32 @@ impl Tray {
                 native,
                 pause,
                 camera,
+                inputs,
             })
             .map_err(|error| error.to_string())
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn set_inputs(&self, epoch: u64, routes: &crate::inputs::Targets) -> Result<(), String> {
+        use tray_icon::menu::MenuItem;
+        for index in (0..self.inputs.items().len()).rev() {
+            self.inputs.remove_at(index);
+        }
+        for (slot, route) in routes.iter().enumerate().filter(|(_, route)| route.active()) {
+            self.inputs.append(&MenuItem::with_id(
+                format!("pressense.input.{epoch}.{slot}"),
+                route.label.trim().replace('&', "&&"),
+                true,
+                None,
+            )).map_err(|error| error.to_string())?;
+        }
+        self.inputs.set_enabled(routes.iter().any(crate::inputs::Target::active));
+        Ok(())
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub fn set_inputs(&self, _: u64, _: &crate::inputs::Targets) -> Result<(), String> {
+        Ok(())
     }
 
     #[cfg(any(windows, target_os = "macos"))]

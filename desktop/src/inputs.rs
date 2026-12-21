@@ -1,0 +1,283 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+pub const SLOTS: usize = 6;
+pub const BINDINGS: [(&str, &str); SLOTS] = [
+    ("input_1", "Switch monitor input 1"),
+    ("input_2", "Switch monitor input 2"),
+    ("input_3", "Switch monitor input 3"),
+    ("input_4", "Switch monitor input 4"),
+    ("input_5", "Switch monitor input 5"),
+    ("input_6", "Switch monitor input 6"),
+];
+
+#[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Target {
+    pub label: String,
+    pub monitor: String,
+    pub destination: String,
+    pub shortcut: String,
+}
+
+impl Target {
+    pub fn active(&self) -> bool {
+        !self.label.trim().is_empty()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.label.trim().len() > 120 || self.label.chars().any(char::is_control) {
+            return Err("Use a single-line menu label up to 120 bytes.".into());
+        }
+        for value in [&self.monitor, &self.destination, &self.shortcut] {
+            if value.len() > 512 || value.chars().any(char::is_control) {
+                return Err("Input settings must be single-line and at most 512 bytes.".into());
+            }
+        }
+        if !self.active() {
+            return Ok(());
+        }
+        if cfg!(windows) {
+            if self.monitor.trim().is_empty() || !self.monitor.is_ascii() {
+                return Err("Copy the exact monitor path from List active displays.".into());
+            }
+            let code = self.destination.trim();
+            if code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_hexdigit()) || code == "00" {
+                return Err("Enter an advertised two-digit hexadecimal input value.".into());
+            }
+        }
+        if cfg!(target_os = "macos") && !shortcut_name(self.destination.trim()) {
+            return Err("Enter the exact name of a BetterDisplay input action in Shortcuts.".into());
+        }
+        Ok(())
+    }
+}
+
+pub type Targets = [Target; SLOTS];
+
+pub fn load(path: &Path) -> Result<Targets, String> {
+    let Some(contents) = crate::native::read(path, 24 * 1024)? else {
+        return Ok(Targets::default());
+    };
+    let targets: Targets = serde_json::from_slice(&contents).map_err(|error| error.to_string())?;
+    for target in &targets {
+        target.validate()?;
+    }
+    Ok(targets)
+}
+
+pub fn save(path: &Path, targets: &Targets) -> Result<(), String> {
+    let contents = serde_json::to_vec_pretty(targets).map_err(|error| error.to_string())?;
+    crate::native::save_file(path, &contents)
+}
+
+pub fn bindings(base: &BTreeMap<String, String>, targets: &Targets) -> BTreeMap<String, String> {
+    let mut combined = base.clone();
+    for ((key, _), target) in BINDINGS.iter().zip(targets) {
+        combined.remove(*key);
+        if target.active() && !target.shortcut.trim().is_empty() {
+            combined.insert((*key).into(), target.shortcut.clone());
+        }
+    }
+    combined
+}
+
+pub fn selected(targets: &Targets, epoch: u64, event_epoch: u64, slot: usize) -> Option<&Target> {
+    if epoch != event_epoch {
+        return None;
+    }
+    targets.get(slot).filter(|target| target.active())
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+pub fn menu_action(id: &str) -> Option<(u64, usize)> {
+    let (epoch, slot) = id.strip_prefix("pressense.input.")?.split_once('.')?;
+    let slot: usize = slot.parse().ok()?;
+    (slot < SLOTS).then_some((epoch.parse().ok()?, slot))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn unique_shortcut(list: &str, name: &str) -> bool {
+    list.lines().filter(|entry| *entry == name).count() == 1
+}
+
+fn shortcut_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('-')
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn command(exe: &Path, args: &[&str], write: bool) -> Result<String, String> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    // Keep process output bounded at read time and avoid pipe backpressure while awaiting exit.
+    let stdout = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
+    let stderr = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
+    let capture = |file: &tempfile::NamedTempFile| {
+        file.reopen().map(Stdio::from).map_err(|error| error.to_string())
+    };
+    let mut child = crate::native::command(exe)
+        .args(args)
+        .stdout(capture(&stdout)?)
+        .stderr(capture(&stderr)?)
+        .spawn()
+        .map_err(|error| format!("Could not start display control. {error}"))?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                // This worker exists only for an explicit check or switch.
+                std::thread::park_timeout(Duration::from_millis(40));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(if write {
+                    "Input request timed out. Check the monitor before retrying."
+                } else {
+                    "Read-only input check timed out. Check the display connection."
+                }.into());
+            }
+        }
+    };
+    let output = if status.success() { &stdout } else { &stderr };
+    let bytes = crate::native::read(output.path(), 64 * 1024)?.unwrap_or_default();
+    let message = String::from_utf8_lossy(&bytes);
+    if status.success() {
+        Ok(message.trim().to_owned())
+    } else {
+        let detail: String = message.trim().chars().take(320).collect();
+        Err(if detail.is_empty() {
+            format!("Display control exited with {status}. Check the connection or action setup.")
+        } else {
+            detail
+        })
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_result(output: &str) -> Result<String, String> {
+    match output {
+        "unchanged" => Ok("The monitor was already on this input (read back).".into()),
+        "confirmed" => Ok("The monitor reported the new input.".into()),
+        "sent" => Ok("Request sent. New input could not be confirmed after handoff.".into()),
+        _ => Err("Unexpected native input result. Check the monitor before retrying.".into()),
+    }
+}
+
+pub fn availability(agent: &Path, target: &Target) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let path = target.monitor.trim();
+        if path.is_empty() || !path.is_ascii() {
+            return Err("Copy the exact monitor path from List active displays.".into());
+        }
+        command(agent, &["monitor-inputs", path], false)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = agent;
+        let name = target.destination.trim();
+        if !shortcut_name(name) {
+            return Err("Enter the exact name of a BetterDisplay input action in Shortcuts.".into());
+        }
+        let list = command(Path::new("/usr/bin/shortcuts"), &["list"], false)?;
+        if unique_shortcut(&list, name) {
+            Ok("Shortcut found. Confirm its monitor and input inside Shortcuts.".into())
+        } else {
+            Err("Shortcut missing or ambiguous. Use a unique, exact name.".into())
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (agent, target);
+        Err("Monitor input switching is unavailable in the KDE backend.".into())
+    }
+}
+
+pub fn list_displays(agent: &Path) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        command(agent, &["monitors"], false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = agent;
+        Err("Active display paths are listed here on Windows.".into())
+    }
+}
+
+pub fn perform(agent: &Path, target: &Target) -> Result<String, String> {
+    target.validate()?;
+    if !target.active() {
+        return Err("This monitor input target is disabled.".into());
+    }
+    #[cfg(windows)]
+    {
+        let output = command(agent, &[
+            "monitor-input", target.monitor.trim(), target.destination.trim(),
+        ], true)?;
+        windows_result(&output)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        availability(agent, target)?;
+        command(Path::new("/usr/bin/shortcuts"), &["run", target.destination.trim()], true)
+            .map_err(|message| format!("Shortcut did not report success. Check the monitor. {message}"))?;
+        Ok("Shortcut completed. Check the new input on the monitor.".into())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (agent, target);
+        Err("Monitor input switching is unavailable in the KDE backend.".into())
+    }
+}
+
+pub fn smoke(agent: &Path) -> Result<(), String> {
+    let targets = Targets::default();
+    if perform(agent, &targets[0]).is_ok() || selected(&targets, 1, 0, 0).is_some() {
+        return Err("Disabled or stale input action was accepted.".into());
+    }
+    #[cfg(windows)]
+    match command(agent, &["monitor-input", "", "--self-test"], false) {
+        Err(error) if error.contains("two-digit hexadecimal input value") => {}
+        _ => return Err("Native monitor-input entry point did not reject an invalid input.".into()),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_and_stale_actions_cannot_select_a_target() {
+        let mut routes = Targets::default();
+        routes[0].label = "Mac USB-C".into();
+        routes[0].shortcut = "Ctrl+Alt+F9".into();
+        routes[1].shortcut = "Ctrl+Alt+F10".into();
+        assert_eq!(selected(&routes, 3, 3, 0).unwrap().label, "Mac USB-C");
+        assert!(selected(&routes, 3, 2, 0).is_none());
+        assert!(selected(&routes, 3, 3, 1).is_none());
+        assert!(selected(&routes, 3, 3, SLOTS).is_none());
+        let combined = bindings(&BTreeMap::new(), &routes);
+        assert_eq!(combined.get("input_1").map(String::as_str), Some("Ctrl+Alt+F9"));
+        assert!(!combined.contains_key("input_2"));
+        assert_eq!(menu_action("pressense.input.3.0"), Some((3, 0)));
+        assert_eq!(menu_action("pressense.input.3.7"), None);
+    }
+
+    #[test]
+    fn distinguishes_sent_from_confirmed_and_rejects_ambiguous_shortcuts() {
+        assert!(windows_result("sent").unwrap().contains("could not be confirmed"));
+        assert!(windows_result("confirmed").unwrap().contains("reported"));
+        assert!(windows_result("").is_err());
+        assert!(unique_shortcut("USB-C to DP\nOther\n", "USB-C to DP"));
+        assert!(!unique_shortcut("USB-C to DP\nUSB-C to DP\n", "USB-C to DP"));
+        assert!(!unique_shortcut("USB-C to DP backup", "USB-C to DP"));
+        assert!(!shortcut_name("--help"));
+    }
+}
