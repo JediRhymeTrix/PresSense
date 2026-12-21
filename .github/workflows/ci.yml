@@ -111,6 +111,7 @@ jobs:
           $extracted = Join-Path $PWD "build/extracted"
           New-Item -ItemType Directory $package, $extracted | Out-Null
           Copy-Item "$nativeDir/pressense$ext", "desktop/target/release/pressense-desktop$ext", "config.example.conf", "docs/START-HERE.md", "docs/compatibility.md", "docs/FIRMWARE-START-HERE.md" $package
+          Copy-Item "build/desktop-setup" -Destination "$package/setup" -Recurse
           if ($IsMacOS) {
             bash .github/scripts/package-macos.sh "$package"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -157,6 +158,26 @@ jobs:
           $test = Start-Process -FilePath $application -ArgumentList $arguments -Wait -PassThru
           if ($test.ExitCode -ne 0) { exit $test.ExitCode }
           if (Test-Path $scratchProfile) { throw "Portable self-test unexpectedly wrote settings" }
+          $wizardProfile = Join-Path $PWD "build/setup-test-profile"
+          $setupLog = Join-Path $PWD "build/setup-test.log"
+          $setupError = Join-Path $PWD "build/setup-test.err"
+          $originalPath = $env:PATH
+          try {
+            $env:PATH = ""
+            $env:IDF_PATH = $null
+            $env:IDF_PYTHON_ENV_PATH = $null
+            $env:VIRTUAL_ENV = $null
+            $setupArguments = "--portable `"$wizardProfile`" --setup-self-test"
+            $setup = Start-Process -FilePath $application -ArgumentList $setupArguments -Wait -PassThru -RedirectStandardOutput $setupLog -RedirectStandardError $setupError
+            Get-Content $setupLog, $setupError
+            if ($setup.ExitCode -ne 0) { exit $setup.ExitCode }
+            if (-not (Test-Path "$wizardProfile/firmware-runtime")) { throw "The packaged setup entry point did not prepare its own runtime" }
+            $setup = Start-Process -FilePath $application -ArgumentList $setupArguments -Wait -PassThru -RedirectStandardOutput $setupLog -RedirectStandardError $setupError
+            Get-Content $setupLog, $setupError
+            if ($setup.ExitCode -ne 0) { exit $setup.ExitCode }
+          } finally {
+            $env:PATH = $originalPath
+          }
       - name: Retain verified portable build
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -217,7 +238,6 @@ jobs:
           python -m zipfile -e "PresSense-$TARGET-super-mini.zip" "firmware/package-$TARGET"
           PYTHONPATH=tools/firmware python -c 'from pathlib import Path; from sys import argv; from pressense_flash import read_package; read_package(Path(argv[1]), argv[2])' "firmware/package-$TARGET" "$TARGET"
       - name: Retain verified default firmware
-        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: PresSense-firmware-${{ matrix.target }}
