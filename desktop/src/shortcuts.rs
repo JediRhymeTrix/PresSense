@@ -68,6 +68,8 @@ pub fn supported(index: usize) -> bool {
     crate::platform::SUPPORTED && index < FEATURES.len()
 }
 
+const ACTION_COUNT: usize = FEATURES.len() + inputs::SLOTS;
+
 fn action_item(index: usize) -> (&'static str, &'static str) {
     if index < FEATURES.len() { FEATURES[index] } else { inputs::BINDINGS[index - FEATURES.len()] }
 }
@@ -78,7 +80,7 @@ fn validate_impl(
 ) -> Result<Vec<(usize, Chord)>, String> {
     let mut seen = BTreeMap::new();
     let mut bindings = Vec::new();
-    for index in 0..FEATURES.len() + inputs::SLOTS {
+    for index in 0..ACTION_COUNT {
         let (key, title) = action_item(index);
         if platform_only && !crate::platform::SUPPORTED {
             continue;
@@ -241,7 +243,7 @@ mod native {
 
 #[cfg(target_os = "macos")]
 mod native {
-    use super::{action_item, Chord};
+    use super::{action_item, Chord, ACTION_COUNT};
     use std::{ffi::c_void, ptr};
 
     type CarbonRef = *mut c_void;
@@ -321,7 +323,7 @@ mod native {
                 &mut hotkey,
             )
         };
-        if status != 0 || hotkey.signature != SIGNATURE || hotkey.index as usize >= FEATURES.len() {
+        if status != 0 || hotkey.signature != SIGNATURE || hotkey.index as usize >= ACTION_COUNT {
             return -9874; // eventNotHandledErr
         }
         let callback = unsafe { &*data.cast::<Callback>() };
