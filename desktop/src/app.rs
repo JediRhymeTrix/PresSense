@@ -2605,18 +2605,25 @@ mod profile_tests {
     fn effects_options_and_curve_reset_round_trip() {
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths::new(temp.path().join("no-agent"), temp.path().join("profile"), true);
-        let ctx = egui::Context::default();
-        let mut app = Desktop::new(&ctx, paths.clone(), PathBuf::new(), false, false);
+        let select_effect = |key, label| {
+            let ctx = egui::Context::default();
+            let mut app = Desktop::new(&ctx, paths.clone(), PathBuf::new(), false, false);
+            let mut style = (*ctx.style()).clone();
+            style.animation_time = 0.0;
+            ctx.set_style(style);
+            click_control(&ctx, "instant", |ui, ctx| app.effects(ui, ctx));
+            click_control(&ctx, label, |ui, ctx| app.effects(ui, ctx));
+            assert_eq!(app.profile.value("animation"), key);
+            (ctx, app)
+        };
         for (key, label) in [
             ("linear", "Linear"), ("ease", "Ease in/out"), ("crt", "CRT"),
             ("spiral", "Spiral"), ("wave", "Wave"), ("flicker", "Flicker"),
-            ("instant", "Instant"), ("dissolve", "Dissolve"),
+            ("instant", "Instant"),
         ] {
-            let prior = app.profile.value("animation").to_owned();
-            click_control(&ctx, &prior, |ui, ctx| app.effects(ui, ctx));
-            click_control(&ctx, label, |ui, ctx| app.effects(ui, ctx));
-            assert_eq!(app.profile.value("animation"), key);
+            select_effect(key, label);
         }
+        let (ctx, mut app) = select_effect("dissolve", "Dissolve");
         click_control(&ctx, "Use distance for transition intensity", |ui, ctx| app.effects(ui, ctx));
         assert_eq!(app.profile.value("target"), "distance");
         app.profile.set("effect_curve", "0,150,550,800,1000");
