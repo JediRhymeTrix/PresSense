@@ -11,7 +11,7 @@ This first GPUI slice is an optional Windows and macOS companion on the private 
 ## Tune the radar
 
 1. Select the serial device in PresSense **Devices** and save the settings. Quit other monitors that own the radar before previewing. The companion opens without accessing hardware.
-2. Open the companion and choose **Start radar preview**. The window shows present, pending absence, away or unavailable, along with fresh gate activity and the next action. Record the four steps after a fresh matching report. The guide records radar classifications, with posture chosen by the person at the desk.
+2. Open the companion and choose **Start radar preview**. The window shows present, pending absence, away or unavailable, along with fresh gate activity and the next action. Record sitting, leaning back, and return after a fresh matching report. The away stage records itself when fresh radar frames confirm Away. The guide records radar classifications, with posture chosen by the person at the desk.
 3. Adjust timing, hysteresis and the motion or still threshold for a selected gate. Changes are draft-only. **Test changed draft** explicitly restarts the preview with the new candidate. The reason card identifies when the live result is still from the previous draft.
 4. Stop preview and choose **Apply draft** to validate and save only the changed tuning entries. Reopen the main app to load them. **Reset to defaults** edits the draft, and **Discard draft** restores the saved values.
 

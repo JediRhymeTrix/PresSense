@@ -180,7 +180,12 @@ pub fn smoke(native: &Path) -> Result<(), String> {
                 sequence += 1;
                 let (link, frame, _) = sensor.view(now, Duration::from_millis(draft.stale));
                 if link == Link::Tracking {
-                    guide.record(sequence, frame.map(|f| f.presence));
+                    let presence = frame.map(|f| f.presence);
+                    if guide.step == crate::model::Step::Away {
+                        guide.observe(sequence, presence);
+                    } else {
+                        guide.record(sequence, presence);
+                    }
                 }
             }
         }

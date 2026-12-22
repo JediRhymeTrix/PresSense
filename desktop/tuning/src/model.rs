@@ -123,7 +123,7 @@ impl Step {
         match self {
             Self::Sit => "Settle into your usual position and wait for Present.",
             Self::Lean => "Lean back as you normally would. PresSense should still see you.",
-            Self::Away => "Leave the detection area. Wait for the absence delay to expire.",
+            Self::Away => "Leave the detection area. This step records itself when the absence delay expires.",
             Self::Return => "Come back and wait for Present before recording this step.",
             Self::Complete => "Review your draft and apply it when you are ready.",
         }
@@ -146,6 +146,13 @@ impl Guide {
             Step::Sit | Step::Lean | Step::Return => presence == Some(Presence::Present),
             Step::Away => presence == Some(Presence::Away),
             Step::Complete => false,
+        }
+    }
+
+    pub fn observe(&mut self, sequence: u64, presence: Option<Presence>) {
+        // Walking away must not require reaching for the keyboard.
+        if self.step == Step::Away {
+            self.record(sequence, presence);
         }
     }
 
@@ -189,7 +196,12 @@ mod tests {
         assert!(guide.record(2, Some(Present)));
         assert!(!guide.record(3, Some(Pending)));
         assert!(!guide.record(4, None));
-        assert!(guide.record(5, Some(Away)));
+        guide.observe(2, Some(Away));
+        guide.observe(4, Some(Pending));
+        assert_eq!(guide.step, Step::Away);
+        guide.observe(5, Some(Away));
+        assert_eq!(guide.step, Step::Return);
+        assert!(!guide.record(5, Some(Present)));
         assert!(guide.record(6, Some(Present)));
         assert_eq!(guide.step, Step::Complete);
         guide.restart(40);

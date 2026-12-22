@@ -139,7 +139,15 @@ impl Studio {
             cx.notify();
             return;
         }
-        let expires = self.sample().3;
+        let (sequence, _, frame, expires) = self.sample();
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.draft == self.draft)
+        {
+            self.guide
+                .observe(sequence, frame.map(|frame| frame.presence));
+        }
         self.stale_timer = expires.map(|deadline| {
             let timer = cx
                 .background_executor()
@@ -515,7 +523,9 @@ impl Render for Studio {
                     .child(button(
                         "record",
                         "Record step",
-                        preview_is_current && self.guide.ready(seq, frame.map(|f| f.presence)),
+                        preview_is_current
+                            && step != Step::Away
+                            && self.guide.ready(seq, frame.map(|f| f.presence)),
                         true,
                         Action::Record,
                         cx,
