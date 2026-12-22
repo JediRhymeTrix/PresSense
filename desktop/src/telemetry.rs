@@ -198,6 +198,9 @@ impl Sensor {
 pub struct DevTrace {
     start: Option<Instant>,
     pub rows: Vec<String>,
+    samples: u16,
+    losses: u16,
+    pub snapshot: Option<String>,
 }
 
 #[cfg(debug_assertions)]
@@ -218,6 +221,8 @@ impl DevTrace {
 
     fn observe(&mut self, now: Instant, event: Event) {
         if !self.recording(now) { return; }
+        self.samples += u16::from(matches!(event, Event::Sample(_)));
+        self.losses += u16::from(matches!(event, Event::Lost));
         let item = match event {
             Event::Camera(_) => return,
             Event::Attached => "attached".into(),
@@ -252,6 +257,14 @@ fn dev_trace_decodes_reconnect_and_radar_without_raw_data() {
     assert_eq!(inbox.trace.rows[..3], ["0 ms attached", "1 ms lost", "2 ms attached"]);
     assert!(inbox.trace.rows[3].starts_with("3 ms frame Present gate=Some(2)"));
     assert!(!inbox.trace.rows.join("").contains("PS2"));
+    let report = inbox.report(Link::Tracking, false);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&report).unwrap(),
+        serde_json::json!({"status":"healthy","stage":"transport","last_error":"link_loss",
+            "state":"Tracking","samples":1,"losses":1}));
+    inbox.trace.snapshot = Some(report);
+    inbox.set_view(false);
+    assert!(inbox.trace.snapshot.is_none());
+    assert_eq!(inbox.trace.losses, 0);
 }
 
 #[cfg(all(test, debug_assertions))]
@@ -287,6 +300,20 @@ pub struct Inbox {
 }
 
 impl Inbox {
+    #[cfg(debug_assertions)]
+    pub fn report(&self, link: Link, test: bool) -> String {
+        let error = match link {
+            Link::Stale => Some("stale"),
+            _ if self.trace.losses > 0 => Some("link_loss"),
+            _ => None,
+        };
+        serde_json::json!({
+            "status": if test { "test" } else if link == Link::Tracking { "healthy" } else { "degraded" },
+            "stage": "transport", "last_error": error,
+            "state": format!("{link:?}"), "samples": self.trace.samples, "losses": self.trace.losses
+        }).to_string()
+    }
+
     pub fn set_view(&mut self, active: bool) -> Option<u64> {
         if self.active == active {
             return None;

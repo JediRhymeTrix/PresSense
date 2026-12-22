@@ -12,6 +12,12 @@ From a PowerShell 7 prompt in this checkout, use `pwsh -NoProfile -File tools/de
 
 The JSON summary reports compiled native units and build plus self-test time. The count excludes Rust compilation. Source changes rebuild the affected C++ units. Header or version changes invalidate the native set. Cargo handles Rust changes. Use a fresh build directory if you change toolchains or native flags. Relaunch to pick up changes. No live patching. This loop builds the Windows agent and desktop only. The separate ONNX worker, setup resources and firmware still need their dedicated build and release checks.
 
+## One-shot inspection
+
+Run `pwsh -NoProfile -File tools/dev.ps1 inspect` for the isolated build and self-test summary followed by one JSON transport snapshot. The built debug desktop accepts `--inspect-replay` alone. It runs the fixture through the desktop inbox and exits without loading a profile. Test status describes synthetic traffic. The final disconnect is intentional. Rerun for fresh data. No listener, background polling, hot reload or production attachment.
+
+In focused debug Live telemetry, select **Trace radar for 15 seconds** then **Inspect transport** for an in-memory snapshot. Link state is current at inspection. Counts and loss history cover only the bounded trace. Stale state takes precedence over prior loss. Clearing the trace clears the snapshot. No identifiers, profiles or frame payloads appear in JSON. Direct serial reads are excluded. They would require separate authorization, an unused port and verified control-line safety.
+
 ## Observing an existing debug session
 
 Debug desktops have an optional **Trace radar for 15 seconds** button in focused Live telemetry when that session already owns a running agent. It observes the existing subscription only. It does not attach to an already running release, open a port, send a heartbeat query, change controls or initiate monitoring. Do not run a second reader. Only an authorized operator should start a live session, separately from this offline loop.

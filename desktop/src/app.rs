@@ -1145,11 +1145,19 @@ impl Desktop {
                 if ui.button("Trace radar for 15 seconds").clicked() {
                     if let Ok(mut inbox) = live.inbox.lock() { inbox.trace.begin(now); }
                 }
+                if ui.button("Inspect transport").clicked() {
+                    if let Ok(mut inbox) = live.inbox.lock() {
+                        inbox.trace.snapshot = Some(inbox.report(link, false));
+                    }
+                }
                 if ui.button("Stop and clear trace").clicked() {
                     if let Ok(mut inbox) = live.inbox.lock() { inbox.trace.clear(); }
                 }
             });
             if let Ok(trace) = live.inbox.lock().map(|inbox| inbox.trace.clone()) {
+                if let Some(snapshot) = &trace.snapshot {
+                    ui.monospace(snapshot);
+                }
                 if trace.recording(now) {
                     ctx.request_repaint_after(Duration::from_secs(1));
                     muted(ui, "Observing decoded reports. Leaving this view clears the trace.");

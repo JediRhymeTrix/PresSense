@@ -274,7 +274,37 @@ fn run(args: Args) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
+#[cfg(debug_assertions)]
+fn inspect_replay() -> Result<String, ()> {
+    let agent = std::env::current_exe().map_err(|_| ())?
+        .with_file_name(format!("pressense{}", std::env::consts::EXE_SUFFIX));
+    let mut inbox = telemetry::Inbox::default();
+    let epoch = inbox.set_view(true).ok_or(())?;
+    let start = Instant::now();
+    inbox.trace.begin(start);
+    let mut now = start;
+    for (ms, event) in native::replay(&agent).map_err(|_| ())? {
+        if ms >= 15_000 || !inbox.trace.recording(now) { break; }
+        now = start + Duration::from_millis(ms);
+        inbox.accept(epoch, now, event);
+    }
+    if inbox.trace.rows.is_empty() { return Err(()); }
+    let link = inbox.sensor.view(now, Duration::from_millis(500)).0;
+    Ok(inbox.report(link, true))
+}
+
 fn main() {
+    #[cfg(debug_assertions)]
+    if std::env::args_os().skip(1).eq([std::ffi::OsString::from("--inspect-replay")]) {
+        match inspect_replay() {
+            Ok(report) => println!("{report}"),
+            Err(()) => {
+                println!("{}", serde_json::json!({"status":"degraded","stage":"replay","last_error":"unavailable"}));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let args = match options(std::env::args_os().skip(1)) {
         Ok(Some(args)) => args,
         Ok(None) => return,

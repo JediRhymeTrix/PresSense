@@ -1,6 +1,6 @@
 # Development only. Run with PowerShell 7 on Windows x64.
 [CmdletBinding()]
-param([ValidateSet('status','check','demo','trace','doctor')][string]$Mode='check')
+param([ValidateSet('inspect','status','check','demo','trace','doctor')][string]$Mode='check')
 $ErrorActionPreference='Stop'
 $repo=(Resolve-Path "$PSScriptRoot\..").Path
 $root=Join-Path $env:LOCALAPPDATA 'PresSenseDev'
@@ -76,6 +76,18 @@ try {
     if ($process.ExitCode -ne 0) {throw 'Replay self-test failed. See check.err.'}
     [ordered]@{version=$version;compiled=$compiled;elapsed_ms=$timer.ElapsedMilliseconds;replay='passed'} | ConvertTo-Json -Compress
     switch ($Mode) {
+        inspect {
+            $info=[Diagnostics.ProcessStartInfo]::new($desktop,'--inspect-replay')
+            $info.UseShellExecute=$false
+            $info.CreateNoWindow=$true
+            $info.RedirectStandardOutput=$true
+            $child=[Diagnostics.Process]::Start($info)
+            try {
+                if (!$child.WaitForExit(15000)) { $child.Kill($true); throw 'Inspection timed out' }
+                $child.StandardOutput.ReadToEnd()
+                if ($child.ExitCode) {throw 'Inspection failed'}
+            } finally { $child.Dispose() }
+        }
         check {
             python -B tests/portable_smoke.py $bin
             if ($LASTEXITCODE) {throw 'Portable smoke failed'}
