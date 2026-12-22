@@ -1878,7 +1878,7 @@ impl Desktop {
             muted(ui, "Cycling is unavailable because Shortcuts cannot verify the current input.");
         }
         if self.input_targets != self.input_draft {
-            muted(ui, "Draft only. Save input targets to register these shortcuts.");
+            muted(ui, "Input edits apply after saving. Discard restores all slots to their saved values.");
             let keys = inputs::bindings(&self.active_keys, &self.input_draft);
             if let Err(error) = inputs::validate_targets(&self.input_draft).and_then(|_| shortcuts::validate(&keys)) {
                 ui.label(RichText::new(error).color(AMBER));
@@ -1895,6 +1895,13 @@ impl Desktop {
                 egui::Button::new("Save input targets")).clicked()
             {
                 self.commit_inputs(ctx);
+            }
+            if ui.add_enabled(!busy && self.input_targets != self.input_draft,
+                egui::Button::new("Discard input changes")).clicked()
+            {
+                self.input_draft.clone_from(&self.input_targets);
+                self.recorder.cancel();
+                self.input_report = "Unsaved input changes discarded.".into();
             }
             let slot = self.input_slot;
             let saved = &self.input_targets[slot];
@@ -2524,6 +2531,113 @@ fn graph(ui: &mut egui::Ui, reading: Option<Reading>) {
 #[cfg(test)]
 mod profile_tests {
     use super::*;
+
+    fn click_control(
+        ctx: &egui::Context,
+        label: &str,
+        mut render: impl FnMut(&mut egui::Ui, &egui::Context),
+    ) {
+        use egui::{Event, Modifiers, PointerButton, Pos2};
+        let mut draw = |pointer: Option<(Pos2, bool)>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(840., 1200.))),
+                ..Default::default()
+            };
+            if let Some((pos, pressed)) = pointer {
+                input.events.push(Event::PointerMoved(pos));
+                input.events.push(Event::PointerButton {
+                    pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+                });
+            }
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| render(ui, ctx));
+            })
+        };
+        draw(None);
+        let point = draw(None).shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == label =>
+                Some(text.pos + egui::vec2(4., 5.)),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing {label}"));
+        draw(Some((point, true)));
+        draw(Some((point, false)));
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "macos"))]
+    fn discard_input_changes_restores_saved_and_empty_slots_without_saving() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path().join("no-agent"), temp.path().join("profile"), true);
+        let ctx = egui::Context::default();
+        let mut app = Desktop::new(&ctx, paths, PathBuf::new(), false, false);
+        let mut saved = Targets::default();
+        saved[0].label = "Saved desk".into();
+        saved[0].shortcut = "Ctrl+Alt+F8".into();
+        if cfg!(windows) {
+            saved[0].monitor = r"\\?\DISPLAY#FIXTURE".into();
+            saved[0].destination = "0F".into();
+        } else {
+            saved[0].destination = "Office DisplayPort".into();
+        }
+        inputs::save(&app.input_path, &saved).unwrap();
+        let before = std::fs::read(&app.input_path).unwrap();
+        app.input_targets.clone_from(&saved);
+        app.input_draft.clone_from(&saved);
+        app.input_draft[0].label = "Edited draft".into();
+        app.input_draft[0].shortcut.clear();
+        app.input_slot = 1;
+        app.input_draft[1] = saved[0].clone();
+        app.input_draft[1].label = "New unsaved target".into();
+        let keys = app.active_keys.clone();
+        let epoch = app.input_epoch;
+
+        click_control(&ctx, "Discard input changes", |ui, ctx| app.input_settings(ui, ctx));
+
+        assert!(app.input_draft == saved && app.input_targets == saved);
+        assert_eq!(app.input_slot, 1);
+        assert_eq!(app.input_epoch, epoch);
+        assert_eq!(app.active_keys, keys);
+        assert_eq!(std::fs::read(&app.input_path).unwrap(), before);
+        assert!(app.input_task.is_none() && app.registered_keys.is_none());
+    }
+
+    #[test]
+    fn effects_options_and_curve_reset_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path().join("no-agent"), temp.path().join("profile"), true);
+        let ctx = egui::Context::default();
+        let mut app = Desktop::new(&ctx, paths.clone(), PathBuf::new(), false, false);
+        for (key, label) in [
+            ("linear", "Linear"), ("ease", "Ease in/out"), ("crt", "CRT"),
+            ("spiral", "Spiral"), ("wave", "Wave"), ("flicker", "Flicker"),
+            ("instant", "Instant"), ("dissolve", "Dissolve"),
+        ] {
+            let prior = app.profile.value("animation").to_owned();
+            click_control(&ctx, &prior, |ui, ctx| app.effects(ui, ctx));
+            click_control(&ctx, label, |ui, ctx| app.effects(ui, ctx));
+            assert_eq!(app.profile.value("animation"), key);
+        }
+        click_control(&ctx, "Use distance for transition intensity", |ui, ctx| app.effects(ui, ctx));
+        assert_eq!(app.profile.value("target"), "distance");
+        app.profile.set("effect_curve", "0,150,550,800,1000");
+        click_control(&ctx, "Custom effect curve", |ui, ctx| app.effects(ui, ctx));
+        click_control(&ctx, "Reset curve", |ui, ctx| app.effects(ui, ctx));
+        assert_eq!(app.profile.value("effect_curve"), "0,250,500,750,1000");
+        app.profile.set("effect_black_point", 27);
+
+        save_settings(&paths, &app.profile.0, &app.prefs, |file, groups| {
+            assert!(groups.is_empty());
+            assert_eq!(std::fs::read_to_string(file).unwrap(), app.profile.0);
+            Ok(())
+        }, |_| Ok(())).unwrap();
+
+        let reopened = Desktop::new(&ctx, paths, PathBuf::new(), false, false);
+        assert_eq!(reopened.profile.value("animation"), "dissolve");
+        assert_eq!(reopened.profile.value("target"), "distance");
+        assert_eq!(reopened.profile.value("effect_curve"), "0,250,500,750,1000");
+        assert_eq!(reopened.profile.number("effect_black_point"), 27);
+        assert!(reopened.live.is_none());
+    }
 
     #[test]
     #[cfg(windows)]
