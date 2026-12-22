@@ -118,6 +118,17 @@ fn smoke(paths: &native::Paths, fixture: Option<&Path>) -> Result<(), String> {
         return Err("Expected a fresh portable self-test directory".into());
     }
     inputs::smoke(&paths.agent)?;
+    #[cfg(target_os = "macos")]
+    for operation in ["camera-test", "camera-snapshot"] {
+        // Invalid sensitivity must fail before requesting permission or opening a camera.
+        let result = native::command(&paths.agent)
+            .args([operation, &"0".repeat(64), "101"])
+            .output()
+            .map_err(|error| error.to_string())?;
+        if result.status.code() != Some(2) {
+            return Err(format!("{operation} did not reject invalid sensitivity."));
+        }
+    }
     println!("Desktop replay, presence ownership, native preset preview and input guards passed");
     if let Some(fixture) = fixture {
         pipe_test(fixture)?;

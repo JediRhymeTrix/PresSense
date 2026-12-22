@@ -172,6 +172,7 @@ pub struct Desktop {
     live: Option<Live>,
     replay: Option<Replay>,
     ports: Vec<String>,
+    display_choices: Vec<(String, String)>,
     displays: String,
     tray: Option<Tray>,
     tray_rx: mpsc::Receiver<Action>,
@@ -243,7 +244,7 @@ fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
 }
 
 #[cfg(windows)]
-fn pick_file() -> Option<String> {
+fn pick_file(_notice: &mut String) -> Option<String> {
     use windows_sys::Win32::UI::Controls::Dialogs::*;
     let mut buffer = vec![0u16; 32768];
     let mut dialog = OPENFILENAMEW {
@@ -256,6 +257,83 @@ fn pick_file() -> Option<String> {
     // This synchronous API borrows the UTF-16 buffer for the duration of the call.
     if unsafe { GetOpenFileNameW(&mut dialog) } == 0 { return None; }
     String::from_utf16(&buffer[..buffer.iter().position(|&c| c == 0)?]).ok()
+}
+
+#[cfg(any(not(windows), test))]
+fn picked_path(bytes: &[u8]) -> Option<String> {
+    let line = std::str::from_utf8(bytes).ok()?;
+    let path = line.strip_suffix('\n').unwrap_or(line);
+    (path.starts_with('/') && !path.chars().any(char::is_control)).then(|| path.to_owned())
+}
+
+#[cfg(not(windows))]
+fn pick_file(notice: &mut String) -> Option<String> {
+    // Fixed OS commands only. Never interpolate paths or run a shell.
+    let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
+        ("/usr/bin/osascript", &["-e", "POSIX path of (choose file)"])
+    } else if Path::new("/usr/bin/kdialog").is_file() {
+        ("/usr/bin/kdialog", &["--getopenfilename"])
+    } else {
+        ("/usr/bin/zenity", &["--file-selection"])
+    };
+    match std::process::Command::new(program).args(args).output() {
+        Ok(out) if out.status.success() => {
+            let selected = picked_path(&out.stdout);
+            if selected.is_none() { *notice = "Choose a single file with a valid path.".into(); }
+            selected
+        }
+        Ok(_) => None, // Cancel leaves the previous selection intact.
+        Err(_) => {
+            *notice = if cfg!(target_os = "macos") {
+                "Could not open the macOS file chooser."
+            } else { "File selection requires KDialog or Zenity in /usr/bin." }.into();
+            None
+        }
+    }
+}
+
+#[test]
+fn picker_accepts_only_one_absolute_path_and_preserves_spaces() {
+    assert_eq!(picked_path(b"/a folder/a file \n").as_deref(), Some("/a folder/a file "));
+    for bad in ["", "relative", "/a\n/b\n", "/a\0b"] {
+        assert!(picked_path(bad.as_bytes()).is_none());
+    }
+}
+
+fn unix_displays(text: &str, mac: bool) -> Vec<(String, String)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let Some((id, detail)) = line.split_once(if mac { "  " } else { "  DPMS " }) else { continue };
+        if id.is_empty() || id.trim() != id || id == "(unnamed)" || id.chars().any(char::is_control) { continue; }
+        let key = if mac { id.to_ascii_lowercase() } else { id.to_owned() };
+        if !seen.insert(key) { return Vec::new(); }
+        if mac {
+            if id.len() != 36 || !id.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }
+            }) { continue; }
+            if let Some(name) = detail.strip_suffix("  SDR candidate") {
+                rows.push((format!("{} (Display {})", name, rows.len() + 1), id.to_owned()));
+            }
+        } else if matches!(detail, "on" | "off" | "standby" | "suspend") {
+            rows.push((format!("{id} ({detail})"), id.to_owned()));
+        }
+    }
+    rows
+}
+
+#[test]
+fn unix_picker_uses_exact_supported_outputs() {
+    let lines = "DP-1  DPMS on\nDP-2  DPMS unavailable\n(unnamed)  DPMS on\nHDMI-A-1  DPMS off";
+    let rows = unix_displays(lines, false);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].1, "HDMI-A-1");
+    assert!(unix_displays(&format!("{lines}\nDP-1  DPMS unavailable"), false).is_empty());
+    let id = "ABCD1234-0000-0000-0000-000000000000";
+    let mac = format!("{id}  Office display  SDR candidate");
+    assert_eq!(unix_displays(&mac, true)[0].1, id);
+    assert!(unix_displays(&format!("{mac}\n{}", mac.to_lowercase()), true).is_empty());
+    assert!(unix_displays(&mac.replace("SDR candidate", "mirrored or EDR"), true).is_empty());
 }
 
 fn choose(ui: &mut egui::Ui, id: &str, value: &mut String, rows: &[(String, String)]) {
@@ -391,7 +469,7 @@ impl Desktop {
             DEFAULT_PROFILE.into()
         }));
         let (send, tray_rx) = mpsc::channel();
-        Tray::bind(ctx, send.clone());
+        if !cfg!(test) { Tray::bind(ctx, send.clone()); }
         let login = !paths.portable && platform::login_enabled();
         let mut app = Self {
             paths,
@@ -428,6 +506,7 @@ impl Desktop {
             hidden: false,
             closing: false,
             ports: Vec::new(),
+            display_choices: Vec::new(),
             displays: String::new(),
             preview: Vec::new(),
             preview_index: 0,
@@ -441,6 +520,7 @@ impl Desktop {
             wizard: Wizard::default(),
             check: None,
         };
+        if cfg!(test) { return app; }
         app.apply_tray();
         app.apply_shortcuts(ctx);
         app.refresh_tray();
@@ -1550,8 +1630,7 @@ impl Desktop {
             if self.channel != previous {
                         self.candidate = None;
             }
-            #[cfg(windows)]
-            let folder_changed = ui.button("Choose feed manifest.json").clicked() && pick_file().is_some_and(|file| {
+            let folder_changed = ui.button("Choose feed manifest.json").clicked() && pick_file(&mut self.notice).is_some_and(|file| {
                 let path = Path::new(&file);
                 if path.file_name() == Some(std::ffi::OsStr::new("manifest.json")) {
                     if let Some(parent) = path.parent() {
@@ -1562,13 +1641,9 @@ impl Desktop {
                 self.notice = "Select manifest.json from the signed feed.".into();
                 false
             });
-            #[cfg(windows)]
             ui.label(&self.feed);
-            #[cfg(not(windows))]
-            let folder_changed = ui.text_edit_singleline(&mut self.feed).changed();
             ui.label("Trusted Ed25519 public key");
-            #[cfg(windows)]
-            let key_changed = ui.button("Choose trusted public key file").clicked() && pick_file().is_some_and(|file| {
+            let key_changed = ui.button("Choose trusted public key file").clicked() && pick_file(&mut self.notice).is_some_and(|file| {
                 let Some(bytes) = native::read(Path::new(&file), 128).ok().flatten() else {
                     self.notice = "Choose a public key file containing 64 hexadecimal characters.".into();
                     return false;
@@ -1581,16 +1656,8 @@ impl Desktop {
                 self.key = value.into();
                 true
             });
-            #[cfg(windows)]
             muted(ui, "Obtain the public key separately from the feed and verify it before checking updates.");
-            #[cfg(windows)]
             ui.monospace(&self.key);
-            #[cfg(not(windows))]
-            let key_changed = ui.add(
-                egui::TextEdit::singleline(&mut self.key)
-                    .hint_text("64 hex characters, obtained separately")
-                    .desired_width(f32::INFINITY),
-            ).changed();
             if folder_changed || key_changed {
                         self.candidate = None;
                 self.check = None;
@@ -1888,20 +1955,9 @@ impl Desktop {
                 muted(ui, "Select the Wayland output names from List displays. Direct power is off by default. Plasma handles OS idle when the protocol, session, or selected outputs cannot be verified.");
             }
             muted(ui, "Use a direct host USB port for first setup. Recheck when moving to a hub or monitor KVM. An unverified route uses OS idle without shading.");
-            if cfg!(windows) || cfg!(target_os = "macos") {
-                let mut rows = if cfg!(windows) {
-                    inputs::monitors(&self.displays)
-                } else {
-                    self.displays.lines().filter_map(|line| {
-                        let (uuid, name) = line.split_once("  ")?;
-                        (uuid.len() == 36 && name.ends_with("SDR candidate"))
-                            .then(|| (format!("{name} ({})", uuid.chars().take(6).collect::<String>()), uuid.into()))
-                    }).collect()
-                };
-                rows.insert(0, ("No single display".into(), String::new()));
-                choose(ui, "overlay-monitor", &mut self.prefs.overlay, &rows);
-            } else {
-                ui.text_edit_singleline(&mut self.prefs.overlay);
+            choose(ui, "overlay-monitor", &mut self.prefs.overlay, &self.display_choices);
+            if !self.prefs.overlay.is_empty() && ui.button("Clear single display").clicked() {
+                self.prefs.overlay.clear();
             }
             if ui
                 .add_enabled(
@@ -1910,25 +1966,33 @@ impl Desktop {
                 )
                 .clicked()
             {
+                self.display_choices.clear();
+                self.displays.clear();
                 match native::output(native::command(&self.paths.agent).arg("monitors")) {
-                    Ok(out) => self.displays = String::from_utf8_lossy(&out.stdout).into_owned(),
+                    Ok(out) if out.status.success() => {
+                        let text = std::str::from_utf8(&out.stdout).unwrap_or_default();
+                        self.display_choices = if cfg!(windows) {
+                            inputs::monitors(text)
+                        } else { unix_displays(text, cfg!(target_os = "macos")) };
+                        if self.display_choices.is_empty() {
+                            self.displays = "No unambiguous supported outputs found. Check the display connection and session.".into();
+                        }
+                    }
+                    Ok(_) => self.displays = "Display discovery failed. Check the desktop session.".into(),
                     Err(error) => self.notice = error,
                 }
             }
             ui.label("Display group manifest");
-            #[cfg(windows)]
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Choose displays.conf").clicked() {
-                    if let Some(file) = pick_file() { self.prefs.groups = file; }
+                    if let Some(file) = pick_file(&mut self.notice) { self.prefs.groups = file; }
                 }
                 if !self.prefs.groups.is_empty() {
                     ui.label(Path::new(&self.prefs.groups).file_name().unwrap_or_default().to_string_lossy().as_ref());
                     if ui.button("Clear group").clicked() { self.prefs.groups.clear(); }
                 }
             });
-            #[cfg(not(windows))]
-            ui.text_edit_singleline(&mut self.prefs.groups);
-            muted(ui, "Use either a single display ID or a group manifest. A manifest selects each display explicitly.");
+            muted(ui, "Choose either a single display or a group manifest. A manifest selects each display explicitly.");
             if ui
                 .add_enabled(
                     !self.prefs.groups.is_empty(),
@@ -2396,6 +2460,49 @@ fn graph(ui: &mut egui::Ui, reading: Option<Reading>) {
 #[cfg(test)]
 mod profile_tests {
     use super::*;
+
+    #[test]
+    #[cfg(any(windows, target_os = "macos"))]
+    fn isolated_input_and_camera_controls_keep_legacy_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path().join("no-agent"), temp.path().join("empty"), true);
+        let ctx = egui::Context::default();
+        let mut app = Desktop::new(&ctx, paths, PathBuf::new(), false, false);
+        let path = r"\\?\DISPLAY#FIXTURE";
+        let destination = if cfg!(windows) { "0F" } else { "Office DisplayPort" };
+        let legacy = serde_json::json!({
+            "label":"Desk", "monitor":if cfg!(windows) { path } else { "" },
+            "destination":destination, "shortcut":"Ctrl+Alt+F8"
+        });
+        app.input_targets[0] = serde_json::from_value(legacy.clone()).unwrap();
+        inputs::validate_targets(&app.input_targets).unwrap();
+        app.input_draft = app.input_targets.clone();
+        app.discovery.monitors = inputs::monitors(r"Office  \\.\DISPLAY1  SDR  \\?\DISPLAY#FIXTURE");
+        app.discovery.scanned = path.into();
+        app.discovery.choices = if cfg!(windows) {
+            inputs::choices("Advertised VCP 0x60 values: 0f 11 12 1b", true)
+        } else {
+            inputs::choices("Office DisplayPort\nOffice USB-C", false)
+        };
+        app.cameras.push(("fixture".into(), "Desk camera".into()));
+        for width in [700., 980.] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1600.))),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.input_settings(ui, ctx);
+                    app.camera_settings(ui, ctx);
+                    assert!(ui.min_rect().width() <= width);
+                });
+            });
+            assert!(!output.shapes.is_empty());
+        }
+        assert_eq!(serde_json::to_value(&app.input_draft[0]).unwrap(), legacy);
+        assert!(app.input_task.is_none() && app.camera_task.is_none() && app.live.is_none());
+        assert!(!app.paths.root.exists());
+    }
 
     #[test]
     fn rejected_settings_keep_shortcuts_and_profile() {
