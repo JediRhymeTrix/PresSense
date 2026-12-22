@@ -134,7 +134,13 @@ jobs:
             } else {
               Copy-Item "desktop/tuning/target/release/pressense-tune" "$package/"
             }
-            Copy-Item "docs/desktop-tuning.md", "docs/qa/ui-combined-acceptance.md" "$package/"
+            New-Item -ItemType Directory "$package/qa" | Out-Null
+            Copy-Item "docs/desktop-tuning.md" "$package/"
+            Copy-Item "docs/qa/ui-combined-acceptance.md" "$package/qa/"
+            $checkout = (git rev-parse HEAD).Trim()
+            if ($LASTEXITCODE -ne 0 -or $checkout -ne $env:GITHUB_SHA) { throw "Unexpected UI preview checkout" }
+            @("commit=$checkout", "platform=$env:RUNNER_OS", "arch=$env:RUNNER_ARCH", "kind=private-ui-preview") |
+              Set-Content -Encoding ascii "$package/BUILD-INFO.txt"
           }
           if ($IsMacOS) {
             bash .github/scripts/package-macos.sh "$package"
@@ -147,13 +153,15 @@ jobs:
           if ($IsWindows) {
             Copy-Item "$nativeDir/camera" -Destination $package -Recurse
             Copy-Item "docs/camera-presence.md" $package
-            Compress-Archive -Path $package -DestinationPath "PresSense-windows-x64.zip"
-            Expand-Archive -Path "PresSense-windows-x64.zip" -DestinationPath $extracted
+            $archive = "PresSense-windows-x64.zip"
+            Compress-Archive -Path $package -DestinationPath $archive
+            Expand-Archive -Path $archive -DestinationPath $extracted
           } else {
             $platform = if ($IsMacOS) { "macos-arm64" } else { "linux-x64" }
-            tar -czf "PresSense-$platform.tar.gz" PresSense-portable
+            $archive = "PresSense-$platform.tar.gz"
+            tar -czf $archive PresSense-portable
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            tar -xzf "PresSense-$platform.tar.gz" -C $extracted
+            tar -xzf $archive -C $extracted
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           $relativeApp = if ($IsMacOS) { "PresSense-portable/PresSense.app/Contents/MacOS/pressense-desktop" } else { "PresSense-portable/pressense-desktop$ext" }
@@ -203,6 +211,13 @@ jobs:
             $env:PATH = $originalPath
           }
           if ($env:INCLUDE_TUNING -eq 'true') {
+            $packaged = Join-Path $extracted "PresSense-portable"
+            $identity = Get-Content "$packaged/BUILD-INFO.txt"
+            if ($identity -notcontains "commit=$env:GITHUB_SHA" -or -not (Test-Path "$packaged/qa/ui-combined-acceptance.md")) {
+              throw "The extracted preview is missing candidate identification or acceptance instructions"
+            }
+            $digest = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+            "$digest  $archive" | Set-Content -Encoding ascii "UI-PREVIEW-SHA256SUMS.txt"
             if ($IsWindows) {
               $tune = Join-Path $extracted "PresSense-portable/support/pressense-tune.exe"
               $native = $packagedAgent
@@ -230,6 +245,7 @@ jobs:
           path: |
             PresSense-windows-x64.zip
             PresSense-*.tar.gz
+            UI-PREVIEW-SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
   firmware:

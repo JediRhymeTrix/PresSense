@@ -1,6 +1,6 @@
 # PresSense combined UI and maintenance acceptance
 
-The private `ui/presence-tuning` branch starts at maintenance commit `dd40208fe522d9aacdb47c03203c6a507dba1a09`. Run the combined package once on NightHawk after exact-commit Windows and macOS CI. Use the artifact URL from the candidate's CI run and record its SHA, archive hash, OS and profile mode. Keep a backup of the active profile and package. No earlier attended pass is required.
+The private `ui/presence-tuning` branch starts at maintenance commit `dd40208fe522d9aacdb47c03203c6a507dba1a09`. Run the combined package once on NightHawk after exact-commit Windows and macOS CI. Use the candidate's CI artifact and check its inner archive against `UI-PREVIEW-SHA256SUMS.txt` from that artifact. Read `BUILD-INFO.txt` after extraction and record its commit, plus OS and profile mode. Keep a backup of the active profile and package. No earlier attended pass is required.
 
 ## Automated evidence
 
