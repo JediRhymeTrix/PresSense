@@ -1,0 +1,10 @@
+# Duplicate an already-lost report, then reconnect twice in the same tick.
+10 disconnect
+11 tick
+12 disconnect
+20 connect
+20 disconnect
+20 connect
+20 disconnect
+30 connect
+31 tick

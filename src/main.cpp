@@ -101,8 +101,11 @@ int replay(const char* path, Config config, bool record_steps, bool desktop, boo
     SensorSession sensor(agent);
     auto generation = sensor.connect(0);
     DesktopBridge bridge(desktop);
+    Link last_link = Link::lost;
     const auto emit = [&](Millis now, Link event) {
-        if (!desktop) return;
+        // EOF and repeated disconnect records can report the same loss.
+        if (!desktop || (event == Link::lost && last_link == Link::lost)) return;
+        last_link = event;
         bridge.event(now, event);
         bridge.drain(std::cout);
     };
