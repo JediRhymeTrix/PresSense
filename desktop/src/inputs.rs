@@ -262,6 +262,79 @@ pub struct Discovery {
     pub scanned: String,
     pub choices: Vec<(String, String)>,
     pub pending: Option<String>,
+    monitor_result: Option<Result<(), String>>,
+}
+
+impl Discovery {
+    pub fn finish_monitors(&mut self, result: Result<String, String>) {
+        self.monitors.clear();
+        self.monitor_result = Some(result.map(|listing| {
+            self.monitors = monitors(&listing);
+        }));
+    }
+
+    pub fn has_monitor(&self, path: &str) -> bool {
+        self.monitors.iter().any(|(_, key)| key == path)
+    }
+
+    pub fn monitor_hint(&self, selected: &str) -> String {
+        if self.pending.as_deref() == Some("") {
+            return "Looking for active monitors…".into();
+        }
+        match &self.monitor_result {
+            None => "Refresh monitors to find connected displays.".into(),
+            Some(Err(error)) => format!("Could not list monitors. {error}"),
+            Some(Ok(())) if self.monitors.is_empty() =>
+                "No unique, active, non-cloned monitors found. Check the connection and refresh.".into(),
+            Some(Ok(())) => {
+                let count = self.monitors.len();
+                let next = if self.has_monitor(selected) {
+                    if self.scanned != selected {
+                        "Scan inputs for the selected monitor."
+                    } else if self.choices.is_empty() {
+                        "Review the scan result below."
+                    } else {
+                        "Choose an advertised input below."
+                    }
+                } else if selected.is_empty() {
+                    "Choose one below to enable Scan inputs."
+                } else {
+                    "The saved monitor is unavailable. Choose a connected monitor to scan."
+                };
+                let noun = if count == 1 { "monitor" } else { "monitors" };
+                format!("Found {count} {noun}. {next}")
+            }
+        }
+    }
+}
+
+#[test]
+fn monitor_refresh_reports_each_result_and_requires_selection() {
+    let mut discovery = Discovery::default();
+    let path = r"\\?\DISPLAY#FIXTURE";
+    let listing = r"Office  \\.\DISPLAY1  SDR  \\?\DISPLAY#FIXTURE";
+    assert!(!discovery.has_monitor(""));
+    assert!(discovery.monitor_hint("").contains("Refresh monitors"));
+
+    discovery.pending = Some(String::new());
+    assert_eq!(discovery.monitor_hint(""), "Looking for active monitors…");
+    discovery.pending = None;
+    discovery.finish_monitors(Ok(listing.into()));
+    assert_eq!(discovery.monitor_hint(""), "Found 1 monitor. Choose one below to enable Scan inputs.");
+    assert!(!discovery.has_monitor(""));
+    assert!(discovery.monitor_hint(r"\\?\DISPLAY#OLD").contains("saved monitor is unavailable"));
+    assert!(discovery.has_monitor(path));
+    assert_eq!(discovery.monitor_hint(path), "Found 1 monitor. Scan inputs for the selected monitor.");
+
+    discovery = Discovery::default();
+    discovery.finish_monitors(Ok(String::new()));
+    assert!(discovery.monitor_hint("").contains("No unique, active, non-cloned monitors"));
+    assert!(!discovery.has_monitor(path));
+
+    discovery.finish_monitors(Ok(listing.into()));
+    discovery.finish_monitors(Err("Read-only input check timed out.".into()));
+    assert!(discovery.monitor_hint("").contains("Could not list monitors. Read-only input check timed out."));
+    assert!(!discovery.has_monitor(path));
 }
 
 pub fn monitors(text: &str) -> Vec<(String, String)> {

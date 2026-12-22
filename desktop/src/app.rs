@@ -1775,17 +1775,26 @@ impl Desktop {
         let refresh = if cfg!(windows) { "Refresh monitors" } else { "Refresh Shortcuts" };
         if ui.add_enabled(!busy, egui::Button::new(refresh)).clicked() {
             self.discovery = Default::default();
+            self.input_report.clear();
             self.input_job(ctx, inputs::list_displays);
-            if self.input_task.is_some() { self.discovery.pending = Some(String::new()); }
+            if self.input_task.is_some() {
+                self.discovery.pending = Some(String::new());
+            } else if cfg!(windows) {
+                let error = std::mem::take(&mut self.input_report);
+                self.discovery.finish_monitors(Err(if error.is_empty() { "Try again.".into() } else { error }));
+            }
         }
         let path = self.input_draft[self.input_slot].monitor.clone();
-        let available = self.discovery.monitors.iter().any(|(_, key)| key == &path);
+        let available = self.discovery.has_monitor(&path);
         let target = &mut self.input_draft[self.input_slot];
         let previous_path = target.monitor.clone();
         if cfg!(windows) {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Monitor");
-                choose(ui, "input-monitor", &mut target.monitor, &self.discovery.monitors);
+            ui.add(egui::Label::new(self.discovery.monitor_hint(&path)).wrap());
+            ui.add_enabled_ui(!self.discovery.monitors.is_empty(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Monitor");
+                    choose(ui, "input-monitor", &mut target.monitor, &self.discovery.monitors);
+                });
             });
             if target.monitor != previous_path {
                 target.destination.clear();
@@ -1796,10 +1805,13 @@ impl Desktop {
         if cfg!(windows) { ui.strong("2. Discover inputs"); }
         let scan = cfg!(windows) && ui.add_enabled(!busy && available && target.monitor == path,
             egui::Button::new("Scan inputs (read only)")).clicked();
-        if busy || scan {
-            muted(ui, "Checking monitor input control.");
-        } else if !self.input_report.is_empty() {
-            ui.add(egui::Label::new(&self.input_report).wrap());
+        let refreshing_monitors = cfg!(windows) && self.discovery.pending.as_deref() == Some("");
+        if !refreshing_monitors {
+            if busy || scan {
+                muted(ui, "Checking monitor input control.");
+            } else if !self.input_report.is_empty() {
+                ui.add(egui::Label::new(&self.input_report).wrap());
+            }
         }
         ui.strong(if cfg!(windows) { "3. Choose a destination" } else { "2. Choose a Shortcut" });
         let ready = !cfg!(windows) || (available && self.discovery.scanned == target.monitor && target.monitor == path);
@@ -1810,9 +1822,11 @@ impl Desktop {
             choose(ui, "input-destination", &mut target.destination, rows);
         });
         if !can_choose {
-            muted(ui, if !cfg!(windows) { "Refresh Shortcuts and choose a uniquely named action." }
-                else if !available { "Refresh monitors and select a connected display first." }
-                else { "Use Scan inputs above. If no inputs appear, check DDC/CI on the monitor." });
+            if !cfg!(windows) {
+                muted(ui, "Refresh Shortcuts and choose a uniquely named action.");
+            } else if available && !busy && !scan {
+                muted(ui, "Use Scan inputs above. If no inputs appear, check DDC/CI on the monitor.");
+            }
         } else if cfg!(windows) {
             muted(ui, "Port names are suggestions. Verify the physical source before switching.");
         }
@@ -2227,14 +2241,12 @@ impl eframe::App for Desktop {
         }) {
             self.input_task = None;
             self.input_report = match self.discovery.pending.take() {
+                Some(path) if path.is_empty() && cfg!(windows) => {
+                    self.discovery.finish_monitors(result);
+                    String::new()
+                }
                 Some(path) if path.is_empty() => match result {
                     Err(error) => error,
-                    Ok(list) if cfg!(windows) => {
-                        self.discovery.monitors = inputs::monitors(&list);
-                        if self.discovery.monitors.is_empty() {
-                            "No unique, active, non-cloned displays found.".into()
-                        } else { "Choose the monitor, then scan inputs.".into() }
-                    }
                     Ok(list) => {
                         self.discovery.choices = inputs::choices(&list, false);
                         "Only uniquely named Shortcuts are available. Verify the action in Shortcuts.".into()
@@ -2522,10 +2534,6 @@ mod profile_tests {
         let ctx = egui::Context::default();
         let mut app = Desktop::new(&ctx, paths, PathBuf::new(), false, false);
         let path = r"\\?\DISPLAY#FIXTURE";
-        app.discovery.monitors = inputs::monitors(r"Office  \\.\DISPLAY1  SDR  \\?\DISPLAY#FIXTURE");
-        app.input_draft[0].monitor = path.into();
-        app.discovery.scanned = path.into();
-        app.discovery.choices = inputs::choices("Advertised VCP 0x60 values: 0f 11", true);
         let draw = |app: &mut Desktop, event: Option<(Pos2, bool)>| {
             let mut input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(700., 1200.))),
@@ -2549,6 +2557,20 @@ mod profile_tests {
             draw(app, Some((pos, true)));
             draw(app, Some((pos, false)));
         };
+        let displays = r"Office  \\.\DISPLAY1  SDR  \\?\DISPLAY#FIXTURE";
+        app.discovery.finish_monitors(Ok(displays.into()));
+        draw(&mut app, None);
+        let output = draw(&mut app, None);
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::epaint::Shape::Text(text) if
+                text.galley.text() == "Found 1 monitor. Choose one below to enable Scan inputs.")
+        }));
+        assert!(app.input_draft[0].monitor.is_empty());
+        click(&mut app, "Choose...");
+        click(&mut app, "Office  Display 1  SDR");
+        assert_eq!(app.input_draft[0].monitor, path);
+        app.discovery.scanned = path.into();
+        app.discovery.choices = inputs::choices("Advertised VCP 0x60 values: 0f 11", true);
         click(&mut app, "Choose...");
         click(&mut app, "DisplayPort 1 (0F)");
         assert_eq!(app.input_draft[0].label, "DisplayPort 1 (0F)");
