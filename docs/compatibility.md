@@ -1,8 +1,8 @@
-# PresSense compatibility · v0.2.0-alpha.10
+# PresSense compatibility · v0.2.0-alpha.11
 
 Use the **ESP32-S3 Super Mini** for a new build. A working ESP32-C3 setup can keep its hardware and profile. Both report the same radar data to the desktop. The board label, connector and USB ID are clues. Use the ROM result to choose the firmware.
 
-[Private downloads](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.10) · [Verify downloads](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.10/docs/releases.md#verify-a-download) · [Identify and install firmware](FIRMWARE-START-HERE.md) · [Bench checks](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.10/docs/validation.md)
+[Private downloads](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.11) · [Verify downloads](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.11/docs/releases.md#verify-a-download) · [Identify and install firmware](FIRMWARE-START-HERE.md) · [Bench checks](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.11/docs/validation.md)
 
 ## Choose your board
 

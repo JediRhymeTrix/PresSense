@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.0-alpha.11
+
+- Use supported separators in camera privacy instructions and the monitor input label example. The bundled proportional font lacks the right arrow glyph. No firmware update is needed.
+
 ## v0.2.0-alpha.10
 
 - Validate running bridges without automatically entering BOOT. Report the last health result in diagnostics.

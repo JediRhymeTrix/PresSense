@@ -243,9 +243,9 @@ pub fn camera_devices(agent: &Path) -> Result<Vec<(String, String)>, String> {
 
 fn camera_denied() -> &'static str {
     if cfg!(windows) {
-        "Camera access was denied. Check Camera access and Let desktop apps access your camera in Windows Settings → Privacy & security → Camera."
+        "Camera access was denied. Check Camera access and Let desktop apps access your camera in Windows Settings > Privacy & security > Camera."
     } else if cfg!(target_os = "macos") {
-        "Camera access was denied. Allow PresSense in System Settings → Privacy & Security → Camera."
+        "Camera access was denied. Allow PresSense in System Settings > Privacy & Security > Camera."
     } else {
         "Camera access was denied. Use an unlocked local Plasma Wayland session and check your video-device ACL or video group."
     }
@@ -262,7 +262,7 @@ pub fn camera_permission(agent: &Path) -> String {
     }
     match command(agent).arg("camera-permission").status() {
         Ok(status) if status.success() => "Camera access granted. Select the camera and run Test camera.".into(),
-        _ => "Camera access has not been granted. Open System Settings → Privacy & Security → Camera, allow PresSense, and try again.".into(),
+        _ => "Camera access has not been granted. Open System Settings > Privacy & Security > Camera, allow PresSense, and try again.".into(),
     }
 }
 

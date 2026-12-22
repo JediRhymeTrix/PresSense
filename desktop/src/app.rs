@@ -754,11 +754,11 @@ impl Desktop {
             });
         }
         if cfg!(windows) {
-            muted(ui, "In Windows Settings → Privacy & security → Camera, check Camera access and Let desktop apps access your camera. Your organization may manage these settings.");
+            muted(ui, "In Windows Settings > Privacy & security > Camera, check Camera access and Let desktop apps access your camera. Your organization may manage these settings.");
         } else if cfg!(target_os = "macos") {
             muted(
                 ui,
-                "Allow PresSense in System Settings → Privacy & Security → Camera.",
+                "Allow PresSense in System Settings > Privacy & Security > Camera.",
             );
         } else {
             muted(ui, "Select a USB camera and run Test camera. Linux uses your session’s existing video-device permissions. If access is denied, sign in locally and check your distribution’s video ACL or group.");
@@ -1561,7 +1561,7 @@ impl Desktop {
         ui.horizontal_wrapped(|ui| {
             ui.label("Menu label");
             ui.add(egui::TextEdit::singleline(&mut target.label)
-                .hint_text("AW3926QW → USB-C Mac").char_limit(80));
+                .hint_text("AW3926QW - USB-C Mac").char_limit(80));
         });
         if cfg!(windows) {
             ui.horizontal_wrapped(|ui| {
