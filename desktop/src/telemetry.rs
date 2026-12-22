@@ -192,8 +192,73 @@ impl Sensor {
     }
 }
 
+// Debug builds only. Observe decoded, already subscribed events, never serial bytes.
+#[cfg(debug_assertions)]
+#[derive(Default, Clone)]
+pub struct DevTrace {
+    start: Option<Instant>,
+    pub rows: Vec<String>,
+}
+
+#[cfg(debug_assertions)]
+impl DevTrace {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn begin(&mut self, now: Instant) {
+        self.clear();
+        self.start = Some(now);
+    }
+
+    pub fn recording(&self, now: Instant) -> bool {
+        self.start.is_some_and(|start| now.saturating_duration_since(start) < Duration::from_secs(15))
+            && self.rows.len() < 128
+    }
+
+    fn observe(&mut self, now: Instant, event: Event) {
+        if !self.recording(now) { return; }
+        let item = match event {
+            Event::Camera(_) => return,
+            Event::Attached => "attached".into(),
+            Event::Held => "hold".into(),
+            Event::Resumed => "resumed".into(),
+            Event::Lost => "lost".into(),
+            Event::Sample(frame) => format!("frame {:?} gate={:?} motion={:?} still={:?}",
+                frame.presence, frame.gate, frame.motion, frame.still),
+        };
+        let elapsed = now.saturating_duration_since(self.start.unwrap()).as_millis();
+        self.rows.push(format!("{elapsed} ms {item}"));
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+#[test]
+fn dev_trace_is_scoped_to_view_time_and_count() {
+    let mut inbox = Inbox::default();
+    let now = Instant::now();
+    let epoch = inbox.set_view(true).unwrap();
+    inbox.accept(epoch, now, Event::Attached);
+    assert!(inbox.trace.rows.is_empty());
+    inbox.trace.begin(now);
+    inbox.accept(epoch + 1, now, Event::Lost);
+    inbox.accept(epoch, now, parse(b"PS2 1 4 camera wake denied 1").unwrap().2);
+    assert!(inbox.trace.rows.is_empty());
+    inbox.accept(epoch, now, Event::Lost);
+    inbox.accept(epoch, now + Duration::from_secs(15), Event::Attached);
+    assert_eq!(inbox.trace.rows, ["0 ms lost"]);
+    inbox.trace.begin(now);
+    for _ in 0..150 { inbox.accept(epoch, now, Event::Attached); }
+    assert_eq!(inbox.trace.rows.len(), 128);
+    inbox.set_view(false);
+    assert!(inbox.trace.rows.is_empty());
+    assert!(!inbox.trace.recording(now));
+}
+
 #[derive(Default)]
 pub struct Inbox {
+    #[cfg(debug_assertions)]
+    pub trace: DevTrace,
     pub sensor: Sensor,
     generation: u64,
     active: bool,
@@ -205,6 +270,8 @@ impl Inbox {
             return None;
         }
         self.active = active;
+        #[cfg(debug_assertions)]
+        self.trace.clear();
         self.sensor = Sensor::default();
         if active {
             self.generation = self.generation.wrapping_add(1).max(1);
@@ -218,6 +285,8 @@ impl Inbox {
         if !self.active || self.generation != epoch {
             return false;
         }
+        #[cfg(debug_assertions)]
+        self.trace.observe(now, event);
         self.sensor.accept(now, event);
         true
     }

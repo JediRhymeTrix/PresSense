@@ -1125,6 +1125,29 @@ impl Desktop {
             });
             graph(ui, reading);
         });
+        #[cfg(debug_assertions)]
+        if let Some(live) = self.live.as_ref().filter(|_| view) {
+            let now = Instant::now();
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Trace radar for 15 seconds").clicked() {
+                    if let Ok(mut inbox) = live.inbox.lock() { inbox.trace.begin(now); }
+                }
+                if ui.button("Stop and clear trace").clicked() {
+                    if let Ok(mut inbox) = live.inbox.lock() { inbox.trace.clear(); }
+                }
+            });
+            if let Ok(trace) = live.inbox.lock().map(|inbox| inbox.trace.clone()) {
+                if trace.recording(now) {
+                    ctx.request_repaint_after(Duration::from_secs(1));
+                    muted(ui, "Observing decoded reports. Leaving this view clears the trace.");
+                }
+                if !trace.rows.is_empty() {
+                    let text = trace.rows.join("\n");
+                    let mut report = text.as_str();
+                    ui.add(egui::TextEdit::multiline(&mut report).desired_rows(6).font(egui::TextStyle::Monospace));
+                }
+            }
+        }
     }
 
     fn effects(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
