@@ -41,7 +41,7 @@ Optional local camera checks run on Windows 11 x64, macOS, and KDE Plasma Waylan
 | Different behavior on each screen | Assign displays to groups and override the optional transitions per display. If an active output is unselected, the OS keeps control of display power. |
 | A calmer animation | Preview a short SDR transition and adjust intensity, motion and effect-local black point. The overlay clears before the sleep request. |
 | Normal OS behavior when you leave | Optionally keep the display or system awake during presence. Optionally lock Windows or macOS after confirmed absence and a grace period. macOS requires Accessibility permission for the native agent. |
-| Switch your monitor between computers | Save labeled targets under **Settings → Monitor inputs**, then use the tray/menu bar or your own shortcuts. [Windows DDC/CI and macOS BetterDisplay setup](docs/monitor-inputs.md) |
+| Switch your monitor between computers | Save labeled targets under **Monitors** in this UI preview (**Settings → Monitor inputs** in alpha.13), then use the tray/menu bar or your own shortcuts. [Windows DDC/CI and macOS BetterDisplay setup](docs/monitor-inputs.md) |
 | A dashboard you can put away | Keep sensor automation running in the Windows tray or macOS menu bar. Live readings stream into the app only while the Live telemetry view is visible and focused. |
 
 ## Platforms and hardware
@@ -61,6 +61,7 @@ Linux setup, runtime dependencies and camera scope are documented in the [Plasma
 
 Radar processing stays local. Live telemetry uses one volatile sample, with no reading history or external transmission. A USB interruption, stale data, loss of ownership, or pause clears a transition and requests wake if PresSense put the displays to sleep. Each host uses an independent local profile. The [hardware guide](docs/hardware.md) covers radar Bluetooth commissioning and KVM handoff.
 
+- [Private UI preview and guided tuning](docs/desktop-tuning.md) · [Combined acceptance matrix](docs/qa/ui-combined-acceptance.md)
 - [Start here and troubleshoot](docs/START-HERE.md) · [Desktop controls](docs/desktop.md) · [Multiple displays](docs/display-groups.md)
 - [Build from source and verify](docs/getting-started.md#build-and-test-the-desktop) · [Architecture](docs/architecture.md) · [Validation and hardware checklist](docs/validation.md)
 - [Release process](docs/releases.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Private security reports](SECURITY.md)

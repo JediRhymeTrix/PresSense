@@ -1,12 +1,12 @@
 # Presence tuning preview
 
-This first GPUI slice is an optional Windows and macOS companion on the private UI branch. It uses its own pinned toolchain, leaving the main desktop and portable profiles compatible with the maintenance build. The main app continues to own setup, effects, tray, and settings.
+PresSense Tuning is an optional GPUI companion included in Windows and Apple silicon macOS CI archives on the private UI branch. The desktop keeps its existing profile and owns setup, effects, tray and settings.
 
 ## Open the companion
 
-- **Windows:** place `pressense-tune.exe` beside the maintenance-compatible `pressense-desktop.exe` and `pressense.exe`. Open **Tune presence** in the dashboard, or use `pressense-desktop --tune`. The launcher passes the same native helper and portable profile.
-- **macOS:** run the companion beside the extracted package and use `--native` to point it at the package's `PresSense.app/Contents/MacOS/pressense`. Pass the same `--portable DIR` when using a portable profile. Native bundle integration is a later packaging task.
-- From source, run `cargo build --locked` in `desktop/tuning`. Linux can run the headless layout and replay test in this slice. The existing KDE desktop continues to use its existing window backend.
+- **Windows:** extract the whole archive and open `pressense-desktop.exe`. Launch **Tune presence** from the Live dashboard. The companion ships in the `support` folder.
+- **macOS:** extract the whole archive, open `PresSense.app` from Finder, and launch **Tune presence** from the Live dashboard. The companion is included in the app bundle.
+- You can also run the desktop executable with `--tune`. The launcher passes its active profile directory and native agent path. For source development, build in `desktop/tuning` with the pinned toolchain. The Linux package keeps its existing desktop and manual tuning controls.
 
 ## Tune the radar
 
@@ -21,11 +21,10 @@ The preview has its own temporary profile with OS idle, no display targets, no w
 
 `pressense-tune --native /path/to/pressense --self-test` runs the real native replay with harmless preview settings, requires evidence for the four guide stages, and saves/reopens a temporary profile through the native validator. On Linux it also draws the compact window through GPUI's headless backend. CI runs the companion smoke with the extracted Windows and macOS package helper alongside the standard cross-platform checks.
 
-Physical Windows and macOS still need an attended session for device ownership, focus/minimize behavior and rendering, with the installed maintenance build kept separate. Measure redraws, private memory, CPU and wakeups while idle and while previewing before setting numeric performance budgets.
+The [combined acceptance matrix](qa/ui-combined-acceptance.md) covers attended device, rendering and idle measurements alongside the remaining maintenance checks. A package from this branch can run the whole matrix in one bench pass.
 
-## Follow-up slices
+## Desktop controls
 
-1. Add component-level previews for presence actions and monitor controls independently. Keep effect previews synthetic and display commands explicit.
-2. Build the onboarding hardware discovery flow with detected choices and clear permissions and recovery states. Keep firmware confirmation and board checks.
-3. Add the green/amber tray state and camera-enabled red center. Offer a refresh-rate label only when the active route's live timing can be read back. Use the status icon when timing is unknown.
-4. Refine the portable launcher and macOS bundle. Update the private README, setup guide and wiki after the Windows and macOS regression checks. 
+Live telemetry is visible only in the active Live view. Monitors contains optional manual input targets, including the existing Windows capability check and macOS BetterDisplay Shortcuts. Configure independent sleep/wake, assertions, camera and lock in Settings. Disabled actions keep their saved choices. Devices & updates guides USB discovery, validation and recovery. Use Doctor for local checks and the setup wizard for a redacted report.
+
+An enabled tray/menu-bar icon shows a green ring when monitoring is running and an amber ring when paused or inactive. Red at the center means camera checks are configured. Actual capture uses the operating system's camera indicator. The tray falls back to this status icon while a verified live display-refresh source is unavailable. Windows reports [target-mode vertical timing](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_path_target_info). The icon makes no claim about measured live panel refresh.

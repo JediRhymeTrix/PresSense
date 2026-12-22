@@ -14,7 +14,7 @@ With no saved targets, choose **Switch monitor input > Set up monitor inputs...*
 
 If the current VCP value is unavailable, zero or wider than one byte, PresSense reports the advertised codes but blocks the switch. For example, a raw `0x0F0F` does not establish that the current input is `0F`. Do not truncate it or assume a connector mapping.
 
-1. Under **Settings > Monitor inputs**, choose a target slot. On Windows select **Refresh monitors**, choose your monitor, then **Scan inputs (read only)**. On macOS select **Refresh Shortcuts**.
+1. In **Monitors** (or **Settings > Monitor inputs** in alpha.13), choose a target slot. On Windows select **Refresh monitors**, choose your monitor, then **Scan inputs (read only)**. On macOS select **Refresh Shortcuts**.
 2. Choose a destination. Verify the suggested label against the physical connection and edit it if needed. Existing custom labels are preserved.
 3. Optionally select **Record shortcut**, press a combination and check the draft. Esc cancels. Windows key capture is unavailable. The OS can reject a binding at save time.
 4. Select **Save input targets**. Test **Switch to saved input** first. With the tray or menu bar enabled, you can then select the same label under **Switch monitor input**. Clearing the label and saving removes the target and its binding.

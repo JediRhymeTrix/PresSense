@@ -8,6 +8,10 @@ mv "$package/pressense" "$package/pressense-desktop" "$app/Contents/MacOS/"
 cp desktop/resources/Info.plist "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist" src/CameraUsage.plist
 codesign --force --sign - --identifier local.pressense.agent "$app/Contents/MacOS/pressense"
+if [[ -f "$package/pressense-tune" ]]; then
+    mv "$package/pressense-tune" "$app/Contents/MacOS/"
+    codesign --force --sign - --identifier local.pressense.tuning "$app/Contents/MacOS/pressense-tune"
+fi
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 echo "Verified signatures for the macOS app and helper"

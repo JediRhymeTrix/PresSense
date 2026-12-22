@@ -1,6 +1,6 @@
 # PresSense portable preview
 
-Keep the two executables together. With the archive unpacked, open a terminal in this folder.
+Extract the entire archive. Open `pressense-desktop.exe` on Windows or `PresSense.app` in Finder on macOS. To try the built-in demo, open a terminal in the unpacked folder.
 
 | Platform | Try the built-in demo |
 | --- | --- |
@@ -10,7 +10,7 @@ Keep the two executables together. With the archive unpacked, open a terminal in
 
 Both programs accept `--help` and `--version`. Use `pressense doctor [CONFIG]` for offline profile checks.
 
-No sensor is needed for the demo. For live setup, launch the desktop without the demo flag and choose **Devices & updates → Set up & validate radar**. Keep the complete setup folder beside the extracted desktop. See the [board matrix](compatibility.md) and [setup wizard guide](FIRMWARE-START-HERE.md). Try **Effects** for animation previews. In **Settings**, select your display and configure presence actions. **Restore & pause** stops monitoring and releases PresSense display actions. Linux also offers live radar on KDE Plasma Wayland.
+No sensor is needed for the demo. For live setup, launch the desktop without the demo flag and choose **Devices & updates → Set up & validate radar**. Keep the complete setup folder beside the extracted desktop. See the [board matrix](compatibility.md) and [setup wizard guide](FIRMWARE-START-HERE.md). Try **Effects** for animation previews. In the private UI preview, **Tune presence** opens the companion from Live and **Monitors** configures manual input targets. The UI preview archive includes `desktop-tuning.md` and `ui-combined-acceptance.md` for this workflow. In **Settings**, select your display and configure presence actions. **Restore & pause** stops monitoring and releases PresSense display actions. Linux also offers live radar on KDE Plasma Wayland.
 
 Use `--portable ./profile` for a local settings folder and no OS login-launch changes. Otherwise, the app uses the current user's profile. Login launch and background operation are opt-in. Pressing the app window close button hides it only if you opted into background operation.
 

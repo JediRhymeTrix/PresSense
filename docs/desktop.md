@@ -24,7 +24,7 @@ Use the `.exe` suffix on Windows. The Visual Studio generator places the agent u
 
 Host sensing continues while its dashboard is hidden. The bridge still uses radar engineering reports because the automation itself needs separate energies per gate. Basic reports lack these values. The dashboard stores one volatile sample, with no history, background chart timers or awaited network checks. See [Hi-Link data modes](https://github.com/ncmreynolds/ld2410/blob/main/docs/HLK-LD2410C_protocol.md) and [the telemetry wire](protocol.md).
 
-In **Settings → Monitor inputs**, Windows and macOS can save labeled input targets with optional shortcuts. The tray/menu-bar submenu acts on the same saved targets. See [monitor input setup and AW3926QW Dolby Vision controls](monitor-inputs.md).
+In **Monitors** (or **Settings → Monitor inputs** in alpha.13), Windows and macOS can save labeled input targets with optional shortcuts. The tray/menu-bar submenu acts on the same saved targets. See [monitor input setup and AW3926QW Dolby Vision controls](monitor-inputs.md).
 
 ## Signed local updates
 

@@ -271,7 +271,7 @@ fn run(args: Args) -> Result<(), String> {
     let window = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([980., 700.])
-            .with_min_inner_size([700., 500.]),
+            .with_min_inner_size([480., 450.]),
         renderer: eframe::Renderer::Glow,
         centered: true,
         ..Default::default()

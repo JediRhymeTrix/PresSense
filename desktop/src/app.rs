@@ -27,15 +27,28 @@ enum Page {
     Live,
     Effects,
     Devices,
+    Monitors,
     Settings,
 }
 
 impl Page {
+    const ALL: [Self; 5] = [Self::Live, Self::Effects, Self::Devices, Self::Monitors, Self::Settings];
+
+    fn navigation_label(self) -> &'static str {
+        match self {
+            Self::Live => "Live",
+            Self::Devices => "Devices",
+            Self::Monitors => "Monitors",
+            other => other.label(),
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Live => "Live telemetry",
             Self::Effects => "Effects",
             Self::Devices => "Devices & updates",
+            Self::Monitors => "Monitor tools",
             Self::Settings => "Settings",
         }
     }
@@ -198,7 +211,6 @@ pub struct Desktop {
     sharing: Option<crate::diagnostics::Share>,
     camera_task: Option<mpsc::Receiver<CameraSetupResult>>,
     jump_to_camera: bool,
-    jump_to_inputs: bool,
     feedback_until: Option<Instant>,
     hidden: bool,
     closing: bool,
@@ -516,7 +528,6 @@ impl Desktop {
             sharing: None,
             camera_task: None,
             jump_to_camera: false,
-            jump_to_inputs: false,
             feedback_until: None,
             page: Page::Live,
             live: None,
@@ -713,11 +724,6 @@ impl Desktop {
             tray.status(
                 self.prefs.paused || self.live.is_none(),
                 profile.value("camera_master") == "true",
-                if self.notice.is_empty() {
-                    "PresSense"
-                } else {
-                    &self.notice
-                },
             );
         }
     }
@@ -991,10 +997,12 @@ impl Desktop {
         self.replay = None;
         self.playing = None;
         self.notice = "Monitoring paused. PresSense cleared its display action.".into();
+        self.refresh_tray();
     }
 
     fn demo(&mut self) {
         self.live = None;
+        self.refresh_tray();
         match native::replay(&self.paths.agent) {
             Ok(timeline) => {
                 self.replay = Some(Replay {
@@ -1050,6 +1058,7 @@ impl Desktop {
                 }
                 self.live = Some(live);
                 self.notice.clear();
+                self.refresh_tray();
             }
             Err(error) => self.notice = error,
         }
@@ -1110,6 +1119,7 @@ impl Desktop {
             if let Err(error) = live.view(view.active()) {
                 self.live = None;
                 self.notice = error;
+                self.refresh_tray();
             }
         }
         view
@@ -1240,35 +1250,42 @@ impl Desktop {
             });
         });
         ui.add_space(7.);
-        ui.columns(3, |columns| {
-            let owner = match link {
-                Link::Tracking if demo => "Replay source",
-                Link::Tracking => "Local sensor",
-                Link::Held => "Suspended",
-                Link::Validating => "Validating",
-                _ => "None",
-            };
-            metric(&mut columns[0], "Sensor ownership", owner);
-            let gate = reading
-                .and_then(|value| value.gate)
-                .map_or("—".into(), |gate| format!("Gate {gate}"));
-            metric(&mut columns[1], "Strongest return", &gate);
-            let display = match self.live.as_ref() {
-                Some(live)
-                    if live.screen_sleep && !reading.is_some_and(|frame| !frame.display_ok) =>
-                {
-                    if link == Link::Tracking {
-                        "Sleep / wake"
-                    } else {
-                        "Waiting for sensor"
-                    }
+        let owner = match link {
+            Link::Tracking if demo => "Replay source",
+            Link::Tracking => "Local sensor",
+            Link::Held => "Suspended",
+            Link::Validating => "Validating",
+            _ => "None",
+        };
+        let gate = reading
+            .and_then(|value| value.gate)
+            .map_or("—".into(), |gate| format!("Gate {gate}"));
+        let display = match self.live.as_ref() {
+            Some(live)
+                if live.screen_sleep && !reading.is_some_and(|frame| !frame.display_ok) =>
+            {
+                if link == Link::Tracking {
+                    "Sleep / wake"
+                } else {
+                    "Waiting for sensor"
                 }
-                Some(_) => "OS idle fallback",
-                None if demo => "Simulated",
-                None => "Inactive",
-            };
-            metric(&mut columns[2], "Display", display);
-        });
+            }
+            Some(_) => "OS idle fallback",
+            None if demo => "Simulated",
+            None => "Inactive",
+        };
+        let metrics = [("Sensor ownership", owner), ("Strongest return", gate.as_str()), ("Display", display)];
+        if ui.available_width() >= 530. {
+            ui.columns(metrics.len(), |columns| {
+                for (column, (label, value)) in columns.iter_mut().zip(metrics) {
+                    metric(column, label, value);
+                }
+            });
+        } else {
+            for (label, value) in metrics {
+                metric(ui, label, value);
+            }
+        }
         ui.add_space(7.);
         card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1519,7 +1536,14 @@ impl Desktop {
                     self.refresh();
                 }
             } else {
-                muted(ui, "Check a running bridge or install firmware. Opening setup pauses monitoring. The first check prepares tools in your profile.");
+                let hint = if self.ports.is_empty() {
+                    "Connect the bridge using a USB data cable, then choose Refresh devices. On Mac, unlock the session and approve the accessory if asked."
+                } else if self.prefs.port.is_empty() || (self.prefs.port != "auto" && !self.ports.contains(&self.prefs.port)) {
+                    "Choose the matching USB data port below or open setup to identify and validate a bridge."
+                } else {
+                    "Run setup to validate firmware and fresh radar reports. Opening setup pauses monitoring. You can start monitoring after validation."
+                };
+                muted(ui, hint);
             }
         });
         card(ui, |ui| {
@@ -1768,10 +1792,7 @@ impl Desktop {
     }
 
     fn input_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let heading = ui.strong("Monitor inputs");
-        if std::mem::take(&mut self.jump_to_inputs) {
-            heading.scroll_to_me(Some(egui::Align::TOP));
-        }
+        ui.strong("Monitor inputs");
         if !platform::SUPPORTED {
             muted(ui, "The KDE Wayland backend can manage display power. Input switching, tray, and app hotkeys are unavailable here.");
             return;
@@ -1945,7 +1966,7 @@ impl Desktop {
         header(
             ui,
             Page::Settings,
-            "Adjust presence timing, display behavior and shortcuts. Save settings in the sidebar.",
+            "Configure radar, presence actions, camera checks and shortcuts. Choose Save settings to apply changes.",
         );
         card(ui, |ui| {
             ui.strong("Presence timing");
@@ -2158,13 +2179,13 @@ impl Desktop {
             {
                 self.toggle_presence(ctx);
             }
-            self.camera_settings(ui, ctx);
         });
+        card(ui, |ui| self.camera_settings(ui, ctx));
         card(ui, |ui| {
             ui.strong("Keyboard Shortcuts");
             if platform::SUPPORTED {
                 if ui.link("Configure monitor input shortcuts").clicked() {
-                    self.jump_to_inputs = true;
+                    self.navigate(Page::Monitors);
                 }
                 muted(ui, "Leave an entry empty to disable it. Use combinations such as Ctrl+Alt+F9. Save settings to register shortcuts.");
                 for (index, (key, label)) in shortcuts::FEATURES.iter().enumerate() {
@@ -2180,7 +2201,6 @@ impl Desktop {
                 muted(ui, "Global shortcuts are available on Windows and macOS.");
             }
         });
-        card(ui, |ui| self.input_settings(ui, ctx));
         card(ui, |ui| {
             ui.strong("Background & login");
             if ui
@@ -2228,6 +2248,73 @@ impl Desktop {
             }
         });
     }
+
+    fn monitors(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        header(ui, Page::Monitors, "Choose and save manual input targets independently of presence monitoring.");
+        card(ui, |ui| self.input_settings(ui, ctx));
+        if ui.link("Configure presence-driven display sleep and display groups").clicked() {
+            self.navigate(Page::Settings);
+        }
+    }
+
+    fn navigate(&mut self, page: Page) {
+        if self.page != page {
+            self.recorder.cancel();
+            self.playing = None;
+            self.page = page;
+        }
+    }
+
+    fn navigation(&mut self, ctx: &egui::Context, compact: bool) {
+        if compact {
+            egui::TopBottomPanel::top("compact-navigation")
+                .frame(Frame::new().fill(PANEL).inner_margin(10))
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| self.navigation_pages(ui, true));
+                    ui.horizontal_wrapped(|ui| self.navigation_actions(ui, ctx));
+                });
+        } else {
+            egui::SidePanel::left("navigation")
+                .resizable(false)
+                .exact_width(180.)
+                .frame(Frame::new().fill(PANEL).inner_margin(16))
+                .show(ctx, |ui| {
+                    ui.heading("PresSense");
+                    ui.add_space(18.);
+                    self.navigation_pages(ui, false);
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                        muted(ui, concat!("v", env!("CARGO_PKG_VERSION")));
+                        self.navigation_actions(ui, ctx);
+                    });
+                });
+        }
+    }
+
+    fn navigation_pages(&mut self, ui: &mut egui::Ui, compact: bool) {
+        for page in Page::ALL {
+            let width = if compact { 58. } else { ui.available_width() };
+            let label = if compact { page.navigation_label() } else { page.label() };
+            let button = egui::Button::new(label)
+                .selected(self.page == page)
+                .min_size(Vec2::new(width, 32.));
+            if ui.add(button).clicked() {
+                self.navigate(page);
+            }
+        }
+    }
+
+    fn navigation_actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.page == Page::Settings && action(ui, "Save settings") {
+            self.save(ctx);
+        }
+        if self.paths.portable {
+            ui.label(RichText::new("Portable profile").color(MINT));
+        }
+        let label = if self.prefs.paused { "Resume presence" } else { "Pause presence" };
+        if self.page != Page::Live && self.live.is_some() && ui.button(label).clicked() {
+            self.toggle_presence(ctx);
+        }
+    }
 }
 
 impl eframe::App for Desktop {
@@ -2246,10 +2333,11 @@ impl eframe::App for Desktop {
         while let Ok(event) = self.tray_rx.try_recv() {
             match event {
                 Action::Open | Action::CameraSettings | Action::InputSettings => {
-                    if !matches!(event, Action::Open) {
-                        self.page = Page::Settings;
-                        self.jump_to_camera = matches!(event, Action::CameraSettings);
-                        self.jump_to_inputs = matches!(event, Action::InputSettings);
+                    if matches!(event, Action::CameraSettings) {
+                        self.navigate(Page::Settings);
+                        self.jump_to_camera = true;
+                    } else if matches!(event, Action::InputSettings) {
+                        self.navigate(Page::Monitors);
                     }
                     self.hidden = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -2352,6 +2440,7 @@ impl eframe::App for Desktop {
             .is_some_and(|live| live.finished.load(Ordering::Acquire))
         {
             self.live = None;
+            self.refresh_tray();
             self.notice="The helper exited. Check the selected display, serial port and any already-running agent.".into();
         }
         if let Some(check) = &self.check {
@@ -2387,7 +2476,9 @@ impl eframe::App for Desktop {
                 if stop { self.sharing = None; }
             }
         }
-        if self.page != Page::Settings || !ctx.input(|i| i.focused) { self.recorder.cancel(); }
+        if !matches!(self.page, Page::Settings | Page::Monitors) || !ctx.input(|i| i.focused) {
+            self.recorder.cancel();
+        }
         let view = self.sync_view(ctx);
         if view.hidden || view.minimized {
             return;
@@ -2405,65 +2496,7 @@ impl eframe::App for Desktop {
             ctx.request_repaint_after(expires - now);
         }
 
-        egui::SidePanel::left("navigation")
-            .resizable(false)
-            .exact_width(180.)
-            .frame(Frame::new().fill(PANEL).inner_margin(16))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.), Sense::hover());
-                    ui.painter()
-                        .circle_stroke(rect.center(), 8., Stroke::new(1.5, MINT));
-                    ui.painter().circle_filled(rect.center(), 3., MINT);
-                    ui.label(RichText::new("PresSense").strong().size(20.));
-                });
-                ui.add_space(18.);
-                for page in [Page::Live, Page::Effects, Page::Devices, Page::Settings] {
-                    let selected = self.page == page;
-                    let text = RichText::new(page.label()).strong().color(if selected {
-                        MINT
-                    } else {
-                        MUTED
-                    });
-                    if ui
-                        .add(
-                            egui::Button::new(text)
-                                .fill(if selected {
-                                    Color32::from_rgb(31, 63, 63)
-                                } else {
-                                    PANEL
-                                })
-                                .stroke(Stroke::NONE)
-                                .min_size(Vec2::new(ui.available_width(), 36.)),
-                        )
-                        .clicked()
-                    {
-                        self.playing = None;
-                        self.page = page;
-                    }
-                }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    muted(ui, concat!("v", env!("CARGO_PKG_VERSION")));
-                    if self.page == Page::Settings {
-                        ui.add_space(6.);
-                        if action(ui, "Save settings") {
-                            self.save(ctx);
-                        }
-                    }
-                    if self.paths.portable {
-                        ui.label(RichText::new("Portable profile").color(MINT));
-                    }
-                    let label = if self.prefs.paused {
-                        "Resume presence"
-                    } else {
-                        "Pause presence"
-                    };
-                    if self.page != Page::Live && self.live.is_some() && ui.button(label).clicked()
-                    {
-                        self.toggle_presence(ctx);
-                    }
-                });
-            });
+        self.navigation(ctx, ctx.input(|input| input.screen_rect().width() < 760.));
         if !self.notice.is_empty() {
             egui::TopBottomPanel::bottom("notice")
                 .frame(Frame::new().fill(PANEL).inner_margin(10))
@@ -2485,6 +2518,7 @@ impl eframe::App for Desktop {
                         Page::Live => self.overview(ui, ctx, view.active(), link, reading),
                         Page::Effects => self.effects(ui, ctx),
                         Page::Devices => self.devices(ui, ctx),
+                        Page::Monitors => self.monitors(ui, ctx),
                         Page::Settings => self.settings(ui, ctx),
                     });
             });
@@ -2753,16 +2787,19 @@ mod profile_tests {
         let ctx = egui::Context::default();
         let mut app = Desktop::new(&ctx, paths, PathBuf::new(), false, false);
         for width in [480., 740., 1100.] {
-            for page in [Page::Live, Page::Settings, Page::Devices, Page::Effects] {
+            for page in Page::ALL {
+                app.navigate(page);
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 4200.))),
                     ..Default::default()
                 };
                 let output = ctx.run(input, |ctx| {
+                    app.navigation(ctx, width < 760.);
                     egui::CentralPanel::default().show(ctx, |ui| match page {
                         Page::Live => app.overview(ui, ctx, true, Link::Waiting, None),
                         Page::Settings => app.settings(ui, ctx),
                         Page::Devices => app.devices(ui, ctx),
+                        Page::Monitors => app.monitors(ui, ctx),
                         Page::Effects => app.effects(ui, ctx),
                     });
                 });

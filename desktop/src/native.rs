@@ -52,13 +52,21 @@ impl Paths {
 }
 
 pub fn tuning_launcher(executable: &Path) -> PathBuf {
-    executable.with_file_name(format!("pressense-tune{}", std::env::consts::EXE_SUFFIX))
+    let name = format!("pressense-tune{}", std::env::consts::EXE_SUFFIX);
+    #[cfg(windows)]
+    {
+        let bundled = executable.with_file_name("support").join(&name);
+        if bundled.is_file() {
+            return bundled;
+        }
+    }
+    executable.with_file_name(name)
 }
 
 pub fn open_tuning(paths: &Paths, executable: &Path) -> Result<(), String> {
     let companion = tuning_launcher(executable);
     if !companion.is_file() {
-        return Err("The optional PresSense Tuning companion is not installed next to this app.".into());
+        return Err("PresSense Tuning is missing. Extract the full desktop preview archive again.".into());
     }
     command(&companion).arg("--portable").arg(&paths.root)
         .arg("--native").arg(&paths.agent).spawn()
@@ -545,5 +553,25 @@ impl Drop for Live {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tuning_launcher_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_companion_from_the_desktop_package() {
+        let archive = tempfile::tempdir().unwrap();
+        let desktop = archive.path().join(format!("pressense-desktop{}", std::env::consts::EXE_SUFFIX));
+        let name = format!("pressense-tune{}", std::env::consts::EXE_SUFFIX);
+        assert_eq!(tuning_launcher(&desktop), archive.path().join(&name));
+        #[cfg(windows)]
+        {
+            let support = archive.path().join("support");
+            std::fs::create_dir(&support).unwrap();
+            std::fs::write(support.join(&name), []).unwrap();
+            assert_eq!(tuning_launcher(&desktop), support.join(&name));
+        }
     }
 }

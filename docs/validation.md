@@ -44,6 +44,8 @@ Measure present-edge to visible wake with an external high-frame-rate recording 
 
 ## Desktop and multi-display acceptance
 
+For the UI branch, use the [combined UI and maintenance acceptance matrix](qa/ui-combined-acceptance.md).
+
 - Exercise paused, active, locked, stale, and returned states in demo, then confirm the actual native pipe with the desktop self-test.
 - Validate a three-monitor plan with a group override, an individual override and a protected or unsupported target. Reverse the display order, attach a mirror, and disconnect one output mid-animation. Verify the other outputs continue, and verify independent restoration on return.
 - Change the KVM input during shading and a pending absence. Check that the former host restores and that the new host waits for fresh telemetry. Test Apple silicon with and without preapproved accessory data.

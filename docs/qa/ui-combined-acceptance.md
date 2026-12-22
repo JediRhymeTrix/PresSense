@@ -1,0 +1,34 @@
+# PresSense combined UI and maintenance acceptance
+
+The private `ui/presence-tuning` branch starts at maintenance commit `dd40208fe522d9aacdb47c03203c6a507dba1a09`. Run the combined package once on NightHawk after exact-commit Windows and macOS CI. Use the artifact URL from the candidate's CI run and record its SHA, archive hash, OS and profile mode. Keep a backup of the active profile and package. No earlier attended pass is required.
+
+## Automated evidence
+
+| Check | Verification |
+| --- | --- |
+| Legacy profiles and manual input targets | Rust fixtures load existing fields and target slots, exercise discard and discovery, and check saved bindings independently of the presence profile. |
+| Compact and wide desktop | The desktop draws each page at 480, 740 and 1100 logical pixels with no helper work, registered shortcuts or writes. |
+| Tray status | Pixel tests cover green/amber, the camera-enabled red center, transparency and the shortcut feedback transition. |
+| View-only telemetry | Desktop pipe fixture exercises subscribe, hide/blur/close, fresh resume and disconnect. The tuning companion uses its own explicit, visible preview. |
+| Replay and tuning | Extracted native helper exercises presence/ownership and terminal disconnect. Extracted tuning companion replays sit/lean/away/return and validates a temporary candidate profile. |
+| Existing helpers and setup | Extracted desktop self-test covers effects, diagnostics and input validation. Setup self-test exercises first preparation and reuse with no system Python or ESP-IDF on PATH. |
+| Package compatibility | Windows x64 and macOS arm64 each archive the desktop, native helper and tuning companion. The Mac script verifies ad-hoc signatures. Linux desktop and both firmware targets use their established CI checks. |
+
+## Attended bench
+
+Each row below starts as **pending**. Use the built-in demo and read-only checks before opting into actions. Record failures with the observed state and keep raw telemetry, camera frames and machine-specific identifiers out of shared reports.
+
+| Area | Case and passing result |
+| --- | --- |
+| Launch and accessibility | Launch the complete Windows archive. Resize through the compact layout, increase scaling, navigate all pages with keyboard and check labels in the screen reader. From Live, open Tuning. At the Mac gate, repeat from the Finder app and check menu-bar visibility. |
+| Setup and diagnostics | On a selected bridge, verify the setup wizard and Doctor distinguish USB data, fresh firmware/radar reports and unavailable hardware. Check refresh with nothing plugged in and with the selected board connected. Open and close setup without flashing. |
+| Presence and new tuning | With direct USB and OS idle, confirm fresh sit, lean back, away and return. Verify changed draft, test, reset, discard and apply preserve unrelated settings. Blur, minimize and close during preview, then confirm the normal agent can take ownership. |
+| Live loss and recovery | Unplug USB, wait for stale state, reconnect and switch KVM between independently configured hosts. Check safe release or restoration and require fresh frames before automation resumes. Verify a replay ending on disconnect reports loss once, and two separate disconnects each report loss. |
+| Dormant controls | Switch away from Live and hide to the tray. Observe no dashboard sampling or redraw while hidden, then verify fresh visible data on return. With disabled camera and monitor controls, verify they do not open devices or issue output operations. Record idle CPU, memory and wakeups separately from the active dashboard. |
+| Tray and shortcut parity | Green while monitoring, amber when stopped/paused and red center only while camera checks are enabled in the saved profile. Record, cancel, clear and register a spare binding. Compare pause/resume and camera state after an actual shortcut, tray action and UI action. A camera-enabled indicator must never be mistaken for capture. |
+| Monitor draft and controls | Refresh and read the result. Check Scan inputs is unavailable until selection, and try Discard on new and existing drafts. Confirm saved labels survive reopen. Only permit a manual switch after verified capabilities on that exact route. AW3926QW raw VCP `0x0F0F` remains rejected. On Mac verify an explicit BetterDisplay Shortcut if available. |
+| Effects and maintenance | Toggle reduced motion, preview synthetically, save and reopen. With an empty signed feed, check the message names the required fields. With diagnostics sharing enabled, verify explicit stop and lease expiry. Test renewal separately before characterizing a gap. |
+| Camera consent and behavior | Confirm enumeration and selection without capture. With separate opt-in, use visible Test camera for permission, no-person and denied cases. Confirm the master toggle preserves independent sleep and wake settings. |
+| Display and power | Only with a person at the bench and an independent input recovery route, test keep-awake release, optional lock and normal OS authentication. Verify display-only sleep/wake first on direct USB, with a single selected output. Then check mixed selection and KVM fallback. Verify manual input wake. |
+
+Check Windows first. macOS release acceptance also requires the Mac launch, profile, BetterDisplay path, accessory consent and return behavior. The UI preview uses the tray status icon without a live Hz number while verified live refresh measurement is unavailable. The AW3926QW mode runbook is separate from this bench pass.
