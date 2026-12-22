@@ -24,6 +24,6 @@ int camera_list();
 int camera_self_test();
 int camera_status();
 int camera_permission();
-CameraResult camera_test(std::string_view device, unsigned sensitivity);
+CameraResult camera_test(std::string_view device, unsigned sensitivity, unsigned wake);
 
 } // namespace pressense

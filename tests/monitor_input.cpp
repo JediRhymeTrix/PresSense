@@ -46,5 +46,11 @@ int main() {
     reads = writes = 0;
     current = std::nullopt;
     if (switch_input(codes, 0x11, read, write) != InputSwitch::unavailable || reads != 1 || writes) return 10;
+    for (const auto raw : {0u, 256u, 0x0f0fu}) {
+        reads = writes = 0;
+        current = current_input(raw);
+        if (switch_input(codes, 0x11, read, write) != InputSwitch::unavailable || reads != 1 || writes) return 11;
+    }
+    if (current_input(15) != 15u || current_input(255) != 255u) return 12;
     std::cout << "Monitor input capability and handoff cases passed\n";
 }

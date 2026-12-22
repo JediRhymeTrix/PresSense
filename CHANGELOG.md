@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.0-alpha.12
+
+- Open monitor input setup directly from an empty tray submenu. Report invalid DDC/CI readbacks alongside advertised codes and keep switching blocked.
+- Explain when Test camera is disabled. On Windows, use one burst for both sensitivities and separate cold detector startup from the bounded camera check. Report the timeout phase without saving images or device identifiers.
+- Automatic camera deadlines and firmware behavior are unchanged.
+
 ## v0.2.0-alpha.11
 
 - Use supported separators in camera privacy instructions and the monitor input label example. The bundled proportional font lacks the right arrow glyph. No firmware update is needed.

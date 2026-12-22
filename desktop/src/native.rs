@@ -266,8 +266,47 @@ pub fn camera_permission(agent: &Path) -> String {
     }
 }
 
+#[cfg(any(windows, test))]
+fn camera_progress(output: &str) -> (&'static str, u64, Option<i32>) {
+    let mut phase = "worker launch";
+    let mut ms = 0;
+    let mut wake = None;
+    for line in output.lines() {
+        let mut words = line.split_whitespace();
+        match (words.next(), words.next(), words.next(), words.next()) {
+            (Some("stage"), Some(name), Some(time), None) => {
+                let Ok(time) = time.parse::<u64>() else { continue };
+                phase = match name {
+                    "model" => "detector startup",
+                    "enumeration" => "device discovery",
+                    "activation" => "camera activation",
+                    "format" => "video format setup",
+                    "first-frame" => "waiting for the first frame",
+                    "sampling" => "collecting samples",
+                    "inference" => "detection after camera release",
+                    "finished" => "worker cleanup",
+                    _ => continue,
+                };
+                ms = time;
+            }
+            (Some("wake"), Some(code), None, None) => wake = code.parse().ok().filter(|n| (40..=43).contains(n)),
+            _ => {}
+        }
+    }
+    (phase, ms, wake)
+}
+
+#[test]
+fn camera_progress_only_reports_known_phases() {
+    assert_eq!(camera_progress(""), ("worker launch", 0, None));
+    assert_eq!(camera_progress("stage model 1\nstage first-frame 765\nstage private 854\nwake 99"),
+        ("waiting for the first frame", 765, None));
+    assert_eq!(camera_progress("stage finished 1000\nsleep 41\nwake 40"), ("worker cleanup", 1000, Some(40)));
+}
+
 pub fn test_camera(agent: &Path, device: &str, sleep: u64, wake: u64) -> String {
     let start = Instant::now();
+    #[cfg(not(windows))]
     let run = |level: u64| {
         command(agent)
             .args(["camera-test", device, &level.to_string()])
@@ -290,19 +329,38 @@ pub fn test_camera(agent: &Path, device: &str, sleep: u64, wake: u64) -> String 
         _ => "camera unavailable",
     }
     };
-    let status = run(sleep);
-    let elapsed = start.elapsed().as_millis();
-    if sleep != wake && matches!(status, Some(40..=43)) {
-        let start_wake = Instant::now();
-        let second = run(wake);
-        format!(
-            "Sleep check ({elapsed} ms) — {}. Wake check ({} ms) — {}.",
-            describe(status),
-            start_wake.elapsed().as_millis(),
-            describe(second)
-        )
-    } else {
-        format!("Camera test ({elapsed} ms) — {}.", describe(status))
+    #[cfg(windows)]
+    {
+        let Ok(out) = command(agent).args(["camera-test", device, &sleep.to_string(), &wake.to_string()]).output() else {
+            return "Could not start the camera test. Check the extracted app files.".into();
+        };
+        let status = out.status.code();
+        let elapsed = start.elapsed().as_millis();
+        let (phase, ms, second) = camera_progress(&String::from_utf8_lossy(&out.stdout));
+        if status == Some(47) {
+            return format!("Camera test timed out after {elapsed} ms during {phase} (stage started at {ms} ms). Close other camera apps and check the selected device. No automatic retry.");
+        }
+        if sleep != wake && matches!(status, Some(40..=43)) {
+            return format!("One camera test ({elapsed} ms). Sleep - {}. Wake - {}.", describe(status), describe(second));
+        }
+        format!("Camera test ({elapsed} ms) - {}.", describe(status))
+    }
+    #[cfg(not(windows))]
+    {
+        let status = run(sleep);
+        let elapsed = start.elapsed().as_millis();
+        if sleep != wake && matches!(status, Some(40..=43)) {
+            let start_wake = Instant::now();
+            let second = run(wake);
+            format!(
+                "Sleep check ({elapsed} ms) — {}. Wake check ({} ms) — {}.",
+                describe(status),
+                start_wake.elapsed().as_millis(),
+                describe(second)
+            )
+        } else {
+            format!("Camera test ({elapsed} ms) — {}.", describe(status))
+        }
     }
 }
 

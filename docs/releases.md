@@ -19,13 +19,13 @@ Keep both desktop executables together and follow the included [START-HERE](STAR
 Use the checksum file from the same private release. On Windows compare the printed hash to the line for your exact filename.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\PresSense-v0.2.0-alpha.11-windows-x64.zip
+Get-FileHash -Algorithm SHA256 .\PresSense-v0.2.0-alpha.12-windows-x64.zip
 ```
 
 On macOS or Linux, substitute the file you downloaded or verify all files if you saved them together.
 
 ```sh
-grep ' PresSense-v0.2.0-alpha.11-macos-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c -
+grep ' PresSense-v0.2.0-alpha.12-macos-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c -
 ```
 
 ## Cut an experimental release

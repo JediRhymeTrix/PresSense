@@ -129,7 +129,10 @@ float HumanDetector::score(std::span<float> input) {
 }
 
 CameraResult HumanDetector::detect(std::span<float> input, unsigned sensitivity) {
-    const auto confidence = score(input);
+    return classify(score(input), sensitivity);
+}
+
+CameraResult HumanDetector::classify(float confidence, unsigned sensitivity) {
     const auto threshold = 0.85f - static_cast<float>(sensitivity) * 0.005f;
     if (confidence >= threshold) return CameraResult::person;
     if (confidence >= std::max(0.15f, threshold - 0.25f)) return CameraResult::uncertain;

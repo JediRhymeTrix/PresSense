@@ -122,10 +122,28 @@ int camera_permission() {
     return reinterpret_cast<INT_PTR>(result) > 32 ? 0 : 1;
 }
 
-CameraResult camera_test(std::string_view device, unsigned sensitivity) {
+CameraResult camera_test(std::string_view device, unsigned sensitivity, unsigned wake) {
+    // Manual checks alone give the verified model a separate, bounded cold start.
+    // The live probe never enters this path.
+    SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    const auto ready = CreateEventW(&security, TRUE, FALSE, nullptr);
+    if (!ready) return CameraResult::unavailable;
+    struct CloseEvent {
+        HANDLE handle;
+        ~CloseEvent() { CloseHandle(handle); }
+    } cleanup{ready};
     CameraChild child;
-    if (!child.launch(snapshot_arguments(device, sensitivity), false)) return CameraResult::unavailable;
-    return camera_result_from_exit(child.wait(static_cast<DWORD>(camera_capture_limit)));
+    const auto args = snapshot_arguments(device, sensitivity) + L" " +
+        std::to_wstring(reinterpret_cast<std::uintptr_t>(ready)) + L" " + std::to_wstring(wake);
+    if (!child.launch(args, true)) return CameraResult::unavailable;
+    const HANDLE signals[] = {child.process, ready};
+    switch (WaitForMultipleObjects(2, signals, FALSE, 1200)) {
+        case WAIT_OBJECT_0: return camera_result_from_exit(child.wait(0));
+        case WAIT_OBJECT_0 + 1:
+            return camera_result_from_exit(child.wait(static_cast<DWORD>(camera_capture_limit)));
+        case WAIT_TIMEOUT: return CameraResult::timeout;
+        default: return CameraResult::unavailable;
+    }
 }
 
 } // namespace pressense

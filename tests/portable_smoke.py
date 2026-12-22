@@ -39,6 +39,10 @@ def smoke(folder):
             run(desktop, *args, code=2)
         run(desktop, "--portable", Path(work) / "profile", "--self-test", contains="passed")
         assert not (Path(work) / "profile").exists()
+        if os.name == "nt":
+            # Invalid levels must fail before launching a worker.
+            run(agent, "camera-test", "0" * 64, "65", "101", code=2)
+            run(agent, "camera-test", "0" * 64, "0", "65", code=2)
         run(agent, "doctor", fast, contains="OS idle")
         run(agent, "doctor", fixtures / "power.conf", contains="display sleep requested")
         run(agent, "validate", fast)

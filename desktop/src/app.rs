@@ -191,6 +191,7 @@ pub struct Desktop {
     cameras: Vec<(String, String)>,
     camera_task: Option<mpsc::Receiver<CameraSetupResult>>,
     jump_to_camera: bool,
+    jump_to_inputs: bool,
     feedback_until: Option<Instant>,
     hidden: bool,
     closing: bool,
@@ -313,6 +314,26 @@ fn local_profile(path: &Path) -> Result<String, String> {
     }
 }
 
+fn camera_test_blocker(busy: bool, monitoring: bool, selected: bool) -> Option<&'static str> {
+    if busy {
+        Some("Wait for the current camera task to finish.")
+    } else if monitoring {
+        Some("Pause presence monitoring to test the camera. Resume it when finished.")
+    } else if !selected {
+        Some("Choose Find cameras, then select a camera from the list.")
+    } else {
+        None
+    }
+}
+
+#[test]
+fn camera_test_requires_an_idle_agent_and_selection() {
+    assert!(camera_test_blocker(true, true, true).unwrap().contains("Wait"));
+    assert!(camera_test_blocker(false, true, true).unwrap().contains("Pause"));
+    assert!(camera_test_blocker(false, false, false).unwrap().contains("Find"));
+    assert_eq!(camera_test_blocker(false, false, true), None);
+}
+
 impl Desktop {
     pub fn new(
         ctx: &egui::Context,
@@ -368,6 +389,7 @@ impl Desktop {
             cameras: Vec::new(),
             camera_task: None,
             jump_to_camera: false,
+            jump_to_inputs: false,
             feedback_until: None,
             page: Page::Live,
             live: None,
@@ -664,7 +686,12 @@ impl Desktop {
             muted(ui, "Live camera checks are available on Windows, macOS, and a signed-in KDE Plasma Wayland desktop.");
             return;
         }
-        muted(ui, "The camera stays closed between checks. PresSense checks for a person locally without recording or identifying anyone.");
+        muted(ui, "Test camera shows a detection result and timing, without a video preview. The camera stays closed between checks.");
+        let blocked = camera_test_blocker(self.camera_task.is_some(),
+            self.live.is_some() && !self.prefs.paused, !self.profile.value("camera_device").is_empty());
+        if let Some(reason) = blocked {
+            ui.label(RichText::new(reason).color(AMBER));
+        }
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
@@ -690,9 +717,7 @@ impl Desktop {
             }
             if ui
                 .add_enabled(
-                    self.camera_task.is_none()
-                        && (self.live.is_none() || self.prefs.paused)
-                        && !self.profile.value("camera_device").is_empty(),
+                    blocked.is_none() && self.camera_task.is_none(),
                     egui::Button::new("Test camera"),
                 )
                 .clicked()
@@ -1527,7 +1552,10 @@ impl Desktop {
     }
 
     fn input_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.strong("Monitor inputs");
+        let heading = ui.strong("Monitor inputs");
+        if std::mem::take(&mut self.jump_to_inputs) {
+            heading.scroll_to_me(Some(egui::Align::TOP));
+        }
         if !platform::SUPPORTED {
             muted(ui, "The KDE Wayland backend can manage display power. Input switching, tray, and app hotkeys are unavailable here.");
             return;
@@ -1536,9 +1564,13 @@ impl Desktop {
             muted(ui, "Monitor controls are disabled in the hardware-free demo.");
             return;
         }
-        muted(ui, "Create a target for each display and input. Saved targets appear under Switch monitor input in the tray or menu bar. Leave the label blank to disable a target.");
+        if !self.input_targets.iter().any(inputs::Target::active) {
+            muted(ui, "No saved inputs. Enter a menu label and destination, then choose Save input targets. The shortcut is optional.");
+        } else {
+            muted(ui, "Saved targets appear under Switch monitor input. Clear a label and save to disable that target.");
+        }
         if cfg!(windows) {
-            muted(ui, "Windows uses DDC/CI. Copy an exact monitor path and check its advertised input values before choosing a code.");
+            muted(ui, "List active displays, copy the monitor path and check DDC/CI inputs. Use an advertised two-digit code. Switching requires a valid current input.");
         } else {
             muted(ui, "On macOS, create and verify a BetterDisplay Input Source action in Shortcuts for each monitor and input. Enter the action’s unique shortcut name below.");
         }
@@ -1903,10 +1935,11 @@ impl eframe::App for Desktop {
         }
         while let Ok(event) = self.tray_rx.try_recv() {
             match event {
-                Action::Open | Action::CameraSettings => {
-                    if matches!(event, Action::CameraSettings) {
+                Action::Open | Action::CameraSettings | Action::InputSettings => {
+                    if !matches!(event, Action::Open) {
                         self.page = Page::Settings;
-                        self.jump_to_camera = true;
+                        self.jump_to_camera = matches!(event, Action::CameraSettings);
+                        self.jump_to_inputs = matches!(event, Action::InputSettings);
                     }
                     self.hidden = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1938,7 +1971,13 @@ impl eframe::App for Desktop {
             self.shortcut_feedback(ctx);
         }
         if let Some(task) = &self.camera_task {
-            if let Ok(result) = task.try_recv() {
+            let result = match task.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(CameraSetupResult::Notice(
+                    "Camera task stopped unexpectedly. Try again.".into())),
+            };
+            if let Some(result) = result {
                 self.camera_task = None;
                 self.notice = match result {
                     CameraSetupResult::Notice(message) => message,

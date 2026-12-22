@@ -24,6 +24,7 @@ pub enum Action {
     Open,
     Restore,
     CameraSettings,
+    InputSettings,
     Shortcut(usize),
     Input(u64, usize),
     Quit,
@@ -50,6 +51,7 @@ impl Tray {
                     "pressense.pause" => Action::Restore,
                     "pressense.camera" => Action::Shortcut(1),
                     "pressense.camera.settings" => Action::CameraSettings,
+                    "pressense.inputs.settings" => Action::InputSettings,
                     "pressense.quit" => Action::Quit,
                     id => match crate::inputs::menu_action(id) {
                         Some((epoch, slot)) => Action::Input(epoch, slot),
@@ -126,7 +128,14 @@ impl Tray {
                 None,
             )).map_err(|error| error.to_string())?;
         }
-        self.inputs.set_enabled(routes.iter().any(crate::inputs::Target::active));
+        let setup = if routes.iter().any(crate::inputs::Target::active) {
+            "Manage input targets..."
+        } else {
+            "Set up monitor inputs..."
+        };
+        self.inputs.append(&MenuItem::with_id("pressense.inputs.settings", setup, true, None))
+            .map_err(|error| error.to_string())?;
+        self.inputs.set_enabled(true);
         Ok(())
     }
 

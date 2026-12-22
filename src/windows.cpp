@@ -680,21 +680,29 @@ int monitor_input(const char* monitor_path, const char* requested) {
     }
 
     constexpr BYTE feature = 0x60;
-    const auto read = [&]() -> std::optional<DWORD> {
-        DWORD value = 0;
-        if (!GetVCPFeatureAndVCPFeatureReply(close.handle, feature, nullptr, &value, nullptr) ||
-            value == 0 || value > 255) return std::nullopt;
-        return value;
+    DWORD raw_input = 0;
+    bool received = false;
+    const auto read = [&]() -> std::optional<unsigned> {
+        received = GetVCPFeatureAndVCPFeatureReply(close.handle, feature, nullptr, &raw_input, nullptr) != FALSE;
+        if (!received) return std::nullopt;
+        return current_input(static_cast<unsigned>(raw_input));
     };
     if (!requested) {
         const auto current = read();
-        if (!current) throw std::runtime_error("the current input could not be read over DDC/CI");
-        std::cout << "Current input: " << std::hex << *current << "\nAdvertised VCP 0x60 values:";
-        for (std::size_t code = 1; code < codes.size(); ++code) {
-            if (codes[code]) std::cout << ' ' << (code < 16 ? "0" : "") << code;
+        auto& report = current ? std::cout : std::cerr;
+        report << std::hex;
+        if (current) report << "Current input: " << (*current < 16 ? "0" : "") << *current;
+        else {
+            report << "Switch blocked. ";
+            if (received) report << "Invalid current input 0x" << raw_input << ". Do not shorten this value.";
+            else report << "DDC/CI returned no current input. Check the connection.";
         }
-        std::cout << '\n';
-        return 0;
+        report << "\nAdvertised VCP 0x60 values:";
+        for (std::size_t code = 1; code < codes.size(); ++code) {
+            if (codes[code]) report << ' ' << (code < 16 ? "0" : "") << code;
+        }
+        report << std::dec << '\n';
+        return current ? 0 : 1;
     }
     const auto write = [&](std::uint8_t value) {
         const auto active = resolve_monitor(path, false);

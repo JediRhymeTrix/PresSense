@@ -99,6 +99,11 @@ inline InputCodes advertised_inputs(std::string_view raw) {
     }
 }
 
+inline std::optional<unsigned> current_input(unsigned value) {
+    if (value == 0 || value > 255) return std::nullopt;
+    return value;
+}
+
 enum class InputSwitch { unavailable, unchanged, confirmed, sent, failed };
 
 template<class Read, class Write>

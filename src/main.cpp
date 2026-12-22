@@ -214,6 +214,7 @@ void usage() {
         "  pressense camera-test CAMERA_ID SENSITIVITY\n"
 #ifdef _WIN32
         "  pressense camera-status | camera-self-test\n"
+        "  pressense camera-test CAMERA_ID SENSITIVITY WAKE_SENSITIVITY  (one burst)\n"
 #endif
 #endif
         "  pressense --help\n"
@@ -251,19 +252,22 @@ int main(int argc, char** argv) {
         if (argc == 2 && argv[1] == "camera-permission"sv) return camera_permission();
 #ifdef __APPLE__
         const bool snapshot = argc == 4 && argv[1] == "camera-snapshot"sv;
-#else
-        if (argc == 2 && argv[1] == "camera-status"sv) return camera_status();
-        if (argc == 2 && argv[1] == "camera-self-test"sv) return camera_self_test();
-        const bool snapshot = false;
-#endif
         if (argc == 4 && (snapshot || argv[1] == "camera-test"sv)) {
             const auto sensitivity = camera_sensitivity(argv[2], argv[3]);
             if (!sensitivity) return 2;
-#ifdef __APPLE__
             if (snapshot) return camera_exit_code(camera_snapshot(argv[2], *sensitivity));
-#endif
             return camera_exit_code(camera_test(argv[2], *sensitivity));
         }
+#else
+        if (argc == 2 && argv[1] == "camera-status"sv) return camera_status();
+        if (argc == 2 && argv[1] == "camera-self-test"sv) return camera_self_test();
+        if ((argc == 4 || argc == 5) && argv[1] == "camera-test"sv) {
+            const auto sleep = camera_sensitivity(argv[2], argv[3]);
+            const auto wake = camera_sensitivity(argv[2], argc == 5 ? argv[4] : argv[3]);
+            if (!sleep || !wake) return 2;
+            return camera_exit_code(camera_test(argv[2], *sleep, *wake));
+        }
+#endif
 #endif
 #ifdef __linux__
         if (argc == 2 && argv[1] == "cameras"sv) return linux_camera_list();

@@ -14,6 +14,7 @@
 #include <array>
 #include <bit>
 #include <cstdlib>
+#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -270,12 +271,22 @@ struct Burst {
     std::vector<std::vector<float>> frames;
 };
 
-Burst capture(std::string_view selected, const Hash& hash) {
+struct TestProgress {
+    HANDLE ready;
+    ULONGLONG start = GetTickCount64();
+    void mark(const char* phase) const {
+        if (ready) std::cout << "stage " << phase << ' ' << (GetTickCount64() - start) << std::endl;
+    }
+};
+
+Burst capture(std::string_view selected, const Hash& hash, const TestProgress& progress) {
+    progress.mark("enumeration");
     const MediaFoundation media;
     const Devices cameras;
     ComPtr<IMFMediaSource> source;
     for (auto* device : cameras.list()) {
         if (camera_id(device, hash) == selected) {
+            progress.mark("activation");
             required(device->ActivateObject(IID_PPV_ARGS(&source)));
             break;
         }
@@ -286,6 +297,7 @@ Burst capture(std::string_view selected, const Hash& hash) {
         ~Shutdown() { device->Shutdown(); }
     } shutdown{source.Get()};
 
+    progress.mark("format");
     ComPtr<IMFAttributes> attributes;
     required(MFCreateAttributes(&attributes, 1));
     required(attributes->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE));
@@ -301,6 +313,7 @@ Burst capture(std::string_view selected, const Hash& hash) {
     if (SUCCEEDED(negotiated->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride_bits))) stride = std::bit_cast<LONG>(stride_bits);
     else required(MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.Data1, size.width, &stride));
 
+    progress.mark("first-frame");
     Burst burst;
     unsigned samples = 0;
     for (unsigned read = 0; read < 8 && samples < 4; ++read) {
@@ -310,7 +323,11 @@ Burst capture(std::string_view selected, const Hash& hash) {
         if (flags & MF_SOURCE_READERF_ERROR) return {CameraResult::unavailable, {}};
         if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) return {CameraResult::uncertain, {}};
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
-        if (!sample || ++samples == 1) continue;
+        if (!sample) continue;
+        if (++samples == 1) {
+            progress.mark("sampling");
+            continue;
+        }
         auto frame = convert_frame(*sample.Get(), size, stride);
         if (!frame.empty()) burst.frames.push_back(std::move(frame));
     }
@@ -318,19 +335,35 @@ Burst capture(std::string_view selected, const Hash& hash) {
     return burst;
 }
 
-CameraResult verify(std::string_view selected, unsigned sensitivity, const Hash& hash) {
+CameraResult verify(std::string_view selected, unsigned sensitivity, const Hash& hash,
+                    const TestProgress& progress, unsigned wake) {
+    progress.mark("model");
     const DetectorPackage package(worker_directory(), hash);
     HumanDetector detector(package.model);
     // Release the selected camera before running inference on the bounded tensors.
-    auto burst = capture(selected, hash);
-    unsigned clear = 0;
+    if (progress.ready && !SetEvent(progress.ready)) return CameraResult::unavailable;
+    auto burst = capture(selected, hash, progress);
+    progress.mark("inference");
+    std::vector<float> scores;
     for (auto& frame : burst.frames) {
-        const auto outcome = detector.detect(frame, sensitivity);
-        if (outcome == CameraResult::person) return outcome;
-        if (outcome == CameraResult::clear) ++clear;
+        scores.push_back(detector.score(frame));
+        if (HumanDetector::classify(scores.back(), std::min(sensitivity, wake)) == CameraResult::person) break;
     }
-    if (clear >= 2 && clear == burst.frames.size()) return CameraResult::clear;
-    return burst.status;
+    const auto result = [&](unsigned level) {
+        unsigned clear = 0;
+        for (const auto score : scores) {
+            const auto outcome = HumanDetector::classify(score, level);
+            if (outcome == CameraResult::person) return outcome;
+            if (outcome == CameraResult::clear) ++clear;
+        }
+        return clear >= 2 && clear == burst.frames.size() ? CameraResult::clear : burst.status;
+    };
+    const auto primary = result(sensitivity);
+    if (progress.ready) {
+        progress.mark("finished");
+        std::cout << "sleep " << camera_exit_code(primary) << "\nwake " << camera_exit_code(result(wake)) << std::endl;
+    }
+    return primary;
 }
 
 } // namespace
@@ -350,13 +383,27 @@ int main(int argc, char** argv) {
             HumanDetector detector(package.model);
             std::vector<float> neutral(3 * person_input_side * person_input_side);
             if (detector.detect(neutral, 65) != CameraResult::clear) return 1;
+            // One score can give distinct outcomes without reopening the device.
+            if (HumanDetector::classify(0.5f, 1) != CameraResult::clear ||
+                HumanDetector::classify(0.5f, 65) != CameraResult::uncertain ||
+                HumanDetector::classify(0.5f, 100) != CameraResult::person) return 1;
             std::cout << "Packaged ONNX Runtime and pinned MediaPipe detector passed CPU inference\n";
             return 0;
         }
-        if (argc == 4 && std::string_view(argv[1]) == "snapshot") {
+        if ((argc == 4 || argc == 6) && std::string_view(argv[1]) == "snapshot") {
             if (const auto sensitivity = camera_sensitivity(argv[2], argv[3])) {
+                const auto wake = camera_sensitivity(argv[2], argc == 6 ? argv[5] : argv[3]);
+                if (!wake) return 2;
+                std::uintptr_t signal = 0;
+                if (argc == 6) {
+                    const std::string_view token(argv[4]);
+                    const auto end = token.data() + token.size();
+                    const auto parsed = std::from_chars(token.data(), end, signal);
+                    if (!signal || parsed.ec != std::errc{} || parsed.ptr != end) return 2;
+                }
+                const TestProgress progress{reinterpret_cast<HANDLE>(signal)};
                 const Hash hash;
-                return camera_exit_code(verify(argv[2], *sensitivity, hash));
+                return camera_exit_code(verify(argv[2], *sensitivity, hash, progress, *wake));
             }
         }
     } catch (HRESULT code) {

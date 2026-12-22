@@ -33,6 +33,7 @@ public:
     ~HumanDetector();
     CameraResult detect(std::span<float> input, unsigned sensitivity);
     float score(std::span<float> input);
+    static CameraResult classify(float confidence, unsigned sensitivity);
 
 private:
     struct State;

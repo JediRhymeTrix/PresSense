@@ -10,6 +10,10 @@ PresSense can save up to six named input targets on each host. Each target is on
 
 ## Configure PresSense
 
+With no saved targets, choose **Switch monitor input > Set up monitor inputs...** in the tray or menu bar. Only saved, labeled targets provide switch actions. No shortcut is required.
+
+If the current VCP value is unavailable, zero or wider than one byte, PresSense reports the advertised codes but blocks the switch. For example, a raw `0x0F0F` does not establish that the current input is `0F`. Do not truncate it or assume a connector mapping.
+
 1. In **Settings → Monitor inputs**, choose a target slot and give it a label such as **AW3926QW → USB-C Mac**, **AW3926QW → DP Windows** or **AW3926QW → HDMI 1**.
 2. Set the platform-specific target below. **Check DDC/CI inputs** and **Check Shortcut exists** are read-only.
 3. Enter an optional global key combination in that target's **Global shortcut** field. There are no default bindings. If a combination conflicts with another PresSense action or is rejected by the OS, correct it and save again.
