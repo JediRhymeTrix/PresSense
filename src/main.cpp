@@ -23,7 +23,7 @@ int monitors();
 #endif
 #ifdef _WIN32
 int probe_monitor(const char* monitor);
-int monitor_input(const char* monitor, const char* requested);
+int monitor_input(const char* monitor, const char* requested, bool cycle = false);
 #endif
 
 int preview_preset(const char* profile);
@@ -199,6 +199,7 @@ void usage() {
         "  pressense probe MONITOR_PATH\n"
         "  pressense monitor-inputs MONITOR_PATH\n"
         "  pressense monitor-input MONITOR_PATH HEX_CODE\n"
+        "  pressense monitor-cycle MONITOR_PATH HEX,HEX[,HEX...]\n"
         "  pressense live COMn CONFIG [--display MONITOR_PATH | --display-groups FILE]\n"
 #elif defined(__APPLE__)
         "  pressense monitors\n"
@@ -218,7 +219,7 @@ void usage() {
 #endif
 #endif
         "  pressense --help\n"
-        "Replay, previews and doctor never control displays. Live and monitor-input can affect hardware.\n";
+        "Replay, previews and doctor never control displays. Live, monitor-input and monitor-cycle can affect hardware.\n";
 }
 
 } // namespace
@@ -310,6 +311,7 @@ int main(int argc, char** argv) {
         }
 #ifdef _WIN32
         if (argc == 3 && argv[1] == "monitor-inputs"sv) return monitor_input(argv[2], nullptr);
+        if (argc == 4 && argv[1] == "monitor-cycle"sv) return monitor_input(argv[2], argv[3], true);
         if (argc == 4 && argv[1] == "monitor-input"sv) return monitor_input(argv[2], argv[3]);
         if (argc == 3 && argv[1] == "probe"sv) return probe_monitor(argv[2]);
 #endif

@@ -40,6 +40,8 @@ def smoke(folder):
         run(desktop, "--portable", Path(work) / "profile", "--self-test", contains="passed")
         assert not (Path(work) / "profile").exists()
         if os.name == "nt":
+            run(agent, "monitor-cycle", "", "0F,0f", code=1, contains="distinct")
+            run(agent, "monitor-cycle", "", "0F0F,11", code=1, contains="distinct")
             # Invalid levels must fail before launching a worker.
             run(agent, "camera-test", "0" * 64, "65", "101", code=2)
             run(agent, "camera-test", "0" * 64, "0", "65", code=2)

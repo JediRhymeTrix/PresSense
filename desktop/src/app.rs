@@ -473,6 +473,10 @@ impl Desktop {
             (keys.is_empty() || self.registered_keys.is_some()) {
             return true;
         }
+        if let Err(error) = shortcuts::validate(&keys) {
+            self.notice = error;
+            return false;
+        }
         self.registered_keys = None;
         let register = |values, generation| {
             Shortcuts::register(values, ctx, self.action_tx.clone(), generation)
@@ -499,11 +503,9 @@ impl Desktop {
         if self.input_demo || !platform::SUPPORTED || self.input_targets == self.input_draft {
             return;
         }
-        for target in &self.input_draft {
-            if let Err(error) = target.validate() {
-                self.input_report = error;
-                return;
-            }
+        if let Err(error) = inputs::validate_targets(&self.input_draft) {
+            self.input_report = error;
+            return;
         }
         // Use the currently registered presence settings. Saving input targets must not
         // activate unrelated edits waiting in the presence settings form.
@@ -553,6 +555,17 @@ impl Desktop {
         if self.input_demo || self.input_task.is_some() || self.closing || self.wizard.busy() ||
             self.input_last_request.is_some_and(|last| last.elapsed() < Duration::from_millis(700))
         {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(owner) = slot.checked_sub(inputs::SLOTS) {
+            if inputs::selected(&self.input_targets, self.input_epoch, epoch, owner)
+                .is_some_and(|target| !target.cycle_shortcut.trim().is_empty())
+            {
+                let targets = self.input_targets.clone();
+                self.input_last_request = Some(Instant::now());
+                self.input_job(ctx, move |agent| inputs::perform_cycle(agent, &targets, owner));
+            }
             return;
         }
         let Some(target) = inputs::selected(&self.input_targets, self.input_epoch, epoch, slot).cloned()
@@ -1613,6 +1626,7 @@ impl Desktop {
                 }
             });
         let target = &mut self.input_draft[self.input_slot];
+        let previous_path = target.monitor.clone();
         ui.horizontal_wrapped(|ui| {
             ui.label("Menu label");
             ui.add(egui::TextEdit::singleline(&mut target.label)
@@ -1629,10 +1643,41 @@ impl Desktop {
             ui.add(egui::TextEdit::singleline(&mut target.destination).char_limit(120));
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Global shortcut");
+            ui.label("Jump to this input (global shortcut)");
             ui.add(egui::TextEdit::singleline(&mut target.shortcut)
                 .hint_text("Optional, e.g. Ctrl+Alt+F9").char_limit(32));
         });
+        if cfg!(windows) {
+            if !target.active() || !previous_path.trim().eq_ignore_ascii_case(target.monitor.trim()) {
+                if !target.cycle_shortcut.is_empty() {
+                    target.cycle_shortcut.clear();
+                    self.input_report = "Cycle shortcut cleared in the draft. Check the monitor and order before saving.".into();
+                }
+            }
+            if target.active() && !target.monitor.trim().is_empty() {
+                let members = inputs::group(&self.input_draft, self.input_slot);
+                let owner = members.iter().copied()
+                    .find(|&i| !self.input_draft[i].cycle_shortcut.trim().is_empty())
+                    .unwrap_or(self.input_slot);
+                let labels = members.iter().map(|&i| format!("{} ({})", self.input_draft[i].label.trim(),
+                    self.input_draft[i].destination.trim())).collect::<Vec<_>>().join(" then ");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Cycle inputs (global shortcut)");
+                    ui.add(egui::TextEdit::singleline(&mut self.input_draft[owner].cycle_shortcut)
+                        .hint_text("Optional, e.g. Ctrl+Alt+F8").char_limit(32));
+                });
+                if members.len() < 2 {
+                    muted(ui, "Add another labeled target with this monitor path to enable cycling.");
+                } else {
+                    ui.label(format!("Cycle order by target number: {labels}, then repeat."));
+                    muted(ui, "One shortcut for this monitor. Cycling requires a stable current input in this list.");
+                }
+            } else {
+                muted(ui, "To cycle inputs, label two or more targets with the same monitor path.");
+            }
+        } else {
+            muted(ui, "Cycling is unavailable because Shortcuts cannot verify the current input.");
+        }
         let busy = self.input_task.is_some();
         ui.horizontal_wrapped(|ui| {
             if cfg!(windows) && ui.add_enabled(!busy, egui::Button::new("List active displays")).clicked() {
@@ -1873,6 +1918,9 @@ impl Desktop {
         card(ui, |ui| {
             ui.strong("Keyboard Shortcuts");
             if platform::SUPPORTED {
+                if ui.link("Configure monitor input shortcuts").clicked() {
+                    self.jump_to_inputs = true;
+                }
                 muted(ui, "Leave an entry empty to disable it. Use combinations such as Ctrl+Alt+F9. Save settings to register shortcuts.");
                 for (index, (key, label)) in shortcuts::FEATURES.iter().enumerate() {
                     if !shortcuts::supported(index) {

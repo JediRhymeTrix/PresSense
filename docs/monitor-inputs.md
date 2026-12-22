@@ -16,8 +16,14 @@ If the current VCP value is unavailable, zero or wider than one byte, PresSense 
 
 1. In **Settings → Monitor inputs**, choose a target slot and give it a label such as **AW3926QW → USB-C Mac**, **AW3926QW → DP Windows** or **AW3926QW → HDMI 1**.
 2. Set the platform-specific target below. **Check DDC/CI inputs** and **Check Shortcut exists** are read-only.
-3. Enter an optional global key combination in that target's **Global shortcut** field. There are no default bindings. If a combination conflicts with another PresSense action or is rejected by the OS, correct it and save again.
+3. Enter an optional global key combination in that target's **Jump to this input (global shortcut)** field. There are no default bindings. If a combination conflicts with another PresSense action or is rejected by the OS, correct it and save again.
 4. Select **Save input targets**. Test **Switch to saved input** first. With the tray or menu bar enabled, you can then select the same label under **Switch monitor input**. Clearing the label and saving removes the target and its binding.
+
+### Cycle inputs on Windows
+
+Under **Settings > Keyboard Shortcuts**, select **Configure monitor input shortcuts** to reach **Monitor inputs**. Give at least two labeled targets the same exact monitor path and distinct verified input codes. Use target numbers to set the order. Enter **Cycle inputs (global shortcut)** on one of them, review the order shown and select **Save input targets**. This shortcut is shared across all labeled targets on that monitor. Clear it and save to disable cycling. Recheck the shortcut after removing or moving a target.
+
+Each press advances one step, wrapping from the last target to the first. PresSense checks every code against the current capabilities and requires two matching current readings within the saved order. If the host loses the display after a switch, it cannot cycle back through an unavailable route. Use the monitor controls in that case. Presses during an active request or within 700 ms of the previous request are ignored. Physical handoff time depends on the monitor and source. macOS supports direct actions only because the Shortcuts backend cannot confirm the current input.
 
 The configuration lives in `monitor-inputs.json` beside each host's desktop profile, including portable mode. A tray or hotkey action always uses the saved target. PresSense does not watch inputs in the background and does not automatically retry a switch.
 
@@ -27,11 +33,12 @@ On the AW3926QW, check **OSD → Others → DDC/CI**. Open **List active display
 
 Determine the mapping by selecting each already connected input manually on the monitor, then reading that input from the host currently driving it. Verify the value is advertised from the source route PresSense will use too. Record the monitor firmware, active input, host/adapter and value. Avoid trying a series of guessed codes.
 
-The packaged native agent exposes these same guarded commands. The first command is read-only. The second sends a switch and should be run only when you intend to change inputs.
+The packaged native agent exposes these same guarded commands. The first command is read-only. The other commands can change inputs. Use them only with verified codes when you intend to switch.
 
 ```powershell
 .\pressense.exe monitor-inputs 'MONITOR_PATH'
 .\pressense.exe monitor-input 'MONITOR_PATH' 'VERIFIED_HEX'
+.\pressense.exe monitor-cycle 'MONITOR_PATH' 'FIRST_HEX,SECOND_HEX'
 ```
 
 The agent reads the current input before sending one write. If the active connection disappears or readback disagrees, the app says the request was sent without confirmation. Keep the joystick available. [Microsoft monitor configuration APIs](https://learn.microsoft.com/en-us/windows/win32/api/lowlevelmonitorconfigurationapi/)

@@ -68,7 +68,7 @@ pub fn supported(index: usize) -> bool {
     crate::platform::SUPPORTED && index < FEATURES.len()
 }
 
-const ACTION_COUNT: usize = FEATURES.len() + inputs::SLOTS;
+const ACTION_COUNT: usize = FEATURES.len() + inputs::BINDINGS.len();
 
 fn action_item(index: usize) -> (&'static str, &'static str) {
     if index < FEATURES.len() { FEATURES[index] } else { inputs::BINDINGS[index - FEATURES.len()] }
@@ -99,6 +99,10 @@ fn validate_impl(
         bindings.push((index, chord));
     }
     Ok(bindings)
+}
+
+pub fn validate(values: &BTreeMap<String, String>) -> Result<(), String> {
+    validate_impl(values, true).map(|_| ())
 }
 
 pub struct Shortcuts {
@@ -429,7 +433,13 @@ mod tests {
         values.remove("camera_master");
         values.insert("input_1".into(), "Ctrl+Alt+F9".into());
         assert!(validate_impl(&values, false).unwrap_err().contains("conflicts"));
+        values.insert("input_cycle_1".into(), "Ctrl+Alt+F9".into());
+        values.remove("input_1");
+        assert!(validate_impl(&values, false).unwrap_err().contains("conflicts"));
         values.remove("pause");
+        values.insert("input_1".into(), "Ctrl+Alt+F9".into());
+        assert!(validate_impl(&values, false).unwrap_err().contains("conflicts"));
+        values.remove("input_cycle_1");
         assert_eq!(validate_impl(&values, false).unwrap()[0].0, FEATURES.len());
     }
 }

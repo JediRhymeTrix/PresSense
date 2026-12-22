@@ -52,5 +52,34 @@ int main() {
         if (switch_input(codes, 0x11, read, write) != InputSwitch::unavailable || reads != 1 || writes) return 11;
     }
     if (current_input(15) != 15u || current_input(255) != 255u) return 12;
+    for (auto bad : {"11", "0F,0f", "0F0F,11", "00,11", "11,", "01,02,03,04,05,06,07"}) {
+        try { (void)input_order(bad); return 13; } catch (const std::runtime_error&) {}
+    }
+    const auto order = input_order("11,0F,1B");
+    const auto cycle = [&](const InputOrder& list, unsigned initial, unsigned check,
+                           unsigned expected, bool connected = true) {
+        reads = writes = 0;
+        return cycle_input(codes, list, [&]() -> std::optional<unsigned> {
+            ++reads;
+            if (reads == 1) return initial;
+            if (reads == 2) return current_input(check);
+            return after;
+        }, [&](std::uint8_t value) {
+            if (!connected) return false;
+            ++writes;
+            return value == expected;
+        });
+    };
+    after = 0x11;
+    if (cycle(order, 27, 27, 17) != InputSwitch::confirmed || writes != 1) return 14;
+    after.reset();
+    if (cycle(order, 17, 17, 15) != InputSwitch::sent || writes != 1) return 15;
+    for (auto bad : {0u, 0x12u, 0x0f0fu}) {
+        if (cycle(order, bad, bad, 0) != InputSwitch::unavailable || writes) return 16;
+    }
+    if (cycle(order, 17, 27, 15) != InputSwitch::unavailable || writes) return 17;
+    if (cycle({17, 18}, 17, 17, 18) != InputSwitch::unavailable || reads || writes) return 18;
+    if (cycle(order, 17, 17, 15, false) != InputSwitch::failed || writes || reads != 2) return 19;
+    if (cycle(order, 17, 17, 99) != InputSwitch::failed || writes != 1) return 20;
     std::cout << "Monitor input capability and handoff cases passed\n";
 }

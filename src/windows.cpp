@@ -645,9 +645,10 @@ int monitors() {
     return 0;
 }
 
-int monitor_input(const char* monitor_path, const char* requested) {
-    const auto input = requested ? input_code(requested) : std::nullopt;
-    if (requested && !input) throw std::runtime_error("enter a two-digit hexadecimal input value");
+int monitor_input(const char* monitor_path, const char* requested, bool cycle) {
+    const auto order = cycle ? input_order(requested) : InputOrder{};
+    const auto input = requested && !cycle ? input_code(requested) : std::nullopt;
+    if (requested && !cycle && !input) throw std::runtime_error("enter a two-digit hexadecimal input value");
     const auto path = parse_monitor_path(monitor_path);
     const auto target = resolve_monitor(path, false);
     DWORD count = 0;
@@ -714,11 +715,12 @@ int monitor_input(const char* monitor_path, const char* requested) {
         }
         return SetVCPFeature(close.handle, feature, value) != FALSE;
     };
-    switch (switch_input(codes, *input, read, write)) {
+    switch (cycle ? cycle_input(codes, order, read, write) : switch_input(codes, *input, read, write)) {
         case InputSwitch::unchanged: std::cout << "unchanged\n"; return 0;
         case InputSwitch::confirmed: std::cout << "confirmed\n"; return 0;
         case InputSwitch::sent: std::cout << "sent\n"; return 0;
         case InputSwitch::unavailable:
+            if (cycle) throw std::runtime_error("check that every saved code is advertised and the current input is stable and in the cycle");
             throw std::runtime_error("input not advertised or current input unavailable");
         case InputSwitch::failed:
             throw std::runtime_error("DDC/CI write was not acknowledged. Check the monitor before retrying");

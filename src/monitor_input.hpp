@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <vector>
 #include <charconv>
 #include <cctype>
 #include <cstdint>
@@ -115,6 +117,46 @@ InputSwitch switch_input(const InputCodes& advertised, std::uint8_t input, Read 
     if (!write(input)) return InputSwitch::failed;
     const auto after = read();
     return after && *after == input ? InputSwitch::confirmed : InputSwitch::sent;
+}
+
+using InputOrder = std::vector<std::uint8_t>;
+
+inline InputOrder input_order(std::string_view list) {
+    InputOrder order;
+    for (;;) {
+        const auto comma = list.find(',');
+        const auto code = input_code(list.substr(0, comma));
+        if (!code || order.size() >= 6 || std::find(order.begin(), order.end(), *code) != order.end())
+            throw std::runtime_error("use two to six distinct comma-separated hexadecimal input codes");
+        order.push_back(*code);
+        if (comma == list.npos) break;
+        list.remove_prefix(comma + 1);
+    }
+    if (order.size() < 2) throw std::runtime_error("cycle needs at least two inputs");
+    return order;
+}
+
+template<class Read, class Write>
+InputSwitch cycle_input(const InputCodes& advertised, const InputOrder& order, Read read, Write write) {
+    if (order.size() < 2 || order.size() > 6) return InputSwitch::unavailable;
+    InputCodes seen{};
+    for (auto code : order) {
+        if (!code || seen[code] || !advertised[code]) return InputSwitch::unavailable;
+        seen[code] = true;
+    }
+    const auto current = read();
+    if (!current) return InputSwitch::unavailable;
+    auto position = std::find(order.begin(), order.end(), *current);
+    if (position == order.end()) return InputSwitch::unavailable;
+    const auto next = ++position == order.end() ? order.front() : *position;
+    // Recheck ownership immediately before the guarded write. Never predict the next press.
+    const auto stable_read = [&, first = true]() mutable -> std::optional<unsigned> {
+        const auto value = read();
+        if (first && value != current) return std::nullopt;
+        first = false;
+        return value;
+    };
+    return switch_input(advertised, next, stable_read, write);
 }
 
 } // namespace pressense

@@ -4,13 +4,19 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub const SLOTS: usize = 6;
-pub const BINDINGS: [(&str, &str); SLOTS] = [
+pub const BINDINGS: [(&str, &str); SLOTS * 2] = [
     ("input_1", "Switch monitor input 1"),
     ("input_2", "Switch monitor input 2"),
     ("input_3", "Switch monitor input 3"),
     ("input_4", "Switch monitor input 4"),
     ("input_5", "Switch monitor input 5"),
     ("input_6", "Switch monitor input 6"),
+    ("input_cycle_1", "Cycle inputs for target 1"),
+    ("input_cycle_2", "Cycle inputs for target 2"),
+    ("input_cycle_3", "Cycle inputs for target 3"),
+    ("input_cycle_4", "Cycle inputs for target 4"),
+    ("input_cycle_5", "Cycle inputs for target 5"),
+    ("input_cycle_6", "Cycle inputs for target 6"),
 ];
 
 #[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -20,6 +26,8 @@ pub struct Target {
     pub monitor: String,
     pub destination: String,
     pub shortcut: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cycle_shortcut: String,
 }
 
 impl Target {
@@ -31,7 +39,7 @@ impl Target {
         if self.label.trim().len() > 120 || self.label.chars().any(char::is_control) {
             return Err("Use a single-line menu label up to 120 bytes.".into());
         }
-        for value in [&self.monitor, &self.destination, &self.shortcut] {
+        for value in [&self.monitor, &self.destination, &self.shortcut, &self.cycle_shortcut] {
             if value.len() > 512 || value.chars().any(char::is_control) {
                 return Err("Input settings must be single-line and at most 512 bytes.".into());
             }
@@ -57,18 +65,62 @@ impl Target {
 
 pub type Targets = [Target; SLOTS];
 
+pub fn group(targets: &Targets, slot: usize) -> Vec<usize> {
+    let path = targets[slot].monitor.trim();
+    targets.iter().enumerate().filter_map(|(index, target)| {
+        (target.active() && !path.is_empty() && path.eq_ignore_ascii_case(target.monitor.trim()))
+            .then_some(index)
+    }).collect()
+}
+
+fn cycle_order(targets: &Targets, slot: usize) -> Result<String, String> {
+    let members = group(targets, slot);
+    if !members.contains(&slot) || members.len() < 2 {
+        return Err("Cycle inputs needs two labeled targets on the same monitor.".into());
+    }
+    let mut codes = Vec::new();
+    for index in members {
+        let target = &targets[index];
+        if index != slot && !target.cycle_shortcut.trim().is_empty() {
+            return Err("Use only one cycle shortcut per monitor.".into());
+        }
+        let code = target.destination.trim().to_ascii_uppercase();
+        if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_hexdigit()) || code == "00" || codes.contains(&code) {
+            return Err("Each input in a cycle needs a distinct two-digit input code.".into());
+        }
+        codes.push(code);
+    }
+    Ok(codes.join(","))
+}
+
+pub fn validate_targets(targets: &Targets) -> Result<(), String> {
+    for (slot, target) in targets.iter().enumerate() {
+        target.validate()?;
+        if !target.cycle_shortcut.trim().is_empty() {
+            cycle_order(targets, slot)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn perform_cycle(agent: &Path, targets: &Targets, slot: usize) -> Result<String, String> {
+    let order = cycle_order(targets, slot)?;
+    let output = command(agent, &["monitor-cycle", targets[slot].monitor.trim(), &order], true)?;
+    windows_result(&output)
+}
+
 pub fn load(path: &Path) -> Result<Targets, String> {
     let Some(contents) = crate::native::read(path, 24 * 1024)? else {
         return Ok(Targets::default());
     };
     let targets: Targets = serde_json::from_slice(&contents).map_err(|error| error.to_string())?;
-    for target in &targets {
-        target.validate()?;
-    }
+    validate_targets(&targets)?;
     Ok(targets)
 }
 
 pub fn save(path: &Path, targets: &Targets) -> Result<(), String> {
+    validate_targets(targets)?;
     let contents = serde_json::to_vec_pretty(targets).map_err(|error| error.to_string())?;
     crate::native::save_file(path, &contents)
 }
@@ -79,6 +131,12 @@ pub fn bindings(base: &BTreeMap<String, String>, targets: &Targets) -> BTreeMap<
         combined.remove(*key);
         if target.active() && !target.shortcut.trim().is_empty() {
             combined.insert((*key).into(), target.shortcut.clone());
+        }
+    }
+    for ((key, _), target) in BINDINGS[SLOTS..].iter().zip(targets) {
+        combined.remove(*key);
+        if cfg!(windows) && target.active() && !target.cycle_shortcut.trim().is_empty() {
+            combined.insert((*key).into(), target.cycle_shortcut.clone());
         }
     }
     combined
@@ -252,6 +310,30 @@ pub fn smoke(agent: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cycle_filters_by_monitor_and_rejects_ambiguity() {
+        let mut routes = Targets::default();
+        for (i, path, code) in [(0, "A", "11"), (1, "B", "12"), (3, "a", "0f")] {
+            routes[i].label = code.into();
+            routes[i].monitor = path.into();
+            routes[i].destination = code.into();
+        }
+        routes[2].monitor = "A".into();
+        routes[0].cycle_shortcut = "Ctrl+Alt+F8".into();
+        assert_eq!(cycle_order(&routes, 0).unwrap(), "11,0F");
+        assert!(validate_targets(&routes).is_ok());
+        let keys = bindings(&BTreeMap::new(), &routes);
+        assert_eq!(keys.contains_key("input_cycle_1"), cfg!(windows));
+        assert!(bindings(&keys, &Targets::default()).is_empty());
+        routes[3].cycle_shortcut = "Ctrl+Alt+F7".into();
+        assert!(validate_targets(&routes).is_err());
+        routes[3].cycle_shortcut.clear();
+        routes[3].destination = "11".into();
+        assert!(validate_targets(&routes).is_err());
+        routes[3].label.clear();
+        assert!(validate_targets(&routes).is_err());
+    }
 
     #[test]
     fn disabled_and_stale_actions_cannot_select_a_target() {
