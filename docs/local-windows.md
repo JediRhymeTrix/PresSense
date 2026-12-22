@@ -4,9 +4,10 @@ From a PowerShell 7 prompt in this checkout, use `pwsh -NoProfile -File tools/de
 
 | Mode | Scope |
 | --- | --- |
+| status | Read only the isolated binary presence, dev desktop count, last self-test log timestamp, exact pass marker and stderr size as JSON. No build or app launch. A marker describes a previous run and can be stale. |
 | check | Build the native agent and desktop, run desktop self-test, then offline portable checks. |
 | doctor | Same build and self-test, then diagnose the fast fixture. |
-| trace | Same build and self-test, then print PS2 records from the synthetic room replay. |
+| trace | Same build and self-test, test bounded trace decoding and reconnect handling, then print PS2 records from the synthetic room replay. |
 | demo | Same build and self-test, then open a visible demo window on a separate profile. Close that demo before rebuilding. |
 
 The JSON summary reports compiled native units and build plus self-test time. The count excludes Rust compilation. Source changes rebuild the affected C++ units. Header or version changes invalidate the native set. Cargo handles Rust changes. Use a fresh build directory if you change toolchains or native flags. Relaunch to pick up changes. No live patching. This loop builds the Windows agent and desktop only. The separate ONNX worker, setup resources and firmware still need their dedicated build and release checks.

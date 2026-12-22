@@ -1,6 +1,6 @@
 # Development only. Run with PowerShell 7 on Windows x64.
 [CmdletBinding()]
-param([ValidateSet('check','demo','trace','doctor')][string]$Mode='check')
+param([ValidateSet('status','check','demo','trace','doctor')][string]$Mode='check')
 $ErrorActionPreference='Stop'
 $repo=(Resolve-Path "$PSScriptRoot\..").Path
 $root=Join-Path $env:LOCALAPPDATA 'PresSenseDev'
@@ -13,6 +13,28 @@ $desktop=Join-Path $bin 'pressense-desktop.exe'
 $timer=[Diagnostics.Stopwatch]::StartNew()
 Push-Location $repo
 try {
+    if ($Mode -eq 'status') {
+        # Read only the isolated build. Never expose arbitrary log contents or command lines.
+        $log=Get-Item -LiteralPath "$bin\check.log" -ErrorAction SilentlyContinue
+        $err=Get-Item -LiteralPath "$bin\check.err" -ErrorAction SilentlyContinue
+        $result='unknown'
+        if ($log -and $err -and !$log.LinkType -and !$err.LinkType -and $log.Length -le 256) {
+            $expected='Desktop replay, presence ownership, native preset preview and input guards passed'
+            if ($err.Length -eq 0 -and ([string](Get-Content -LiteralPath $log.FullName -Raw)).Trim() -ceq $expected) {
+                $result='pass_marker'
+            }
+        }
+        $instances=@(Get-Process -Name pressense-desktop -ErrorAction SilentlyContinue | Where-Object Path -eq $desktop)
+        [ordered]@{
+            desktop_present=(Test-Path -LiteralPath $desktop -PathType Leaf)
+            agent_present=(Test-Path -LiteralPath $agent -PathType Leaf)
+            dev_desktops=$instances.Count
+            self_test_log=$result
+            log_utc=if ($log) { $log.LastWriteTimeUtc.ToString('o') }
+            stderr_bytes=if ($err) { $err.Length }
+        } | ConvertTo-Json -Compress
+        return
+    }
     [IO.Directory]::CreateDirectory($bin) | Out-Null
     if (Get-Process -Name pressense-desktop -ErrorAction SilentlyContinue | Where-Object Path -eq $desktop) {
         throw 'Close the isolated demo first. Production instances are left running.'
@@ -63,6 +85,8 @@ try {
             if ($LASTEXITCODE) {throw 'Doctor failed'}
         }
         trace {
+            cargo test --offline --locked --manifest-path desktop/Cargo.toml --quiet dev_trace_
+            if ($LASTEXITCODE) {throw 'Trace fixtures failed'}
             & $agent replay tests/fixtures/room.replay tests/fixtures/fast.conf --telemetry
             if ($LASTEXITCODE) {throw 'Replay failed'}
         }

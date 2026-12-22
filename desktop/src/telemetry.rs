@@ -234,6 +234,28 @@ impl DevTrace {
 
 #[cfg(all(test, debug_assertions))]
 #[test]
+fn dev_trace_decodes_reconnect_and_radar_without_raw_data() {
+    let mut inbox = Inbox::default();
+    let now = Instant::now();
+    let epoch = inbox.set_view(true).unwrap();
+    inbox.trace.begin(now);
+    for (offset, line) in [
+        "PS2 1 1 attached",
+        "PS2 1 2 lost",
+        "PS2 1 3 attached",
+        "PS2 1 100 frame present 2 1 0 4 90 0 0 0 0 0 0 0 0 70 0 0 0 0 0 0",
+    ].iter().enumerate() {
+        let (generation, _, event) = parse(line.as_bytes()).unwrap();
+        assert_eq!(generation, epoch);
+        inbox.accept(generation, now + Duration::from_millis(offset as u64), event);
+    }
+    assert_eq!(inbox.trace.rows[..3], ["0 ms attached", "1 ms lost", "2 ms attached"]);
+    assert!(inbox.trace.rows[3].starts_with("3 ms frame Present gate=Some(2)"));
+    assert!(!inbox.trace.rows.join("").contains("PS2"));
+}
+
+#[cfg(all(test, debug_assertions))]
+#[test]
 fn dev_trace_is_scoped_to_view_time_and_count() {
     let mut inbox = Inbox::default();
     let now = Instant::now();
