@@ -273,6 +273,7 @@ struct Burst {
 
 struct TestProgress {
     HANDLE ready;
+    HANDLE sampled;
     ULONGLONG start = GetTickCount64();
     void mark(const char* phase) const {
         if (ready) std::cout << "stage " << phase << ' ' << (GetTickCount64() - start) << std::endl;
@@ -326,11 +327,13 @@ Burst capture(std::string_view selected, const Hash& hash, const TestProgress& p
         if (!sample) continue;
         if (++samples == 1) {
             progress.mark("sampling");
+            if (progress.sampled && !SetEvent(progress.sampled)) return {CameraResult::unavailable, {}};
             continue;
         }
         auto frame = convert_frame(*sample.Get(), size, stride);
         if (!frame.empty()) burst.frames.push_back(std::move(frame));
     }
+    progress.mark("release");
     if (burst.frames.empty()) burst.status = samples >= 3 ? CameraResult::dark : CameraResult::uncertain;
     return burst;
 }
@@ -390,18 +393,20 @@ int main(int argc, char** argv) {
             std::cout << "Packaged ONNX Runtime and pinned MediaPipe detector passed CPU inference\n";
             return 0;
         }
-        if ((argc == 4 || argc == 6) && std::string_view(argv[1]) == "snapshot") {
+        if ((argc == 4 || argc == 7) && std::string_view(argv[1]) == "snapshot") {
             if (const auto sensitivity = camera_sensitivity(argv[2], argv[3])) {
-                const auto wake = camera_sensitivity(argv[2], argc == 6 ? argv[5] : argv[3]);
+                const auto wake = camera_sensitivity(argv[2], argc == 7 ? argv[5] : argv[3]);
                 if (!wake) return 2;
                 std::uintptr_t signal = 0;
-                if (argc == 6) {
-                    const std::string_view token(argv[4]);
+                std::uintptr_t sampled = 0;
+                const auto parse_event = [](std::string_view token, std::uintptr_t& handle) {
                     const auto end = token.data() + token.size();
-                    const auto parsed = std::from_chars(token.data(), end, signal);
-                    if (!signal || parsed.ec != std::errc{} || parsed.ptr != end) return 2;
-                }
-                const TestProgress progress{reinterpret_cast<HANDLE>(signal)};
+                    const auto parsed = std::from_chars(token.data(), end, handle);
+                    return handle && parsed.ec == std::errc{} && parsed.ptr == end;
+                };
+                if (argc == 7 && (!parse_event(argv[4], signal) || !parse_event(argv[6], sampled) ||
+                                  signal == sampled)) return 2;
+                const TestProgress progress{reinterpret_cast<HANDLE>(signal), reinterpret_cast<HANDLE>(sampled)};
                 const Hash hash;
                 return camera_exit_code(verify(argv[2], *sensitivity, hash, progress, *wake));
             }

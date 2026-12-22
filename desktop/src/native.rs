@@ -283,6 +283,7 @@ fn camera_progress(output: &str) -> (&'static str, u64, Option<i32>) {
                     "format" => "video format setup",
                     "first-frame" => "waiting for the first frame",
                     "sampling" => "collecting samples",
+                    "release" => "releasing camera",
                     "inference" => "detection after camera release",
                     "finished" => "worker cleanup",
                     _ => continue,
@@ -304,7 +305,42 @@ fn camera_progress_only_reports_known_phases() {
     assert_eq!(camera_progress("stage finished 1000\nsleep 41\nwake 40"), ("worker cleanup", 1000, Some(40)));
 }
 
-pub fn test_camera(agent: &Path, device: &str, sleep: u64, wake: u64) -> String {
+#[derive(Default, serde::Serialize)]
+pub struct CameraTiming {
+    elapsed_ms: u64,
+    status: &'static str,
+    stages: Vec<(&'static str, u64)>,
+}
+
+#[cfg(any(windows, test))]
+fn timings(output: &str, elapsed_ms: u64, code: Option<i32>) -> CameraTiming {
+    let status = match code {
+        Some(40..=43) => "completed",
+        Some(44) => "denied",
+        Some(45) => "busy",
+        Some(46) => "missing",
+        Some(47) => "timeout",
+        _ => "unavailable",
+    };
+    let mut stages = Vec::new();
+    for line in output.lines().take(16) {
+        let (stage, time, _) = camera_progress(line);
+        if stage != "worker launch" && time <= 60000 {
+            stages.push((stage, time));
+        }
+    }
+    CameraTiming { elapsed_ms, status, stages }
+}
+
+#[test]
+fn timing_snapshot_filters_device_text_and_outcomes() {
+    let timing = timings("stage enumeration 220\nstage sampling 1719\nstage private 12\nwake 40\ndevice private", 2063, Some(47));
+    let data = serde_json::to_value(timing).unwrap();
+    assert_eq!(data, serde_json::json!({"elapsed_ms":2063,"status":"timeout",
+        "stages":[["device discovery",220],["collecting samples",1719]]}));
+}
+
+pub fn test_camera(agent: &Path, device: &str, sleep: u64, wake: u64, _timing: &mut CameraTiming) -> String {
     let start = Instant::now();
     #[cfg(not(windows))]
     let run = |level: u64| {
@@ -336,9 +372,16 @@ pub fn test_camera(agent: &Path, device: &str, sleep: u64, wake: u64) -> String 
         };
         let status = out.status.code();
         let elapsed = start.elapsed().as_millis();
-        let (phase, ms, second) = camera_progress(&String::from_utf8_lossy(&out.stdout));
+        let progress = String::from_utf8_lossy(&out.stdout);
+        *_timing = timings(&progress, elapsed as u64, status);
+        let (phase, ms, second) = camera_progress(&progress);
         if status == Some(47) {
-            return format!("Camera test timed out after {elapsed} ms during {phase} (stage started at {ms} ms). Close other camera apps and check the selected device. No automatic retry.");
+            let hint = match phase {
+                "collecting samples" => "The first sample arrived. The remaining burst did not finish.",
+                "releasing camera" | "detection after camera release" | "worker cleanup" => "Capture ended. Processing or cleanup took too long.",
+                _ => "Check the selected camera and whether another app is using it.",
+            };
+            return format!("Camera timeout after {elapsed} ms during {phase} (worker stage at {ms} ms). {hint} No automatic retry.");
         }
         if sleep != wake && matches!(status, Some(40..=43)) {
             return format!("One camera test ({elapsed} ms). Sleep - {}. Wake - {}.", describe(status), describe(second));

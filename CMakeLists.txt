@@ -134,6 +134,18 @@ install(TARGETS pressense RUNTIME DESTINATION bin)
 
 include(CTest)
 if(BUILD_TESTING)
+  if(WIN32)
+    add_executable(manual_camera_fixture tests/windows_manual_camera.cpp src/camera_windows.cpp)
+    target_compile_definitions(manual_camera_fixture PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+    target_link_libraries(manual_camera_fixture PRIVATE presence shell32)
+    strict_warnings(manual_camera_fixture)
+    set_target_properties(manual_camera_fixture PROPERTIES RUNTIME_OUTPUT_DIRECTORY "mock-camera")
+    add_custom_command(TARGET manual_camera_fixture POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:manual_camera_fixture>/camera"
+      COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:manual_camera_fixture>" "$<TARGET_FILE_DIR:manual_camera_fixture>/camera/pressense-camera.exe")
+    add_test(NAME manual-camera-timing COMMAND manual_camera_fixture)
+    set_tests_properties(manual-camera-timing PROPERTIES TIMEOUT 25)
+  endif()
   add_executable(pressense_monitor_input_tests tests/monitor_input.cpp)
   target_include_directories(pressense_monitor_input_tests PRIVATE src)
   strict_warnings(pressense_monitor_input_tests)

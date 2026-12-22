@@ -14,9 +14,9 @@ With no saved targets, choose **Switch monitor input > Set up monitor inputs...*
 
 If the current VCP value is unavailable, zero or wider than one byte, PresSense reports the advertised codes but blocks the switch. For example, a raw `0x0F0F` does not establish that the current input is `0F`. Do not truncate it or assume a connector mapping.
 
-1. In **Settings → Monitor inputs**, choose a target slot and give it a label such as **AW3926QW → USB-C Mac**, **AW3926QW → DP Windows** or **AW3926QW → HDMI 1**.
-2. Set the platform-specific target below. **Scan inputs (read only)** and **Refresh Shortcuts** are read-only.
-3. Record an optional global key combination in that target's **Jump to this input (global shortcut)** field. There are no default bindings. If a combination conflicts with another PresSense action or is rejected by the OS, correct it and save again.
+1. Under **Settings > Monitor inputs**, choose a target slot. On Windows select **Refresh monitors**, choose your monitor, then **Scan inputs (read only)**. On macOS select **Refresh Shortcuts**.
+2. Choose a destination. Verify the suggested label against the physical connection and edit it if needed. Existing custom labels are preserved.
+3. Optionally select **Record shortcut**, press a combination and check the draft. Esc cancels. Windows key capture is unavailable. The OS can reject a binding at save time.
 4. Select **Save input targets**. Test **Switch to saved input** first. With the tray or menu bar enabled, you can then select the same label under **Switch monitor input**. Clearing the label and saving removes the target and its binding.
 
 ### Cycle inputs on Windows
@@ -47,7 +47,7 @@ The agent reads the current input before sending one write. If the active connec
 
 ### macOS via BetterDisplay
 
-In macOS **Shortcuts**, create one shortcut containing only a BetterDisplay **Input Source** action. Select the exact connected monitor, controller and previously verified input. Use a unique name such as **AW3926QW to DP**. Test the action manually in Shortcuts while you can reach the monitor joystick, then enter its exact name in PresSense. BetterDisplay must be running and the route must support its selected controller. Follow any standard BetterDisplay or Shortcuts consent prompts during this setup.
+In macOS **Shortcuts**, create one shortcut containing only a BetterDisplay **Input Source** action. Select the exact connected monitor, controller and previously verified input. Use a unique name such as **AW3926QW to DP**. Test the action manually in Shortcuts while you can reach the monitor joystick, then select its name in PresSense. BetterDisplay must be running and the route must support its selected controller. Follow any standard BetterDisplay or Shortcuts consent prompts during this setup.
 
 PresSense uses Apple's local `shortcuts list` and `shortcuts run` commands. It checks for one exact name before invoking it. The read-only check verifies the name. The monitor and input are established by the action in Shortcuts. Review both if you edit or recreate that action. PresSense does not install BetterDisplay or require a local HTTP server. [BetterDisplay Input Source actions](https://betterdisplay.pro/guide/integration/shortcuts/) · [BetterDisplay switching between Mac and PC](https://betterdisplay.pro/guide/tutorials/switch-mac-and-pc-inputs/) · [Apple Shortcuts CLI](https://support.apple.com/guide/shortcuts-mac/run-shortcuts-from-the-command-line-apd455c82f02/mac)
 

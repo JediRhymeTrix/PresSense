@@ -160,6 +160,7 @@ enum CameraSetup {
 enum CameraSetupResult {
     Devices(Vec<(String, String)>),
     Notice(String),
+    Tested(String, native::CameraTiming),
 }
 
 pub struct Desktop {
@@ -187,10 +188,13 @@ pub struct Desktop {
     input_slot: usize,
     input_task: Option<mpsc::Receiver<Result<String, String>>>,
     input_last_request: Option<Instant>,
+    recorder: shortcuts::Recorder,
     input_demo: bool,
     discovery: inputs::Discovery,
     input_report: String,
     cameras: Vec<(String, String)>,
+    camera_timing: Option<native::CameraTiming>,
+    sharing: Option<crate::diagnostics::Share>,
     camera_task: Option<mpsc::Receiver<CameraSetupResult>>,
     jump_to_camera: bool,
     jump_to_inputs: bool,
@@ -491,10 +495,13 @@ impl Desktop {
             input_slot: 0,
             input_task: None,
             input_last_request: None,
+            recorder: Default::default(),
             input_demo: demo,
             discovery: Default::default(),
             input_report: String::new(),
             cameras: Vec::new(),
+            camera_timing: None,
+            sharing: None,
             camera_task: None,
             jump_to_camera: false,
             jump_to_inputs: false,
@@ -935,9 +942,11 @@ impl Desktop {
                     CameraSetup::Permission => {
                         CameraSetupResult::Notice(native::camera_permission(&agent))
                     }
-                    CameraSetup::Test => CameraSetupResult::Notice(native::test_camera(
-                        &agent, &selected, level, wake_level,
-                    )),
+                    CameraSetup::Test => {
+                        let mut timing = native::CameraTiming::default();
+                        let message = native::test_camera(&agent, &selected, level, wake_level, &mut timing);
+                        CameraSetupResult::Tested(message, timing)
+                    }
                 };
                 let _ = send.send(result);
                 repaint.request_repaint();
@@ -1248,7 +1257,16 @@ impl Desktop {
             });
             graph(ui, reading);
         });
-        #[cfg(debug_assertions)]
+        if self.sharing.is_none() {
+            muted(ui, "Share a local snapshot for 60 seconds. Includes Windows test timings and optional radar event counts and times. No images or device names.");
+            if ui.button("Share redacted diagnostics").clicked() {
+                let transport = self.live.as_ref().and_then(|live| live.inbox.lock().ok().map(|i| i.snapshot(link)));
+                match crate::diagnostics::Share::begin(&self.camera_timing, transport) {
+                    Ok(share) => { self.sharing = Some(share); ctx.request_repaint(); }
+                    Err(_) => self.notice = "Could not create a temporary local report.".into(),
+                }
+            }
+        }
         if let Some(live) = self.live.as_ref().filter(|_| view) {
             let now = Instant::now();
             ui.horizontal_wrapped(|ui| {
@@ -1734,16 +1752,8 @@ impl Desktop {
             muted(ui, "Monitor controls are disabled in the hardware-free demo.");
             return;
         }
-        if !self.input_targets.iter().any(inputs::Target::active) {
-            muted(ui, "No saved inputs. Enter a menu label and destination, then choose Save input targets. The shortcut is optional.");
-        } else {
-            muted(ui, "Saved targets appear under Switch monitor input. Clear a label and save to disable that target.");
-        }
-        if cfg!(windows) {
-            muted(ui, "Refresh monitors, choose a display, then scan inputs. Labels are suggestions. Verify the physical port before saving.");
-        } else {
-            muted(ui, "On macOS, create and verify a BetterDisplay Input Source action in Shortcuts for each monitor and input. Refresh Shortcuts and select its unique name below.");
-        }
+        muted(ui, "Choose a target slot. Clear the label and save to disable a saved target.");
+        ui.strong(if cfg!(windows) { "1. Choose a monitor" } else { "1. Find Shortcuts" });
         let prior_slot = self.input_slot;
         egui::ComboBox::from_id_salt("monitor-input-slot")
             .selected_text(format!("Target {}", self.input_slot + 1))
@@ -1761,7 +1771,7 @@ impl Desktop {
                 }
             });
         let busy = self.input_task.is_some();
-        if prior_slot != self.input_slot { self.input_report.clear(); }
+        if prior_slot != self.input_slot { self.input_report.clear(); self.recorder.cancel(); }
         let refresh = if cfg!(windows) { "Refresh monitors" } else { "Refresh Shortcuts" };
         if ui.add_enabled(!busy, egui::Button::new(refresh)).clicked() {
             self.discovery = Default::default();
@@ -1772,11 +1782,6 @@ impl Desktop {
         let available = self.discovery.monitors.iter().any(|(_, key)| key == &path);
         let target = &mut self.input_draft[self.input_slot];
         let previous_path = target.monitor.clone();
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Menu label");
-            ui.add(egui::TextEdit::singleline(&mut target.label)
-                .hint_text("AW3926QW - USB-C Mac").char_limit(80));
-        });
         if cfg!(windows) {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Monitor");
@@ -1788,17 +1793,45 @@ impl Desktop {
                 self.input_report.clear();
             }
         }
+        if cfg!(windows) { ui.strong("2. Discover inputs"); }
         let scan = cfg!(windows) && ui.add_enabled(!busy && available && target.monitor == path,
             egui::Button::new("Scan inputs (read only)")).clicked();
-        if !cfg!(windows) || (available && self.discovery.scanned == target.monitor && target.monitor == path) {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(if cfg!(windows) { "Input" } else { "Shortcut" });
-                choose(ui, "input-destination", &mut target.destination, &self.discovery.choices);
-            });
+        if busy || scan {
+            muted(ui, "Checking monitor input control.");
+        } else if !self.input_report.is_empty() {
+            ui.add(egui::Label::new(&self.input_report).wrap());
         }
+        ui.strong(if cfg!(windows) { "3. Choose a destination" } else { "2. Choose a Shortcut" });
+        let ready = !cfg!(windows) || (available && self.discovery.scanned == target.monitor && target.monitor == path);
+        let can_choose = ready && !busy && !scan && !self.discovery.choices.is_empty();
+        let previous = target.destination.clone();
+        ui.add_enabled_ui(can_choose, |ui| {
+            let rows = if ready { self.discovery.choices.as_slice() } else { &[] };
+            choose(ui, "input-destination", &mut target.destination, rows);
+        });
+        if !can_choose {
+            muted(ui, if !cfg!(windows) { "Refresh Shortcuts and choose a uniquely named action." }
+                else if !available { "Refresh monitors and select a connected display first." }
+                else { "Use Scan inputs above. If no inputs appear, check DDC/CI on the monitor." });
+        } else if cfg!(windows) {
+            muted(ui, "Port names are suggestions. Verify the physical source before switching.");
+        }
+        if previous != target.destination && target.label.trim().is_empty() {
+            if let Some((name, _)) = self.discovery.choices.iter().find(|(_, key)| key == &target.destination) {
+                target.label = name.chars().scan(0, |bytes, c| {
+                    *bytes += c.len_utf8();
+                    (*bytes <= 120).then_some(c)
+                }).take(80).collect();
+            }
+        }
+        ui.strong("Customize the label and shortcuts (optional)");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Menu label");
+            ui.add(egui::TextEdit::singleline(&mut target.label).hint_text("Suggested from destination").char_limit(80));
+        });
         ui.horizontal_wrapped(|ui| {
             ui.label("Jump to this input (global shortcut)");
-            shortcuts::capture(ui, &mut target.shortcut);
+            self.recorder.capture(ui, inputs::BINDINGS[self.input_slot].0, &mut target.shortcut);
         });
         if cfg!(windows) {
             if !target.active() || !previous_path.trim().eq_ignore_ascii_case(target.monitor.trim()) {
@@ -1816,7 +1849,7 @@ impl Desktop {
                     self.input_draft[i].destination.trim())).collect::<Vec<_>>().join(" then ");
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Cycle inputs (global shortcut)");
-                    shortcuts::capture(ui, &mut self.input_draft[owner].cycle_shortcut);
+                    self.recorder.capture(ui, inputs::BINDINGS[inputs::SLOTS + owner].0, &mut self.input_draft[owner].cycle_shortcut);
                 });
                 if members.len() < 2 {
                     muted(ui, "Add another labeled target with this monitor path to enable cycling.");
@@ -1829,6 +1862,13 @@ impl Desktop {
             }
         } else {
             muted(ui, "Cycling is unavailable because Shortcuts cannot verify the current input.");
+        }
+        if self.input_targets != self.input_draft {
+            muted(ui, "Draft only. Save input targets to register these shortcuts.");
+            let keys = inputs::bindings(&self.active_keys, &self.input_draft);
+            if let Err(error) = inputs::validate_targets(&self.input_draft).and_then(|_| shortcuts::validate(&keys)) {
+                ui.label(RichText::new(error).color(AMBER));
+            }
         }
         if scan {
             let draft = self.input_draft[self.input_slot].clone();
@@ -1850,13 +1890,6 @@ impl Desktop {
                 self.switch_input(self.input_epoch, slot, ctx);
             }
         });
-        if busy {
-            muted(ui, "Checking monitor input control…");
-        }
-        if !self.input_report.is_empty() {
-            let mut report = self.input_report.as_str();
-            ui.add(egui::TextEdit::multiline(&mut report).desired_rows(3).font(egui::TextStyle::Monospace));
-        }
     }
 
     fn settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -2091,7 +2124,7 @@ impl Desktop {
                     }
                     ui.horizontal_wrapped(|ui| {
                         ui.label(*label);
-                        shortcuts::capture(ui, self.shortcut_draft.entry((*key).into()).or_default());
+                        self.recorder.capture(ui, key, self.shortcut_draft.entry((*key).into()).or_default());
                     });
                 }
             } else {
@@ -2231,6 +2264,10 @@ impl eframe::App for Desktop {
                 self.camera_task = None;
                 self.notice = match result {
                     CameraSetupResult::Notice(message) => message,
+                    CameraSetupResult::Tested(message, timing) => {
+                        if cfg!(windows) { self.camera_timing = Some(timing); }
+                        message
+                    }
                     CameraSetupResult::Devices(devices) => {
                         self.cameras = devices;
                         if self.cameras.is_empty() {
@@ -2289,6 +2326,21 @@ impl eframe::App for Desktop {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        if let Some(share) = &self.sharing {
+            if Instant::now() >= share.expires || self.hidden || self.closing {
+                self.sharing = None;
+            } else {
+                ctx.request_repaint_after(share.expires.saturating_duration_since(Instant::now()));
+                let mut stop = false;
+                egui::TopBottomPanel::top("diagnostic-share").show(ctx, |ui| {
+                    ui.label("Local diagnostic snapshot active for up to 60 seconds");
+                    ui.label(share.path.display().to_string());
+                    stop = ui.button("Stop sharing").clicked();
+                });
+                if stop { self.sharing = None; }
+            }
+        }
+        if self.page != Page::Settings || !ctx.input(|i| i.focused) { self.recorder.cancel(); }
         let view = self.sync_view(ctx);
         if view.hidden || view.minimized {
             return;
@@ -2460,6 +2512,84 @@ fn graph(ui: &mut egui::Ui, reading: Option<Reading>) {
 #[cfg(test)]
 mod profile_tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn guided_route_pointer_and_persistence() {
+        use egui::{Event, Modifiers, PointerButton, Pos2};
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path().join("no-agent"), temp.path().join("empty"), true);
+        let ctx = egui::Context::default();
+        let mut app = Desktop::new(&ctx, paths, PathBuf::new(), false, false);
+        let path = r"\\?\DISPLAY#FIXTURE";
+        app.discovery.monitors = inputs::monitors(r"Office  \\.\DISPLAY1  SDR  \\?\DISPLAY#FIXTURE");
+        app.input_draft[0].monitor = path.into();
+        app.discovery.scanned = path.into();
+        app.discovery.choices = inputs::choices("Advertised VCP 0x60 values: 0f 11", true);
+        let draw = |app: &mut Desktop, event: Option<(Pos2, bool)>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(700., 1200.))),
+                ..Default::default()
+            };
+            if let Some((pos, pressed)) = event {
+                input.events.push(Event::PointerMoved(pos));
+                input.events.push(Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE });
+            }
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.input_settings(ui, ctx));
+            })
+        };
+        let click = |app: &mut Desktop, label: &str| {
+            draw(app, None);
+            let output = draw(app, None);
+            let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == label => Some(t.pos + egui::vec2(4., 5.)),
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing {label}"));
+            draw(app, Some((pos, true)));
+            draw(app, Some((pos, false)));
+        };
+        click(&mut app, "Choose...");
+        click(&mut app, "DisplayPort 1 (0F)");
+        assert_eq!(app.input_draft[0].label, "DisplayPort 1 (0F)");
+        app.input_draft[0].label = "My desk".into();
+        click(&mut app, "DisplayPort 1 (0F)");
+        click(&mut app, "HDMI 1 (11)");
+        assert_eq!(app.input_draft[0].label, "My desk");
+        assert!(!app.input_path.exists());
+        click(&mut app, "Save input targets");
+        let saved = inputs::load(&app.input_path).unwrap();
+        assert_eq!(saved[0].monitor, path);
+        assert_eq!(saved[0].destination, "11");
+        assert!(app.registered_keys.is_none() && app.input_task.is_none());
+    }
+
+    #[test]
+    fn first_run_page_matrix() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path().join("no-agent"), temp.path().join("empty"), true);
+        let ctx = egui::Context::default();
+        let mut app = Desktop::new(&ctx, paths, PathBuf::new(), false, false);
+        for width in [480., 740., 1100.] {
+            for page in [Page::Live, Page::Settings, Page::Devices, Page::Effects] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 4200.))),
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| match page {
+                        Page::Live => app.overview(ui, ctx, true, Link::Waiting, None),
+                        Page::Settings => app.settings(ui, ctx),
+                        Page::Devices => app.devices(ui, ctx),
+                        Page::Effects => app.effects(ui, ctx),
+                    });
+                });
+                assert!(!output.shapes.is_empty());
+            }
+        }
+        assert!(app.input_task.is_none() && app.camera_task.is_none() && app.live.is_none());
+        assert!(app.sharing.is_none() && app.registered_keys.is_none() && !app.paths.root.exists());
+    }
 
     #[test]
     #[cfg(any(windows, target_os = "macos"))]

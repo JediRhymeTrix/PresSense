@@ -193,18 +193,17 @@ impl Sensor {
 }
 
 // Debug builds only. Observe decoded, already subscribed events, never serial bytes.
-#[cfg(debug_assertions)]
 #[derive(Default, Clone)]
-pub struct DevTrace {
+pub struct SessionTrace {
     start: Option<Instant>,
     pub rows: Vec<String>,
     samples: u16,
     losses: u16,
     pub snapshot: Option<String>,
+    events: Vec<(u64, &'static str)>,
 }
 
-#[cfg(debug_assertions)]
-impl DevTrace {
+impl SessionTrace {
     pub fn clear(&mut self) {
         *self = Self::default();
     }
@@ -233,11 +232,15 @@ impl DevTrace {
                 frame.presence, frame.gate, frame.motion, frame.still),
         };
         let elapsed = now.saturating_duration_since(self.start.unwrap()).as_millis();
+        self.events.push((elapsed as u64, match event {
+            Event::Sample(_) => "sample", Event::Attached => "attached", Event::Held => "held",
+            Event::Resumed => "resumed", Event::Lost => "lost", Event::Camera(_) => return,
+        }));
         self.rows.push(format!("{elapsed} ms {item}"));
     }
 }
 
-#[cfg(all(test, debug_assertions))]
+#[cfg(test)]
 #[test]
 fn dev_trace_decodes_reconnect_and_radar_without_raw_data() {
     let mut inbox = Inbox::default();
@@ -257,6 +260,8 @@ fn dev_trace_decodes_reconnect_and_radar_without_raw_data() {
     assert_eq!(inbox.trace.rows[..3], ["0 ms attached", "1 ms lost", "2 ms attached"]);
     assert!(inbox.trace.rows[3].starts_with("3 ms frame Present gate=Some(2)"));
     assert!(!inbox.trace.rows.join("").contains("PS2"));
+    let exported = inbox.snapshot(Link::Tracking).to_string();
+    assert!(exported.contains("sample") && !exported.contains("motion") && !exported.contains("Present"));
     let report = inbox.report(Link::Tracking, false);
     assert_eq!(serde_json::from_str::<serde_json::Value>(&report).unwrap(),
         serde_json::json!({"status":"healthy","stage":"transport","last_error":"link_loss",
@@ -267,7 +272,7 @@ fn dev_trace_decodes_reconnect_and_radar_without_raw_data() {
     assert_eq!(inbox.trace.losses, 0);
 }
 
-#[cfg(all(test, debug_assertions))]
+#[cfg(test)]
 #[test]
 fn dev_trace_is_scoped_to_view_time_and_count() {
     let mut inbox = Inbox::default();
@@ -292,15 +297,18 @@ fn dev_trace_is_scoped_to_view_time_and_count() {
 
 #[derive(Default)]
 pub struct Inbox {
-    #[cfg(debug_assertions)]
-    pub trace: DevTrace,
+    pub trace: SessionTrace,
     pub sensor: Sensor,
     generation: u64,
     active: bool,
 }
 
 impl Inbox {
-    #[cfg(debug_assertions)]
+    pub fn snapshot(&self, link: Link) -> serde_json::Value {
+        serde_json::json!({"link":format!("{link:?}"), "samples":self.trace.samples,
+            "losses":self.trace.losses, "events":self.trace.events})
+    }
+
     pub fn report(&self, link: Link, test: bool) -> String {
         let error = match link {
             Link::Stale => Some("stale"),
@@ -319,7 +327,6 @@ impl Inbox {
             return None;
         }
         self.active = active;
-        #[cfg(debug_assertions)]
         self.trace.clear();
         self.sensor = Sensor::default();
         if active {
@@ -334,7 +341,6 @@ impl Inbox {
         if !self.active || self.generation != epoch {
             return false;
         }
-        #[cfg(debug_assertions)]
         self.trace.observe(now, event);
         self.sensor.accept(now, event);
         true

@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod diagnostics;
 mod inputs;
 mod native;
 mod platform;
@@ -118,6 +119,7 @@ fn smoke(paths: &native::Paths, fixture: Option<&Path>) -> Result<(), String> {
         return Err("Expected a fresh portable self-test directory".into());
     }
     inputs::smoke(&paths.agent)?;
+    diagnostics::smoke()?;
     #[cfg(target_os = "macos")]
     for operation in ["camera-test", "camera-snapshot"] {
         // Invalid sensitivity must fail before requesting permission or opening a camera.

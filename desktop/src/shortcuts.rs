@@ -64,59 +64,104 @@ impl Chord {
     }
 }
 
-pub fn capture(ui: &mut egui::Ui, value: &mut String) {
-    let id = ui.next_auto_id();
-    let armed = ui.memory(|m| m.has_focus(id));
-    let label = if armed { "Press combination or Esc" } else if value.is_empty() { "Record shortcut" } else { value.as_str() };
-    let button = ui.button(label);
-    if button.clicked() { button.request_focus(); }
-    if armed && button.has_focus() {
-        let key = ui.input(|i| i.events.iter().find_map(|event| match event {
-            egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
-            _ => None,
-        }));
-        if let Some((key, mods)) = key {
-            let mut parts = Vec::new();
-            if mods.ctrl { parts.push("Ctrl"); }
-            if mods.alt { parts.push("Alt"); }
-            if mods.shift { parts.push("Shift"); }
-            if mods.mac_cmd { parts.push("Cmd"); }
-            parts.push(key.name());
-            let candidate = parts.join("+");
-            if key == egui::Key::Escape {
-                button.surrender_focus();
-            } else if Chord::parse(&candidate).is_ok() {
-                *value = candidate;
-                button.surrender_focus();
-            } else {
-                ui.label("Use Ctrl, Alt or Command with a letter, digit or F1-F12.");
+#[derive(Default)]
+pub struct Recorder {
+    active: Option<&'static str>,
+    error: Option<&'static str>,
+}
+
+impl Recorder {
+    pub fn cancel(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn capture(&mut self, ui: &mut egui::Ui, action: &'static str, value: &mut String) {
+        let listening = self.active == Some(action);
+        let button = ui.button(if listening { "Cancel recording" } else if value.is_empty() {
+            "Record shortcut"
+        } else { "Change shortcut" });
+        if button.clicked() {
+            self.cancel();
+            if !listening { self.active = Some(action); }
+            button.surrender_focus();
+            ui.ctx().request_repaint();
+        } else if listening {
+            if !ui.input(|i| i.focused) || button.clicked_elsewhere() {
+                self.cancel();
+            } else if let Some((key, mods)) = ui.input(|i| i.events.iter().find_map(|event| match event {
+                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
+                _ => None,
+            })) {
+                if key == egui::Key::Escape {
+                    self.cancel();
+                } else {
+                    let mut parts = Vec::new();
+                    if mods.ctrl { parts.push("Ctrl"); }
+                    if mods.alt { parts.push("Alt"); }
+                    if mods.shift { parts.push("Shift"); }
+                    if mods.mac_cmd { parts.push("Cmd"); }
+                    parts.push(key.name());
+                    let candidate = parts.join("+");
+                    match Chord::parse(&candidate) {
+                        Ok(_) => { *value = candidate; self.cancel(); }
+                        Err(reason) => self.error = Some(reason),
+                    }
+                }
+                ui.ctx().request_repaint();
             }
         }
+        if self.active == Some(action) {
+            ui.label(if cfg!(windows) {
+                "Listening. Use Ctrl or Alt with a letter, digit or F1-F12. Esc cancels. Windows key capture unavailable."
+            } else { "Listening. Use Command, Control or Option with a letter, digit or F1-F12. Esc cancels." });
+            if let Some(reason) = self.error { ui.colored_label(egui::Color32::YELLOW, reason); }
+        }
+        if !value.is_empty() {
+            ui.strong(value.as_str());
+            if ui.small_button("Clear").clicked() { self.cancel(); value.clear(); }
+        }
     }
-    if !value.is_empty() && ui.small_button("Clear").clicked() { value.clear(); }
 }
 
 #[test]
-fn capture_in_focused_widget_without_os_registration() {
+fn pointer_capture_tracks_the_selected_row() {
+    use egui::{Event, Key, Modifiers, PointerButton, Pos2};
     let ctx = egui::Context::default();
-    let mut value = String::new();
-    for second in [false, true] {
+    let mut values = [String::new(), String::new()];
+    let mut point = Pos2::ZERO;
+    let mut recorder = Recorder::default();
+    const BINDINGS_FOR_TEST: [&str; 2] = ["input_1", "input_cycle_1"];
+    for frame in 0..=9 {
         let mut input = egui::RawInput::default();
-        if second {
-            input.events.push(egui::Event::Key {
-                key: egui::Key::F9, physical_key: None, pressed: true, repeat: false,
-                modifiers: egui::Modifiers { ctrl: true, alt: true, ..Default::default() },
+        if frame == 1 || frame == 2 {
+            input.events.push(Event::PointerMoved(point));
+            input.events.push(Event::PointerButton {
+                pos: point, button: PointerButton::Primary, pressed: frame == 1, modifiers: Modifiers::NONE,
+            });
+        }
+        if frame == 5 || frame == 6 {
+            input.events.push(Event::Key {
+                key: if frame == 5 { Key::F13 } else { Key::F9 }, physical_key: None, pressed: true, repeat: false,
+                modifiers: Modifiers { ctrl: true, alt: true, ..Default::default() },
             });
         }
         let _ = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let id = ui.next_auto_id();
-                if !second { ui.memory_mut(|m| m.request_focus(id)); }
-                capture(ui, &mut value);
+                if frame >= 4 { ui.label("Scan complete"); }
+                for (index, value) in values.iter_mut().enumerate() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Shortcut");
+                        if index == 1 && frame == 0 { point = ui.cursor().min + egui::vec2(10., 8.); }
+                        recorder.capture(ui, BINDINGS_FOR_TEST[index], value);
+                    });
+                }
             });
         });
+        if (2..=5).contains(&frame) { assert_eq!(recorder.active, Some("input_cycle_1")); }
+        if frame == 5 { assert!(recorder.error.is_some()); }
+        if frame >= 6 { assert!(recorder.active.is_none()); assert_eq!(values[1], "Ctrl+Alt+F9"); }
     }
-    assert_eq!(value, "Ctrl+Alt+F9");
+    assert_eq!(values, ["", "Ctrl+Alt+F9"]);
 }
 
 pub fn supported(index: usize) -> bool {
