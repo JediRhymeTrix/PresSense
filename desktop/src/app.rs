@@ -166,6 +166,7 @@ enum CameraSetupResult {
 pub struct Desktop {
     paths: Paths,
     executable: PathBuf,
+    tuning_available: bool,
     prefs: Preferences,
     shortcut_draft: std::collections::BTreeMap<String, String>,
     profile: Profile,
@@ -484,9 +485,11 @@ impl Desktop {
         let (send, tray_rx) = mpsc::channel();
         if !cfg!(test) { Tray::bind(ctx, send.clone()); }
         let login = !paths.portable && platform::login_enabled();
+        let tuning_available = native::tuning_launcher(&executable).is_file();
         let mut app = Self {
             paths,
             executable,
+            tuning_available,
             shortcut_draft: prefs.shortcuts.clone(),
             prefs,
             profile,
@@ -1224,6 +1227,15 @@ impl Desktop {
                 }
                 if ui.button("Device setup").clicked() {
                     self.page = Page::Devices;
+                }
+                if self.tuning_available {
+                    let can_tune = self.live.is_none() && !self.wizard.open && self.camera_task.is_none();
+                    if ui.add_enabled(can_tune, egui::Button::new("Tune presence"))
+                        .on_disabled_hover_text("Close Setup, or quit the monitoring instance to free its USB port.")
+                        .clicked()
+                    {
+                        self.notice = native::open_tuning(&self.paths, &self.executable).err().unwrap_or_default();
+                    }
                 }
             });
         });

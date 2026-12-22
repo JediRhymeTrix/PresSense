@@ -178,6 +178,42 @@ jobs:
           } finally {
             $env:PATH = $originalPath
           }
+      - name: Build and exercise the GPUI tuning companion
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/ui/') && runner.os != 'Linux'
+        shell: pwsh
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 test --locked --manifest-path desktop/tuning/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --release --manifest-path desktop/tuning/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ext = if ($IsWindows) { ".exe" } else { "" }
+          $tune = Join-Path $PWD "desktop/tuning/target/release/pressense-tune$ext"
+          $agent = if ($IsWindows) { "PresSense-portable/pressense.exe" } else { "PresSense-portable/PresSense.app/Contents/MacOS/pressense" }
+          $native = Join-Path $PWD "build/extracted/$agent"
+          $report = Join-Path $PWD "build/tuning-smoke.log"
+          $errors = Join-Path $PWD "build/tuning-smoke.err"
+          $test = Start-Process -FilePath $tune -ArgumentList "--native `"$native`" --self-test" -Wait -PassThru -RedirectStandardOutput $report -RedirectStandardError $errors
+          Get-Content $report, $errors
+          if ($test.ExitCode -ne 0) { exit $test.ExitCode }
+          if (-not (Select-String -Path $report -SimpleMatch "guided stages and portable profile apply passed")) {
+            throw "The tuning companion did not confirm its public-entry-point smoke test"
+          }
+      - name: Retain private GPUI tuning QA artifact
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/ui/') && runner.os != 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: PresSense-Tuning-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            desktop/tuning/target/release/pressense-tune
+            desktop/tuning/target/release/pressense-tune.exe
+            docs/desktop-tuning.md
+          if-no-files-found: error
+          retention-days: 14
       - name: Retain verified portable build
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

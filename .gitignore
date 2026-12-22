@@ -10,3 +10,4 @@
 /bench-results/
 /tools/bench/__pycache__/
 /tools/firmware/__pycache__/
+/desktop/tuning/target/

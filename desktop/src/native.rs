@@ -51,6 +51,20 @@ impl Paths {
     }
 }
 
+pub fn tuning_launcher(executable: &Path) -> PathBuf {
+    executable.with_file_name(format!("pressense-tune{}", std::env::consts::EXE_SUFFIX))
+}
+
+pub fn open_tuning(paths: &Paths, executable: &Path) -> Result<(), String> {
+    let companion = tuning_launcher(executable);
+    if !companion.is_file() {
+        return Err("The optional PresSense Tuning companion is not installed next to this app.".into());
+    }
+    command(&companion).arg("--portable").arg(&paths.root)
+        .arg("--native").arg(&paths.agent).spawn()
+        .map(|_| ()).map_err(|error| format!("Could not launch PresSense Tuning. {error}"))
+}
+
 pub fn command(exe: &Path) -> Command {
     let mut command = Command::new(exe);
     #[cfg(windows)]

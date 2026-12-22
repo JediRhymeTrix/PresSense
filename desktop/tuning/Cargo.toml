@@ -1,0 +1,16 @@
+[package]
+name = "pressense-tune"
+version = "0.2.0-alpha.13"
+edition = "2024"
+publish = false
+
+[dependencies]
+async-channel = "=2.5.0"
+directories = "=6.0.0"
+gpui = { version = "=0.3.0", default-features = false }
+gpui_platform = { version = "=0.3.0", default-features = false }
+serde_json = "=1.0.149"
+tempfile = "=3.27.0"
+
+[profile.release]
+strip = "symbols"

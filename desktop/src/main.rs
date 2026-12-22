@@ -22,12 +22,13 @@ struct Args {
     background: bool,
     test: bool,
     setup_test: bool,
+    tune: bool,
     fixture: Option<PathBuf>,
     agent: Option<PathBuf>,
     portable: Option<PathBuf>,
 }
 
-const USAGE: &str = "pressense-desktop [--portable DIR] [--native FILE] [--demo | --background | --self-test [--pipe-fixture FILE] | --setup-self-test]\npressense-desktop --help | --version";
+const USAGE: &str = "pressense-desktop [--portable DIR] [--native FILE] [--demo | --background | --tune | --self-test [--pipe-fixture FILE] | --setup-self-test]\npressense-desktop --help | --version";
 
 fn options(input: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Option<Args>, String> {
     let mut input = input.into_iter().peekable();
@@ -50,7 +51,7 @@ fn options(input: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Option
             }
             return Ok(None);
         }
-        if matches!(flag, "--demo" | "--background" | "--self-test" | "--setup-self-test") {
+        if matches!(flag, "--demo" | "--background" | "--tune" | "--self-test" | "--setup-self-test") {
             if mode { return Err(format!("Choose one startup mode.\n{USAGE}")); }
             mode = true;
         }
@@ -61,6 +62,7 @@ fn options(input: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Option
             "--background" => args.background = true,
             "--self-test" => args.test = true,
             "--setup-self-test" => args.setup_test = true,
+            "--tune" => args.tune = true,
             "--native" => args.agent = Some(path()?),
             "--portable" => args.portable = Some(path()?),
             "--pipe-fixture" => args.fixture = Some(path()?),
@@ -80,7 +82,7 @@ mod cli_tests {
     #[test]
     fn reject_ambiguous_modes_before_launch() {
         for line in ["--self-test --setup-self-test", "--demo --background", "--portable --demo",
-                     "--pipe-fixture sample", "--version --demo", "--demo --demo", "--bad", "--native"] {
+                     "--pipe-fixture sample", "--version --demo", "--tune --background", "--demo --demo", "--bad", "--native"] {
             assert!(options(line.split_whitespace().map(Into::into)).is_err(), "{line}");
         }
         for flag in ["--help", "--version"] {
@@ -257,6 +259,9 @@ fn run(args: Args) -> Result<(), String> {
             .to_path_buf(),
     };
     let paths = native::Paths::new(agent, root, portable);
+    if args.tune {
+        return native::open_tuning(&paths, &executable);
+    }
     if args.test {
         return smoke(&paths, args.fixture.as_deref());
     }
