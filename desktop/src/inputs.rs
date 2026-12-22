@@ -49,15 +49,15 @@ impl Target {
         }
         if cfg!(windows) {
             if self.monitor.trim().is_empty() || !self.monitor.is_ascii() {
-                return Err("Copy the exact monitor path from List active displays.".into());
+                return Err("Select an active monitor.".into());
             }
             let code = self.destination.trim();
             if code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_hexdigit()) || code == "00" {
-                return Err("Enter an advertised two-digit hexadecimal input value.".into());
+                return Err("Scan inputs and select an advertised destination.".into());
             }
         }
         if cfg!(target_os = "macos") && !shortcut_name(self.destination.trim()) {
-            return Err("Enter the exact name of a BetterDisplay input action in Shortcuts.".into());
+            return Err("Select a unique BetterDisplay action from Shortcuts.".into());
         }
         Ok(())
     }
@@ -231,7 +231,7 @@ pub fn availability(agent: &Path, target: &Target) -> Result<String, String> {
     {
         let path = target.monitor.trim();
         if path.is_empty() || !path.is_ascii() {
-            return Err("Copy the exact monitor path from List active displays.".into());
+            return Err("Select an active monitor.".into());
         }
         command(agent, &["monitor-inputs", path], false)
     }
@@ -240,7 +240,7 @@ pub fn availability(agent: &Path, target: &Target) -> Result<String, String> {
         let _ = agent;
         let name = target.destination.trim();
         if !shortcut_name(name) {
-            return Err("Enter the exact name of a BetterDisplay input action in Shortcuts.".into());
+            return Err("Select a unique BetterDisplay action from Shortcuts.".into());
         }
         let list = command(Path::new("/usr/bin/shortcuts"), &["list"], false)?;
         if unique_shortcut(&list, name) {
@@ -256,12 +256,87 @@ pub fn availability(agent: &Path, target: &Target) -> Result<String, String> {
     }
 }
 
+#[derive(Default)]
+pub struct Discovery {
+    pub monitors: Vec<(String, String)>,
+    pub scanned: String,
+    pub choices: Vec<(String, String)>,
+    pub pending: Option<String>,
+}
+
+pub fn monitors(text: &str) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let Some((name, path)) = line.rsplit_once("  ") else { continue };
+        if !path.starts_with(r"\\?\DISPLAY#") || !path.is_ascii() || name.ends_with("  cloned") { continue; }
+        let label = name.replace(r"\\.\DISPLAY", "Display ");
+        rows.push((label, path.to_owned()));
+    }
+    let mut seen = std::collections::HashSet::new();
+    if rows.iter().any(|(_, path)| !seen.insert(path.to_ascii_lowercase())) { return vec![]; }
+    rows
+}
+
+pub fn choices(text: &str, windows: bool) -> Vec<(String, String)> {
+    if !windows {
+        let mut names = std::collections::HashSet::new();
+        let mut duplicates = std::collections::HashSet::new();
+        for name in text.lines() {
+            if !names.insert(name) { duplicates.insert(name); }
+        }
+        let mut rows: Vec<(String, String)> = names.into_iter()
+            .filter(|s| shortcut_name(s) && s.trim() == *s && !duplicates.contains(s) && !s.chars().any(char::is_control))
+            .map(|s| (s.into(), s.into())).collect();
+        rows.sort();
+        return rows;
+    }
+    let mut lines = text.lines().filter_map(|s| s.strip_prefix("Advertised VCP 0x60 values:"));
+    let Some(list) = lines.next() else { return vec![] };
+    if lines.next().is_some() { return vec![]; }
+    let mut rows = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for token in list.split_whitespace() {
+        let code = token.to_ascii_uppercase();
+        if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_hexdigit()) || code == "00" || !seen.insert(code.clone()) {
+            return vec![];
+        }
+        let label = match code.as_str() {
+            "0F" => "DisplayPort 1",
+            "10" => "DisplayPort 2",
+            "11" => "HDMI 1",
+            "12" => "HDMI 2",
+            "1B" => "Possible USB-C",
+            _ => "Unidentified input",
+        };
+        rows.push((format!("{label} ({code})"), code));
+    }
+    rows
+}
+
+#[test]
+fn discovery_keeps_identity_and_distinguishes_hints_from_readback() {
+    let row = r"AW3926QW  \\.\DISPLAY13  SDR  \\?\DISPLAY#A";
+    assert_eq!(monitors(row)[0].1, r"\\?\DISPLAY#A");
+    assert!(monitors(&format!("{row}\n{row}")).is_empty());
+    assert!(monitors(&row.replace("SDR", "SDR  cloned")).is_empty());
+    let report = "Switch blocked. Invalid current input 0xf0f.\nAdvertised VCP 0x60 values: 0f 11 12 1b";
+    assert_eq!(choices(report, true)[3].0, "Possible USB-C (1B)");
+    assert!(choices(&format!("{report} 0F"), true).is_empty());
+    assert!(choices(&format!("{report} 0f0f"), true).is_empty());
+    assert_eq!(choices("Mac\nMac\nDP\n-bad", false), vec![("DP".to_owned(), "DP".to_owned())]);
+}
+
 pub fn list_displays(agent: &Path) -> Result<String, String> {
     #[cfg(windows)]
     {
         command(agent, &["monitors"], false)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = agent;
+        command(Path::new("/usr/bin/shortcuts"), &["list"], false)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = agent;
         Err("Active display paths are listed here on Windows.".into())

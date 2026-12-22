@@ -187,6 +187,7 @@ pub struct Desktop {
     input_task: Option<mpsc::Receiver<Result<String, String>>>,
     input_last_request: Option<Instant>,
     input_demo: bool,
+    discovery: inputs::Discovery,
     input_report: String,
     cameras: Vec<(String, String)>,
     camera_task: Option<mpsc::Receiver<CameraSetupResult>>,
@@ -239,6 +240,34 @@ fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
             ui.set_min_width(ui.available_width());
             content(ui);
         });
+}
+
+#[cfg(windows)]
+fn pick_file() -> Option<String> {
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    let mut buffer = vec![0u16; 32768];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFile: buffer.as_mut_ptr(),
+        nMaxFile: buffer.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT,
+        ..Default::default()
+    };
+    // This synchronous API borrows the UTF-16 buffer for the duration of the call.
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 { return None; }
+    String::from_utf16(&buffer[..buffer.iter().position(|&c| c == 0)?]).ok()
+}
+
+fn choose(ui: &mut egui::Ui, id: &str, value: &mut String, rows: &[(String, String)]) {
+    let current = rows.iter().find(|(_, key)| key == value);
+    let label = current.map(|(label, _)| label.as_str()).unwrap_or_else(|| {
+        if value.is_empty() { "Choose..." } else { "Saved selection unavailable or needs refresh" }
+    });
+    egui::ComboBox::from_id_salt(id).selected_text(label).show_ui(ui, |ui| {
+        for (label, key) in rows {
+            ui.selectable_value(value, key.clone(), label);
+        }
+    });
 }
 
 fn muted(ui: &mut egui::Ui, text: &str) {
@@ -385,6 +414,7 @@ impl Desktop {
             input_task: None,
             input_last_request: None,
             input_demo: demo,
+            discovery: Default::default(),
             input_report: String::new(),
             cameras: Vec::new(),
             camera_task: None,
@@ -1520,19 +1550,48 @@ impl Desktop {
             if self.channel != previous {
                         self.candidate = None;
             }
-            ui.label("Feed directory");
-            let folder = ui.add(
-                egui::TextEdit::singleline(&mut self.feed)
-                    .hint_text("manifest.json and manifest.sig")
-                    .desired_width(f32::INFINITY),
-            );
+            #[cfg(windows)]
+            let folder_changed = ui.button("Choose feed manifest.json").clicked() && pick_file().is_some_and(|file| {
+                let path = Path::new(&file);
+                if path.file_name() == Some(std::ffi::OsStr::new("manifest.json")) {
+                    if let Some(parent) = path.parent() {
+                        self.feed = parent.to_string_lossy().into_owned();
+                        return true;
+                    }
+                }
+                self.notice = "Select manifest.json from the signed feed.".into();
+                false
+            });
+            #[cfg(windows)]
+            ui.label(&self.feed);
+            #[cfg(not(windows))]
+            let folder_changed = ui.text_edit_singleline(&mut self.feed).changed();
             ui.label("Trusted Ed25519 public key");
-            let key = ui.add(
+            #[cfg(windows)]
+            let key_changed = ui.button("Choose trusted public key file").clicked() && pick_file().is_some_and(|file| {
+                let Some(bytes) = native::read(Path::new(&file), 128).ok().flatten() else {
+                    self.notice = "Choose a public key file containing 64 hexadecimal characters.".into();
+                    return false;
+                };
+                let value = std::str::from_utf8(&bytes).unwrap_or_default().trim();
+                if value.len() != 64 || !value.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    self.notice = "Invalid public key file. Obtain the key separately from the feed.".into();
+                    return false;
+                }
+                self.key = value.into();
+                true
+            });
+            #[cfg(windows)]
+            muted(ui, "Obtain the public key separately from the feed and verify it before checking updates.");
+            #[cfg(windows)]
+            ui.monospace(&self.key);
+            #[cfg(not(windows))]
+            let key_changed = ui.add(
                 egui::TextEdit::singleline(&mut self.key)
                     .hint_text("64 hex characters, obtained separately")
                     .desired_width(f32::INFINITY),
-            );
-            if folder.changed() || key.changed() {
+            ).changed();
+            if folder_changed || key_changed {
                         self.candidate = None;
                 self.check = None;
             }
@@ -1614,10 +1673,11 @@ impl Desktop {
             muted(ui, "Saved targets appear under Switch monitor input. Clear a label and save to disable that target.");
         }
         if cfg!(windows) {
-            muted(ui, "List active displays, copy the monitor path and check DDC/CI inputs. Use an advertised two-digit code. Switching requires a valid current input.");
+            muted(ui, "Refresh monitors, choose a display, then scan inputs. Labels are suggestions. Verify the physical port before saving.");
         } else {
-            muted(ui, "On macOS, create and verify a BetterDisplay Input Source action in Shortcuts for each monitor and input. Enter the action’s unique shortcut name below.");
+            muted(ui, "On macOS, create and verify a BetterDisplay Input Source action in Shortcuts for each monitor and input. Refresh Shortcuts and select its unique name below.");
         }
+        let prior_slot = self.input_slot;
         egui::ComboBox::from_id_salt("monitor-input-slot")
             .selected_text(format!("Target {}", self.input_slot + 1))
             .show_ui(ui, |ui| {
@@ -1633,6 +1693,16 @@ impl Desktop {
                     );
                 }
             });
+        let busy = self.input_task.is_some();
+        if prior_slot != self.input_slot { self.input_report.clear(); }
+        let refresh = if cfg!(windows) { "Refresh monitors" } else { "Refresh Shortcuts" };
+        if ui.add_enabled(!busy, egui::Button::new(refresh)).clicked() {
+            self.discovery = Default::default();
+            self.input_job(ctx, inputs::list_displays);
+            if self.input_task.is_some() { self.discovery.pending = Some(String::new()); }
+        }
+        let path = self.input_draft[self.input_slot].monitor.clone();
+        let available = self.discovery.monitors.iter().any(|(_, key)| key == &path);
         let target = &mut self.input_draft[self.input_slot];
         let previous_path = target.monitor.clone();
         ui.horizontal_wrapped(|ui| {
@@ -1642,18 +1712,26 @@ impl Desktop {
         });
         if cfg!(windows) {
             ui.horizontal_wrapped(|ui| {
-                ui.label("Monitor path");
-                ui.add(egui::TextEdit::singleline(&mut target.monitor).char_limit(480));
+                ui.label("Monitor");
+                choose(ui, "input-monitor", &mut target.monitor, &self.discovery.monitors);
+            });
+            if target.monitor != previous_path {
+                target.destination.clear();
+                target.shortcut.clear();
+                self.input_report.clear();
+            }
+        }
+        let scan = cfg!(windows) && ui.add_enabled(!busy && available && target.monitor == path,
+            egui::Button::new("Scan inputs (read only)")).clicked();
+        if !cfg!(windows) || (available && self.discovery.scanned == target.monitor && target.monitor == path) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(if cfg!(windows) { "Input" } else { "Shortcut" });
+                choose(ui, "input-destination", &mut target.destination, &self.discovery.choices);
             });
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label(if cfg!(windows) { "VCP input code" } else { "macOS Shortcut name" });
-            ui.add(egui::TextEdit::singleline(&mut target.destination).char_limit(120));
-        });
-        ui.horizontal_wrapped(|ui| {
             ui.label("Jump to this input (global shortcut)");
-            ui.add(egui::TextEdit::singleline(&mut target.shortcut)
-                .hint_text("Optional, e.g. Ctrl+Alt+F9").char_limit(32));
+            shortcuts::capture(ui, &mut target.shortcut);
         });
         if cfg!(windows) {
             if !target.active() || !previous_path.trim().eq_ignore_ascii_case(target.monitor.trim()) {
@@ -1671,8 +1749,7 @@ impl Desktop {
                     self.input_draft[i].destination.trim())).collect::<Vec<_>>().join(" then ");
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Cycle inputs (global shortcut)");
-                    ui.add(egui::TextEdit::singleline(&mut self.input_draft[owner].cycle_shortcut)
-                        .hint_text("Optional, e.g. Ctrl+Alt+F8").char_limit(32));
+                    shortcuts::capture(ui, &mut self.input_draft[owner].cycle_shortcut);
                 });
                 if members.len() < 2 {
                     muted(ui, "Add another labeled target with this monitor path to enable cycling.");
@@ -1686,16 +1763,13 @@ impl Desktop {
         } else {
             muted(ui, "Cycling is unavailable because Shortcuts cannot verify the current input.");
         }
-        let busy = self.input_task.is_some();
+        if scan {
+            let draft = self.input_draft[self.input_slot].clone();
+            self.discovery.choices.clear();
+            self.input_job(ctx, move |agent| inputs::availability(agent, &draft));
+            if self.input_task.is_some() { self.discovery.pending = Some(path); }
+        }
         ui.horizontal_wrapped(|ui| {
-            if cfg!(windows) && ui.add_enabled(!busy, egui::Button::new("List active displays")).clicked() {
-                self.input_job(ctx, inputs::list_displays);
-            }
-            let check = if cfg!(windows) { "Check DDC/CI inputs" } else { "Check Shortcut exists" };
-            if ui.add_enabled(!busy, egui::Button::new(check)).clicked() {
-                let draft = self.input_draft[self.input_slot].clone();
-                self.input_job(ctx, move |agent| inputs::availability(agent, &draft));
-            }
             if ui.add_enabled(!busy && self.input_targets != self.input_draft,
                 egui::Button::new("Save input targets")).clicked()
             {
@@ -1814,11 +1888,21 @@ impl Desktop {
                 muted(ui, "Select the Wayland output names from List displays. Direct power is off by default. Plasma handles OS idle when the protocol, session, or selected outputs cannot be verified.");
             }
             muted(ui, "Use a direct host USB port for first setup. Recheck when moving to a hub or monitor KVM. An unverified route uses OS idle without shading.");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.prefs.overlay)
-                    .hint_text("Monitor path or display UUID")
-                    .desired_width(f32::INFINITY),
-            );
+            if cfg!(windows) || cfg!(target_os = "macos") {
+                let mut rows = if cfg!(windows) {
+                    inputs::monitors(&self.displays)
+                } else {
+                    self.displays.lines().filter_map(|line| {
+                        let (uuid, name) = line.split_once("  ")?;
+                        (uuid.len() == 36 && name.ends_with("SDR candidate"))
+                            .then(|| (format!("{name} ({})", uuid.chars().take(6).collect::<String>()), uuid.into()))
+                    }).collect()
+                };
+                rows.insert(0, ("No single display".into(), String::new()));
+                choose(ui, "overlay-monitor", &mut self.prefs.overlay, &rows);
+            } else {
+                ui.text_edit_singleline(&mut self.prefs.overlay);
+            }
             if ui
                 .add_enabled(
                     platform::live_supported(),
@@ -1832,11 +1916,18 @@ impl Desktop {
                 }
             }
             ui.label("Display group manifest");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.prefs.groups)
-                    .hint_text("Optional path to displays.conf")
-                    .desired_width(f32::INFINITY),
-            );
+            #[cfg(windows)]
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Choose displays.conf").clicked() {
+                    if let Some(file) = pick_file() { self.prefs.groups = file; }
+                }
+                if !self.prefs.groups.is_empty() {
+                    ui.label(Path::new(&self.prefs.groups).file_name().unwrap_or_default().to_string_lossy().as_ref());
+                    if ui.button("Clear group").clicked() { self.prefs.groups.clear(); }
+                }
+            });
+            #[cfg(not(windows))]
+            ui.text_edit_singleline(&mut self.prefs.groups);
             muted(ui, "Use either a single display ID or a group manifest. A manifest selects each display explicitly.");
             if ui
                 .add_enabled(
@@ -1936,13 +2027,7 @@ impl Desktop {
                     }
                     ui.horizontal_wrapped(|ui| {
                         ui.label(*label);
-                        ui.add(
-                            egui::TextEdit::singleline(
-                                self.shortcut_draft.entry((*key).into()).or_default(),
-                            )
-                            .desired_width(130.)
-                            .char_limit(32),
-                        );
+                        shortcuts::capture(ui, self.shortcut_draft.entry((*key).into()).or_default());
                     });
                 }
             } else {
@@ -2044,7 +2129,29 @@ impl eframe::App for Desktop {
             Err(mpsc::TryRecvError::Empty) => None,
         }) {
             self.input_task = None;
-            self.input_report = result.unwrap_or_else(|error| error);
+            self.input_report = match self.discovery.pending.take() {
+                Some(path) if path.is_empty() => match result {
+                    Err(error) => error,
+                    Ok(list) if cfg!(windows) => {
+                        self.discovery.monitors = inputs::monitors(&list);
+                        if self.discovery.monitors.is_empty() {
+                            "No unique, active, non-cloned displays found.".into()
+                        } else { "Choose the monitor, then scan inputs.".into() }
+                    }
+                    Ok(list) => {
+                        self.discovery.choices = inputs::choices(&list, false);
+                        "Only uniquely named Shortcuts are available. Verify the action in Shortcuts.".into()
+                    }
+                },
+                Some(path) if self.input_draft[self.input_slot].monitor != path => "Selection changed. Scan this monitor to see its inputs.".into(),
+                Some(path) => {
+                    self.discovery.scanned = path;
+                    let report = result.unwrap_or_else(|e| e);
+                    self.discovery.choices = inputs::choices(&report, true);
+                    report
+                }
+                None => result.unwrap_or_else(|error| error),
+            };
             self.notice.clone_from(&self.input_report);
             self.refresh_tray();
             self.shortcut_feedback(ctx);

@@ -64,6 +64,61 @@ impl Chord {
     }
 }
 
+pub fn capture(ui: &mut egui::Ui, value: &mut String) {
+    let id = ui.next_auto_id();
+    let armed = ui.memory(|m| m.has_focus(id));
+    let label = if armed { "Press combination or Esc" } else if value.is_empty() { "Record shortcut" } else { value.as_str() };
+    let button = ui.button(label);
+    if button.clicked() { button.request_focus(); }
+    if armed && button.has_focus() {
+        let key = ui.input(|i| i.events.iter().find_map(|event| match event {
+            egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
+            _ => None,
+        }));
+        if let Some((key, mods)) = key {
+            let mut parts = Vec::new();
+            if mods.ctrl { parts.push("Ctrl"); }
+            if mods.alt { parts.push("Alt"); }
+            if mods.shift { parts.push("Shift"); }
+            if mods.mac_cmd { parts.push("Cmd"); }
+            parts.push(key.name());
+            let candidate = parts.join("+");
+            if key == egui::Key::Escape {
+                button.surrender_focus();
+            } else if Chord::parse(&candidate).is_ok() {
+                *value = candidate;
+                button.surrender_focus();
+            } else {
+                ui.label("Use Ctrl, Alt or Command with a letter, digit or F1-F12.");
+            }
+        }
+    }
+    if !value.is_empty() && ui.small_button("Clear").clicked() { value.clear(); }
+}
+
+#[test]
+fn capture_in_focused_widget_without_os_registration() {
+    let ctx = egui::Context::default();
+    let mut value = String::new();
+    for second in [false, true] {
+        let mut input = egui::RawInput::default();
+        if second {
+            input.events.push(egui::Event::Key {
+                key: egui::Key::F9, physical_key: None, pressed: true, repeat: false,
+                modifiers: egui::Modifiers { ctrl: true, alt: true, ..Default::default() },
+            });
+        }
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let id = ui.next_auto_id();
+                if !second { ui.memory_mut(|m| m.request_focus(id)); }
+                capture(ui, &mut value);
+            });
+        });
+    }
+    assert_eq!(value, "Ctrl+Alt+F9");
+}
+
 pub fn supported(index: usize) -> bool {
     crate::platform::SUPPORTED && index < FEATURES.len()
 }
