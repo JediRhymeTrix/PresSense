@@ -323,7 +323,7 @@ mod tray_tests {
         for (monitoring, expected) in [(false, [255, 194, 96, 255]), (true, [91, 223, 163, 255])] {
             let mut status = TrayStatus { monitoring, ..TrayStatus::default() };
             let pixels = status.pixels();
-            let pixel = |x, y| (y * 16 + x) * 4;
+            let pixel = |x: usize, y: usize| (y * 16 + x) * 4;
             let center = pixel(8, 8);
             let ring = pixel(13, 8);
             let gap = pixel(11, 8);
