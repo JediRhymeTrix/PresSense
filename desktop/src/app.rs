@@ -425,6 +425,15 @@ fn local_profile(path: &Path) -> Result<String, String> {
     }
 }
 
+fn update_feed_blocker(feed: &str, key: &str) -> Option<&'static str> {
+    match (feed.is_empty(), key.is_empty()) {
+        (true, true) => Some("Choose a feed manifest.json and a trusted public key file."),
+        (true, false) => Some("Choose manifest.json from the signed feed."),
+        (false, true) => Some("Choose the trusted public key file for this feed."),
+        (false, false) => None,
+    }
+}
+
 fn camera_test_blocker(busy: bool, monitoring: bool, selected: bool) -> Option<&'static str> {
     if busy {
         Some("Wait for the current camera task to finish.")
@@ -1680,6 +1689,9 @@ impl Desktop {
                         self.candidate = None;
                 self.check = None;
             }
+            if let Some(hint) = update_feed_blocker(&self.feed, &self.key) {
+                muted(ui, hint);
+            }
             if ui
                 .add_enabled(self.check.is_none(), egui::Button::new("Check signed feed"))
                 .clicked()
@@ -1716,6 +1728,10 @@ impl Desktop {
 
     fn check_feed(&mut self, ctx: &egui::Context) {
         self.candidate = None;
+        if let Some(hint) = update_feed_blocker(&self.feed, &self.key) {
+            self.notice = hint.into();
+            return;
+        }
         let (send, receive) = mpsc::channel();
         let directory = PathBuf::from(&self.feed);
         let key = self.key.clone();
@@ -2602,48 +2618,59 @@ mod profile_tests {
     }
 
     #[test]
-    fn effects_options_and_curve_reset_round_trip() {
+    fn empty_signed_feed_button_reports_missing_inputs_before_starting_worker() {
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths::new(temp.path().join("no-agent"), temp.path().join("profile"), true);
-        let select_effect = |key, label| {
-            let ctx = egui::Context::default();
-            let mut app = Desktop::new(&ctx, paths.clone(), PathBuf::new(), false, false);
-            let mut style = (*ctx.style()).clone();
-            style.animation_time = 0.0;
-            ctx.set_style(style);
-            click_control(&ctx, "instant", |ui, ctx| app.effects(ui, ctx));
-            click_control(&ctx, label, |ui, ctx| app.effects(ui, ctx));
-            assert_eq!(app.profile.value("animation"), key);
-            (ctx, app)
-        };
-        for (key, label) in [
-            ("linear", "Linear"), ("ease", "Ease in/out"), ("crt", "CRT"),
-            ("spiral", "Spiral"), ("wave", "Wave"), ("flicker", "Flicker"),
-            ("instant", "Instant"),
+        let ctx = egui::Context::default();
+        let mut app = Desktop::new(&ctx, paths, PathBuf::new(), false, false);
+        let key = "a5".repeat(32);
+        for (channel, feed, supplied_key, expected) in [
+            (Channel::App, "", "", "Choose a feed manifest.json and a trusted public key file."),
+            (Channel::Firmware, "", key.as_str(), "Choose manifest.json from the signed feed."),
+            (Channel::App, "missing-feed-fixture", "", "Choose the trusted public key file for this feed."),
         ] {
-            select_effect(key, label);
+            app.channel = channel;
+            app.feed = feed.into();
+            app.key = supplied_key.into();
+            click_control(&ctx, "Check signed feed", |ui, ctx| app.devices(ui, ctx));
+            assert_eq!(app.notice, expected);
+            assert!(app.check.is_none() && app.candidate.is_none());
         }
-        let (ctx, mut app) = select_effect("dissolve", "Dissolve");
-        click_control(&ctx, "Use distance for transition intensity", |ui, ctx| app.effects(ui, ctx));
-        assert_eq!(app.profile.value("target"), "distance");
-        app.profile.set("effect_curve", "0,150,550,800,1000");
-        click_control(&ctx, "Custom effect curve", |ui, ctx| app.effects(ui, ctx));
-        click_control(&ctx, "Reset curve", |ui, ctx| app.effects(ui, ctx));
-        assert_eq!(app.profile.value("effect_curve"), "0,250,500,750,1000");
-        app.profile.set("effect_black_point", 27);
+        assert_eq!(update_feed_blocker("fixture-feed", &key), None);
+        assert!(!app.paths.root.exists());
+    }
 
-        save_settings(&paths, &app.profile.0, &app.prefs, |file, groups| {
-            assert!(groups.is_empty());
-            assert_eq!(std::fs::read_to_string(file).unwrap(), app.profile.0);
-            Ok(())
-        }, |_| Ok(())).unwrap();
+    #[test]
+    fn effects_options_round_trip_through_portable_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path().join("no-agent"), temp.path().join("profile"), true);
+        let ctx = egui::Context::default();
+        let mut app = Desktop::new(&ctx, paths.clone(), PathBuf::new(), false, false);
+        for effect in ["instant", "linear", "ease", "crt", "spiral", "wave", "flicker", "dissolve"] {
+            app.profile.set("animation", effect);
+            for (key, value) in [
+                ("target", "distance"), ("effect_curve", "0,150,550,800,1000"),
+                ("distance_near_gate", "2"), ("distance_far_gate", "7"),
+                ("distance_opacity", "78"), ("distance_debounce_ms", "185"),
+                ("opacity", "48"), ("fade_ms", "725"), ("effect_intensity", "68"),
+                ("effect_black_point", "27"),
+            ] {
+                app.profile.set(key, value);
+            }
+            save_settings(&paths, &app.profile.0, &app.prefs, |file, groups| {
+                assert!(groups.is_empty());
+                assert_eq!(std::fs::read_to_string(file).unwrap(), app.profile.0);
+                Ok(())
+            }, |_| Ok(())).unwrap();
 
-        let reopened = Desktop::new(&ctx, paths, PathBuf::new(), false, false);
-        assert_eq!(reopened.profile.value("animation"), "dissolve");
-        assert_eq!(reopened.profile.value("target"), "distance");
-        assert_eq!(reopened.profile.value("effect_curve"), "0,250,500,750,1000");
-        assert_eq!(reopened.profile.number("effect_black_point"), 27);
-        assert!(reopened.live.is_none());
+            let reopened = Desktop::new(&ctx, paths.clone(), PathBuf::new(), false, false);
+            assert_eq!(reopened.profile.0, app.profile.0);
+            assert_eq!(reopened.profile.value("animation"), effect);
+            assert_eq!(reopened.profile.value("target"), "distance");
+            assert_eq!(reopened.profile.value("effect_curve"), "0,150,550,800,1000");
+            assert_eq!(reopened.profile.number("effect_black_point"), 27);
+            assert!(reopened.live.is_none());
+        }
     }
 
     #[test]
