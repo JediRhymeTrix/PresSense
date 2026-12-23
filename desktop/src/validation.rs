@@ -20,6 +20,31 @@ fn hold_ms(draft: &Draft, phase: usize) -> u64 {
 }
 const MAX_CAPTURE: u64 = 8_000_000;
 
+fn review_directory_in(parent: Option<&Path>) -> Result<tempfile::TempDir, String> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("pressense-review-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    match parent {
+        Some(path) => builder.tempdir_in(path),
+        None => builder.tempdir(),
+    }.map_err(|e| e.to_string())
+}
+
+fn private_output(path: &Path) -> Result<File, String> {
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).map_err(|e| e.to_string())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State { Unknown, Pending, Present, Away }
 
@@ -95,10 +120,10 @@ impl Validation {
         self.cancel();
         self.practice = true;
         self.frozen = Some(draft.clone());
-        let directory = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let directory = review_directory_in(None)?;
         let trace = directory.path().join("practice.replay");
         let times = [0, 4000, 8000, 73000, 77000];
-        let mut file = File::create(&trace).map_err(|e| e.to_string())?;
+        let mut file = private_output(&trace)?;
         writeln!(file, "# SYNTHETIC guided practice").map_err(|e| e.to_string())?;
         // Different from fitting samples. Preserve the engineering frame envelope.
         for (phase, energy) in [68u8, 29, 2, 72].into_iter().enumerate() {
@@ -393,10 +418,13 @@ fn score(profile: &Draft, times: [u64; 5], moves: [u64; 2], transitions: &str) -
 }
 
 fn replay(agent: &Path, directory: &Path, trace: &Path, profile: &Draft) -> Result<String, String> {
+    // Each side of the comparison writes new files, never reopened paths.
+    let run = review_directory_in(Some(directory))?;
+    let directory = run.path();
     let profile_path: PathBuf = directory.join("replay.conf");
     let output_path = directory.join("states.txt");
-    fs::write(&profile_path, profile.preview_profile()).map_err(|e| e.to_string())?;
-    let output = File::create(&output_path).map_err(|e| e.to_string())?;
+    private_output(&profile_path)?.write_all(profile.preview_profile().as_bytes()).map_err(|e| e.to_string())?;
+    let output = private_output(&output_path)?;
     let success = native::command(agent).arg("replay").arg(trace).arg(profile_path)
         .stdin(Stdio::null()).stdout(output).stderr(Stdio::null())
         .status().map_err(|e| e.to_string())?.success();
@@ -410,9 +438,9 @@ fn review(agent: &Path, recording: &mut File, saved: &Draft, draft: &Draft) -> R
     recording.take(MAX_CAPTURE + 1).read_to_string(&mut capture).map_err(|e| e.to_string())?;
     if capture.len() as u64 > MAX_CAPTURE { return Err("Recording exceeds the verification limit.".into()); }
     let times = bounds(&capture)?;
-    let directory = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let directory = review_directory_in(None)?;
     let trace = directory.path().join("holdout.replay");
-    fs::write(&trace, &capture).map_err(|e| e.to_string())?;
+    private_output(&trace)?.write_all(capture.as_bytes()).map_err(|e| e.to_string())?;
     let check = |profile: &Draft| {
         let states = replay(agent, directory.path(), &trace, profile)?;
         if bounded(&trace, MAX_CAPTURE)? != capture {
@@ -428,6 +456,21 @@ fn review(agent: &Path, recording: &mut File, saved: &Draft, draft: &Draft) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn review_workspace_is_private_from_creation_and_never_clobbers() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = review_directory_in(None).unwrap();
+        assert_eq!(directory.path().metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        let path = directory.path().join("practice.replay");
+        private_output(&path).unwrap().write_all(b"fixture").unwrap();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(private_output(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"fixture");
+        drop(directory);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn independent_review_requires_real_transitions_and_counts_unavailable_separately() {
