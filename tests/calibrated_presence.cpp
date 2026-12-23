@@ -1,4 +1,5 @@
 #include "calibrated_native.hpp"
+#include "calibrated_health.hpp"
 
 #include <string>
 
@@ -295,7 +296,90 @@ static void native_profile_and_transport() {
     CHECK(both(500, 1, 43, sit).pending == Pose::sit);
 }
 
+static std::array<std::uint8_t, 43> health_radar() {
+    std::array<std::uint8_t, 43> wire{0xf4, 0xf3, 0xf2, 0xf1, 33, 0, 1, 0xaa};
+    wire[37] = 0x55;
+    wire[39] = 0xf8; wire[40] = 0xf7; wire[41] = 0xf6; wire[42] = 0xf5;
+    return wire;
+}
+
+static void native_health_and_radar_proof() {
+    const HealthRoute route{"COM9", "COM9", "esp32s3", "1.2", 12};
+    const auto feed = [](RadarHealthProbe& probe, const auto& bytes, Time now, std::uint64_t epoch = 12) {
+        for (const auto b : bytes) probe.observe(epoch, now, static_cast<std::uint8_t>(b));
+    };
+    const auto valid = health_radar();
+    RadarHealthProbe proof(route, "a1b2c3d4", 10);
+    const auto command = proof.take_request(10).value();
+    CHECK(std::string_view(command.data(), command.size()) == "PSH? a1b2c3d4\n");
+    CHECK(!proof.take_request(10));
+    feed(proof, valid, 10); // A pre-reply frame does not count.
+    feed(proof, std::string_view("PSH1 00000000 esp32s3 1.2 ready\n"), 11);
+    feed(proof, std::string_view("PSH1 a1b2c3d4 esp32s3 1.2 ready\n"), 11, 11);
+    CHECK(proof.status() == HealthProof::awaiting_reply);
+    // Even a complete, matching ASCII line inside an engineering envelope is
+    // ignored, regardless of the splits used by the transport.
+    const std::string_view reply = "PSH1 a1b2c3d4 esp32s3 1.2 ready\n";
+    std::array<std::uint8_t, 45> false_binary{0xf4, 0xf3, 0xf2, 0xf1, 35, 0};
+    std::copy(reply.begin(), reply.end(), false_binary.begin() + 6);
+    const auto false_bytes = std::span(false_binary);
+    feed(proof, false_bytes.first(14), 12);
+    feed(proof, false_bytes.subspan(14), 13);
+    CHECK(proof.status() == HealthProof::awaiting_reply);
+    feed(proof, reply.substr(0, 12), 14);
+    feed(proof, reply.substr(12), 15);
+    CHECK(proof.status() == HealthProof::awaiting_report);
+    auto wrong = valid;
+    wrong.back() = 0;
+    feed(proof, wrong, 15);
+    CHECK(proof.status() == HealthProof::awaiting_report);
+    feed(proof, std::span(valid).first(18), 16);
+    CHECK(proof.status() == HealthProof::awaiting_report);
+    feed(proof, std::span(valid).subspan(18), 16);
+    CHECK(proof.status() == HealthProof::attested);
+
+    for (const auto& [line, result] : std::array{
+        std::pair{std::string_view("PSH1 a1b2c3d4 esp32c3 1.2 ready\n"), HealthProof::board_mismatch},
+        std::pair{std::string_view("PSH1 a1b2c3d4 esp32s3 2.1 ready\n"), HealthProof::firmware_mismatch},
+        std::pair{std::string_view("PSH1 a1b2c3d4 esp32s3 1.2 waiting\n"), HealthProof::radar_waiting},
+    }) {
+        RadarHealthProbe declined(route, "a1b2c3d4", 0);
+        CHECK(declined.take_request(0));
+        feed(declined, line, 1);
+        feed(declined, valid, 2);
+        CHECK(declined.status() == result);
+    }
+
+    RadarHealthProbe no_query(route, "a1b2c3d4", 0);
+    feed(no_query, reply, 10); // Unsolicited proof cannot bind.
+    feed(no_query, valid, 10);
+    CHECK(no_query.status() == HealthProof::awaiting_reply);
+    no_query.tick(RadarHealthProbe::timeout_ms);
+    CHECK(!no_query.take_request(RadarHealthProbe::timeout_ms));
+    CHECK(no_query.status() == HealthProof::timeout);
+    pressense::RadarParser legacy;
+    std::size_t reports = 0;
+    for (const auto b : valid) if (legacy.push(b)) ++reports;
+    CHECK(reports == 1); // The diagnostic is not a prerequisite for legacy telemetry.
+
+    RadarHealthProbe old_firmware(route, "a1b2c3d4", 0);
+    CHECK(old_firmware.take_request(0));
+    feed(old_firmware, valid, 10);
+    old_firmware.tick(RadarHealthProbe::timeout_ms);
+    CHECK(old_firmware.status() == HealthProof::timeout);
+    RadarHealthProbe late_frame(route, "a1b2c3d4", 0);
+    CHECK(late_frame.take_request(0));
+    feed(late_frame, reply, 10);
+    feed(late_frame, valid, RadarHealthProbe::timeout_ms);
+    CHECK(late_frame.status() == HealthProof::timeout);
+    RadarHealthProbe auto_route({"auto", "auto", "esp32s3", "1.2", 12}, "a1b2c3d4", 0);
+    RadarHealthProbe wrong_port({"COM9", "COM10", "esp32s3", "1.2", 12}, "a1b2c3d4", 0);
+    CHECK(!auto_route.take_request(0) && !wrong_port.take_request(0));
+    CHECK(auto_route.status() == HealthProof::unsupported_route);
+}
+
 int main() {
+    native_health_and_radar_proof();
     native_profile_and_transport();
     fit_and_match();
     ambiguity_and_tuning();
