@@ -405,20 +405,21 @@ public:
     bool supports_software_shade() const override { return true; }
 };
 
-class CustomBench final : public DisplayPower, public Display {
+class CustomBench final : public ConsoleDisplayPower, public Display {
 public:
     bool shade(Shade value) override {
-        const bool active = value.opacity > 0;
-        if (active != mounted) events += active ? '+' : '-';
-        mounted = active;
+        const bool visible = value.opacity > 0;
+        if (visible != mounted) events += visible ? '+' : '-';
+        mounted = visible;
         return true;
     }
     bool supports_software_shade() const override { return true; }
     bool supports_sleep(std::span<const std::string> selected) const override {
-        return !clone && all_outputs_selected(active, selected);
+        return local && enumerated && !clone && all_outputs_selected(active, selected);
     }
     bool healthy() const override { return good; }
-    bool sleep_displays() override { std::abort(); }
+    bool local = true, enumerated = true;
+    bool sleep_displays() override { events += 'S'; return true; }
     bool wake_displays() override {
         check(!mounted);
         events += 'W';
@@ -434,6 +435,93 @@ Config custom_config(bool away = false, bool returning = false) {
     c.away_action = AwayAction::software_shade;
     c.shade_blank = true;
     return c;
+}
+
+void scoped_sleep_restore() {
+    for (int change = 0; change < 10; ++change) {
+        CustomBench os;
+        DisplayFleet desk(camera_config(false, false), os, {}, {}, false, nullptr, &os, "desk");
+        departure(desk, 0);
+        desk.observe(1100, {});
+        check(os.events == "S");
+        switch (change) {
+        case 0: os.active.push_back("projector"); break;
+        case 1: os.active = {"replacement"}; break;
+        case 2: os.clone = true; break;
+        case 3: os.enumerated = false; break;
+        case 4: os.local = false; break;
+        case 5: desk.session_locked(1110, true); break;
+        case 6: desk.manual_pause(1110, true); break;
+        case 7: desk.relinquish_sleep(); break; // batched console handoff
+        case 8: os.active.clear(); break;
+        }
+        if (change == 4) desk.pause(1120, true);
+        else if (change == 5 || change == 1) desk.observe(1120, occupied());
+        else desk.reset(1120, Reason::display_changed);
+        const bool blocked = change < 5 || change == 8;
+        check(desk.wake_blocked() == blocked);
+        check(os.events == (change == 5 || change == 9 ? "SW" : "S"));
+        os.active = {"desk"};
+        os.clone = false;
+        os.local = os.enumerated = true;
+        desk.reset(1130, Reason::connected);
+        desk.observe(1140, occupied());
+        check(os.events == (change == 5 || change == 9 ? "SW" : "S"));
+    }
+    SessionPowerEvents signal;
+    check(signal.latest(false) == SessionDisplay::unsubscribed);
+    check(signal.latest(true) == SessionDisplay::unknown);
+    for (auto basis : {signal.latest(false), signal.latest(true), SessionDisplay::off}) {
+        for (bool scoped : {false, true}) {
+            CustomBench os;
+            DisplayFleet desk(custom_config(), os, {}, {}, false, nullptr, &os, "desk");
+            departure(desk, 0);
+            desk.observe(1100, {});
+            desk.session_display(basis);
+            if (!scoped) os.active.push_back("unrelated");
+            desk.observe(1200, occupied());
+            desk.observe(1280, occupied());
+            check(os.events == (scoped ? "+-W" : "+-"));
+            if (scoped) check(desk.last_wake_basis() == basis);
+            else check(!desk.last_wake_basis());
+        }
+    }
+}
+
+// Mimic the Windows worker boundary: completion belongs to a process handle,
+// not to the next probe opened after cancellation.
+void custom_cancel_reopen() {
+    struct Jobs final : CameraProbe {
+        int next = 0, current = 0;
+        std::array<std::optional<CameraResult>, 3> results{};
+        VerifierCapabilities capabilities() const override {
+            return {"job-fixture", VerifierConsent::synthetic, true, true};
+        }
+        bool start(std::string_view, unsigned) override { current = ++next; return true; }
+        std::optional<CameraResult> take_result() override { return results.at(current); }
+        void cancel() override { current = 0; }
+    } camera;
+    CustomBench os;
+    DisplayFleet desk(custom_config(false, true), os, {}, {}, false, nullptr, &os, "desk", &camera);
+    departure(desk, 0);
+    desk.observe(1100, {});
+    desk.observe(1200, occupied());
+    desk.observe(1280, occupied());
+    check(camera.current == 1);
+    desk.reset(1290, Reason::disconnected);
+    check(!camera.current && os.events == "+-");
+    departure(desk, 5000);
+    desk.observe(6100, {});
+    desk.observe(6200, occupied());
+    desk.observe(6280, occupied());
+    check(camera.current == 2);
+    camera.results[1] = CameraResult::person;
+    desk.tick(6290);
+    check(os.events == "+-+" && camera.current == 2);
+    camera.results[2] = CameraResult::clear;
+    desk.tick(6300);
+    check(os.events == "+-+" && !camera.current);
+    desk.dismiss_software_shade(6310);
 }
 
 void independent_power_notifications() {
@@ -996,6 +1084,8 @@ int main(int argc, char** argv) {
     transient_group_and_fail_open();
     lock_grace_keeps_return_cancellable();
     camera_veto_and_cancellation();
+    custom_cancel_reopen();
+    scoped_sleep_restore();
     independent_power_notifications();
     custom_return_matrix();
     custom_camera();

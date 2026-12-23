@@ -39,3 +39,9 @@ Optional camera checks apply before shading and on confirmed Return. A person ca
 **Try in simulation.** With simulated devices, explore Custom blanking and get back to the normal preview using the keyboard. Check whether the preview explains what happens if Windows turns off the screen on its own. Record anything confusing. The miniature preview cannot test Windows power, global shortcuts or lock behavior.
 
 The new mode is opt-in. Other modes preserve their saved sleep, lock and presence policies.
+
+## Windows wake scope
+
+Immediately before waking an owned Sleep, PresSense checks the active local console and re-enumerates the original selection. A matching locked session may wake to Windows sign-in. A clone, replacement, split, newly added output, failed enumeration or console handoff cancels that recovery. Use ordinary input after a blocked wake. Windows has no atomic check-and-wake operation, so a simultaneous hotplug remains an attended test.
+
+An unavailable display power subscription and a subscription awaiting a usable event both mean **unknown**. Ctrl+Alt+F11 in the standalone Windows agent reports the last request's basis. A single scoped fallback can light a screen that was already dark before observation began. Only an actual Off notification counts as observed Off. Dispatch and request acceptance do not verify illumination or dismiss a saver.

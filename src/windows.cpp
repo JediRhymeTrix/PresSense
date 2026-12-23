@@ -226,11 +226,12 @@ private:
     HANDLE handle_ = INVALID_HANDLE_VALUE;
 };
 
-bool session_unlocked();
+bool session_available(bool allow_locked);
+bool session_unlocked() { return session_available(false); }
 
-class NativePresenceActions final : public ActionBackend, public DisplayPower {
+class NativePresenceActions final : public ActionBackend, public ConsoleDisplayPower {
 public:
-    explicit NativePresenceActions(HWND window) : window_(window) {}
+    NativePresenceActions(HWND window, const bool& inactive) : window_(window), inactive_(inactive) {}
 
     bool set(IdleRequest kind, bool enabled) override {
         return (kind == IdleRequest::display ? display_ : system_).set(enabled);
@@ -258,7 +259,7 @@ public:
 
     bool supports_sleep(std::span<const std::string> selected) const override {
         DWORD session = 0;
-        if (GetSystemMetrics(SM_REMOTESESSION) || !ProcessIdToSessionId(GetCurrentProcessId(), &session) ||
+        if (inactive_ || GetSystemMetrics(SM_REMOTESESSION) || !session_available(true) || !ProcessIdToSessionId(GetCurrentProcessId(), &session) ||
             session != WTSGetActiveConsoleSessionId()) return false;
         try {
             const auto outputs = active_outputs();
@@ -289,6 +290,7 @@ public:
 
 private:
     HWND window_;
+    const bool& inactive_;
     bool shade_hotkey_ = false;
     NativeRequest display_{PowerRequestDisplayRequired};
     NativeRequest system_{PowerRequestSystemRequired};
@@ -532,6 +534,7 @@ struct Control {
     bool locked = false;
     bool lock_changed = false;
     bool inactive = false;
+    bool console_changed = false;
     bool suspended = false;
     bool manual = false;
     bool reset = false;
@@ -579,7 +582,8 @@ LRESULT CALLBACK control_proc(HWND window, UINT message, WPARAM wparam, LPARAM l
             controls->lock_changed = true;
         } else if (wparam == WTS_CONSOLE_DISCONNECT || wparam == WTS_REMOTE_DISCONNECT ||
                    wparam == WTS_CONSOLE_CONNECT || wparam == WTS_REMOTE_CONNECT) {
-            controls->inactive = wparam == WTS_CONSOLE_DISCONNECT || wparam == WTS_REMOTE_DISCONNECT;
+            controls->inactive = wparam != WTS_CONSOLE_CONNECT;
+            controls->console_changed = true;
             controls->reset = true;
         }
         return 0;
@@ -619,17 +623,18 @@ LRESULT CALLBACK control_proc(HWND window, UINT message, WPARAM wparam, LPARAM l
     return DefWindowProcW(window, message, wparam, lparam);
 }
 
-bool session_unlocked() {
+bool session_available(bool allow_locked) {
     WCHAR* bytes = nullptr;
     DWORD length = 0;
     if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
                                      WTSSessionInfoEx, &bytes, &length)) return false;
     const auto* info = reinterpret_cast<const WTSINFOEXW*>(bytes);
-    const bool unlocked = length >= sizeof(*info) && info->Level == 1 &&
+    const bool available = info && length >= sizeof(*info) && info->Level == 1 &&
                           info->Data.WTSInfoExLevel1.SessionState == WTSActive &&
-                          info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_UNLOCK;
+                          (info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_UNLOCK ||
+                           (allow_locked && info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK));
     WTSFreeMemory(bytes);
-    return unlocked;
+    return available;
 }
 
 struct Notifications {
@@ -836,6 +841,8 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
     Notifications notifications{control.value};
     notifications.display = RegisterPowerSettingNotification(control.value, &session_display_status,
                                                                 DEVICE_NOTIFY_WINDOW_HANDLE);
+    if (!notifications.display && !bridge.enabled())
+        std::cerr << "Display power subscription unavailable. Power unknown, scoped wake fallback only.\n";
     if (!WTSRegisterSessionNotification(control.value, NOTIFY_FOR_THIS_SESSION)) {
         system_error("subscribing to session changes");
     }
@@ -862,7 +869,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
     }
 
     NativeDisplay display(monitor_path, !bridge.enabled());
-    NativePresenceActions power(control.value);
+    NativePresenceActions power(control.value, controls.inactive);
     power.allow_software_shade(config.away_action == AwayAction::software_shade);
     PresenceActions actions(config.power, power);
     WindowsCameraProbe camera;
@@ -960,6 +967,12 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 if (message.message == WM_QUIT) controls.quit = true;
                 DispatchMessageW(&message);
             }
+            if (controls.console_changed) {
+                controls.console_changed = false;
+                controls.display_events = {};
+                agent.relinquish_sleep(); // Relinquish old ownership even on a batched reconnect.
+                agent.dismiss_software_shade(GetTickCount64());
+            }
             if (controls.quit) {
                 bridge.on_control({});
                 bridge.on_stop({});
@@ -971,7 +984,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
             }
             // A capped message batch may have left a newer power observation queued.
             if (dispatched == 32 && PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE)) continue;
-            agent.session_display(controls.display_events.latest());
+            agent.session_display(controls.display_events.latest(notifications.display != nullptr));
             if (controls.dismiss_shade) {
                 controls.dismiss_shade = false;
                 if (controls.reset || controls.lock_changed || controls.changed_display || controls.removed ||
@@ -985,7 +998,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 controls.acquire = true;
                 trace_state();
             }
-            if (controls.display_events.take_wake()) {
+            if (notifications.display && controls.display_events.take_wake()) {
                 agent.display_woke();
             }
             if (controls.changed_display) {
@@ -1078,6 +1091,15 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
             }
             if (!bridge.enabled() && controls.status) {
                 controls.status = false;
+                if (agent.wake_blocked()) std::cout << "Sleep recovery blocked: console or display scope unverified. Use ordinary input.\n";
+                if (const auto basis = agent.last_wake_basis()) {
+                    std::cout << "Last wake request power evidence: "
+                              << (*basis == SessionDisplay::unsubscribed ? "unknown fallback (no subscription)" :
+                                  *basis == SessionDisplay::unknown ? "unknown fallback (no usable event)" :
+                                  *basis == SessionDisplay::off ? "reported off" :
+                                  *basis == SessionDisplay::dim ? "reported dim" : "reported on")
+                              << ". Panel illumination unverified.\n";
+                }
                 if (config.away_action == AwayAction::software_shade) {
                     const auto result = agent.last_custom_wake();
                     std::cout << "Custom overlay " << (agent.software_shading() ? "active" : "inactive")

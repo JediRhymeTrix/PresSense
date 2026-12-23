@@ -18,7 +18,7 @@ struct DisplayBinding {
 std::vector<DisplayBinding> read_display_groups(const std::filesystem::path& path);
 Config display_config(const DisplayBinding& binding, Config defaults, bool force_reduced_motion);
 
-enum class SessionDisplay { unknown, on, dim, off };
+enum class SessionDisplay { unknown, on, dim, off, unsubscribed };
 // Collapse a batch to its final observation. Dim does not confirm a wake.
 class SessionPowerEvents {
 public:
@@ -27,7 +27,9 @@ public:
                   value == 2 ? SessionDisplay::dim : SessionDisplay::unknown;
         if (latest_ == SessionDisplay::off) saw_off_ = true;
     }
-    SessionDisplay latest() const { return latest_; }
+    SessionDisplay latest(bool subscribed = true) const {
+        return subscribed ? latest_ : SessionDisplay::unsubscribed;
+    }
     bool take_wake() {
         if (!saw_off_ || latest_ != SessionDisplay::on) return false;
         saw_off_ = false;
@@ -47,8 +49,19 @@ public:
     virtual bool healthy() const { return true; }
     virtual bool supports_sleep(std::span<const std::string> selected) const = 0;
     virtual bool sleep_displays() = 0;
+    // Per-output adapters can restore individual owned routes even after a partial failure.
+    virtual bool supports_wake(std::span<const std::string>) const { return true; }
     virtual bool wake_displays() = 0;
     virtual bool supports_software_shade() const { return false; }
+};
+
+// Windows power commands affect the complete console. Re-enumerate immediately
+// before dispatch using the immutable set of targets that qualified for sleep.
+class ConsoleDisplayPower : public DisplayPower {
+public:
+    bool supports_wake(std::span<const std::string> selected) const final {
+        return !selected.empty() && supports_sleep(selected);
+    }
 };
 
 // The platform adapters reject ambiguous identities before calling this helper.
@@ -74,10 +87,13 @@ public:
     void reset(Millis now, Reason reason);
     void pause(Millis now, bool value);
     void session_locked(Millis now, bool value);
-    void display_woke();
+    void relinquish_sleep();
+    void display_woke() { relinquish_sleep(); }
     void session_display(SessionDisplay status) { session_display_ = status; }
     CustomWake last_custom_wake() const { return custom_wake_; }
     void escape_software_shade(Millis now) { restore_custom(now, WakeCause::manual); }
+    bool wake_blocked() const { return wake_blocked_; }
+    std::optional<SessionDisplay> last_wake_basis() const { return wake_basis_; }
     WakeCause last_wake_cause() const { return wake_cause_; }
     void manual_pause(Millis now, bool value);
     void controls(Millis now, const Config& config);
@@ -123,6 +139,8 @@ private:
     bool fallback_ = false;
     bool backend_failed_ = false;
     SessionDisplay session_display_ = SessionDisplay::unknown;
+    bool wake_blocked_ = false;
+    std::optional<SessionDisplay> wake_basis_;
     WakeCause wake_cause_ = WakeCause::none;
     CustomWake custom_wake_ = CustomWake::none;
     bool dark_before_shade_ = false;

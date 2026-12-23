@@ -145,7 +145,7 @@ DisplayFleet::~DisplayFleet() {
     wake();
 }
 
-void DisplayFleet::display_woke() {
+void DisplayFleet::relinquish_sleep() {
     if (!sleeping_) return;
     camera_.cancel();
     sleeping_ = false;
@@ -153,7 +153,7 @@ void DisplayFleet::display_woke() {
 }
 
 void DisplayFleet::manual_pause(Millis now, bool value) {
-    if (value) display_woke(); // Leave an already dark screen to ordinary OS input.
+    if (value) relinquish_sleep(); // Leave an already dark screen to ordinary OS input.
     pause(now, value);
 }
 
@@ -171,7 +171,7 @@ void DisplayFleet::controls(Millis now, const Config& config) {
     if (defaults_.away_action != config.away_action) {
         camera_.cancel();
         stop_effect(now);
-        display_woke(); // Switching policy relinquishes a previous sleep without waking.
+        relinquish_sleep(); // Switching policy relinquishes a previous sleep without waking.
     }
     defaults_.camera = config.camera;
     defaults_.power = config.power;
@@ -264,9 +264,16 @@ void DisplayFleet::stop_effect(Millis now) {
 
 void DisplayFleet::wake(WakeCause cause) {
     if (!sleeping_) return;
-    wake_cause_ = cause;
     sleeping_ = false;
     wake_vetoed_ = false;
+    wake_blocked_ = !power_->supports_wake(selected_);
+    if (wake_blocked_) {
+        wake_cause_ = WakeCause::none;
+        wake_basis_.reset();
+        return; // Retire ownership. Never retry on a different console or topology.
+    }
+    wake_cause_ = cause;
+    wake_basis_ = session_display_;
     if (!power_->wake_displays()) fallback_ = backend_failed_ = true;
 }
 
@@ -396,6 +403,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
         fallback_ = true;
         return;
     }
+    wake_blocked_ = false;
     sleeping_ = true;
     if (!power_->sleep_displays()) {
         fallback_ = backend_failed_ = true;
@@ -449,6 +457,7 @@ void DisplayFleet::restore_custom(Millis now, WakeCause cause) {
         custom_wake_ = CustomWake::suppressed;
     } else {
         wake_cause_ = cause;
+        wake_basis_ = session_display_;
         custom_wake_ = power_->wake_displays() ? CustomWake::requested : CustomWake::failed;
         if (custom_wake_ == CustomWake::failed) fallback_ = true;
     }
