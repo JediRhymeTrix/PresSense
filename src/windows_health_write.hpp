@@ -20,20 +20,29 @@ class WindowsHealthWrite {
     // synchronous WriteFile. COMMTIMEOUTS bounds the driver write operation,
     // not scheduling or the duration of an arbitrary driver/API stall.
     static constexpr DWORD write_ms = 100;
-    static bool arm_com_timeout(HANDLE port) noexcept {
-        COMMTIMEOUTS requested{};
-        if (!GetCommTimeouts(port, &requested)) return false;
-        // Serial owns this handle exclusively and initializes both to zero.
-        // Refuse an unexpected writer policy rather than replacing it.
-        if (requested.WriteTotalTimeoutMultiplier || requested.WriteTotalTimeoutConstant) return false;
-        requested.WriteTotalTimeoutConstant = write_ms;
-        if (!SetCommTimeouts(port, &requested)) return false;
+    static bool matches(HANDLE port, const COMMTIMEOUTS& expected) noexcept {
         COMMTIMEOUTS actual{};
         return GetCommTimeouts(port, &actual) &&
-            actual.WriteTotalTimeoutMultiplier == 0 && actual.WriteTotalTimeoutConstant == write_ms &&
-            actual.ReadIntervalTimeout == requested.ReadIntervalTimeout &&
-            actual.ReadTotalTimeoutMultiplier == requested.ReadTotalTimeoutMultiplier &&
-            actual.ReadTotalTimeoutConstant == requested.ReadTotalTimeoutConstant;
+            actual.ReadIntervalTimeout == expected.ReadIntervalTimeout &&
+            actual.ReadTotalTimeoutMultiplier == expected.ReadTotalTimeoutMultiplier &&
+            actual.ReadTotalTimeoutConstant == expected.ReadTotalTimeoutConstant &&
+            actual.WriteTotalTimeoutMultiplier == expected.WriteTotalTimeoutMultiplier &&
+            actual.WriteTotalTimeoutConstant == expected.WriteTotalTimeoutConstant;
+    }
+
+    bool arm_com_timeout() noexcept {
+        COMMTIMEOUTS saved{};
+        if (!GetCommTimeouts(port_, &saved)) return false;
+        // Serial owns this handle exclusively and initializes both to zero.
+        if (saved.WriteTotalTimeoutMultiplier || saved.WriteTotalTimeoutConstant) return false;
+        auto requested = saved;
+        requested.WriteTotalTimeoutConstant = write_ms;
+        if (SetCommTimeouts(port_, &requested) && matches(port_, requested)) return true;
+
+        // A failed set may also have changed the policy. Do not allow further
+        // reads unless the original five fields can be restored and verified.
+        trusted_ = SetCommTimeouts(port_, &saved) && matches(port_, saved);
+        return false;
     }
 
     // The agent owns one port. Even a driver that never completes cancellation
@@ -58,6 +67,7 @@ class WindowsHealthWrite {
     HANDLE port_;
     std::unique_ptr<Operation> pending_;
     std::uint64_t started_ = 0;
+    bool trusted_ = true;
     bool attempted_ = false;
     bool failed_ = false;
 
@@ -83,9 +93,11 @@ public:
     WindowsHealthWrite(const WindowsHealthWrite&) = delete;
     WindowsHealthWrite& operator=(const WindowsHealthWrite&) = delete;
 
+    bool trusted() const noexcept { return trusted_; }
+
     // The standalone SDK scratch-file smoke supplies a non-COM preparation.
     bool begin(std::span<const char, 14> packet, std::uint64_t now,
-               bool (*prepare)(HANDLE) noexcept = arm_com_timeout) noexcept {
+               bool (*prepare)(HANDLE) noexcept = nullptr) noexcept {
         if (attempted_) return false;
         attempted_ = true;
         constexpr std::string_view prefix = "PSH? ";
@@ -104,7 +116,8 @@ public:
         started_ = now;
         // No timeout changes on legacy/recording handles. Leave the verified
         // write-only limit on this single-writer handle until Serial closes.
-        if (!prepare || !prepare(port_) || GetTickCount64() - started_ > budget_ms - write_ms) return false;
+        if (!(prepare ? prepare(port_) : arm_com_timeout())) return false;
+        if (GetTickCount64() - started_ > budget_ms - write_ms) return false;
         pending_ = std::move(op);
         if (WriteFile(port_, pending_->bytes.data(), 14, nullptr, &pending_->io)) return complete();
         if (GetLastError() == ERROR_IO_PENDING) {

@@ -30,7 +30,8 @@ struct Driver {
     std::uint64_t now = 10, submit_delay{}, completion_delay{}, setup_delay{};
     COMMTIMEOUTS timeouts{7, 11, 13, 0, 0};
     int gets{}, sets{}, fail_get{};
-    bool fail_set{}, wrong_timeout{}, wrong_read{};
+    bool fail_set{}, fail_restore{}, wrong_timeout{}, wrong_read{};
+    int mutate_set{}, mutate_restore{};
     bool no_event{}, no_wait{}, immediate{}, ready{}, error{}, cancel_lost{};
     DWORD result = 14, last_error = ERROR_IO_PENDING;
     int writes{}, cancels{}, events{}, waits{};
@@ -49,12 +50,22 @@ bool GetCommTimeouts(HANDLE h, COMMTIMEOUTS* value) {
     return true;
 }
 bool SetCommTimeouts(HANDLE h, COMMTIMEOUTS* value) {
-    CHECK(h == &port && ++driver.sets == 1);
+    CHECK(h == &port && ++driver.sets <= 2);
     CHECK(value->ReadIntervalTimeout == 7 && value->ReadTotalTimeoutMultiplier == 11 &&
           value->ReadTotalTimeoutConstant == 13);
     driver.now += driver.setup_delay;
     driver.timeouts = *value;
-    return !driver.fail_set;
+    const bool restoring = driver.sets == 2;
+    if (restoring) CHECK(!value->WriteTotalTimeoutMultiplier && !value->WriteTotalTimeoutConstant);
+    // Model actual driver state changes, not just a bad copy on readback.
+    switch (restoring ? driver.mutate_restore : driver.mutate_set) {
+    case 1: ++driver.timeouts.ReadIntervalTimeout; break;
+    case 2: ++driver.timeouts.ReadTotalTimeoutMultiplier; break;
+    case 3: ++driver.timeouts.ReadTotalTimeoutConstant; break;
+    case 4: ++driver.timeouts.WriteTotalTimeoutMultiplier; break;
+    case 5: ++driver.timeouts.WriteTotalTimeoutConstant; break;
+    }
+    return restoring ? !driver.fail_restore : !driver.fail_set;
 }
 HANDLE CreateEventW(void*, bool manual, bool initial, void*) {
     CHECK(manual && !initial);
@@ -142,6 +153,34 @@ int main() {
         if (i == 5) driver.timeouts.WriteTotalTimeoutMultiplier = 1;
         if (i == 6) driver.setup_delay = 151;
         CHECK(!write.begin(inquiry(), 10) && !driver.writes && !write.signal());
+        CHECK(write.trusted());
+        if (i >= 1 && i <= 4) {
+            CHECK(driver.sets == 2 && !driver.timeouts.WriteTotalTimeoutConstant);
+            CHECK(driver.gets == (i == 1 ? 2 : 3));
+        }
+    }
+    for (int field = 1; field <= 5; ++field) {
+        reset();
+        Write write(&port);
+        driver.mutate_set = field;
+        CHECK(!write.begin(inquiry(), 10) && write.trusted());
+        CHECK(driver.sets == 2 && driver.gets == 3 && !driver.writes);
+        const auto& original = driver.timeouts;
+        CHECK(original.ReadIntervalTimeout == 7 && original.ReadTotalTimeoutMultiplier == 11 &&
+              original.ReadTotalTimeoutConstant == 13 && !original.WriteTotalTimeoutMultiplier &&
+              !original.WriteTotalTimeoutConstant);
+    }
+    for (int fault = 0; fault <= 6; ++fault) {
+        reset();
+        Write write(&port);
+        driver.mutate_set = 1;
+        driver.fail_restore = fault == 0;
+        if (fault == 6) driver.fail_get = 3;
+        else driver.mutate_restore = fault;
+        CHECK(!write.begin(inquiry(), 10) && !write.trusted());
+        CHECK(!write.begin(inquiry(), 11) && !driver.writes && driver.sets == 2);
+        write.invalidate();
+        CHECK(!write.trusted() && !write.take_failure() && !write.signal());
     }
     for (const auto delay : {249u, 250u, 251u}) {
         reset();
@@ -150,6 +189,7 @@ int main() {
         driver.submit_delay = delay;
         CHECK(write.begin(inquiry(), 10) == (delay < 250));
         CHECK(!write.take_failure() && !write.signal() && !driver.cancels);
+        CHECK(write.trusted() && driver.writes == 1); // false can follow a full, late write
     }
     for (bool immediate : {false, true}) {
         reset();

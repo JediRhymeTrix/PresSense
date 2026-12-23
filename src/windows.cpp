@@ -526,6 +526,9 @@ public:
     bool begin_health_request(std::span<const char, 14> packet, Millis now) noexcept {
         return health_.begin(packet, now);
     }
+    // A failed inquiry is not proof that no bytes went out. Never retry on
+    // this handle. Only a failed policy rollback also invalidates serial reads.
+    bool health_transport_trusted() const noexcept { return health_.trusted(); }
     bool take_health_write_failure() noexcept {
         service_health_write();
         return health_.take_failure();
@@ -1177,6 +1180,9 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
             trace_state();
 
             try {
+                if (serial && !serial->health_transport_trusted()) {
+                    throw std::runtime_error("USB timeout restoration unverified; retiring serial session");
+                }
                 if (serial && !serial->pending() && !controls.paused()) {
                     if (const auto bytes = serial->begin()) {
                         feed(*bytes);
