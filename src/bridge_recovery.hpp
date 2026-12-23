@@ -4,6 +4,12 @@
 
 namespace pressense {
 
+// A driver error may return immediately instead of honoring its read timeout.
+// Always yield at least one RTOS tick even if conversion rounded to zero.
+constexpr std::uint32_t bridge_read_error_pause(std::uint32_t configured_ticks) {
+    return configured_ticks == 0 ? 1 : configured_ticks;
+}
+
 // Single-owner radar/UART state, independent of the USB host connection. The
 // clock is an unsigned monotonic tick counter; intervals are shorter than wrap.
 class BridgeRecovery {
@@ -30,9 +36,11 @@ public:
         receiving_ = ready_ = previously_ready_ = true;
     }
 
-    bool expire(std::uint32_t now) {
+    template <typename Parser>
+    bool expire(std::uint32_t now, Parser& parser) {
         if (!receiving_ || elapsed(now, last_report_) < stale_ticks_) return false;
         receiving_ = ready_ = false;
+        parser.reset();
         // Give an already-engineering radar a chance to resume on its own
         // before issuing any commands. After a failed retry we listen again.
         last_attempt_ = now;

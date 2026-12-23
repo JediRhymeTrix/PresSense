@@ -172,6 +172,7 @@ extern "C" void app_main() {
     constexpr auto stale = pdMS_TO_TICKS(2500);
     constexpr auto backoff = pdMS_TO_TICKS(1500);
     constexpr auto read_window = pdMS_TO_TICKS(250);
+    constexpr auto error_pause = pressense::bridge_read_error_pause(pdMS_TO_TICKS(25));
     pressense::BridgeRecovery recovery(stale, backoff);
     pressense::RadarParser parser;
     std::array<std::uint8_t, 128> input{};
@@ -204,19 +205,25 @@ extern "C" void app_main() {
                 extra = uart_read_bytes(radar_port, input.data() + 1,
                                         std::min(queued, input.size() - 1), 0);
             }
-            const auto bytes = Bytes(input.data(), 1 + std::max(extra, 0));
-            for (const auto byte : bytes) {
-                if (const auto report = parser.push(byte)) {
-                    const auto was_ready = recovery.ready();
-                    recovery.accepted_report(xTaskGetTickCount());
-                    if (!was_ready) radar_ready.store(true, std::memory_order_relaxed);
-                    write_usb(report->wire.data(), report->wire.size());
+            if (extra < 0) {
+                parser.reset();
+                vTaskDelay(error_pause);
+            } else {
+                const auto bytes = Bytes(input.data(), 1 + extra);
+                for (const auto byte : bytes) {
+                    if (const auto report = parser.push(byte)) {
+                        const auto was_ready = recovery.ready();
+                        recovery.accepted_report(xTaskGetTickCount());
+                        if (!was_ready) radar_ready.store(true, std::memory_order_relaxed);
+                        write_usb(report->wire.data(), report->wire.size());
+                    }
                 }
             }
         } else if (first < 0) {
             parser.reset();
+            vTaskDelay(error_pause);
         }
-        if (recovery.expire(xTaskGetTickCount())) {
+        if (recovery.expire(xTaskGetTickCount(), parser)) {
             radar_ready.store(false, std::memory_order_relaxed);
         }
         // During recovery, let fresh reports cancel the retry. The radar can

@@ -45,6 +45,7 @@ std::size_t ingest(std::span<const std::uint8_t> bytes, std::uint32_t now,
 
 void startup_and_failed_handshake() {
     BridgeRecovery recovery(2500, 1500);
+    RadarParser parser;
     require(recovery.should_attempt(0), "first attempt must be immediate");
     require(!recovery.ready(), "startup must be waiting");
     recovery.finished_attempt(900, false);
@@ -52,8 +53,8 @@ void startup_and_failed_handshake() {
     require(recovery.should_attempt(2400), "failed handshake must retry");
     recovery.finished_attempt(2400, true);
     require(recovery.receiving() && !recovery.ready(), "an ACK is not a fresh report");
-    require(!recovery.expire(4899), "allow time for first usable report");
-    require(recovery.expire(4900), "expire ACK with no valid radar bytes");
+    require(!recovery.expire(4899, parser), "allow time for first usable report");
+    require(recovery.expire(4900, parser), "expire ACK with no valid radar bytes");
     require(!recovery.listen_for_reports() && !recovery.should_attempt(6399),
             "startup without a proven report must not bypass the retry delay");
     require(recovery.should_attempt(6400), "reacquire after stale startup");
@@ -71,9 +72,9 @@ void recover_after_basic_reports() {
     // A supply interruption affecting only the radar can return it to basic mode.
     for (std::uint32_t now = 400; now < 2700; now += 100) {
         require(ingest(basic, now, parser, recovery) == 0, "basic data is not an engineering sample");
-        require(!recovery.expire(now), "do not expire before timeout");
+        require(!recovery.expire(now, parser), "do not expire before timeout");
     }
-    require(recovery.expire(2700) && !recovery.ready(), "basic reports must not postpone expiry");
+    require(recovery.expire(2700, parser) && !recovery.ready(), "basic reports must not postpone expiry");
     require(recovery.listen_for_reports() && !recovery.should_attempt(4199),
             "listen for a previously proven stream during the retry delay");
     require(recovery.should_attempt(4200), "reacquire after stale reports");
@@ -95,13 +96,13 @@ void valid_radar_and_independent_usb_lifecycle() {
         const auto accepted = ingest(engineering, now, parser, recovery);
         const auto forwarded = usb_client ? accepted : 0;
         require(forwarded == (usb_client ? 1U : 0U), "host presence changes forwarded count only");
-        require(recovery.ready() && !recovery.expire(now) && !recovery.should_attempt(now),
+        require(recovery.ready() && !recovery.expire(now, parser) && !recovery.should_attempt(now),
                 "healthy radar unaffected by USB client availability");
     }
     auto corrupt = engineering;
     corrupt.back() = 0;
     require(ingest(corrupt, 8600, parser, recovery) == 0, "malformed data is not readiness");
-    require(recovery.expire(8800), "resume recovery after actual report loss");
+    require(recovery.expire(8800, parser), "resume recovery after actual report loss");
 }
 
 void lost_ack_and_spontaneous_resume() {
@@ -109,13 +110,13 @@ void lost_ack_and_spontaneous_resume() {
     RadarParser parser;
     recovery.finished_attempt(0, true);
     require(ingest(engineering, 100, parser, recovery) == 1, "establish a known good epoch");
-    require(recovery.expire(2600), "stop reporting ready on a stale epoch");
+    require(recovery.expire(2600, parser), "stop reporting ready on a stale epoch");
     require(recovery.listen_for_reports() && !recovery.should_attempt(2700),
             "listen before reconfiguration");
     require(ingest(engineering, 2800, parser, recovery) == 1 && recovery.ready()
             && !recovery.should_attempt(4100), "spontaneous valid recovery should not reconfigure");
 
-    require(recovery.expire(5300) && recovery.should_attempt(6800), "retry when no data resumes");
+    require(recovery.expire(5300, parser) && recovery.should_attempt(6800), "retry when no data resumes");
     recovery.finished_attempt(7100, false); // The final ACK did not arrive.
     require(recovery.listen_for_reports() && !recovery.ready() && !recovery.should_attempt(8599),
             "failed ACK preserves a chance to listen, not readiness");
@@ -124,7 +125,7 @@ void lost_ack_and_spontaneous_resume() {
     require(ingest(engineering, 7200, parser, recovery) == 1 && recovery.ready()
             && !recovery.should_attempt(8600), "fresh engineering may prove the ACK was unnecessary");
 
-    require(recovery.expire(9700) && recovery.should_attempt(11200), "repeated loss");
+    require(recovery.expire(9700, parser) && recovery.should_attempt(11200), "repeated loss");
     recovery.finished_attempt(11500, false);
     require(!recovery.should_attempt(12999) && recovery.should_attempt(13000),
             "failed attempts cannot busy-loop");
@@ -137,13 +138,36 @@ void lost_ack_and_spontaneous_resume() {
             "later good ACK plus valid report resumes");
 }
 
+void epoch_expiry_discards_partial_frames() {
+    BridgeRecovery recovery(2500, 1500);
+    RadarParser parser;
+    const auto report = std::span<const std::uint8_t>(engineering);
+    recovery.finished_attempt(0, true);
+    require(ingest(report, 100, parser, recovery) == 1 && recovery.ready(), "establish good epoch");
+    require(ingest(report.first(18), 2500, parser, recovery) == 0, "hold partial old prefix");
+    require(recovery.expire(2600, parser) && recovery.listen_for_reports(), "expire the old epoch");
+    require(ingest(report.subspan(18), 2610, parser, recovery) == 0 && !recovery.ready(),
+            "do not stitch a pre-stale prefix to a post-stale suffix");
+    require(ingest(report, 2700, parser, recovery) == 1 && recovery.ready(),
+            "a complete post-stale report still recovers without renegotiation");
+}
+
+void read_error_rate() {
+    require(pressense::bridge_read_error_pause(0) == 1, "always yield on driver error");
+    constexpr std::uint32_t wait_ticks = pressense::bridge_read_error_pause(2);
+    unsigned iterations = 0;
+    for (std::uint32_t time = 0; time < 100; time += wait_ticks) ++iterations;
+    require(iterations == 50, "100Hz/25ms (rounded to two ticks) has at most 50 immediate errors per second");
+}
+
 void tick_wrap() {
     constexpr auto last = std::numeric_limits<std::uint32_t>::max() - 999;
     BridgeRecovery recovery(2500, 1500);
+    RadarParser parser;
     recovery.finished_attempt(last, true);
     recovery.accepted_report(last);
-    require(!recovery.expire(1499) && recovery.ready(), "freshness survives tick wrap");
-    require(recovery.expire(1500) && !recovery.should_attempt(2999) && recovery.should_attempt(3000), "expiry survives tick wrap");
+    require(!recovery.expire(1499, parser) && recovery.ready(), "freshness survives tick wrap");
+    require(recovery.expire(1500, parser) && !recovery.should_attempt(2999) && recovery.should_attempt(3000), "expiry survives tick wrap");
     recovery.finished_attempt(last, false);
     require(!recovery.should_attempt(499) && recovery.should_attempt(500), "backoff survives tick wrap");
 }
@@ -154,5 +178,7 @@ int main() {
     recover_after_basic_reports();
     valid_radar_and_independent_usb_lifecycle();
     lost_ack_and_spontaneous_resume();
+    epoch_expiry_discards_partial_frames();
+    read_error_rate();
     tick_wrap();
 }
