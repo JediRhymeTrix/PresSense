@@ -1747,10 +1747,15 @@ impl Desktop {
                     muted(ui, if accepted { "Fitted draft · verification accepted" } else { "Fitted draft loaded · Apply locked" });
                 }
             });
+            let learned_saved = self.tuning.saved_learned();
+            if learned_saved {
+                ui.strong("Saved learned verdict unavailable");
+                muted(ui, "The native monitor has not confirmed a saved learned verdict for this radar source. The comparison below shows legacy thresholds only.");
+            }
             ui.columns(2, |columns| {
                 for (cell, title, lane, draft) in [
-                    (0, "Saved", &self.tuning.comparison.saved, self.tuning.baseline.as_ref()),
-                    (1, "Draft", &self.tuning.comparison.draft, self.tuning.draft.as_ref()),
+                    (0, if learned_saved { "Legacy reference" } else { "Saved" }, &self.tuning.comparison.saved, self.tuning.baseline.as_ref()),
+                    (1, if learned_saved { "Threshold draft" } else { "Draft" }, &self.tuning.comparison.draft, self.tuning.draft.as_ref()),
                 ] {
                     let ui = &mut columns[cell];
                     ui.strong(format!("{title} · {}", presence_title(lane.state)));
@@ -1782,6 +1787,7 @@ impl Desktop {
             Pose::Sit => "Sit", Pose::Lean => "Lean", Pose::Away => "Away", Pose::Return => "Return",
         };
         let Some(draft) = self.tuning.draft.as_ref() else { return; };
+        let reference_title = if self.tuning.saved_learned() { "Legacy reference" } else { "Saved" };
         let source = self.wizard.source(&self.prefs.port);
         let expected_agent = self.executable.with_file_name(format!("pressense{}", std::env::consts::EXE_SUFFIX));
         let packaged = !self.input_demo && expected_agent.canonicalize().ok().is_some_and(|expected|
@@ -1818,7 +1824,7 @@ impl Desktop {
             preview.refresh_timing(draft);
             let observation = preview.view(Instant::now(), draft);
             ui.columns(2, |columns| {
-                columns[0].strong(format!("Saved · {}", presence_title(self.tuning.comparison.saved.state)));
+                columns[0].strong(format!("{reference_title} · {}", presence_title(self.tuning.comparison.saved.state)));
                 muted(&mut columns[0], self.tuning.comparison.saved.reason);
                 let ui = &mut columns[1];
                 if let Some(view) = observation {
@@ -1888,6 +1894,7 @@ impl Desktop {
             self.tuning.validation.message = "Draft changed. Collect a new verification session.".into();
         }
         let learned_mode = self.tuning.validation.learned_mode();
+        let threshold_reference = if self.tuning.saved_learned() { "Legacy reference" } else { "Saved" };
         if !self.tuning.setup.candidate_in_draft && !learned_mode { return; }
         card(ui, |ui| {
             ui.strong(if learned_mode { "Independent learned holdout" } else { "Independent verification" });
@@ -1978,7 +1985,7 @@ impl Desktop {
                 for (index, name) in phases.into_iter().enumerate() {
                     ui.strong(format!("{name} · expected {}", if index == 2 { "Away" } else { "Present" }));
                     ui.columns(2, |columns| {
-                        for (column, label, score) in [(0, "Saved", &review.saved[index]), (1, "Draft", &review.draft[index])] {
+                        for (column, label, score) in [(0, threshold_reference, &review.saved[index]), (1, "Threshold draft", &review.draft[index])] {
                             columns[column].label(format!("{label} · {}", if score.passed { "matched steady interval" } else { "review needed" }));
                             muted(&mut columns[column], &format!("{:.1}s matching · {:.1}s opposite",
                                 score.matching as f32 / 1000., score.wrong as f32 / 1000.));
@@ -4454,6 +4461,58 @@ mod profile_tests {
         assert!(final_profile.contains("still=0,0,37,40,0,0,0,0,0"));
         assert!(final_profile.contains("camera_master=true") && final_profile.contains("future_native_setting=keep-verbatim"));
         assert!(!crate::posture_holdout::has_saved_fields(&final_profile));
+    }
+
+    #[test]
+    fn tune_does_not_call_a_disagreeing_legacy_reference_the_saved_learned_verdict() {
+        use crate::calibrated_model::{CalibratedModel, ModelRow, Pose};
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path().join("unused"), temp.path().join("profile"), true);
+        std::fs::create_dir(&paths.root).unwrap();
+        let (frozen, _, draft) = crate::posture_holdout::tests::learned_profile_fixture();
+        let source = crate::validation::Source { port: "COM9".into(), verified: Some(("esp32s3".into(), "0.2.0-alpha.13".into())) };
+        let baseline = "motion=100,100,100,100,100,100,100,100,100\nstill=100,100,100,100,100,100,100,100,100\n";
+        let saved = frozen.write_profile(baseline, &draft, None, &source).unwrap();
+        std::fs::write(&paths.profile, saved).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Desktop::new(&ctx, paths, PathBuf::new(), true, false);
+        app.tuning.load(&app.paths).unwrap();
+        let legacy = app.tuning.baseline.as_ref().unwrap().clone();
+        let samples: [Vec<ModelRow>; 4] = std::array::from_fn(|pose| (0..16).map(|n| {
+            let mut energies = [0; 18];
+            energies[1] = [31, 13, 3, 83][pose] + (n % 3) as u8;
+            energies[12] = [69, 38, 3, 31][pose] + (n % 3) as u8;
+            ModelRow { timestamp: 8000 * pose as u64 + 400 * n, sequence: 16 * pose as u64 + n, epoch: 2, energies }
+        }).collect());
+        let fit = CalibratedModel::fit(samples.each_ref().map(Vec::as_slice));
+        let now = Instant::now();
+        let start = now - Duration::from_millis(1450);
+        let energy = samples[0][0].energies;
+        let frame = crate::telemetry::Frame { presence: Presence::Unknown, gate: None, display_ok: false,
+            motion: energy[..9].try_into().unwrap(), still: energy[9..].try_into().unwrap() };
+        app.tuning.posture_preview.push(start, energy, &legacy);
+        app.tuning.posture_preview.activate(fit, &legacy);
+        for i in 0..=7 {
+            let at = start + Duration::from_millis(200 * i);
+            if i != 0 { app.tuning.posture_preview.push(at, energy, &legacy); }
+            app.tuning.comparison.saved.update(&legacy, Some((at, frame)), at);
+        }
+        assert_eq!(app.tuning.comparison.saved.state, Presence::Away);
+        assert_eq!(app.tuning.posture_preview.view(now, &legacy).unwrap().stable, Some(Pose::Sit));
+        let out = ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO, egui::vec2(1000., 1800.))), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.tuning_readout(ui, now);
+                app.posture_preview_card(ui);
+            });
+        });
+        let labels: Vec<_> = out.shapes.iter().filter_map(|entry| match &entry.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()), _ => None,
+        }).collect();
+        for expected in ["Saved learned verdict unavailable", "Legacy reference · Away", "Learned draft · Sit"] {
+            assert!(labels.contains(&expected), "{expected}: {labels:?}");
+        }
+        assert!(!labels.contains(&"Saved · Away"));
     }
 
     #[test]
