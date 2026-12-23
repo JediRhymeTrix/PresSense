@@ -47,3 +47,9 @@ Each row below starts as **pending**. Use the built-in demo and read-only checks
 | Display and power | Only with a person at the bench and an independent input recovery route, test keep-awake release, optional lock and normal OS authentication. Verify display-only sleep/wake first on direct USB, with a single selected output. Then check mixed selection and KVM fallback. Verify manual input wake. |
 
 Check Windows first. macOS release acceptance also requires the Mac launch, profile, BetterDisplay path, accessory consent and return behavior. The UI preview uses the tray status icon without a live Hz number while verified live refresh measurement is unavailable. The AW3926QW mode runbook is separate from this bench pass.
+
+## Windows in-process tray probe
+
+Run `pressense-desktop.exe --tray-event-loop-self-test` from a debug build in a signed-in Windows session. Exit 0 requires the native close-to-tray lifecycle, production queue and wake dispatch for hidden pause and camera toggles, Open, Camera Settings and Monitor Tools, a guarded hidden Quit, and an orderly hidden Quit. The scratch probe supplies synthetic monitoring state and a maintenance guard, uses an empty temporary profile, and exits nonzero when dispatch stalls. It never opens the radar or camera, registers no global shortcuts, and runs no input-switch actions. It covers app-owned event delivery. Real single-click, double-click, context-menu routing and artwork still require the Windows Shell. The Mac menu bar, bundle and physical device checks remain separate gates.
+
+The Windows Monitor Tools snapshot shows target active resolution, configured refresh and the OS advanced-color flag where the target exposes those fields. Advanced color alone does not establish HDR or Dolby Vision. The tray tooltip can show the last single-output snapshot. Without measured live panel timing the tray retains the branded status glyph.

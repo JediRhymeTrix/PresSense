@@ -78,6 +78,8 @@ struct Output {
     bool known_sdr;
     bool cloned;
     DISPLAYCONFIG_RATIONAL configured_rate;
+    DISPLAYCONFIG_2DREGION active_size;
+    bool color_known;
 };
 
 std::vector<Output> active_outputs() {
@@ -93,6 +95,7 @@ std::vector<Output> active_outputs() {
         if (result == ERROR_INSUFFICIENT_BUFFER) continue;
         if (result != ERROR_SUCCESS) break;
         paths.resize(paths_count);
+        modes.resize(modes_count);
 
         std::vector<Output> outputs;
         for (const auto& path : paths) {
@@ -109,8 +112,13 @@ std::vector<Output> active_outputs() {
             DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO color{};
             color.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, sizeof(color),
                             path.targetInfo.adapterId, path.targetInfo.id};
-            const bool sdr = DisplayConfigGetDeviceInfo(&color.header) == ERROR_SUCCESS &&
-                             !color.advancedColorEnabled;
+            const bool color_known = DisplayConfigGetDeviceInfo(&color.header) == ERROR_SUCCESS;
+            const bool sdr = color_known && !color.advancedColorEnabled;
+            DISPLAYCONFIG_2DREGION size{};
+            const auto index = path.targetInfo.modeInfoIdx;
+            if (index < modes.size() && modes[index].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
+                size = modes[index].targetMode.targetVideoSignalInfo.activeSize;
+            }
             const auto same_source = [&](const DISPLAYCONFIG_PATH_INFO& other) {
                 return path.sourceInfo.id == other.sourceInfo.id &&
                        path.sourceInfo.adapterId.LowPart == other.sourceInfo.adapterId.LowPart &&
@@ -119,7 +127,7 @@ std::vector<Output> active_outputs() {
             const bool cloned = std::count_if(paths.begin(), paths.end(), same_source) > 1;
             outputs.push_back({source.viewGdiDeviceName, target.monitorFriendlyDeviceName,
                                target.monitorDevicePath, sdr, cloned,
-                               path.targetInfo.targetAvailable ? path.targetInfo.refreshRate : DISPLAYCONFIG_RATIONAL{}});
+                               path.targetInfo.targetAvailable ? path.targetInfo.refreshRate : DISPLAYCONFIG_RATIONAL{}, size, color_known});
         }
         return outputs;
     }
@@ -672,9 +680,12 @@ int monitors() {
 int monitor_timings() {
     for (const auto& out : active_outputs()) {
         const auto rate = out.configured_rate;
-        if (!rate.Numerator || !rate.Denominator) continue;
-        std::wcout << out.source << L" | "
-                   << static_cast<double>(rate.Numerator) / rate.Denominator << L" Hz\n";
+        std::wcout << out.source << L" | ";
+        if (out.active_size.cx && out.active_size.cy)
+            std::wcout << out.active_size.cx << L"x" << out.active_size.cy << L" | ";
+        if (rate.Numerator && rate.Denominator)
+            std::wcout << static_cast<double>(rate.Numerator) / rate.Denominator << L" Hz configured | ";
+        std::wcout << (out.color_known ? (out.known_sdr ? L"SDR" : L"Advanced color") : L"Color unknown") << L'\n';
     }
     return 0;
 }

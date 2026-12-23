@@ -250,6 +250,8 @@ pub struct Desktop {
     camera_task: Option<mpsc::Receiver<CameraSetupResult>>,
     jump_to_camera: bool,
     hidden: bool,
+    #[cfg(all(windows, debug_assertions))]
+    tray_probe: Option<TrayProbe>,
     feedback_until: Option<Instant>,
     closing: bool,
     login: bool,
@@ -521,6 +523,13 @@ impl Desktop {
         demo: bool,
         background: bool,
     ) -> Self {
+        Self::new_inner(ctx, paths, executable, demo, background, false)
+    }
+
+    fn new_inner(
+        ctx: &egui::Context, paths: Paths, executable: PathBuf,
+        demo: bool, background: bool, scratch: bool,
+    ) -> Self {
         let mut notice = String::new();
         let prefs = local_preferences(&paths.prefs).unwrap_or_else(|error| {
             notice = error;
@@ -584,6 +593,8 @@ impl Desktop {
             replay: None,
             tray: None,
             hidden: false,
+            #[cfg(all(windows, debug_assertions))]
+            tray_probe: None,
             feedback_until: None,
             closing: false,
             ports: Vec::new(),
@@ -602,7 +613,7 @@ impl Desktop {
             wizard: Wizard::default(),
             check: None,
         };
-        if cfg!(test) { return app; }
+        if cfg!(test) || scratch { return app; }
         if !demo {
             app.apply_tray();
             app.apply_shortcuts(ctx);
@@ -2524,6 +2535,103 @@ impl Desktop {
     }
 }
 
+impl Desktop {
+    fn tray_quit_blocked(&self) -> bool {
+        #[cfg(all(windows, debug_assertions))]
+        if let Some(probe) = &self.tray_probe { return probe.stage == 7; }
+        self.wizard.busy()
+    }
+}
+
+#[cfg(all(windows, debug_assertions))]
+struct TrayProbe {
+    stage: usize,
+    camera: bool,
+    paused: bool,
+    result: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(all(windows, debug_assertions))]
+impl Desktop {
+    pub fn tray_probe() -> Result<(), String> {
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result = done.clone();
+        let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let root = temp.path().to_owned();
+        let cleanup = root.clone();
+        let (cancel, watchdog) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if watchdog.recv_timeout(Duration::from_secs(12)).is_err() {
+                let _ = std::fs::remove_dir(&cleanup);
+                eprintln!("Tray probe timed out waiting for native dispatch");
+                std::process::exit(1);
+            }
+        });
+        let run = eframe::run_native("PresSense tray probe", eframe::NativeOptions::default(),
+            Box::new(move |cc| {
+                let paths = Paths::new(root.join("unused"), root, true);
+                let mut app = Self::new_inner(&cc.egui_ctx, paths, PathBuf::new(), true, false, true);
+                app.bind_root(cc);
+                let tray = Tray::open().map_err(std::io::Error::other)?;
+                tray.status(false, false, "");
+                app.tray = Some(tray);
+                app.tray_probe = Some(TrayProbe { stage: 0, camera: false, paused: false, result });
+                Ok(Box::new(app))
+            }));
+        let _ = cancel.send(());
+        run.map_err(|e| e.to_string())?;
+        if done.load(Ordering::Acquire) { Ok(()) } else { Err("Tray probe closed before finishing".into()) }
+    }
+
+    fn probe_dispatch(&self, ctx: &egui::Context, action: Action) {
+        let route = self.window_route.clone();
+        let send = self.action_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while route.visible() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!route.visible(), "Expected a hidden native window");
+            route.dispatch(&ctx, &send, action);
+        });
+    }
+
+    fn probe_step(&mut self, ctx: &egui::Context) {
+        let Some(probe) = &mut self.tray_probe else { return; };
+        let events = self.window_route.events();
+        match probe.stage {
+            0 => {
+                probe.stage = 1;
+                self.window_route.wake(Action::Quit);
+            }
+            1 if self.hidden => { probe.stage = 2; self.probe_dispatch(ctx, Action::Restore); }
+            2 if probe.paused => { probe.stage = 3; self.probe_dispatch(ctx, Action::Shortcut(1)); }
+            3 if probe.camera => { probe.stage = 4; self.probe_dispatch(ctx, Action::Open); }
+            4 if !self.hidden => { assert!(self.window_route.visible()); probe.stage = 5; self.window_route.wake(Action::Quit); }
+            5 if self.hidden => { probe.stage = 6; self.probe_dispatch(ctx, Action::CameraSettings); }
+            6 if !self.hidden && self.page == Page::Settings => {
+                assert!(self.window_route.visible());
+                probe.stage = 8;
+                self.window_route.wake(Action::Quit);
+            }
+            8 if self.hidden => { probe.stage = 7; self.probe_dispatch(ctx, Action::Quit); }
+            7 if events.contains(&("maintenance guard", "quit")) => {
+                assert!(self.hidden && !self.window_route.visible());
+                probe.stage = 9;
+                self.probe_dispatch(ctx, Action::InputSettings);
+            }
+            9 if !self.hidden && self.page == Page::Monitors => {
+                assert!(self.window_route.visible());
+                probe.stage = 10; self.window_route.wake(Action::Quit);
+            }
+            10 if self.hidden => { probe.stage = 11; self.probe_dispatch(ctx, Action::Quit); }
+            11 if self.closing => { probe.result.store(true, Ordering::Release); }
+            _ => {}
+        }
+    }
+}
+
 impl Drop for Desktop {
     fn drop(&mut self) {
         self.window_route.clear_root();
@@ -2546,6 +2654,18 @@ impl eframe::App for Desktop {
         let mut reopen = false;
         while let Ok(event) = self.tray_rx.try_recv() {
             self.window_route.note(if self.hidden { "dispatched while hidden" } else { "dispatched" }, event.trace_label());
+            #[cfg(all(windows, debug_assertions))]
+            if let Some(probe) = &mut self.tray_probe {
+                if matches!(event, Action::Restore | Action::Shortcut(1)) {
+                    assert!(self.hidden && !self.window_route.visible());
+                    if matches!(event, Action::Restore) { probe.paused = !probe.paused; }
+                    else { probe.camera = !probe.camera; }
+                    let tray = self.tray.as_ref().expect("scratch tray");
+                    tray.status(probe.paused, probe.camera, "");
+                    assert_eq!(tray.probe_status(), (!probe.paused, probe.camera));
+                    continue;
+                }
+            }
             match event {
                 Action::Open | Action::CameraSettings | Action::InputSettings => {
                     if matches!(event, Action::CameraSettings) {
@@ -2559,7 +2679,7 @@ impl eframe::App for Desktop {
                 Action::Restore => self.toggle_presence(ctx),
                 Action::Shortcut(index) => self.toggle_feature(index, ctx),
                 Action::Input(epoch, slot) => self.switch_input(epoch, slot, ctx),
-                Action::Quit if self.wizard.busy() => {
+                Action::Quit if self.tray_quit_blocked() => {
                     self.window_route.note("maintenance guard", "quit");
                     self.notice = "Wait for the setup operation to finish before quitting.".into();
                 }
@@ -2648,7 +2768,7 @@ impl eframe::App for Desktop {
             }
             ctx.request_repaint_of(root);
         } else if close {
-            if self.wizard.busy() {
+            if self.tray_quit_blocked() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.notice = "Wait for firmware maintenance to finish before closing.".into();
             } else if !self.closing && self.tray.is_some() {
@@ -2658,6 +2778,8 @@ impl eframe::App for Desktop {
                 self.restore();
             }
         }
+        #[cfg(all(windows, debug_assertions))]
+        self.probe_step(ctx);
         if self
             .live
             .as_ref()

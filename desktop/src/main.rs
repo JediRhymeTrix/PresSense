@@ -319,6 +319,14 @@ fn inspect_replay() -> Result<String, ()> {
 }
 
 fn main() {
+    #[cfg(all(windows, debug_assertions))]
+    if std::env::args_os().skip(1).eq([std::ffi::OsString::from("--tray-event-loop-self-test")]) {
+        if let Err(error) = app::Desktop::tray_probe() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     #[cfg(debug_assertions)]
     if std::env::args_os().skip(1).eq([std::ffi::OsString::from("--inspect-replay")]) {
         match inspect_replay() {

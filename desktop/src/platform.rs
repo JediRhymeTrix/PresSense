@@ -82,8 +82,26 @@ impl WindowRoute {
         self.hwnd.store(0, std::sync::atomic::Ordering::Release);
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn dispatch(&self, ctx: &egui::Context, send: &Sender<Action>, action: Action) {
+        self.note("menu received", action.trace_label());
+        if send.send(action).is_ok() {
+            self.note("queued", action.trace_label());
+            #[cfg(windows)]
+            self.wake(action);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+
+    #[cfg(all(windows, debug_assertions))]
+    pub fn visible(&self) -> bool {
+        let root = self.hwnd.load(std::sync::atomic::Ordering::Acquire)
+            as windows_sys::Win32::Foundation::HWND;
+        !root.is_null() && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(root) != 0 }
+    }
+
     #[cfg(windows)]
-    fn wake(&self, action: Action) {
+    pub(crate) fn wake(&self, action: Action) {
         use windows_sys::Win32::{
             Graphics::Gdi::InvalidateRect,
             UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, PostMessageW, ShowWindowAsync, SW_RESTORE, SW_SHOW, WM_CLOSE},
@@ -164,12 +182,7 @@ impl Tray {
             let context = repaint.clone();
             TrayIconEvent::set_event_handler(Some(move |event| {
                 if matches!(event, TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }) {
-                    root.note("double-click received", "open");
-                    if dispatch.send(Action::Open).is_ok() {
-                        root.note("queued", "open");
-                        root.wake(Action::Open);
-                        context.request_repaint_of(egui::ViewportId::ROOT);
-                    }
+                    root.dispatch(&context, &dispatch, Action::Open);
                 }
             }));
         }
@@ -187,13 +200,8 @@ impl Tray {
                         None => return,
                     },
                 };
-                route.note("menu received", action.trace_label());
-                if send.send(action).is_ok() {
-                    route.note("queued", action.trace_label());
-                    #[cfg(windows)]
-                    route.wake(action);
-                    repaint.request_repaint_of(egui::ViewportId::ROOT);
-                }
+                route.dispatch(&repaint, &send, action);
+
             },
         ));
     }
@@ -311,9 +319,10 @@ impl Tray {
     #[cfg(any(windows, target_os = "macos"))]
     pub fn status(&self, paused: bool, camera: bool, configured: &str) {
         let mut lines = configured.lines();
-        let single = lines.next().filter(|line| line.ends_with(" Hz") && lines.next().is_none());
-        *self.configured_rate.borrow_mut() = single.and_then(|line| line.split(" | ").last())
-            .filter(|label| label.len() <= 14).unwrap_or_default().to_string();
+        let single = lines.next().filter(|_| lines.next().is_none());
+        *self.configured_rate.borrow_mut() = single.and_then(|line| line.split_once(" | "))
+            .map(|(_, timing)| timing).filter(|timing| timing.len() <= 58)
+            .unwrap_or_default().to_string();
         self.pause.set_checked(paused);
         self.camera.set_checked(camera);
         let status = TrayStatus {
@@ -325,12 +334,18 @@ impl Tray {
         self.update_tooltip(status);
     }
 
+    #[cfg(all(windows, debug_assertions))]
+    pub fn probe_status(&self) -> (bool, bool) {
+        let status = self.status.get();
+        (status.monitoring, status.camera_enabled)
+    }
+
     #[cfg(any(windows, target_os = "macos"))]
     fn update_tooltip(&self, status: TrayStatus) {
         let suffix = if self.feedback.get() { " · Setting changed" } else { "" };
         let rate = self.configured_rate.borrow();
-        let rate = if rate.is_empty() { String::new() } else { format!(" · {rate} configured") };
-        let _ = self.native.set_tooltip(Some(format!("PresSense · {}{rate}{suffix}", status.description())));
+        let rate = if rate.is_empty() { String::new() } else { format!(" · {rate}") };
+        let _ = self.native.set_tooltip(Some(format!("PresSense · {}{rate}{suffix}", status.description()).chars().take(127).collect::<String>()));
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
