@@ -21,6 +21,7 @@ unsafe extern "C" {
         pair_mask: *mut u8,
     ) -> i32;
     fn pressense_calibration_validate(model: *const u8, size: usize) -> bool;
+    fn pressense_calibration_decode_report(wire: *const u8, size: usize, energies: *mut u8, energy_count: usize) -> bool;
     fn pressense_calibration_new(
         model: *const u8, size: usize, epoch: u64, timing: *const u64, timing_size: usize,
     ) -> *mut c_void;
@@ -32,6 +33,15 @@ unsafe extern "C" {
     ) -> bool;
     fn pressense_calibration_tick(evaluator: *mut c_void, now: u64, result: *mut u64,
                                   result_count: usize) -> bool;
+}
+
+/// Decode exactly one complete engineering report with the same radar parser
+/// used by the native recorder and sensor session; never accept a partial frame.
+pub fn decode_report(wire: &[u8]) -> Option<[u8; GATES]> {
+    let mut energies = [0; GATES];
+    let valid = unsafe { pressense_calibration_decode_report(wire.as_ptr(), wire.len(),
+        energies.as_mut_ptr(), energies.len()) };
+    valid.then_some(energies)
 }
 
 #[derive(Clone, Copy)]

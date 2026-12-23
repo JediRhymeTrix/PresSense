@@ -1,6 +1,7 @@
 // Narrow C ABI for the Rust desktop. No serial, policy, filesystem, or display
 // access lives here. Rust and native C++ use the same model/evaluator header.
 #include "calibrated_wire.hpp"
+#include "radar.hpp"
 
 #include <new>
 
@@ -75,6 +76,22 @@ int pressense_calibration_fit(const std::uint64_t* ids, std::size_t id_count,
             if (fitted.pair_separated[i][j]) mask |= 1u << bit;
     *pair_mask = static_cast<std::uint8_t>(mask);
     return 0;
+}
+
+bool pressense_calibration_decode_report(const std::uint8_t* wire, std::size_t size,
+                                            std::uint8_t* energies, std::size_t energy_count) {
+    using namespace pressense;
+    if (!wire || (size != 43 && size != 45) || !energies || energy_count != 2 * gate_count) return false;
+    RadarParser parser;
+    for (std::size_t i = 0; i < size; ++i) {
+        if (const auto report = parser.push(wire[i])) {
+            if (i + 1 != size || report->wire.size() != size) return false;
+            std::copy(report->sample.motion.begin(), report->sample.motion.end(), energies);
+            std::copy(report->sample.still.begin(), report->sample.still.end(), energies + gate_count);
+            return true;
+        }
+    }
+    return false;
 }
 
 bool pressense_calibration_validate(const std::uint8_t* model, std::size_t size) {

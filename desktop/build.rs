@@ -8,6 +8,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../src/calibrated_presence.hpp");
     println!("cargo:rerun-if-changed=../src/calibrated_wire.hpp");
     println!("cargo:rerun-if-changed=../src/calibrated_wire.cpp");
+    println!("cargo:rerun-if-changed=../src/radar.hpp");
     cc::Build::new().cpp(true).std("c++20").include("../src")
         .file("../src/calibrated_wire.cpp").compile("pressense_calibration");
     #[cfg(windows)]

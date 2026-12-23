@@ -1,11 +1,14 @@
 //! Non-actuating evaluation of an independently acquired and already decoded
 //! holdout. This scorer does not accept files, certify provenance, or apply settings.
-use crate::calibrated_model::{CalibratedModel, Evaluator, ModelRow, Observation, Phase, Pose, Timing, Transition};
+use crate::calibrated_model::{decode_report, CalibratedModel, Evaluator, ModelRow, Observation, Phase, Pose, Timing, Transition};
 
 const MAX_ROWS: usize = 50_000;
+const MAX_CAPTURE_BYTES: usize = 8_000_000;
+const MARKS: [&str; 6] = ["sit", "lean", "depart", "away", "approach", "return"];
 const MAX_DURATION: u64 = 30 * 60 * 1000;
 const MIN_SCORABLE_MS: u64 = 1000;
 const MIN_SCORABLE_REPORTS: u32 = 3;
+const MIN_FINAL_MATCH_MS: u64 = 1000;
 const REQUIRED_COVERAGE_PERCENT: u64 = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,12 +26,13 @@ pub struct PhaseScore {
     pub uncertain_ms: u64,
     pub unavailable_ms: u64,
     pub matching_reports: u32,
+    pub final_matching_ms: u64,
 }
 
 impl PhaseScore {
     fn adequate(self) -> bool {
         self.duration_ms >= MIN_SCORABLE_MS && self.matching_reports >= MIN_SCORABLE_REPORTS &&
-            self.different_ms == 0 &&
+            self.different_ms == 0 && self.final_matching_ms >= MIN_FINAL_MATCH_MS &&
             self.matching_ms.saturating_mul(100) >= REQUIRED_COVERAGE_PERCENT.saturating_mul(self.duration_ms)
     }
 }
@@ -36,7 +40,80 @@ impl PhaseScore {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
     Timing, Labels, NotEnoughData, WrongEpoch, FrameOrder, InvalidEnergy, Model, NotIndependent,
+    RecorderEnvelope, BrokenLink, InvalidWireFrame,
 }
+
+fn milliseconds(decimal: &str) -> Result<u64, Failure> {
+    if decimal.is_empty() || !decimal.bytes().all(|b| b.is_ascii_digit()) { return Err(Failure::FrameOrder); }
+    decimal.parse::<u64>().ok().filter(|t| *t <= MAX_DURATION).ok_or(Failure::FrameOrder)
+}
+
+/// Decode native `record` bytes, without touching files or trusting file
+/// provenance. The recording owner must supply genuine local capture metadata
+/// separately; formatting invariants alone cannot authorize Apply.
+pub fn decode_native_capture(recording: &str, epoch: u64) -> Result<(Boundaries, Vec<ModelRow>), Failure> {
+    if recording.len() > MAX_CAPTURE_BYTES { return Err(Failure::RecorderEnvelope); }
+    let mut lines = recording.lines().peekable();
+    if lines.next() != Some("# PresSense continuous holdout 1") ||
+        lines.next() != Some("0 disconnect") { return Err(Failure::RecorderEnvelope); }
+    let mut labels = [0u64; 7];
+    let mut label_count = 0;
+    let mut rows = Vec::new();
+    let mut connected = false;
+    let mut ticker = None;
+    let mut last_time = 0;
+    while let Some(line) = lines.next() {
+        if let Some(value) = line.strip_prefix("# end ") {
+            let end = milliseconds(value)?;
+            if lines.peek().is_some() || label_count != MARKS.len() || ticker != Some(end) ||
+                !connected || labels[0] != 0 || end <= labels[5] {
+                return Err(Failure::RecorderEnvelope);
+            }
+            labels[6] = end;
+            // A complete frame at exactly the terminal tick is legal in a
+            // serial batch. The gate scores half-open windows, never the end.
+            while rows.last().is_some_and(|row: &ModelRow| row.timestamp == end) { rows.pop(); }
+            return Ok((Boundaries { marks_ms: labels }, rows));
+        }
+        if ticker.is_some() { return Err(Failure::RecorderEnvelope); }
+        if let Some(label) = line.strip_prefix("# label ") {
+            let (time, name) = label.split_once(' ').ok_or(Failure::Labels)?;
+            let at = milliseconds(time)?;
+            if MARKS.get(label_count).copied() != Some(name) ||
+                (label_count > 0 && at <= labels[label_count - 1]) {
+                return Err(Failure::Labels);
+            }
+            labels[label_count] = at;
+            label_count += 1;
+            continue;
+        }
+        if line.starts_with('#') { return Err(Failure::RecorderEnvelope); }
+        let (timestamp, event) = line.split_once(' ').ok_or(Failure::RecorderEnvelope)?;
+        let at = milliseconds(timestamp)?;
+        if at < last_time { return Err(Failure::FrameOrder); }
+        last_time = at;
+        match event {
+            "connect" if !connected => connected = true,
+            "connect" | "disconnect" => return Err(Failure::BrokenLink),
+            "tick" if connected => ticker = Some(at),
+            encoded if connected => {
+                let mut bytes = [0u8; 45];
+                if rows.len() == MAX_ROWS || !matches!(encoded.len(), 86 | 90) {
+                    return Err(Failure::InvalidWireFrame);
+                }
+                let wire = &mut bytes[..encoded.len() / 2];
+                hex::decode_to_slice(encoded, &mut *wire).map_err(|_| Failure::InvalidWireFrame)?;
+                let energies = decode_report(wire).ok_or(Failure::InvalidWireFrame)?;
+                rows.push(ModelRow { timestamp: at, sequence: rows.len() as u64, epoch, energies });
+            }
+            _ => return Err(Failure::BrokenLink),
+        }
+    }
+    Err(Failure::RecorderEnvelope)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReturnBasis { LearnedBand, OccupiedFallback }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Score {
@@ -47,6 +124,11 @@ pub struct Score {
     pub away_delay_ms: Option<u64>,
     pub return_delay_ms: Option<u64>,
     pub return_band_reports: u32,
+    pub return_basis: Option<ReturnBasis>,
+    pub away_during_departure: bool,
+    pub return_during_approach: bool,
+    pub late_away: bool,
+    pub late_return: bool,
     pub unexpected_transitions: u32,
     pub expired_gaps: u32,
 }
@@ -57,13 +139,16 @@ impl Score {
     /// accepted by the operator for the exact frozen draft and timing.
     pub fn continuous_match(&self) -> bool {
         self.sit.adequate() && self.lean.adequate() && self.away.adequate() &&
-            self.returned.adequate() && self.return_band_reports != 0 &&
+            self.returned.adequate() && self.return_basis == Some(ReturnBasis::LearnedBand) &&
             self.away_delay_ms.is_some() && self.return_delay_ms.is_some() &&
+            !self.late_away && !self.late_return &&
             self.unexpected_transitions == 0 && self.expired_gaps == 0
     }
 }
 
-/// Labels and rows come from the same independent live recording. Recordings
+/// Labels and rows come from the same independent live recording, with its
+/// genuine completion marker, link continuity and source binding established
+/// by the acquisition owner. Recordings
 /// accept distinct sequence IDs sharing a timestamp but never later/out-of-order
 /// rows, forged extra time, or a source handoff. `training` contains the four
 /// original training windows; reject replaying one unchanged waveform in place
@@ -107,6 +192,8 @@ pub fn score(model: &CalibratedModel, timing: Timing, recording_epoch: u64,
         PhaseScore { duration_ms: ends[i] - starts[i], ..PhaseScore::default() });
     let mut result = Score::default();
     let mut previous: Option<(&ModelRow, Observation)> = None;
+    let mut matching_timestamp = [None; 4];
+    let mut return_band_start = None;
     for row in rows {
         if row.epoch != recording_epoch { return Err(Failure::WrongEpoch); }
         if row.timestamp >= end || previous.is_some_and(|(prior, _)|
@@ -117,28 +204,48 @@ pub fn score(model: &CalibratedModel, timing: Timing, recording_epoch: u64,
                     Some(observed), timing.stale_ms);
             if row.timestamp - prior.timestamp >= timing.stale_ms {
                 result.expired_gaps = result.expired_gaps.saturating_add(1);
+                return_band_start = None;
             }
         } else {
             account(&mut scores, starts, ends, sit, row.timestamp, None, timing.stale_ms);
         }
 
         let reading = classifier.observe(*row).ok_or(Failure::Model)?;
+        let during_return = (approach..end).contains(&row.timestamp);
+        if during_return && reading.matched == Some(Pose::Return) {
+            if return_band_start.is_none() { return_band_start = Some(row.timestamp); }
+            result.return_band_reports = result.return_band_reports.saturating_add(1);
+        } else {
+            return_band_start = None;
+        }
         match reading.transition {
-            Transition::EnterAway if (away..approach).contains(&row.timestamp) && result.away_delay_ms.is_none() => {
-                result.away_delay_ms = Some(row.timestamp - away);
+            // Departure and approach are operator-labelled but not scored
+            // as posture truth. An action may begin in their own move window;
+            // it must reach the corresponding steady phase and remain stable.
+            Transition::EnterAway if (depart..approach).contains(&row.timestamp) && result.away_delay_ms.is_none() => {
+                let delay = row.timestamp.saturating_sub(away);
+                result.away_delay_ms = Some(delay);
+                result.away_during_departure = row.timestamp < away;
+                result.late_away = delay > timing.away_ms + boundary;
             }
-            Transition::ConfirmReturn if (approach..end).contains(&row.timestamp) &&
+            Transition::ConfirmReturn if during_return &&
                 result.away_delay_ms.is_some() && result.return_delay_ms.is_none() => {
                 result.return_delay_ms = Some(row.timestamp - approach);
+                result.return_during_approach = row.timestamp < returned;
+                // Measure the acceptability of a late wake from the operator's
+                // settled Return mark, not the start of their walk from Away.
+                result.late_return = row.timestamp.saturating_sub(returned) > timing.return_ms + boundary;
+                result.return_basis = Some(if return_band_start.is_some_and(|start|
+                    start < row.timestamp && row.timestamp - start >= timing.return_ms)
+                { ReturnBasis::LearnedBand } else { ReturnBasis::OccupiedFallback });
             }
             Transition::None => (),
             _ => result.unexpected_transitions = result.unexpected_transitions.saturating_add(1),
         }
-        if (approach..end).contains(&row.timestamp) && reading.matched == Some(Pose::Return) {
-            result.return_band_reports = result.return_band_reports.saturating_add(1);
-        }
         for i in 0..scores.len() {
-            if (starts[i]..ends[i]).contains(&row.timestamp) && verdict(i, reading) == Verdict::Matching {
+            if (starts[i]..ends[i]).contains(&row.timestamp) && verdict(i, reading) == Verdict::Matching &&
+                matching_timestamp[i] != Some(row.timestamp) {
+                matching_timestamp[i] = Some(row.timestamp);
                 scores[i].matching_reports = scores[i].matching_reports.saturating_add(1);
             }
         }
@@ -146,6 +253,8 @@ pub fn score(model: &CalibratedModel, timing: Timing, recording_epoch: u64,
     }
     let (last, observation) = previous.ok_or(Failure::NotEnoughData)?;
     account(&mut scores, starts, ends, last.timestamp, end, Some(observation), timing.stale_ms);
+    // A half-open interval can end exactly at expiry. This does not
+    // certify terminal hardware health; that belongs to the recorder.
     if end - last.timestamp > timing.stale_ms {
         result.expired_gaps = result.expired_gaps.saturating_add(1);
     }
@@ -181,12 +290,18 @@ fn account(scores: &mut [PhaseScore; 4], starts: [u64; 4], ends: [u64; 4],
         let stat = &mut scores[i];
         if let Some(reading) = reading {
             match verdict(i, reading) {
-                Verdict::Matching => stat.matching_ms += covered,
+                Verdict::Matching => {
+                    stat.matching_ms += covered;
+                    stat.final_matching_ms += covered;
+                }
                 Verdict::Different => stat.different_ms += covered,
                 Verdict::Pending => stat.pending_ms += covered,
                 Verdict::Uncertain => stat.uncertain_ms += covered,
                 Verdict::Unavailable => stat.unavailable_ms += covered,
             }
+        }
+        if covered < end - start || reading.is_none_or(|v| verdict(i, v) != Verdict::Matching) {
+            stat.final_matching_ms = 0;
         }
         stat.unavailable_ms += end - start - covered;
     }
@@ -242,11 +357,91 @@ mod tests {
         loses_link.retain(|r| !(8000..9000).contains(&r.timestamp));
         let result = score(&model, timing, 3, stages, bounds, &loses_link).unwrap();
         assert!(!result.continuous_match() && result.expired_gaps != 0);
+        let mut batched = rows.clone();
+        batched.insert(7, rows[7]);
+        for (position, sample) in batched.iter_mut().enumerate() { sample.sequence = position as u64; }
+        let original = score(&model, timing, 3, stages, bounds, &rows).unwrap();
+        let repeated_time = score(&model, timing, 3, stages, bounds, &batched).unwrap();
+        assert_eq!(repeated_time.sit.matching_reports, original.sit.matching_reports);
+        assert_eq!(repeated_time.sit.matching_ms, original.sit.matching_ms);
         let mut duplicate = rows.clone();
         duplicate.insert(12, rows[12]);
         assert_eq!(score(&model, timing, 3, stages, bounds, &duplicate), Err(Failure::FrameOrder));
         duplicate[12].epoch = 2;
         assert_eq!(score(&model, timing, 3, stages, bounds, &duplicate), Err(Failure::WrongEpoch));
+    }
+
+    #[test]
+    fn plausible_but_delayed_or_unstable_variants_do_not_pass() {
+        let original = training();
+        let stages = original.each_ref().map(|v| v.as_slice());
+        let model = CalibratedModel::fit(stages).unwrap().model;
+        let (timing, bounds, rows) = fixture();
+        let mut late = rows.clone();
+        for r in late.iter_mut().filter(|r| (7200..7600).contains(&r.timestamp)) {
+            r.energies = row(0, 0, 0, 1, 1).energies;
+        }
+        let delayed = score(&model, timing, 3, stages, bounds, &late).unwrap();
+        assert!(delayed.late_away && !delayed.continuous_match());
+
+        let mut late = rows.clone();
+        for r in late.iter_mut().filter(|r| (11_000..13_000).contains(&r.timestamp)) {
+            r.energies = row(0, 0, 0, 2, 1).energies;
+        }
+        for r in late.iter_mut().filter(|r| (13_000..13_400).contains(&r.timestamp)) {
+            r.energies = row(0, 0, 0, 3, 1).energies;
+        }
+        let delayed = score(&model, timing, 3, stages, bounds, &late).unwrap();
+        assert!(delayed.late_return && !delayed.continuous_match());
+
+        let mut late = rows.clone();
+        late.iter_mut().find(|r| r.timestamp == 5800).unwrap().energies[1] = 100;
+        let tail = score(&model, timing, 3, stages, bounds, &late).unwrap();
+        assert!(tail.lean.matching_ms * 100 >= 80 * tail.lean.duration_ms);
+        assert_eq!(tail.lean.final_matching_ms, 0);
+        assert!(!tail.continuous_match());
+
+        let mut token = rows.clone();
+        for r in token.iter_mut().filter(|r| (11_000..12_500).contains(&r.timestamp) && r.timestamp != 11_400) {
+            r.energies = row(0, 0, 0, 0, 1).energies;
+        }
+        let fallback = score(&model, timing, 3, stages, bounds, &token).unwrap();
+        assert_eq!(fallback.return_basis, Some(ReturnBasis::OccupiedFallback));
+        assert!(fallback.return_band_reports > 0 && !fallback.continuous_match());
+    }
+
+    #[test]
+    fn earlier_away_is_accepted_only_during_the_operator_labelled_departure() {
+        let original = training();
+        let stages = original.each_ref().map(|v| v.as_slice());
+        let model = CalibratedModel::fit(stages).unwrap().model;
+        let (timing, bounds, rows) = fixture();
+        let use_away_after = |at| rows.iter().copied().map(|mut r| {
+            if (at..7200).contains(&r.timestamp) { r.energies = row(0, 0, 0, 2, 1).energies; }
+            r
+        }).collect::<Vec<_>>();
+        let departure = score(&model, timing, 3, stages, bounds, &use_away_after(6000)).unwrap();
+        assert!(departure.away_during_departure && departure.continuous_match());
+        let early = score(&model, timing, 3, stages, bounds, &use_away_after(4800)).unwrap();
+        assert!(early.unexpected_transitions > 0 && !early.continuous_match());
+    }
+
+    #[test]
+    fn native_recording_envelope_reuses_complete_frame_parser_and_terminal_half_open_rules() {
+        let packet = "f4f3f2f1230001aa038c003f98002d9600080802043f0a071404070100012d0e050707080603015500f8f7f6f5";
+        let recorder = |body: &str| format!("# PresSense continuous holdout 1\r\n0 disconnect\n# label 0 sit\n10 connect\n# label 2000 lean\n# label 4000 depart\n# label 10000 away\n# label 13000 approach\n# label 19000 return\n{body}\n21000 tick\n# end 21000\n");
+        let finished = recorder(&format!("20100 {packet}\n20100 {packet}\n21000 {packet}"));
+        let (bounds, rows) = decode_native_capture(&finished, 9).unwrap();
+        assert_eq!(bounds.marks_ms, [0, 2000, 4000, 10_000, 13_000, 19_000, 21_000]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].epoch, rows[0].timestamp, rows[0].sequence), (9, 20_100, 0));
+        assert_eq!(rows[1].sequence, 1);
+        assert_eq!(rows[0].energies[2], 0x3f);
+        assert!(matches!(decode_native_capture(&finished.replace("# end 21000", ""), 9), Err(Failure::RecorderEnvelope)));
+        assert!(matches!(decode_native_capture(&recorder(&format!("22000 {packet}")), 9), Err(Failure::FrameOrder)));
+        assert!(matches!(decode_native_capture(&recorder(&format!("20100 {}00", &packet[..84])), 9), Err(Failure::InvalidWireFrame)));
+        assert!(matches!(decode_native_capture(&recorder(&format!("20000 disconnect\n20100 {packet}")), 9), Err(Failure::BrokenLink)));
+        assert!(matches!(decode_native_capture(&finished.replace("# label 0 sit", "# SYNTHETIC sample\n# label 0 sit"), 9), Err(Failure::RecorderEnvelope)));
     }
 
     #[test]
