@@ -22,41 +22,66 @@ fn managed_setting(line: &str) -> bool {
 
 pub fn has_saved_fields(profile: &str) -> bool { profile.lines().any(managed_setting) }
 
+const RADAR_FIELDS: [(&str, &str); 6] = [
+    ("absence_ms", "Absence delay"), ("return_ms", "Return debounce"),
+    ("stale_ms", "Heartbeat timeout"), ("hysteresis", "Hysteresis"),
+    ("motion", "Motion gate thresholds"), ("still", "Still gate thresholds"),
+];
+
+fn semantic_values<'a>(profile: &'a str, key: &str) -> Vec<Result<Vec<u64>, &'a str>> {
+    fn canonical(value: &str) -> Result<Vec<u64>, &str> {
+        value.split(',').map(|part| {
+            let part = part.trim();
+            if part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit()) {
+                return Err(value);
+            }
+            part.parse::<u64>().map_err(|_| value)
+        }).collect()
+    }
+    let mut values: Vec<_> = profile.lines().filter_map(assignment)
+        .filter(|(name, _)| *name == key)
+        .map(|(_, value)| canonical(value)).collect();
+    if values.is_empty() {
+        if let Some((_, default)) = crate::native::DEFAULT_PROFILE.lines().filter_map(assignment)
+            .find(|(name, _)| *name == key) {
+            values.push(canonical(default));
+        }
+    }
+    values
+}
+
+
+pub fn has_pending_radar_changes(saved: &str, pending: &str) -> bool {
+    RADAR_FIELDS.iter().any(|(key, _)| semantic_values(saved, key) != semantic_values(pending, key))
+}
+
+/// Rebase only the fields protected by a learned profile. Do not advance any
+/// unrelated unsaved Settings value along with this deliberately scoped save.
+pub fn rebase_bound_radar(committed: &str, pending: &str) -> String {
+    let change = |key: &str| RADAR_FIELDS.iter().any(|(bound, _)| *bound == key)
+        && semantic_values(committed, key) != semantic_values(pending, key);
+    let newline = if pending.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut rebased = String::with_capacity(pending.len() + 200);
+    for line in pending.split_inclusive('\n') {
+        if !assignment(line).is_some_and(|(key, _)| change(key)) { rebased.push_str(line); }
+    }
+    for line in committed.lines().filter(|line| assignment(line).is_some_and(|(key, _)| change(key))) {
+        if !rebased.is_empty() && !rebased.ends_with('\n') { rebased.push_str(newline); }
+        rebased.push_str(line);
+        rebased.push_str(newline);
+    }
+    rebased
+}
+
 // The normal Settings/tray/first-save lanes may preserve existing calibration
 // but never create, update or remove its authorization. Those are only the
 // independently verified Apply and explicit Remove actions.
 pub fn protect_ordinary_save(saved: Option<&str>, proposed: &str) -> Result<(), String> {
-    const BOUND: [(&str, &str); 6] = [
-        ("absence_ms", "Absence delay"), ("return_ms", "Return debounce"),
-        ("stale_ms", "Heartbeat timeout"), ("hysteresis", "Hysteresis"),
-        ("motion", "Motion gate thresholds"), ("still", "Still gate thresholds"),
-    ];
     fn calibration_fields(profile: &str) -> Vec<(&str, &str)> {
         let mut fields: Vec<_> = profile.lines().filter_map(assignment)
             .filter(|(key, _)| PROFILE_KEYS.contains(key)).collect();
         fields.sort_unstable();
         fields
-    }
-    fn semantic_values<'a>(profile: &'a str, key: &str) -> Vec<Result<Vec<u64>, &'a str>> {
-        fn canonical(value: &str) -> Result<Vec<u64>, &str> {
-            value.split(',').map(|part| {
-                let part = part.trim();
-                if part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit()) {
-                    return Err(value);
-                }
-                part.parse::<u64>().map_err(|_| value)
-            }).collect()
-        }
-        let mut values: Vec<_> = profile.lines().filter_map(assignment)
-            .filter(|(name, _)| *name == key)
-            .map(|(_, value)| canonical(value)).collect();
-        if values.is_empty() {
-            if let Some((_, default)) = crate::native::DEFAULT_PROFILE.lines().filter_map(assignment)
-                .find(|(name, _)| *name == key) {
-                values.push(canonical(default));
-            }
-        }
-        values
     }
 
     let saved = saved.unwrap_or_default();
@@ -66,7 +91,7 @@ pub fn protect_ordinary_save(saved: Option<&str>, proposed: &str) -> Result<(), 
         return Err("Learned model settings cannot be changed in Settings or from the tray. Use Apply learned draft or Remove saved learned model in Tune. Nothing was saved.".into());
     }
     if prior.is_empty() { return Ok(()); }
-    let changed: Vec<_> = BOUND.iter().filter_map(|(key, label)|
+    let changed: Vec<_> = RADAR_FIELDS.iter().filter_map(|(key, label)|
         (semantic_values(saved, key) != semantic_values(proposed, key)).then_some(*label)
     ).collect();
     if changed.is_empty() { return Ok(()); }

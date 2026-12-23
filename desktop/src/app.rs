@@ -2114,23 +2114,27 @@ impl Desktop {
                 egui::Button::new("Apply learned draft")).clicked()
             {
                 let tracks = self.tuning.based_on(self.profile_source.as_deref());
-                let before = self.tuning.baseline.clone();
-                let applied = self.tuning.draft.clone();
+                let pending_radar = crate::posture_holdout::has_pending_radar_changes(
+                    self.profile_source.as_deref().unwrap_or(DEFAULT_PROFILE), &self.profile.0,
+                );
                 self.notice = match self.tuning.apply_learned(&self.paths, &source) {
                     Ok(profile) => {
                         if tracks { self.profile_source = Some(profile.clone()); }
-                        if let Some(draft) = applied {
-                            // Merge the radar edit and calibration fields into the current
-                            // Settings draft instead of replacing unrelated unsaved edits.
-                            let clean = crate::posture_holdout::without_saved_fields(&self.profile.0);
-                            self.profile.0 = crate::posture_holdout::write_shared_timing(&draft, &clean, before.as_ref());
-                            if !self.profile.0.ends_with('\n') { self.profile.0.push('\n'); }
-                            for line in profile.lines().filter(|line| crate::posture_holdout::has_saved_fields(line)) {
-                                self.profile.0.push_str(line);
-                                self.profile.0.push('\n');
-                            }
+                        let clean = crate::posture_holdout::without_saved_fields(&self.profile.0);
+                        // The six fields are locked once a learned model exists.
+                        // Rebase them to the committed source instead of trapping
+                        // stale owned edits behind a disabled Settings control.
+                        self.profile.0 = crate::posture_holdout::rebase_bound_radar(&profile, &clean);
+                        if !self.profile.0.ends_with('\n') { self.profile.0.push('\n'); }
+                        for line in profile.lines().filter(|line| crate::posture_holdout::has_saved_fields(line)) {
+                            self.profile.0.push_str(line);
+                            self.profile.0.push('\n');
                         }
-                        "Learned draft saved. Monitoring remains paused.".into()
+                        if pending_radar {
+                            "Learned draft saved. Unsaved timing and threshold edits in Settings were reset to the saved values. Your other edits are still pending. Monitoring stays off.".into()
+                        } else {
+                            "Learned draft saved. Monitoring stays off.".into()
+                        }
                     }
                     Err(error) => error,
                 };
@@ -4367,10 +4371,20 @@ mod profile_tests {
         assert_eq!(call_count(), 3);
         assert_eq!(persisted(), original);
 
+        // The separate Settings editor has both a conflicting radar edit
+        // and a legitimate pending camera/privacy preference.
+        app.profile.set("motion", "0,99,40,45,0,0,0,0,0");
+        app.profile.set("absence_ms", 1900);
+        app.profile.set("camera_master", "true");
         click(&mut app, "I reviewed the holdout and want to use this learned draft.");
         click(&mut app, "Apply learned draft");
         let saved = persisted();
         assert_eq!(call_count(), 4);
+        assert!(app.notice.contains("Unsaved timing and threshold") && app.notice.contains("other edits are still pending"));
+        assert_eq!(app.profile.value("camera_master"), "true");
+        assert_eq!(app.profile.value("absence_ms"), "1000");
+        assert_eq!(app.profile.value("motion"), "0,45,40,45,0,0,0,0,0");
+        assert!(saved.contains("camera_master=false"));
         assert!(saved.contains("calibration_v1_port=COM9\n"));
         assert!(saved.starts_with(original));
         assert!(!saved.contains("hysteresis=19") && !saved.contains("motion=1,1,1,1,1,1,1,1,1"));
@@ -4378,12 +4392,22 @@ mod profile_tests {
         assert!(app.tuning.apply(&paths, &app.wizard.source(&app.prefs.port)).unwrap_err().contains("Remove"));
         assert!(app.live.is_none() && !app.tuning.has_live());
 
-        click(&mut app, "Remove saved learned model");
+        app.navigate(Page::Settings);
+        click_control(&ctx, "Save settings", |ui, ctx| app.navigation_actions(ui, ctx));
         assert_eq!(call_count(), 5);
+        let with_camera = persisted();
+        assert!(with_camera.contains("camera_master=true"));
+        assert!(with_camera.contains("calibration_v1_port=COM9\n"));
+        assert_eq!(with_camera.lines().filter(|line| line.starts_with("calibration_v1_")).collect::<Vec<_>>(),
+                   saved.lines().filter(|line| line.starts_with("calibration_v1_")).collect::<Vec<_>>());
+        // Reopen Tune so its writer compares against the latest saved profile.
+        app.tuning.load(&paths).unwrap();
+        click(&mut app, "Remove saved learned model");
+        assert_eq!(call_count(), 6);
         assert!(!app.tuning.saved_learned());
         let removed = persisted();
         assert!(!crate::posture_holdout::has_saved_fields(&removed));
-        assert!(removed.starts_with(original));
+        assert!(removed.starts_with(&original.replace("camera_master=false", "camera_master=true")));
         assert!(removed.contains("absence_ms=1000"), "successfully saved ordinary radar timings are retained");
         assert!(app.live.is_none() && !app.tuning.has_live());
     }
