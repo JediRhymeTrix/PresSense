@@ -62,7 +62,41 @@ pub fn command(exe: &Path) -> Command {
     command
 }
 
+// One desktop process serves one startup mode. Simulation can only tighten this guard.
+static SIMULATION: AtomicBool = AtomicBool::new(false);
+
+pub fn isolate_simulation() {
+    SIMULATION.store(true, Ordering::Release);
+}
+
+pub fn simulation_active() -> bool {
+    SIMULATION.load(Ordering::Acquire)
+}
+
+fn allowed_offline(command: &Command) -> bool {
+    let mut args = command.get_args();
+    match args.next().and_then(|s| s.to_str()) {
+        Some("replay") => args.next().is_some() && args.next().is_some()
+            && args.next().is_some_and(|a| a == "--telemetry") && args.next().is_none(),
+        Some("validate" | "preview-strip") => args.count() == 1,
+        _ => false,
+    }
+}
+
+#[test]
+fn simulation_command_allowlist() {
+    for action in ["live", "record", "camera-test", "cameras", "monitor-input", "monitors",
+        "linux-probe", "display-plan", "camera-permission", "flash"] {
+        assert!(!allowed_offline(Command::new("absent").arg(action).arg("fixture")));
+    }
+    assert!(allowed_offline(Command::new("absent").args(["replay", "fixture", "profile", "--telemetry"])));
+    assert!(!allowed_offline(Command::new("absent").args(["replay", "fixture", "profile", "--trace-power"])));
+}
+
 pub fn output(command: &mut Command) -> Result<Output, String> {
+    if SIMULATION.load(Ordering::Acquire) && !allowed_offline(command) {
+        return Err("This operation is unavailable in simulation.".into());
+    }
     let result = command
         .output()
         .map_err(|error| format!("Could not launch the native agent. {error}"))?;
@@ -125,8 +159,16 @@ pub fn save_profile(paths: &Paths, text: &str) -> Result<(), String> {
 }
 
 pub fn replay(agent: &Path) -> Result<Vec<(u64, Event)>, String> {
-    let fixture = temporary(include_bytes!("../../tests/fixtures/room.replay"))?;
-    let profile = temporary(include_bytes!("../../tests/fixtures/fast.conf"))?;
+    recorded_replay(agent, include_bytes!("../../tests/fixtures/room.replay"),
+        include_str!("../../tests/fixtures/fast.conf"))
+}
+
+pub fn recorded_replay(agent: &Path, data: &[u8], config: &str) -> Result<Vec<(u64, Event)>, String> {
+    if data.is_empty() || data.len() > 8_000_000 || data.split(|b| *b == b'\n').count() > 32_768 {
+        return Err("Choose a nonempty local replay of at most 8 MB and 32,768 lines.".into());
+    }
+    let fixture = temporary(data)?;
+    let profile = temporary(config.as_bytes())?;
     let out = output(
         command(agent)
             .arg("replay")
@@ -142,7 +184,7 @@ pub fn replay(agent: &Path) -> Result<Vec<(u64, Event)>, String> {
         .map(|(_, stamp, event)| (stamp, event))
         .collect();
     if !matches!(events.first(), Some((0, Event::Attached)))
-        || events.len() > 512
+        || events.len() > 100_000 || !events.iter().any(|(_, e)| matches!(e, Event::Sample(_)))
         || events.windows(2).any(|pair| pair[0].0 > pair[1].0)
     {
         return Err("Native replay returned an invalid event sequence".into());
@@ -453,6 +495,9 @@ impl Live {
         screen_sleep: bool,
         ctx: &egui::Context,
     ) -> Result<Self, String> {
+        if SIMULATION.load(Ordering::Acquire) {
+            return Err("Simulation cannot start a live agent.".into());
+        }
         if !crate::platform::live_supported() {
             return Err("Live monitoring on Linux requires a KDE Plasma Wayland login. Replay is available here.".into());
         }

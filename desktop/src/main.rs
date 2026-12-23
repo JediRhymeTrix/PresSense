@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 struct Args {
     demo: bool,
+    recording: Option<PathBuf>,
     background: bool,
     test: bool,
     setup_test: bool,
@@ -36,7 +37,7 @@ struct Args {
     portable: Option<PathBuf>,
 }
 
-const USAGE: &str = "pressense-desktop [--portable DIR] [--native FILE] [--demo | --background | --tune | --self-test [--pipe-fixture FILE] | --setup-self-test]\npressense-desktop --help | --version";
+const USAGE: &str = "pressense-desktop [--portable DIR] [--native FILE] [--demo [--replay FILE] | --background | --tune | --self-test [--pipe-fixture FILE] | --setup-self-test]\npressense-desktop --help | --version";
 
 fn options(input: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Option<Args>, String> {
     let mut input = input.into_iter().peekable();
@@ -67,6 +68,7 @@ fn options(input: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Option
             .map(PathBuf::from).ok_or_else(|| format!("{flag} needs a path."));
         match flag {
             "--demo" => args.demo = true,
+            "--replay" => args.recording = Some(path()?),
             "--background" => args.background = true,
             "--self-test" => args.test = true,
             "--setup-self-test" => args.setup_test = true,
@@ -83,6 +85,12 @@ fn options(input: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Option
             _ => return Err(format!("Unknown option.\n{USAGE}")),
         }
     }
+    if args.recording.is_some() && (!args.demo || args.tuning_fixture.is_some()) {
+        return Err("Use a local recording only with --demo.".into());
+    }
+    if args.demo && args.agent.is_some() {
+        return Err("Simulation uses only the packaged replay helper.".into());
+    }
     if args.fixture.is_some() && !args.test {
         return Err("--pipe-fixture requires --self-test.".into());
     }
@@ -95,7 +103,7 @@ mod cli_tests {
 
     #[test]
     fn reject_ambiguous_modes_before_launch() {
-        for line in ["--self-test --setup-self-test", "--demo --background", "--portable --demo",
+        for line in ["--replay local", "--demo --native helper", "--self-test --setup-self-test", "--demo --background", "--portable --demo",
                      "--pipe-fixture sample", "--version --demo", "--tune --background", "--demo --demo", "--bad", "--native"] {
             assert!(options(line.split_whitespace().map(Into::into)).is_err(), "{line}");
         }
@@ -106,6 +114,57 @@ mod cli_tests {
             .unwrap().unwrap();
         assert!(args.test && args.fixture.is_some());
     }
+}
+
+fn simulation_smoke(agent: &Path) -> Result<(), String> {
+    let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let paths = native::Paths::new(agent.to_owned(), scratch.path().to_owned(), true);
+    let mut tuning = tuning::Tuning::default();
+    native::save_profile(&paths, &format!("{}\ncamera_device={}\n", native::DEFAULT_PROFILE.lines()
+        .filter(|line| !line.starts_with("camera_device=")).collect::<Vec<_>>().join("\n"), "0".repeat(64)))?;
+    let before = std::fs::read(&paths.profile).map_err(|e| e.to_string())?;
+    tuning.load(&paths)?;
+    let start = Instant::now();
+    for stage in 0..4 {
+        let begin = start + Duration::from_secs(stage as u64 * 11);
+        tuning.setup.start(stage, begin);
+        for index in 0..=50 {
+            tuning.practice(begin + Duration::from_millis(index * 200));
+        }
+        if tuning.setup.count(stage) != 30 { return Err("Practice sample coverage mismatch.".into()); }
+    }
+    tuning.fit_in_draft();
+    let saved = tuning.baseline.as_ref().ok_or("No baseline")?;
+    let draft = tuning.draft.as_mut().ok_or("No draft")?;
+    // At hysteresis 7 the held still threshold is 1, equal to the empty-room sample.
+    tuning.validation.practice_review(agent, saved, draft)?;
+    if !tuning.validation.review.as_ref().is_some_and(|r| !r.draft[2].passed && r.draft[2].wrong == 65_000) {
+        return Err("Synthetic sustained false presence was not identified.".into());
+    }
+    draft.hysteresis = 3;
+    tuning.validation.practice_review(agent, saved, draft)?;
+    if !tuning.validation.review.as_ref().is_some_and(|r| r.passed()) {
+        return Err("Synthetic review missed the expected transition.".into());
+    }
+    tuning.validation.accepted = true;
+    if !tuning.setup.candidate_in_draft || tuning.apply(&paths).is_ok() || std::fs::read(&paths.profile).ok() != Some(before) {
+        return Err("Practice must never approve a fitted profile.".into());
+    }
+    // A separate manual edit exercises normal persistence with an isolated profile.
+    tuning.load(&paths)?;
+    let edit = tuning.draft.as_mut().ok_or("Missing simulation draft")?;
+    edit.absence = if edit.absence == 4321 { 4322 } else { 4321 };
+    tuning.apply(&paths)?;
+    let mut reopened = tuning::Tuning::default();
+    reopened.load(&paths)?;
+    if reopened.baseline != tuning.draft { return Err("Manual edit failed reload.".into()); }
+    let recording = include_bytes!("../../tests/fixtures/room.replay");
+    let events = native::recorded_replay(agent, recording, native::DEFAULT_PROFILE)?;
+    if !events.iter().any(|(_, event)| matches!(event, telemetry::Event::Lost)) {
+        return Err("Local replay lost disconnect boundary.".into());
+    }
+    println!("Synthetic practice locked, manual Apply/reload and local replay passed.");
+    Ok(())
 }
 
 fn smoke(paths: &native::Paths, fixture: Option<&Path>) -> Result<(), String> {
@@ -134,6 +193,7 @@ fn smoke(paths: &native::Paths, fixture: Option<&Path>) -> Result<(), String> {
     if paths.portable && paths.root.exists() {
         return Err("Expected a fresh portable self-test directory".into());
     }
+    simulation_smoke(&paths.agent)?;
     inputs::smoke(&paths.agent)?;
     diagnostics::smoke()?;
     #[cfg(target_os = "macos")]
@@ -264,8 +324,11 @@ fn run(args: Args) -> Result<(), String> {
     let agent = args.agent.unwrap_or_else(|| {
         executable.with_file_name(format!("pressense{}", std::env::consts::EXE_SUFFIX))
     });
-    let portable = args.portable.is_some();
-    let root = match args.portable {
+    // Keep the directory alive for exactly this run, including profile reloads.
+    if args.demo { native::isolate_simulation(); }
+    let sandbox = args.demo.then(tempfile::tempdir).transpose().map_err(|e| e.to_string())?;
+    let portable = sandbox.is_some() || args.portable.is_some();
+    let root = match sandbox.as_ref().map(|dir| dir.path().to_owned()).or(args.portable) {
         Some(path) => path,
         None => directories::ProjectDirs::from("", "", "PresSense")
             .ok_or("Could not find the per-user profile directory")?
@@ -281,6 +344,10 @@ fn run(args: Args) -> Result<(), String> {
     }
     #[cfg(debug_assertions)]
     let tuning_fixture = args.tuning_fixture.as_deref().map(calibration::fixture_frames).transpose()?;
+    let recording = args.recording.as_deref().map(|file| {
+        let bytes = native::read(file, 8_000_000)?.ok_or("Recording unavailable.")?;
+        native::recorded_replay(&paths.agent, &bytes, native::DEFAULT_PROFILE)
+    }).transpose()?;
     let title = format!("PresSense · {}", app::build_label());
     let icon = egui::IconData { rgba: brand::render(32, [151, 239, 193], false, true), width: 32, height: 32 };
     let window = eframe::NativeOptions {
@@ -304,6 +371,7 @@ fn run(args: Args) -> Result<(), String> {
                 args.background,
                 args.tuning_fixture.is_some(),
             );
+            if let Some(events) = recording { app.use_recording(events); }
             app.bind_root(cc);
             if args.tune { app.open_tuning(); }
             #[cfg(debug_assertions)]

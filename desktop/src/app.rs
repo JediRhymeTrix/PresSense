@@ -340,6 +340,9 @@ pub struct Desktop {
     input_last_request: Option<Instant>,
     recorder: shortcuts::Recorder,
     input_demo: bool,
+    recording: Option<Vec<(u64, Event)>>,
+    simulated_input: usize,
+    sim_preview: Option<Instant>,
     discovery: inputs::Discovery,
     input_report: String,
     monitor_timing: String,
@@ -735,7 +738,7 @@ impl Desktop {
         }));
         let (send, tray_rx) = mpsc::channel();
         let window_route = WindowRoute::default();
-        if !cfg!(test) { Tray::bind(ctx, send.clone(), window_route.clone()); }
+        if !demo && !cfg!(test) { Tray::bind(ctx, send.clone(), window_route.clone()); }
         let login = !demo && !paths.portable && platform::login_enabled();
         let appearance = native::read(&paths.root.join("appearance"), 16)
             .ok().flatten().as_deref().map_or(Appearance::Dark, Appearance::from_bytes);
@@ -767,6 +770,9 @@ impl Desktop {
             input_last_request: None,
             recorder: Default::default(),
             input_demo: demo,
+            recording: None,
+            simulated_input: 0,
+            sim_preview: None,
             discovery: Default::default(),
             input_report: String::new(),
             monitor_timing: String::new(),
@@ -801,6 +807,8 @@ impl Desktop {
             wizard: Wizard::default(),
             check: None,
         };
+        app.wizard.simulated = demo;
+        if demo { app.refresh(); }
         if cfg!(test) || scratch { return app; }
         if !demo {
             app.apply_tray();
@@ -822,6 +830,10 @@ impl Desktop {
     }
 
     fn refresh(&mut self) {
+        if self.input_demo {
+            self.ports = vec!["simulation".into()];
+            return;
+        }
         match native::discover(&self.paths.agent) {
             Ok(ports) => {
                 if self.prefs.port.is_empty() && ports.len() == 1 {
@@ -1038,6 +1050,10 @@ impl Desktop {
     }
 
     fn toggle_presence(&mut self, ctx: &egui::Context) {
+        if self.input_demo {
+            if self.replay.is_some() { self.restore(); } else { self.demo(); }
+            return;
+        }
         if self.wizard.open {
             self.notice = "Close Setup before starting presence monitoring.".into();
             return;
@@ -1131,7 +1147,7 @@ impl Desktop {
             self.jump_to_camera = false;
             heading.scroll_to_me(Some(egui::Align::TOP));
         }
-        if !platform::live_supported() {
+        if !self.input_demo && !platform::live_supported() {
             muted(ui, "Live camera checks are available on Windows, macOS, and a signed-in KDE Plasma Wayland desktop.");
             return;
         }
@@ -1242,7 +1258,14 @@ impl Desktop {
 
     fn begin_camera_task(&mut self, ctx: &egui::Context, request: CameraSetup) {
         if self.input_demo {
-            self.notice = "Camera controls are dormant in the hardware-free demo.".into();
+            self.notice = match request {
+                CameraSetup::Find => {
+                    self.cameras = vec![("0".repeat(64), "Desk camera · simulated".into())];
+                    "One simulated camera found."
+                }
+                CameraSetup::Permission => "Simulation uses no camera permission.",
+                CameraSetup::Test => "Simulation · person detected. No camera was opened.",
+            }.into();
             return;
         }
         let agent = self.paths.agent.clone();
@@ -1307,10 +1330,15 @@ impl Desktop {
         self.refresh_tray();
     }
 
+    pub fn use_recording(&mut self, timeline: Vec<(u64, Event)>) {
+        self.recording = Some(timeline);
+        self.demo();
+    }
+
     fn demo(&mut self) {
         self.live = None;
         self.refresh_tray();
-        match native::replay(&self.paths.agent) {
+        match self.recording.clone().map(Ok).unwrap_or_else(|| native::replay(&self.paths.agent)) {
             Ok(timeline) => {
                 self.replay = Some(Replay {
                     timeline,
@@ -1381,6 +1409,14 @@ impl Desktop {
     }
 
     fn save(&mut self, ctx: &egui::Context) {
+        if self.input_demo {
+            self.prefs.shortcuts.clone_from(&self.shortcut_draft);
+            self.notice = match native::save_profile(&self.paths, &self.profile.0).and_then(|_| self.save_preferences()) {
+                Ok(()) => "Saved in temporary simulation only. Shortcuts are not registered.".into(),
+                Err(error) => error,
+            };
+            return;
+        }
         let previous = self.active_keys.clone();
         let proposed = inputs::bindings(&self.shortcut_draft, &self.input_targets);
         let paths = self.paths.clone();
@@ -1465,7 +1501,7 @@ impl Desktop {
         ui.heading(RichText::new("Presence overview").size(30.));
         let demo = self.replay.is_some();
         let detail = if view && link == Link::Tracking && !self.prefs.paused {
-            self.live.as_ref().and_then(|live| live.inbox.lock().ok()?.sensor.detail)
+            self.live.as_ref().and_then(|live| live.inbox.lock().ok()?.sensor.detail).or_else(|| self.replay.as_ref()?.sensor.detail)
         } else { None };
         let (title, reason, next) = match (link, reading.map(|r| r.presence)) {
             _ if self.prefs.paused && self.live.is_some() =>
@@ -1549,6 +1585,7 @@ impl Desktop {
             });
         ui.add_space(12.);
         let ownership = match link {
+            Link::Tracking if self.recording.is_some() => "Local replay",
             Link::Tracking if demo => "Synthetic replay",
             Link::Tracking => "Local bridge",
             Link::Held => "Suspended",
@@ -1588,7 +1625,7 @@ impl Desktop {
             egui::CollapsingHeader::new("Tray and window events").show(ui, |ui| {
                 for (stage, event) in self.window_route.events() { ui.label(format!("{stage} · {event}")); }
             });
-            if self.sharing.is_none() {
+            if !self.input_demo && self.sharing.is_none() {
                 muted(ui, "Share a local snapshot for 60 seconds. Includes Windows test timings and optional radar event counts and times. No images or device names.");
                 if ui.button("Share redacted diagnostics").clicked() {
                     let transport = self.live.as_ref().and_then(|live| live.inbox.lock().ok().map(|i| i.snapshot(link)));
@@ -1635,7 +1672,7 @@ impl Desktop {
     fn tuning_readout(&self, ui: &mut egui::Ui, now: Instant) {
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong(self.tuning.preview_label());
+                ui.strong(if self.sim_preview.is_some() { "Synthetic practice" } else { self.tuning.preview_label() });
                 if self.tuning.setup.candidate_in_draft {
                     let accepted = self.tuning.draft.as_ref().is_some_and(|draft| self.tuning.validation.approves(draft));
                     muted(ui, if accepted { "Fitted draft · verification accepted" } else { "Fitted draft loaded · Apply locked" });
@@ -1677,10 +1714,21 @@ impl Desktop {
             self.tuning.validation.cancel();
             self.tuning.validation.message = "Draft changed. Collect a new verification session.".into();
         }
-        if !self.tuning.setup.candidate_in_draft || self.input_demo { return; }
+        if !self.tuning.setup.candidate_in_draft { return; }
         card(ui, |ui| {
             ui.strong("Independent verification");
-            muted(ui, "Freeze the current draft and collect a new Sit, Lean, Away, Return session. The recorder owns the port and cannot control your display or camera. Mark each posture as it happens. The review allows up to half a second for the label and next report after Away or Return.");
+            if self.input_demo {
+                muted(ui, "Compare a second synthetic session. This exercise cannot approve real settings.");
+                if ui.button("Review practice session").clicked() {
+                    if let (Some(saved), Some(draft)) = (&self.tuning.baseline, &self.tuning.draft) {
+                        if let Err(error) = self.tuning.validation.practice_review(&self.paths.agent, saved, draft) {
+                            self.tuning.validation.message = error;
+                        }
+                    }
+                }
+            } else {
+                muted(ui, "Freeze the current draft and collect a new Sit, Lean, Away, Return session. The recorder owns the port and cannot control your display or camera. Mark each posture as it happens. The review allows up to half a second for the label and next report after Away or Return.");
+            }
             let validation = &mut self.tuning.validation;
             if let Some((phase, left, finishing)) = validation.phase(now) {
                 let names = ["Sit normally", "Lean back", "Step away", "Return to your seat"];
@@ -1720,13 +1768,19 @@ impl Desktop {
                         }
                     });
                 }
+                if self.input_demo {
+                    if !review.draft[2].passed {
+                        muted(ui, "Still present while away? A high hold sensitivity can keep weak background energy above the release threshold. Lower it and review again.");
+                    }
+                    return;
+                }
                 if review.passed() {
                     ui.checkbox(&mut validation.accepted, "I reviewed the fresh evidence. Enable Apply for this exact draft.");
                 } else {
                     muted(ui, "Each phase needs fresh matching evidence after its delay. Away and Return must both transition. Retry if evidence is missing or the state remains opposite.");
                 }
             }
-            if !validation.active() {
+            if !self.input_demo && !validation.active() {
                 let expected_agent = self.executable.with_file_name(format!("pressense{}", std::env::consts::EXE_SUFFIX));
                 let packaged = expected_agent.canonicalize().ok().is_some_and(|expected|
                     self.paths.agent.canonicalize().ok() == Some(expected));
@@ -1769,7 +1823,10 @@ impl Desktop {
                     ui.label(if capturing { "Capturing radar energy" } else { "Get into position" });
                 }
             });
-            let blocker = if self.input_demo { Some("Exit demo mode to connect a radar.") }
+            if self.input_demo {
+                muted(ui, "Practice captures use synthetic posture signals. Replay and practice cannot authorize Apply.");
+            }
+            let blocker = if self.input_demo { None }
                 else if !platform::live_supported() { Some("Live radar preview is unavailable in this desktop session.") }
                 else if self.tuning.validation.active() { Some("Finish or cancel independent verification before reconnecting preview.") }
                 else if self.wizard.open { Some("Close the setup wizard in Devices before opening preview.") }
@@ -1780,7 +1837,12 @@ impl Desktop {
                 else { None };
             if let Some(reason) = blocker { muted(ui, reason); }
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(blocker.is_none() && !self.tuning.has_live(), egui::Button::new("Connect preview")).clicked() {
+                if self.input_demo {
+                    if self.sim_preview.is_none() && ui.button("Connect preview").clicked() {
+                        self.sim_preview = Some(Instant::now());
+                        ctx.request_repaint();
+                    }
+                } else if ui.add_enabled(blocker.is_none() && !self.tuning.has_live(), egui::Button::new("Connect preview")).clicked() {
                     self.replay = None;
                     self.notice = self.tuning.start(&self.paths, &self.prefs.port, ctx).err().unwrap_or_default();
                 }
@@ -1788,20 +1850,20 @@ impl Desktop {
                     if ui.button("Open Devices").clicked() { self.navigate(Page::Devices); }
                 }
                 if self.live.is_some() && ui.button("Stop monitoring").clicked() { self.restore(); }
-                if self.tuning.has_live() {
+                if self.tuning.has_live() || self.sim_preview.is_some() {
                     if countdown.is_some() {
                         if ui.button("Cancel capture").clicked() { self.tuning.setup.cancel(); }
                     } else if stage < 4 && ui.button("Start capture").clicked() {
                         self.tuning.validation.cancel();
                         self.tuning.setup.start(stage, Instant::now());
                     }
-                    if ui.button("Disconnect preview").clicked() { self.tuning.stop(); }
+                    if ui.button("Disconnect preview").clicked() { self.sim_preview = None; self.tuning.stop(); }
                 }
             });
             for (index, label) in names.into_iter().enumerate() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(format!("{label} · {} reports", self.tuning.setup.count(index)));
-                    if ui.add_enabled(self.tuning.has_live() && countdown.is_none() && self.tuning.setup.count(index) > 0,
+                    if ui.add_enabled((self.tuning.has_live() || self.sim_preview.is_some()) && countdown.is_none() && self.tuning.setup.count(index) > 0,
                         egui::Button::new("Retry")).clicked() {
                         self.tuning.validation.cancel();
                         self.tuning.setup.start(index, Instant::now());
@@ -1874,7 +1936,7 @@ impl Desktop {
             });
             ui.horizontal_wrapped(|ui| {
                 let verified = self.tuning.draft.as_ref().is_some_and(|draft| self.tuning.validation.approves(draft));
-                if self.tuning.setup.candidate_in_draft && !verified {
+                if self.input_demo { muted(ui, "Practice only · Apply requires fresh independent radar verification."); } else if self.tuning.setup.candidate_in_draft && !verified {
                     muted(ui, "Apply is locked until you accept fresh verification for this draft.");
                 }
                 if ui.add_enabled(self.tuning.dirty() && (!self.tuning.setup.candidate_in_draft || verified) && !self.input_demo && self.live.is_none() && !self.tuning.has_live() && !self.tuning.validation.active(),
@@ -2088,7 +2150,7 @@ impl Desktop {
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Radar setup");
-                if !self.wizard.open && ui.add_enabled(!self.input_demo && self.input_task.is_none(),
+                if !self.wizard.open && ui.add_enabled(self.input_task.is_none(),
                     egui::Button::new("Set up & validate radar")).clicked()
                 {
                     self.restore();
@@ -2184,12 +2246,20 @@ impl Desktop {
                 muted(ui,"Unlock Apple silicon laptops to approve a new accessory. A powered board may have no serial data.");
             }
         });
+        if self.input_demo {
+            card(ui, |ui| {
+                ui.strong("Simulated diagnostics");
+                ui.label(self.wizard.last_check());
+                muted(ui, "Updates and system checks are unavailable in simulation.");
+            });
+            return;
+        }
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong("Doctor");
                 if ui.button("Run local checks").clicked() {
                     self.refresh();
-                    if cfg!(target_os = "linux") {
+                    if !self.input_demo && cfg!(target_os = "linux") {
                         self.platform_report = match native::output(
                             native::command(&self.paths.agent).arg("linux-probe"),
                         ) {
@@ -2684,6 +2754,12 @@ impl Desktop {
             if !self.prefs.overlay.is_empty() && ui.button("Clear single display").clicked() {
                 self.prefs.overlay.clear();
             }
+            if self.input_demo {
+                if ui.button("List displays").clicked() {
+                    self.display_choices = vec![("simulation".into(), "Desk display · simulated".into())];
+                }
+                return;
+            }
             if ui
                 .add_enabled(
                     platform::live_supported(),
@@ -2821,6 +2897,10 @@ impl Desktop {
         });
         card(ui, |ui| {
             ui.strong("Background & login");
+            if self.input_demo {
+                muted(ui, "System tray, login and global shortcut registration are off in simulation.");
+                return;
+            }
             if ui
                 .add_enabled(
                     platform::SUPPORTED,
@@ -2869,6 +2949,16 @@ impl Desktop {
 
     fn monitors(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         header(ui, Page::Monitors, "Choose and save manual input targets independently of presence monitoring.");
+        if self.input_demo {
+            card(ui, |ui| {
+                ui.strong("Desk display · simulated");
+                for (index, name) in ["DisplayPort", "USB-C"].iter().enumerate() {
+                    ui.selectable_value(&mut self.simulated_input, index, *name);
+                }
+                muted(ui, "Selection changes this preview only. No display commands are sent.");
+            });
+            return;
+        }
         card(ui, |ui| {
             ui.strong("Display timing");
             muted(ui, "Configured refresh describes the OS display mode. Live panel refresh is unavailable.");
@@ -2898,6 +2988,7 @@ impl Desktop {
     fn navigate(&mut self, page: Page) {
         if self.page != page {
             self.shade_demo = false;
+            self.sim_preview = None;
             self.tuning.stop();
             self.preview.clear();
             self.recorder.cancel();
@@ -3058,6 +3149,7 @@ impl Desktop {
             move |cc| {
                 let paths = Paths::new(root.join("unused"), root, true);
                 let mut app = Self::new_inner(&cc.egui_ctx, paths, PathBuf::new(), true, false, true);
+                Tray::bind(&cc.egui_ctx, app.action_tx.clone(), app.window_route.clone());
                 app.bind_root(cc);
                 let _ = diagnostic_route.set(app.window_route.clone());
                 app.window_route.note("egui created scratch root", "startup");
@@ -3546,12 +3638,19 @@ impl eframe::App for Desktop {
         }
         let view = self.sync_view(ctx);
         if self.page != Page::Tune || !view.focused || view.hidden || view.minimized || view.closing {
-            if self.tuning.has_live() || self.tuning.validation.active() { self.tuning.stop(); }
+            if self.sim_preview.take().is_some() || self.tuning.has_live() || self.tuning.validation.active() { self.tuning.stop(); }
         }
         if view.hidden || view.minimized {
             return;
         }
         let now = Instant::now();
+        if let Some(next) = self.sim_preview {
+            if now >= next {
+                self.tuning.practice(now);
+                self.sim_preview = Some(now + Duration::from_millis(200));
+            }
+            ctx.request_repaint_after(self.sim_preview.unwrap_or(now).saturating_duration_since(now));
+        }
         if let Err(error) = self.tuning.poll(ctx, now) { self.notice = error.into(); }
         let (link, reading, expires) = if view.active() {
             if let Some(replay) = &mut self.replay {
@@ -3565,6 +3664,12 @@ impl eframe::App for Desktop {
             ctx.request_repaint_after(expires - now);
         }
 
+        if self.input_demo {
+            egui::TopBottomPanel::top("simulation").show(ctx, |ui| {
+                ui.strong(if self.recording.is_some() { "SIMULATION · Local replay · Temporary profile" }
+                    else { "SIMULATION · Synthetic data · Temporary profile" });
+            });
+        }
         self.navigation(ctx, ctx.input(|input| input.screen_rect().width() < 760.));
         if !self.notice.is_empty() {
             egui::TopBottomPanel::bottom("notice")
@@ -3898,6 +4003,33 @@ mod profile_tests {
         assert_eq!(saved[0].monitor, path);
         assert_eq!(saved[0].destination, "11");
         assert!(app.registered_keys.is_none() && app.input_task.is_none());
+    }
+
+    #[test]
+    fn simulation_controls_use_no_device_or_os_workers() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path().join("absent"), temp.path().join("empty"), true);
+        let ctx = egui::Context::default();
+        let mut app = Desktop::new(&ctx, paths, PathBuf::new(), true, false);
+        assert!(app.wizard.simulated);
+        click_control(&ctx, "Set up & validate radar", |ui, ctx| app.devices(ui, ctx));
+        assert!(app.wizard.open && app.wizard.simulated);
+        assert_eq!(app.wizard.port, "simulation");
+        click_control(&ctx, "Close setup", |ui, ctx| app.devices(ui, ctx));
+        click_control(&ctx, "Find cameras", |ui, ctx| app.camera_settings(ui, ctx));
+        assert_eq!(app.cameras.len(), 1);
+        app.profile.set("camera_device", app.cameras[0].0.clone());
+        click_control(&ctx, "Test camera", |ui, ctx| app.camera_settings(ui, ctx));
+        assert!(app.notice.contains("Simulation"));
+        app.begin_camera_task(&ctx, CameraSetup::Permission);
+        assert!(app.notice.contains("no camera permission"));
+        click_control(&ctx, "USB-C", |ui, ctx| app.monitors(ui, ctx));
+        assert_eq!(app.simulated_input, 1);
+        app.prefs.tray = true;
+        app.apply_tray();
+        assert!(app.input_task.is_none() && app.camera_task.is_none() && app.live.is_none());
+        assert!(app.tray.is_none() && app.registered_keys.is_none() && app.sharing.is_none());
+        assert!(!app.paths.root.exists());
     }
 
     #[test]

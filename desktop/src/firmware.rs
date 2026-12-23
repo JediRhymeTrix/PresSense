@@ -140,6 +140,11 @@ pub struct Inspect {
 }
 
 impl Inspect {
+    pub(crate) fn simulated() -> Self {
+        Self { board: Board::S3, state: "pressense".into(), version: Some(env!("CARGO_PKG_VERSION").into()),
+            device: String::new(), usb: String::new(), auto_boot: false }
+    }
+
     pub fn recovery_eligible(&self) -> bool {
         self.state == "pressense" && self.version.as_deref() == Some(env!("CARGO_PKG_VERSION"))
     }

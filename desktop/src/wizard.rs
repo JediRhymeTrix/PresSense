@@ -33,6 +33,7 @@ struct Task {
 
 #[derive(Default)]
 pub struct Wizard {
+    pub simulated: bool,
     pub open: bool,
     pub port: String,
     known: Option<Inspect>,
@@ -64,7 +65,7 @@ impl Wizard {
     }
 
     pub fn start(&mut self, ports: &[String]) {
-        *self = Self::default();
+        *self = Self { simulated: self.simulated, ..Self::default() };
         self.open = true;
         self.started = Some(Instant::now());
         self.log(&format!("PresSense {}; {} {}; {} matching USB data interfaces.",
@@ -86,6 +87,23 @@ impl Wizard {
         let writing = matches!(job, Job::Install { .. });
         let (send, events) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        if self.simulated {
+            let version = env!("CARGO_PKG_VERSION").to_owned();
+            let result = match job {
+                Job::Inspect { .. } => ResultKind::Inspected(Inspect::simulated()),
+                Job::Install { .. } => ResultKind::Installed(Board::S3, firmware::VerifiedWrite { version, manual_reset: false }),
+                Job::Health { .. } => ResultKind::Health(Observed {
+                    target: Some(Board::S3.target().into()), version: Some(version), bridge: Some(true),
+                    radar_mode: Some("ready".into()), reports: Some(2), state: None, device: None,
+                    usb: None, diagnostic: None, error: None, runtime: None, flash_mib: None,
+                }),
+            };
+            self.log("Simulation only. No USB, capture or firmware access.");
+            let _ = send.send(Event::Done(Box::new(Ok(result))));
+            self.task = Some(Task { events, cancel, writing, started: Instant::now() });
+            ctx.request_repaint();
+            return;
+        }
         let pending = Arc::clone(&cancel);
         let repaint = ctx.clone();
         let executable = executable.to_owned();
@@ -388,7 +406,7 @@ impl Wizard {
             }
         }
         ui.collapsing("Setup report", |ui| {
-            let report = format!("PresSense setup\n{}\n", self.messages.join("\n"));
+            let report = format!("{}PresSense setup\n{}\n", if self.simulated { "SIMULATION · " } else { "" }, self.messages.join("\n"));
             if ui.button("Copy redacted report").clicked() {
                 ctx.copy_text(report.clone());
             }
@@ -401,7 +419,7 @@ impl Wizard {
             ui.label("The report excludes USB identifiers, file paths and raw radar readings.");
             ui.add(egui::Label::new(egui::RichText::new(report).monospace()).wrap());
         });
-        if ui.add_enabled(!busy, egui::Button::new("Reset setup tools")).clicked() {
+        if !self.simulated && ui.add_enabled(!busy, egui::Button::new("Reset setup tools")).clicked() {
             self.message = match crate::setup_runtime::reset(root) {
                 Ok(()) => "The app-managed environment was reset. The next check will prepare it again.".into(),
                 Err(error) => error,
@@ -437,6 +455,26 @@ mod tests {
             usb: None, diagnostic: None, error: None, runtime: None, bridge: Some(bridge),
             radar_mode: Some("waiting".into()), reports: Some(reports),
         }
+    }
+
+    #[test]
+    fn simulated_wizard_uses_production_consent_without_a_runtime() {
+        let mut wizard = Wizard { simulated: true, ..Default::default() };
+        let ctx = egui::Context::default();
+        let absent = Path::new("no-device-or-runtime");
+        wizard.start(&["simulation".into()]);
+        wizard.inspect(absent, absent, true, &ctx);
+        wizard.advance();
+        assert!(wizard.known.as_ref().is_some_and(Inspect::recovery_eligible));
+        wizard.install(None, true, absent, absent, &ctx);
+        assert!(!wizard.busy());
+        wizard.recovery_confirmed = true;
+        wizard.install(None, true, absent, absent, &ctx);
+        wizard.advance();
+        assert!(!wizard.write_unresolved && wizard.expected.is_some());
+        wizard.validate(absent, absent, &ctx);
+        wizard.advance();
+        assert_eq!(wizard.health, Some(true));
     }
 
     #[test]

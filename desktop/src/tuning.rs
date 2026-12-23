@@ -29,9 +29,12 @@ pub struct Tuning {
 
 impl Tuning {
     pub fn load(&mut self, paths: &Paths) -> Result<(), String> {
-        self.original = native::read(&paths.profile, 8192)?;
-        let source = self.original.as_deref().unwrap_or(native::DEFAULT_PROFILE.as_bytes());
+        let original = native::read(&paths.profile, 8192)?;
+        let source = original.as_deref().unwrap_or(native::DEFAULT_PROFILE.as_bytes());
         let draft = Draft::load(std::str::from_utf8(source).map_err(|e| e.to_string())?);
+        self.validation.cancel();
+        self.setup.candidate_in_draft = false;
+        self.original = original;
         self.baseline = Some(draft.clone());
         self.draft = Some(draft);
         Ok(())
@@ -53,6 +56,27 @@ impl Tuning {
         if self.fixture_view { return self.frame; }
         self.last_sample.filter(|stamp| now.saturating_duration_since(*stamp) < Duration::from_millis(draft.stale))?;
         self.frame
+    }
+
+    pub fn practice(&mut self, now: Instant) {
+        let strength = [66, 30, 6, 78, 18][self.setup.stage().min(4)];
+        let mut motion = [0; 9];
+        let mut still = [0; 9];
+        motion[2] = strength;
+        still[2] = strength / 2;
+        let frame = Frame { motion, still, presence: crate::telemetry::Presence::Unknown,
+            gate: Some(2), display_ok: false };
+        self.last_sample = Some(now);
+        self.frame = Some(frame);
+        let mut energy = [0; 18];
+        energy[..9].copy_from_slice(&motion);
+        energy[9..].copy_from_slice(&still);
+        self.setup.sample(now, crate::calibration::Energy(energy));
+        self.setup.finish(now);
+        if let (Some(saved), Some(draft)) = (&self.baseline, &self.draft) {
+            self.comparison.saved.update(saved, Some((now, frame)), now);
+            self.comparison.draft.update(draft, Some((now, frame)), now);
+        }
     }
 
     pub fn fit_in_draft(&mut self) {

@@ -59,6 +59,7 @@ pub struct Validation {
     pub frozen: Option<Draft>,
     pub review: Option<Review>,
     pub accepted: bool,
+    practice: bool,
     pub message: String,
 }
 
@@ -69,7 +70,39 @@ impl Validation {
         *self = Self::default();
     }
 
+    pub fn practice_review(&mut self, agent: &Path, saved: &Draft, draft: &Draft) -> Result<(), String> {
+        self.cancel();
+        self.practice = true;
+        self.frozen = Some(draft.clone());
+        let directory = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let trace = directory.path().join("practice.replay");
+        let times = [0, 4000, 8000, 73000, 77000];
+        let mut file = File::create(&trace).map_err(|e| e.to_string())?;
+        writeln!(file, "# SYNTHETIC guided practice").map_err(|e| e.to_string())?;
+        // Different from fitting samples. Preserve the engineering frame envelope.
+        for (phase, energy) in [68u8, 29, 2, 72].into_iter().enumerate() {
+            let mut report = hex::decode("f4f3f2f1230001aa038c003f98002d9600080802043f0a071404070100012d0e050707080603015500f8f7f6f5")
+                .map_err(|e| e.to_string())?;
+            report[19..37].fill(0);
+            report[21] = energy;
+            report[30] = energy / 2;
+            let bytes = hex::encode(report);
+            for time in (times[phase]..times[phase + 1]).step_by(200) {
+                writeln!(file, "{time} {bytes}").map_err(|e| e.to_string())?;
+            }
+        }
+        writeln!(file, "{} tick", times[4]).map_err(|e| e.to_string())?;
+        drop(file);
+        self.review = Some(Review {
+            saved: evaluate(saved, times, &replay(agent, directory.path(), &trace, saved)?)?,
+            draft: evaluate(draft, times, &replay(agent, directory.path(), &trace, draft)?)?,
+        });
+        self.message = "Synthetic review only. Approval requires a new live verification session.".into();
+        Ok(())
+    }
+
     pub fn start(&mut self, agent: &Path, port: &str, draft: Draft) -> Result<(), String> {
+        if native::simulation_active() { return Err("Live capture is unavailable in simulation.".into()); }
         self.cancel();
         let directory = tempfile::tempdir().map_err(|e| e.to_string())?;
         let output = File::create(directory.path().join("holdout.replay")).map_err(|e| e.to_string())?;
@@ -157,7 +190,7 @@ impl Validation {
     }
 
     pub fn approves(&self, draft: &Draft) -> bool {
-        self.accepted && self.frozen.as_ref() == Some(draft)
+        !self.practice && self.accepted && self.frozen.as_ref() == Some(draft)
             && self.review.as_ref().is_some_and(Review::passed)
     }
 }
