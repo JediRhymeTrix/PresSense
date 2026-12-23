@@ -83,6 +83,9 @@ impl Tuning {
         if !source.concrete() || source.verified.is_none() || self.validation.active() {
             return Err("A fresh learned verification requires a validated live bridge and an idle recorder.".into());
         }
+        if !self.live.as_ref().is_some_and(|(live, _, _)| live.launch_route().port == source.port) {
+            return Err("The selected bridge changed since this preview started. Connect it and capture all four postures again.".into());
+        }
         // Recheck the reader's inbox, not the rendered button's frame. A Lost,
         // reattach or expired sample may have arrived during this UI frame.
         let changed = "Radar changed or expired before verification started. Reconnect and collect a fresh capture set.";
@@ -462,7 +465,8 @@ mod ordered_preview_capture {
             let mut draft = Draft::load("");
             draft.stale = 2000;
             tune.draft = Some(draft.clone());
-            let live = Live::control_fixture(&Preferences::default(), "Preview only", &folder.path().join("sink"));
+            let prefs = Preferences { port: "verified-bridge".into(), ..Default::default() };
+            let live = Live::control_fixture(&prefs, "Preview only", &folder.path().join("sink"));
             let now = Instant::now();
             let epoch;
             {
@@ -476,6 +480,10 @@ mod ordered_preview_capture {
             tune.last_sample = Some(now);
             tune.live = Some((live, folder, draft));
             assert!(tune.ready_to_freeze(), "would be enabled when initially drawn");
+            let source = Source { port: "verified-bridge".into(), verified: Some(("esp32s3".into(), "1".into())) };
+            let mismatched = Source { port: "other-verified-bridge".into(), ..source.clone() };
+            assert!(tune.start_learned_holdout(&paths, mismatched).unwrap_err().contains("selected bridge changed"));
+            assert!(tune.has_live() && !tune.validation.active() && !tune.validation.learned_mode());
             {
                 let mut inbox = tune.live.as_ref().unwrap().0.inbox.lock().unwrap();
                 let changed = Instant::now();
@@ -485,7 +493,6 @@ mod ordered_preview_capture {
                     assert!(inbox.accept(epoch, changed, Event::Sample(frame(0))));
                 }
             }
-            let source = Source { port: "verified-bridge".into(), verified: Some(("esp32s3".into(), "1".into())) };
             let result = tune.start_learned_holdout(&paths, source);
             assert!(result.unwrap_err().contains("changed or expired"));
             assert!(tune.has_live() && !tune.validation.active() && !tune.validation.learned_mode());
@@ -591,3 +598,4 @@ mod ordered_preview_capture {
         }
     }
 }
+
