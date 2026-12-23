@@ -140,6 +140,10 @@ pub struct Inspect {
 }
 
 impl Inspect {
+    pub fn recovery_eligible(&self) -> bool {
+        self.state == "pressense" && self.version.as_deref() == Some(env!("CARGO_PKG_VERSION"))
+    }
+
     pub fn installed(&self) -> Option<semver::Version> {
         self.version.as_deref().and_then(|value| semver::Version::parse(value.trim_start_matches('v')).ok())
     }
@@ -238,6 +242,7 @@ pub fn program(
     known: &Inspect,
     package: &Path,
     signed: Option<&Candidate>,
+    recovery: bool,
     cancel: &AtomicBool,
     report: &mut dyn FnMut(&str),
 ) -> Result<VerifiedWrite, String> {
@@ -248,6 +253,9 @@ pub fn program(
     }
     if let Some(installed) = &known.version {
         args.extend(["--expected-version", installed]);
+    }
+    if recovery && (!known.recovery_eligible() || signed.is_some()) {
+        return Err("Recovery needs the identified same-version PresSense board and its bundled image.".into());
     }
     let image;
     let checksum;
@@ -273,9 +281,10 @@ pub fn program(
         if known.state != "pressense" {
             args.push("--initial-install");
         }
-        operation = "provision";
+        operation = if recovery { "recover" } else { "provision" };
     }
-    let result = request(python, operation, &args, Duration::from_secs(175), cancel, Some(report))?;
+    let timeout = Duration::from_secs(if recovery { 240 } else { 175 });
+    let result = request(python, operation, &args, timeout, cancel, Some(report))?;
     if result.version.as_deref() != Some(version.as_str())
         || result.target.as_deref() != Some(known.board.target()) || result.flash_mib != Some(4)
     {
@@ -308,4 +317,26 @@ pub fn contract_test(
         "The packaged Espressif API contract test failed.")?;
     println!("Pinned Espressif firmware API contract passed for both targets");
     Ok(())
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_requires_the_exact_bundled_presense_version() {
+        let mut inspected = Inspect {
+            board: Board::S3, state: "pressense".into(),
+            version: Some(env!("CARGO_PKG_VERSION").into()), device: String::new(),
+            usb: String::new(), auto_boot: true,
+        };
+        assert!(inspected.recovery_eligible());
+        inspected.version = Some(format!("v{}", env!("CARGO_PKG_VERSION")));
+        assert!(!inspected.recovery_eligible());
+        inspected.version = Some(env!("CARGO_PKG_VERSION").into());
+        for state in ["blank", "foreign"] {
+            inspected.state = state.into();
+            assert!(!inspected.recovery_eligible());
+        }
+    }
 }

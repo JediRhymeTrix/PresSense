@@ -9,7 +9,7 @@ use crate::{firmware::{self, Board, Inspect, Observed}, native, setup_runtime::A
 
 enum Job {
     Inspect { port: String, auto: bool },
-    Install { port: String, known: Inspect, signed: Option<Candidate> },
+    Install { port: String, known: Inspect, signed: Option<Candidate>, recovery: bool },
     Health { port: String },
 }
 
@@ -45,6 +45,7 @@ pub struct Wizard {
     bridge_missing: bool,
     write_unresolved: bool,
     confirmed: bool,
+    recovery_confirmed: bool,
     health: Option<bool>,
 }
 
@@ -101,10 +102,10 @@ impl Wizard {
                 match job {
                     Job::Inspect { port, auto } => firmware::inspect(&python, &port, auto, &pending, &mut report)
                         .map(ResultKind::Inspected),
-                    Job::Install { port, known, signed } => {
+                    Job::Install { port, known, signed, recovery } => {
                         let files = assets.stage_firmware(known.board)?;
                         report("Verified selected firmware resources. Rechecking this chip, flash size and factory state.");
-                        let write = firmware::program(&python, &port, &known, files.path(), signed.as_ref(), &pending, &mut report)?;
+                        let write = firmware::program(&python, &port, &known, files.path(), signed.as_ref(), recovery, &pending, &mut report)?;
                         Ok(ResultKind::Installed(known.board, write))
                     }
                     Job::Health { port } => firmware::health(&python, &port, &pending, &mut report).map(ResultKind::Health),
@@ -126,6 +127,7 @@ impl Wizard {
         self.expected = None;
         self.health = None;
         self.confirmed = false;
+        self.recovery_confirmed = false;
         self.manual_boot = true;
         self.message = "Preparing tools and reading the ROM. No firmware is written in this step.".into();
         self.log(if auto { "Read-only ROM inspection requested with automatic BOOT entry." }
@@ -138,25 +140,32 @@ impl Wizard {
             return;
         }
         self.confirmed = false;
+        self.recovery_confirmed = false;
         self.health = None;
         self.message = "Waiting for a new bridge heartbeat and fresh LD2410C reports.".into();
         self.log("Expected a matching bridge heartbeat and at least two fresh engineering reports.");
         self.run(Job::Health { port: self.port.clone() }, executable, root, ctx);
     }
 
-    fn install(&mut self, candidate: Option<Candidate>, executable: &Path, root: &Path, ctx: &egui::Context) {
-        if !self.confirmed || self.port.is_empty() {
+    fn install(&mut self, candidate: Option<Candidate>, recovery: bool, executable: &Path, root: &Path, ctx: &egui::Context) {
+        let authorized = if recovery {
+            self.recovery_confirmed && candidate.is_none() &&
+                self.known.as_ref().is_some_and(Inspect::recovery_eligible)
+        } else { self.confirmed };
+        if !authorized || self.port.is_empty() || self.busy() {
             return;
         }
         let Some(known) = self.known.take() else { return };
         self.write_unresolved = true;
         self.health = None;
         self.confirmed = false;
+        self.recovery_confirmed = false;
         self.message = "Writing and verifying firmware. Keep the USB data cable connected.".into();
         let version = candidate.as_ref().map(|item| item.version.to_string())
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").into());
-        self.log(&format!("Owner confirmed write to {}. Expected readback {version}.", known.board.label()));
-        self.run(Job::Install { port: self.port.clone(), known, signed: candidate }, executable, root, ctx);
+        self.log(&format!("Owner confirmed {} on {}. Expected readback {version}.",
+            if recovery { "same-version recovery" } else { "write" }, known.board.label()));
+        self.run(Job::Install { port: self.port.clone(), known, signed: candidate, recovery }, executable, root, ctx);
     }
 
     pub fn advance(&mut self) {
@@ -183,7 +192,7 @@ impl Wizard {
                     error
                 }
                 Ok(ResultKind::Inspected(known)) => {
-                    let message = format!("ROM verified {} · 4 MiB · {}.", known.board.label(),
+                    let message = format!("ROM verified {} · 4 MiB · {}. ROM identification does not verify a running heartbeat. If BOOT is active, tap RESET without holding BOOT before Validate.", known.board.label(),
                         match (known.state.as_str(), &known.version) {
                             ("pressense", Some(version)) => format!("installed PresSense {version}"),
                             ("blank", _) => "blank factory app".into(),
@@ -203,7 +212,7 @@ impl Wizard {
                     if write.manual_reset {
                         format!("Firmware {version} passed flash readback. Automatic restart failed. Tap RESET without holding BOOT, then validate the bridge and radar. No rewrite is needed.")
                     } else {
-                        format!("Firmware {version} passed flash readback. Reconnect the radar safely, then validate.")
+                        format!("Firmware {version} passed flash readback. If the board is still in BOOT mode, tap RESET. Reconnect the radar safely, then select Validate bridge & radar.")
                     }
                 }
                 Ok(ResultKind::Health(observed)) => self.health_result(observed),
@@ -271,6 +280,7 @@ impl Wizard {
             if previous != self.port || *refresh {
                 self.known = None;
                 self.confirmed = false;
+                self.recovery_confirmed = false;
                 self.health = None;
                 self.message.clear();
                 if previous != self.port {
@@ -348,6 +358,7 @@ impl Wizard {
                 "foreign" => "Initial install replaces the existing factory firmware. Copy it with its own tools first if you need to preserve it.",
                 _ => "An update replaces only the PresSense factory app. The layout and current version are verified again.",
             });
+            let recovery_available = known.recovery_eligible();
             if begun || signed_available {
                 ui.add_enabled(!busy, egui::Checkbox::new(&mut self.confirmed,
                     "I confirm this board and firmware write. The radar is disconnected and the USB connection is secure."));
@@ -357,12 +368,23 @@ impl Wizard {
             if begun && ui.add_enabled(self.confirmed && selected && !busy,
                 egui::Button::new(format!("Write bundled {bundled}"))).clicked()
             {
-                self.install(None, executable, root, ctx);
+                self.install(None, false, executable, root, ctx);
             }
             if signed_available && ui.add_enabled(self.confirmed && selected && !busy,
                 egui::Button::new("Apply verified signed update")).clicked()
             {
-                self.install(signed.take(), executable, root, ctx);
+                self.install(signed.take(), false, executable, root, ctx);
+            }
+            if recovery_available {
+                ui.collapsing("Advanced firmware recovery", |ui| {
+                    ui.label("Rewrites only the matching factory app. A working bridge with no fresh radar reports can still have a wiring or radar-mode problem.");
+                    ui.add_enabled(!busy, egui::Checkbox::new(&mut self.recovery_confirmed,
+                        "I confirm a same-version recovery write to this board. The radar is disconnected and USB is secure."));
+                    if ui.add_enabled(self.recovery_confirmed && selected && !busy,
+                        egui::Button::new("Reflash current firmware")).clicked() {
+                        self.install(None, true, executable, root, ctx);
+                    }
+                });
             }
         }
         ui.collapsing("Setup report", |ui| {
@@ -386,6 +408,7 @@ impl Wizard {
             };
             self.known = None;
             self.confirmed = false;
+            self.recovery_confirmed = false;
         }
         use_port
     }
@@ -426,6 +449,17 @@ mod tests {
         assert!(wizard.port.is_empty() && !wizard.busy());
         wizard.start(&[]);
         assert!(wizard.port.is_empty() && !wizard.busy());
+    }
+
+    #[test]
+    fn recovery_requires_a_separate_confirmation_and_identified_board() {
+        let mut wizard = Wizard { port: "fixture".into(), confirmed: true, ..Wizard::default() };
+        let ctx = egui::Context::default();
+        wizard.install(None, true, Path::new("unreachable"), Path::new("unreachable"), &ctx);
+        assert!(!wizard.busy() && !wizard.write_unresolved);
+        wizard.recovery_confirmed = true;
+        wizard.install(None, true, Path::new("unreachable"), Path::new("unreachable"), &ctx);
+        assert!(!wizard.busy() && !wizard.write_unresolved);
     }
 
     #[test]

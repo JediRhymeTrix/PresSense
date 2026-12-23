@@ -239,10 +239,14 @@ def installed_state(esp, target):
     return "pressense", installed
 
 
-def update_policy(esp, target, offered, initial, full_install, expected=None):
+def update_policy(esp, target, offered, initial, full_install, expected=None, recovery=False):
     state, installed = installed_state(esp, target)
     if expected is not None and [state, installed] != expected:
         raise Refused("The installed firmware changed after inspection. Identify the board again.")
+    if recovery:
+        if initial or not full_install or expected != ["pressense", offered] or state != "pressense" or installed != offered:
+            raise Refused("Recovery requires the identified PresSense version and exactly matching bundled firmware.")
+        return state
     if state == "blank":
         if initial and full_install:
             return state
@@ -346,9 +350,15 @@ def maintenance(esptool, opened, port_check, operation, target=None, version=Non
     if expected_device is not None and device_key(esp, expected_device.split(".")[0]) != expected_device:
         raise Refused("A different physical chip answered after inspection. No flash was written.")
     diagnostic.mark("factory_read")
-    state = update_policy(esp, target, version, initial, len(images) == len(FILES), expected_state)
+    recovery = operation == "recover"
+    if recovery and not expected_device:
+        raise Refused("Identify the physical chip before requesting recovery.")
+    full_install = len(images) == len(FILES)
+    if recovery:
+        full_install = set(images) == {0, PARTITION_OFFSET, APP_OFFSET}
+    state = update_policy(esp, target, version, initial, full_install, expected_state, recovery)
     # Existing PresSense installs use an app-only write even if the bundle contains all images.
-    if operation == "provision" and state == "pressense":
+    if operation in ("provision", "recover") and state == "pressense":
         images = {APP_OFFSET: images[APP_OFFSET]}
     diagnostic.mark("usb_recheck")
     port_check()
@@ -365,6 +375,8 @@ def maintenance(esptool, opened, port_check, operation, target=None, version=Non
         readback = stub.read_flash(APP_OFFSET, 256)
         if image_identity(readback) != (TARGETS[target][0], PROJECT, version):
             raise Refused("The write returned, but the app descriptor failed readback. Keep the board in BOOT mode and check the package.")
+        if recovery and stub.read_flash(APP_OFFSET, len(images[APP_OFFSET])) != images[APP_OFFSET]:
+            raise Refused("The recovery app bytes failed readback. Identify the board before retrying.")
         diagnostic.write_state = "verified"
         if reset:
             diagnostic.mark("restart")
@@ -431,7 +443,7 @@ def health_stream(opened, read_window=6.0):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("probe", "inspect", "install", "provision", "update", "health", "runtime-check"))
+    parser.add_argument("operation", choices=("probe", "inspect", "install", "provision", "update", "recover", "health", "runtime-check"))
     parser.add_argument("--port")
     parser.add_argument("--target", choices=TARGETS)
     parser.add_argument("--package", type=Path)
@@ -451,11 +463,11 @@ def main():
     diagnostic.mark("package")
     try:
         version, images = None, None
-        write = args.operation in ("install", "update", "provision")
+        write = args.operation in ("install", "update", "provision", "recover")
         if write:
             if not args.confirm_write or not args.target:
                 raise Refused("Confirm the selected target and explicit firmware write.")
-            if args.operation in ("install", "provision") and args.package:
+            if args.operation in ("install", "provision", "recover") and args.package:
                 version, images = read_package(args.package, args.target)
             elif args.operation == "update" and args.image and args.version and args.sha256:
                 version = args.version
@@ -484,7 +496,7 @@ def main():
         if not args.port or args.port.startswith("-"):
             raise Refused("Select the native USB data port in Setup.")
         expected_state = None
-        if args.operation == "provision" or (args.operation == "update" and args.expected_device):
+        if args.operation in ("provision", "recover") or (args.operation == "update" and args.expected_device):
             if not args.expected_device or not re.fullmatch(r"[a-f0-9]{32}\.[a-f0-9]{64}", args.expected_device):
                 raise Refused("Identify the chip in Setup before confirming a firmware write.")
             if not args.expected_usb or not re.fullmatch(r"[a-f0-9]{64}", args.expected_usb):
@@ -492,6 +504,8 @@ def main():
             if not args.expected_state or ((args.expected_state == "pressense") != bool(args.expected_version)):
                 raise Refused("Inspect the installed firmware in Setup before confirming a firmware write.")
             expected_state = [args.expected_state, args.expected_version]
+            if args.operation == "recover" and (args.initial_install or expected_state != ["pressense", version]):
+                raise Refused("Recovery requires the same installed PresSense version as the verified bundle.")
         diagnostic.mark("usb_select")
         identity = selected_port(list_ports.comports(), args.port)
         if expected_state is not None and usb_key(identity, args.expected_device.split(".")[0]) != args.expected_usb:
