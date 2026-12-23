@@ -217,11 +217,37 @@ impl TrayStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MonitoringMenu { Stopped, Paused, Running }
+
+impl MonitoringMenu {
+    pub fn from_live(live: bool, paused: bool) -> Self {
+        if !live { Self::Stopped } else if paused { Self::Paused } else { Self::Running }
+    }
+
+    pub fn action(self) -> &'static str {
+        match self {
+            Self::Stopped => "Start monitoring",
+            Self::Paused => "Resume monitoring",
+            Self::Running => "Pause monitoring",
+        }
+    }
+
+    fn status(self) -> &'static str {
+        match self {
+            Self::Stopped => "Monitoring stopped",
+            Self::Paused => "Monitoring paused",
+            Self::Running => "Monitoring active",
+        }
+    }
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 pub struct Tray {
     native: tray_icon::TrayIcon,
     status: std::cell::Cell<TrayStatus>,
-    pause: tray_icon::menu::CheckMenuItem,
+    monitoring_label: tray_icon::menu::MenuItem,
+    pause: tray_icon::menu::MenuItem,
     camera: tray_icon::menu::CheckMenuItem,
     inputs: tray_icon::menu::Submenu,
     feedback: std::cell::Cell<bool>,
@@ -276,13 +302,8 @@ impl Tray {
             TrayIconBuilder,
         };
         let menu = Menu::new();
-        let pause = CheckMenuItem::with_id(
-            "pressense.pause",
-            "Pause presence monitoring",
-            true,
-            false,
-            None,
-        );
+        let monitoring_label = MenuItem::new(MonitoringMenu::Stopped.status(), false, None);
+        let pause = MenuItem::with_id("pressense.pause", MonitoringMenu::Stopped.action(), true, None);
         let camera = CheckMenuItem::with_id(
             "pressense.camera",
             "Use camera for presence checks",
@@ -293,6 +314,7 @@ impl Tray {
         let inputs = Submenu::new("Switch monitor input", false);
         menu.append_items(&[
             &MenuItem::with_id("pressense.open", "Open PresSense", true, None),
+            &monitoring_label,
             &pause,
             &camera,
             &MenuItem::with_id("pressense.camera.settings", "Camera settings…", true, None),
@@ -312,6 +334,7 @@ impl Tray {
             .map(|native| Self {
                 native,
                 status: std::cell::Cell::new(status),
+                monitoring_label,
                 pause,
                 camera,
                 inputs,
@@ -322,7 +345,10 @@ impl Tray {
     }
 
     #[cfg(any(windows, target_os = "macos"))]
-    pub fn set_inputs(&self, epoch: u64, routes: &crate::inputs::Targets) -> Result<(), String> {
+    pub fn set_inputs(&self, epoch: u64, routes: &crate::inputs::Targets,
+        keys: &std::collections::BTreeMap<String, String>, discovery: &crate::inputs::Discovery,
+    ) -> Result<(), String> {
+        use crate::{inputs, shortcuts::action_label};
         use tray_icon::menu::MenuItem;
         for index in (0..self.inputs.items().len()).rev() {
             self.inputs.remove_at(index);
@@ -330,10 +356,22 @@ impl Tray {
         for (slot, route) in routes.iter().enumerate().filter(|(_, route)| route.active()) {
             self.inputs.append(&MenuItem::with_id(
                 format!("pressense.input.{epoch}.{slot}"),
-                route.label.trim().replace('&', "&&"),
-                true,
+                action_label(route.label.trim(), keys, inputs::BINDINGS[slot].0).replace('&', "&&"),
+                !discovery.blocks_switch(route.monitor.trim()),
                 None,
             )).map_err(|error| error.to_string())?;
+        }
+        if cfg!(windows) {
+            for (slot, route) in routes.iter().enumerate().filter(|(slot, _)| inputs::cycle_owner(routes, *slot) == Some(*slot)) {
+                if let Some(label) = inputs::cycle_label(routes, slot) {
+                    let id = inputs::SLOTS + slot;
+                    self.inputs.append(&MenuItem::with_id(
+                        format!("pressense.cycle.{epoch}.{slot}"),
+                        action_label(&label, keys, inputs::BINDINGS[id].0).replace('&', "&&"),
+                        !discovery.blocks_switch(route.monitor.trim()), None,
+                    )).map_err(|error| error.to_string())?;
+                }
+            }
         }
         let setup = if routes.iter().any(crate::inputs::Target::active) {
             "Manage input targets..."
@@ -347,7 +385,9 @@ impl Tray {
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
-    pub fn set_inputs(&self, _: u64, _: &crate::inputs::Targets) -> Result<(), String> {
+    pub fn set_inputs(&self, _: u64, _: &crate::inputs::Targets,
+        _: &std::collections::BTreeMap<String, String>, _: &crate::inputs::Discovery,
+    ) -> Result<(), String> {
         Ok(())
     }
 
@@ -377,7 +417,10 @@ impl Tray {
     pub fn feedback(&self, _: bool) {}
 
     #[cfg(any(windows, target_os = "macos"))]
-    pub fn status(&self, paused: bool, camera: bool, configured: &str) {
+    pub fn status(&self, monitoring: MonitoringMenu, can_start: bool, camera: bool, configured: &str,
+        keys: &std::collections::BTreeMap<String, String>,
+    ) {
+        use crate::shortcuts::action_label;
         let mut lines = configured.lines();
         let single = lines.next().filter(|_| lines.next().is_none());
         if let Ok(mut rate) = self.configured_rate.try_borrow_mut() {
@@ -385,14 +428,16 @@ impl Tray {
                 .map(|(_, timing)| timing).filter(|timing| timing.len() <= 58)
                 .unwrap_or_default().to_string();
         }
-        self.pause.set_checked(paused);
+        self.monitoring_label.set_text(monitoring.status());
+        self.pause.set_enabled(can_start || monitoring != MonitoringMenu::Stopped);
+        self.camera.set_text(action_label("Use camera for presence checks", keys, "camera_master"));
         self.camera.set_checked(camera);
         let status = TrayStatus {
-            monitoring: !paused,
+            monitoring: monitoring == MonitoringMenu::Running,
             camera_enabled: camera,
         };
         self.set_status_icon(status);
-        self.pause.set_text(if paused { "Start / resume monitoring" } else { "Pause monitoring" });
+        self.pause.set_text(action_label(monitoring.action(), keys, "pause"));
         self.update_tooltip(status);
     }
 
@@ -411,7 +456,9 @@ impl Tray {
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
-    pub fn status(&self, _: bool, _: bool, _: &str) {}
+    pub fn status(&self, _: MonitoringMenu, _: bool, _: bool, _: &str,
+        _: &std::collections::BTreeMap<String, String>,
+    ) {}
 
     #[cfg(not(any(windows, target_os = "macos")))]
     pub fn open() -> Result<Self, String> {
@@ -543,5 +590,20 @@ mod tray_tests {
             }
         }
         assert_eq!(TrayStatus::default().pixels(), TrayStatus { monitoring: false, camera_enabled: false }.pixels());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn monitoring_menu_separates_current_status_and_action() {
+    for (live, paused, status, action) in [
+        (false, false, "Monitoring stopped", "Start monitoring"),
+        (false, true, "Monitoring stopped", "Start monitoring"),
+        (true, true, "Monitoring paused", "Resume monitoring"),
+        (true, false, "Monitoring active", "Pause monitoring"),
+    ] {
+        let menu = MonitoringMenu::from_live(live, paused);
+        assert_eq!(menu.status(), status);
+        assert_eq!(menu.action(), action);
     }
 }

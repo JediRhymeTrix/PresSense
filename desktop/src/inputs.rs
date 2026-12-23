@@ -142,6 +142,25 @@ pub fn bindings(base: &BTreeMap<String, String>, targets: &Targets) -> BTreeMap<
     combined
 }
 
+pub fn cycle_owner(targets: &Targets, slot: usize) -> Option<usize> {
+    let members = group(targets, slot);
+    let owner = members.iter().copied().find(|&i| !targets[i].cycle_shortcut.trim().is_empty())
+        .or_else(|| if members.len() == 2 { members.first().copied() } else { None })?;
+    cycle_order(targets, owner).ok()?;
+    Some(owner)
+}
+
+pub fn cycle_label(targets: &Targets, owner: usize) -> Option<String> {
+    let _ = cycle_order(targets, owner).ok()?;
+    let members = group(targets, owner);
+    let labels: Vec<_> = members.iter().map(|&i| targets[i].label.trim()).collect();
+    Some(if let [first, second] = labels.as_slice() {
+        format!("Quick switch: {first} ↔ {second}")
+    } else {
+        format!("Cycle inputs: {}", labels.join(" → "))
+    })
+}
+
 pub fn selected(targets: &Targets, epoch: u64, event_epoch: u64, slot: usize) -> Option<&Target> {
     if epoch != event_epoch {
         return None;
@@ -151,9 +170,16 @@ pub fn selected(targets: &Targets, epoch: u64, event_epoch: u64, slot: usize) ->
 
 #[cfg(any(windows, target_os = "macos", test))]
 pub fn menu_action(id: &str) -> Option<(u64, usize)> {
-    let (epoch, slot) = id.strip_prefix("pressense.input.")?.split_once('.')?;
+    let (route, offset) = if let Some(route) = id.strip_prefix("pressense.input.") {
+        (route, 0)
+    } else if cfg!(windows) {
+        (id.strip_prefix("pressense.cycle.")?, SLOTS)
+    } else {
+        return None;
+    };
+    let (epoch, slot) = route.split_once('.')?;
     let slot: usize = slot.parse().ok()?;
-    (slot < SLOTS).then_some((epoch.parse().ok()?, slot))
+    (slot < SLOTS).then_some((epoch.parse().ok()?, slot + offset))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -260,6 +286,7 @@ pub fn availability(agent: &Path, target: &Target) -> Result<String, String> {
 pub struct Discovery {
     pub monitors: Vec<(String, String)>,
     pub scanned: String,
+    pub switch_blocked: bool,
     pub choices: Vec<(String, String)>,
     pub pending: Option<String>,
     monitor_result: Option<Result<(), String>>,
@@ -271,6 +298,10 @@ impl Discovery {
         self.monitor_result = Some(result.map(|listing| {
             self.monitors = monitors(&listing);
         }));
+    }
+
+    pub fn blocks_switch(&self, path: &str) -> bool {
+        self.switch_blocked && self.scanned.eq_ignore_ascii_case(path)
     }
 
     pub fn has_monitor(&self, path: &str) -> bool {
@@ -498,6 +529,8 @@ mod tests {
         assert!(!combined.contains_key("input_2"));
         assert_eq!(menu_action("pressense.input.3.0"), Some((3, 0)));
         assert_eq!(menu_action("pressense.input.3.7"), None);
+        assert_eq!(menu_action("pressense.cycle.3.1"), cfg!(windows).then_some((3, SLOTS + 1)));
+        assert_eq!(menu_action("pressense.cycle.3.7"), None);
     }
 
     #[test]
@@ -510,4 +543,35 @@ mod tests {
         assert!(!unique_shortcut("USB-C to DP backup", "USB-C to DP"));
         assert!(!shortcut_name("--help"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn quick_switch_needs_two_distinct_saved_inputs_on_one_monitor() {
+    let mut targets = Targets::default();
+    targets[0] = Target { label: "PC".into(), monitor: "desk".into(), destination: "0F".into(), ..Default::default() };
+    assert_eq!(cycle_owner(&targets, 0), None);
+    targets[1] = Target { label: "Mac".into(), monitor: "desk".into(), destination: "1B".into(), ..Default::default() };
+    assert_eq!(cycle_owner(&targets, 1), Some(0));
+    assert_eq!(cycle_label(&targets, 0).as_deref(), Some("Quick switch: PC ↔ Mac"));
+    targets[1].cycle_shortcut = "Ctrl+F8".into();
+    assert_eq!(cycle_owner(&targets, 0), Some(1));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("monitor-inputs.json");
+    targets[0].shortcut = "Ctrl+F7".into();
+    save(&path, &targets).unwrap();
+    targets[0].shortcut = "Ctrl+F6".into();
+    save(&path, &targets).unwrap();
+    let reloaded = load(&path).unwrap();
+    let registered = bindings(&BTreeMap::new(), &reloaded);
+    assert_eq!(crate::shortcuts::action_label("PC", &registered, BINDINGS[0].0), "PC · Ctrl+F6");
+    assert_eq!(reloaded[1].cycle_shortcut, "Ctrl+F8");
+    targets[1].destination = "0F".into();
+    assert_eq!(cycle_owner(&targets, 0), None);
+
+    let mut scan = Discovery::default();
+    scan.scanned = "desk".into();
+    scan.switch_blocked = true;
+    assert!(scan.blocks_switch("DESK"));
+    assert!(!scan.blocks_switch("other"));
 }

@@ -839,7 +839,7 @@ impl Desktop {
             if self.tray.is_none() {
                 match Tray::open() {
                     Ok(tray) => {
-                        if let Err(error) = tray.set_inputs(self.input_epoch, &self.input_targets) {
+                        if let Err(error) = tray.set_inputs(self.input_epoch, &self.input_targets, self.displayed_shortcuts(), &self.discovery) {
                             self.notice = error;
                         }
                         self.tray = Some(tray);
@@ -855,7 +855,10 @@ impl Desktop {
 
     fn apply_shortcuts(&mut self, ctx: &egui::Context) -> bool {
         let keys = inputs::bindings(&self.prefs.shortcuts, &self.input_targets);
-        self.replace_shortcuts(keys, self.input_epoch, ctx)
+        let applied = self.replace_shortcuts(keys, self.input_epoch, ctx);
+        self.refresh_tray_inputs();
+        self.refresh_tray();
+        applied
     }
 
     fn replace_shortcuts(
@@ -887,7 +890,11 @@ impl Desktop {
                 self.notice = error;
                 match register(&self.active_keys, self.shortcut_epoch) {
                     Ok(previous) => self.registered_keys = previous,
-                    Err(reason) => self.notice.push_str(&format!(" Could not restore previous shortcuts. {reason}")),
+                    Err(reason) => {
+                        self.notice.push_str(&format!(" Could not restore previous shortcuts. {reason}"));
+                        self.refresh_tray_inputs();
+                        self.refresh_tray();
+                    }
                 }
                 false
             }
@@ -920,7 +927,7 @@ impl Desktop {
         self.input_epoch = epoch;
         self.input_report = "Monitor input targets saved on this computer.".into();
         if let Some(tray) = &self.tray {
-            if let Err(error) = tray.set_inputs(epoch, &self.input_targets) {
+            if let Err(error) = tray.set_inputs(epoch, &self.input_targets, self.displayed_shortcuts(), &self.discovery) {
                 self.input_report = error;
             }
         }
@@ -954,8 +961,9 @@ impl Desktop {
         }
         #[cfg(windows)]
         if let Some(owner) = slot.checked_sub(inputs::SLOTS) {
-            if inputs::selected(&self.input_targets, self.input_epoch, epoch, owner)
-                .is_some_and(|target| !target.cycle_shortcut.trim().is_empty())
+            if inputs::selected(&self.input_targets, self.input_epoch, epoch, owner).is_some()
+                && inputs::cycle_owner(&self.input_targets, owner) == Some(owner)
+                && !self.discovery.blocks_switch(self.input_targets[owner].monitor.trim())
             {
                 let targets = self.input_targets.clone();
                 self.input_last_request = Some(Instant::now());
@@ -967,8 +975,42 @@ impl Desktop {
         else {
             return;
         };
+        if self.discovery.blocks_switch(target.monitor.trim()) {
+            self.notice = "Switch unavailable on this monitor. Run a new read-only scan or use the monitor controls.".into();
+            return;
+        }
         self.input_last_request = Some(Instant::now());
         self.input_job(ctx, move |agent| inputs::perform(agent, &target));
+    }
+
+    fn displayed_shortcuts(&self) -> &std::collections::BTreeMap<String, String> {
+        static EMPTY: std::sync::OnceLock<std::collections::BTreeMap<String, String>> = std::sync::OnceLock::new();
+        if self.registered_keys.is_some() { &self.active_keys } else { EMPTY.get_or_init(Default::default) }
+    }
+
+    fn shortcut_label(&self, label: &str, key: &str) -> String {
+        shortcuts::action_label(label, self.displayed_shortcuts(), key)
+    }
+
+    fn monitoring_menu(&self) -> platform::MonitoringMenu {
+        platform::MonitoringMenu::from_live(
+            self.live.as_ref().is_some_and(|agent| !agent.finished.load(Ordering::Acquire)),
+            self.prefs.paused,
+        )
+    }
+
+    fn can_start_from_menu(&self) -> bool {
+        !self.wizard.open && !self.prefs.port.is_empty() && platform::live_supported() && !self.input_demo
+    }
+
+    fn refresh_tray_inputs(&mut self) {
+        if let Some(tray) = &self.tray {
+            if let Err(error) = tray.set_inputs(self.input_epoch, &self.input_targets,
+                self.displayed_shortcuts(), &self.discovery)
+            {
+                self.input_report = error;
+            }
+        }
     }
 
     fn refresh_tray(&self) {
@@ -977,9 +1019,11 @@ impl Desktop {
                 local_profile(&self.paths.profile).unwrap_or_else(|_| DEFAULT_PROFILE.into()),
             );
             tray.status(
-                self.prefs.paused || !self.live.as_ref().is_some_and(|agent| !agent.finished.load(Ordering::Acquire)),
+                self.monitoring_menu(),
+                self.can_start_from_menu(),
                 profile.value("camera_master") == "true",
                 &self.monitor_timing,
+                self.displayed_shortcuts(),
             );
         }
     }
@@ -1155,7 +1199,7 @@ impl Desktop {
 
         let mut master = self.profile.value("camera_master") == "true";
         if ui
-            .checkbox(&mut master, "Use camera for presence checks")
+            .checkbox(&mut master, self.shortcut_label("Use camera for presence checks", "camera_master"))
             .changed()
         {
             self.profile.set("camera_master", master);
@@ -1174,7 +1218,7 @@ impl Desktop {
         ] {
             let mut enabled = self.profile.value(key) == "true";
             if ui
-                .add_enabled(master, egui::Checkbox::new(&mut enabled, label))
+                .add_enabled(master, egui::Checkbox::new(&mut enabled, self.shortcut_label(label, key)))
                 .changed()
             {
                 self.profile.set(key, enabled);
@@ -1362,6 +1406,7 @@ impl Desktop {
         match result {
             Ok(()) => {
                 self.prefs.shortcuts = prefs.shortcuts;
+                self.refresh_tray_inputs();
                 if self.live.take().is_some() {
                     self.start(ctx);
                     if self.live.is_none() {
@@ -1459,13 +1504,13 @@ impl Desktop {
                 ui.add_space(8.);
                 ui.horizontal_wrapped(|ui| {
                     if self.live.is_some() {
-                        let label = if self.prefs.paused { "Resume monitoring" } else { "Pause monitoring" };
-                        if action(ui, label) { self.toggle_presence(ctx); }
+                        let label = self.shortcut_label(self.monitoring_menu().action(), "pause");
+                        if action(ui, &label) { self.toggle_presence(ctx); }
                     } else if demo {
                         if ui.button("Stop demo").clicked() { self.restore(); }
                     } else if self.prefs.port.is_empty() {
                         if action(ui, "Set up radar") { self.navigate(Page::Devices); }
-                    } else if !self.input_demo && platform::live_supported() && action(ui, "Start monitoring") {
+                    } else if !self.input_demo && platform::live_supported() && action(ui, &self.shortcut_label("Start monitoring", "pause")) {
                         self.toggle_presence(ctx);
                     }
                     if self.live.is_none() && !demo && ui.button("Try safe demo").clicked() { self.demo(); }
@@ -1971,18 +2016,14 @@ impl Desktop {
                     self.refresh();
                 }
                 if self.live.is_some() {
-                    let label = if self.prefs.paused {
-                        "Resume presence"
-                    } else {
-                        "Pause presence"
-                    };
+                    let label = self.shortcut_label(self.monitoring_menu().action(), "pause");
                     if ui.button(label).clicked() {
                         self.toggle_presence(ctx);
                     }
                 } else if ui
                     .add_enabled(
                         platform::live_supported(),
-                        egui::Button::new("Start monitoring"),
+                        egui::Button::new(self.shortcut_label("Start monitoring", "pause")),
                     )
                     .clicked()
                 {
@@ -2194,6 +2235,7 @@ impl Desktop {
         muted(ui, "Choose a target slot. Clear the label and save to disable a saved target.");
         ui.strong(if cfg!(windows) { "1. Choose a monitor" } else { "1. Find Shortcuts" });
         let prior_slot = self.input_slot;
+        let keys = self.displayed_shortcuts().clone();
         egui::ComboBox::from_id_salt("monitor-input-slot")
             .selected_text(format!("Target {}", self.input_slot + 1))
             .show_ui(ui, |ui| {
@@ -2202,7 +2244,9 @@ impl Desktop {
                         &mut self.input_slot,
                         slot,
                         if entry.active() {
-                            format!("{} · {}", slot + 1, entry.label.trim())
+                            if entry == &self.input_targets[slot] {
+                                format!("{} · {}", slot + 1, shortcuts::action_label(entry.label.trim(), &keys, inputs::BINDINGS[slot].0))
+                            } else { format!("{} · {}", slot + 1, entry.label.trim()) }
                         } else {
                             format!("Target {}", slot + 1)
                         },
@@ -2344,11 +2388,23 @@ impl Desktop {
             }
             let slot = self.input_slot;
             let saved = &self.input_targets[slot];
-            if ui.add_enabled(!busy && saved.active() && saved == &self.input_draft[slot],
-                egui::Button::new("Switch to saved input")).clicked()
-            {
+            let blocked = self.discovery.blocks_switch(saved.monitor.trim());
+            let ready = !busy && !blocked && saved.active() && saved == &self.input_draft[slot];
+            let label = self.shortcut_label("Switch to saved input", inputs::BINDINGS[slot].0);
+            if ui.add_enabled(ready, egui::Button::new(label)).clicked() {
                 self.switch_input(self.input_epoch, slot, ctx);
             }
+            if cfg!(windows) {
+                if let Some(owner) = inputs::cycle_owner(&self.input_targets, slot) {
+                    if let Some(label) = inputs::cycle_label(&self.input_targets, owner) {
+                        let label = self.shortcut_label(&label, inputs::BINDINGS[inputs::SLOTS + owner].0);
+                        if ui.add_enabled(ready && self.input_targets == self.input_draft, egui::Button::new(label)).clicked() {
+                            self.switch_input(self.input_epoch, inputs::SLOTS + owner, ctx);
+                        }
+                    }
+                }
+            }
+            if blocked { muted(ui, "Switching unavailable until a successful read-only scan."); }
         });
     }
 
@@ -2402,7 +2458,7 @@ impl Desktop {
             ui.strong("Display");
             let mut policy = self.profile.value("away_action").to_owned();
             ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut policy, "sleep".into(), "Sleep & wake");
+                ui.selectable_value(&mut policy, "sleep".into(), self.shortcut_label("Sleep & wake", "away_action"));
                 ui.selectable_value(&mut policy, "os_idle".into(), "OS idle");
                 ui.add_enabled_ui(cfg!(windows), |ui| {
                     ui.selectable_value(&mut policy, "software_shade".into(), "Custom");
@@ -2554,7 +2610,7 @@ impl Desktop {
                 if ui
                     .add_enabled(
                         platform::live_supported(),
-                        egui::Checkbox::new(&mut enabled, label),
+                        egui::Checkbox::new(&mut enabled, self.shortcut_label(label, key)),
                     )
                     .changed()
                 {
@@ -2568,7 +2624,7 @@ impl Desktop {
             if ui
                 .add_enabled(
                     platform::SUPPORTED,
-                    egui::Checkbox::new(&mut lock, "Lock after confirmed absence"),
+                    egui::Checkbox::new(&mut lock, self.shortcut_label("Lock after confirmed absence", "auto_lock_ms")),
                 )
                 .changed()
             {
@@ -2588,11 +2644,7 @@ impl Desktop {
             }
         });
         card(ui, |ui| {
-            let label = if self.prefs.paused || self.live.is_none() {
-                "Resume presence monitoring"
-            } else {
-                "Pause presence monitoring"
-            };
+            let label = self.shortcut_label(self.monitoring_menu().action(), "pause");
             if ui
                 .add_enabled(platform::live_supported(), egui::Button::new(label))
                 .clicked()
@@ -2799,7 +2851,7 @@ impl Desktop {
         if self.paths.portable {
             ui.label(RichText::new("Portable profile").color(colors(ui).mint));
         }
-        let label = if self.prefs.paused { "Resume presence" } else { "Pause presence" };
+        let label = self.shortcut_label(self.monitoring_menu().action(), "pause");
         if self.page != Page::Live && self.live.is_some() && ui.button(label).clicked() {
             self.toggle_presence(ctx);
         }
@@ -2865,7 +2917,7 @@ impl Desktop {
                 app.window_route.note("egui created scratch root", "startup");
                 probe_trace("opening scratch tray");
                 let tray = Tray::open().map_err(std::io::Error::other)?;
-                tray.status(false, false, "");
+                tray.status(platform::MonitoringMenu::Running, true, false, "", &Default::default());
                 app.tray = Some(tray);
                 app.window_route.note("scratch tray ready", "startup");
                 app.tray_probe = Some(TrayProbe {
@@ -3024,7 +3076,8 @@ impl Desktop {
                     else { probe.camera = !probe.camera; }
                     let expected = (!probe.paused, probe.camera);
                     let matched = self.tray.as_ref().is_some_and(|tray| {
-                        tray.status(probe.paused, probe.camera, "");
+                        tray.status(platform::MonitoringMenu::from_live(true, probe.paused), true,
+                            probe.camera, "", &Default::default());
                         tray.probe_status() == expected
                     });
                     if !matched {
@@ -3228,6 +3281,7 @@ impl eframe::App for Desktop {
                 Some(path) if self.input_draft[self.input_slot].monitor != path => "Selection changed. Scan this monitor to see its inputs.".into(),
                 Some(path) => {
                     self.discovery.scanned = path;
+                    self.discovery.switch_blocked = result.is_err();
                     let report = result.unwrap_or_else(|e| e);
                     self.discovery.choices = inputs::choices(&report, true);
                     report
@@ -3235,6 +3289,7 @@ impl eframe::App for Desktop {
                 None => result.unwrap_or_else(|error| error),
             };
             self.notice.clone_from(&self.input_report);
+            self.refresh_tray_inputs();
             self.refresh_tray();
         }
         if let Some(task) = &self.camera_task {

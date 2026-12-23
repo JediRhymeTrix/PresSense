@@ -5,6 +5,13 @@ use eframe::egui;
 
 use crate::{inputs, platform::Action};
 
+pub fn action_label(label: &str, keys: &BTreeMap<String, String>, action: &str) -> String {
+    match keys.get(action).map(|key| key.trim()).filter(|key| !key.is_empty()) {
+        Some(key) => format!("{label} · {key}"),
+        None => label.to_owned(),
+    }
+}
+
 pub const FEATURES: [(&str, &str); 8] = [
     ("pause", "Pause / resume presence monitoring"),
     ("camera_master", "Toggle camera use"),
@@ -643,4 +650,16 @@ mod tests {
         values.remove("input_cycle_1");
         assert_eq!(validate_impl(&values, false).unwrap()[0].0, FEATURES.len());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn labels_use_current_registered_value_and_drop_unbound_hints() {
+    let mut keys = BTreeMap::from([("pause".into(), "Shift+Tab".into())]);
+    assert_eq!(action_label("Pause monitoring", &keys, "pause"), "Pause monitoring · Shift+Tab");
+    keys.insert("pause".into(), "Ctrl+Backtick".into());
+    let encoded = serde_json::to_vec(&keys).unwrap();
+    let keys = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(action_label("Resume monitoring", &keys, "pause"), "Resume monitoring · Ctrl+Backtick");
+    assert_eq!(action_label("Use camera for presence checks", &keys, "camera_master"), "Use camera for presence checks");
 }
