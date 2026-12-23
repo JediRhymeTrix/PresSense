@@ -287,6 +287,16 @@ public:
                      "Windows saver start refused: policy, scope or configured image unavailable.\n");
     }
 
+    void close_system_saver(std::span<const std::string> selected) override {
+        SaverScope scope{*this, selected};
+        WindowsSaverClose saver(check_saver_scope, &scope);
+        SaverCloseEpisode episode; // DisplayFleet owns the one attempt per observed episode.
+        const auto result = episode.confirmed_return(saver, true);
+        std::cerr << (result == SaverCloseResult::dispatched ? "Windows saver close dispatched.\n" :
+                     result == SaverCloseResult::failed ? "Windows saver close failed or timed out.\n" :
+                     "Windows saver close refused: Wallpaper Engine fullscreen saver could not be verified.\n");
+    }
+
     bool sleep_displays() override {
         (void)DefWindowProcW(window_, WM_SYSCOMMAND, SC_MONITORPOWER, 2);
         return true; // Dispatch has no panel acknowledgement.
@@ -1225,6 +1235,9 @@ int screensaver_status() {
               << "\nSaver running: " << report(status.running)
               << "\nSecure resume: " << report(status.secure_resume)
               << '\n' << saver_resume_guidance(status, session_unlocked())
-              << "\nAutomatic saver dismissal unavailable in this build. Use ordinary Windows input.\n";
+              << "\nAutomatic dismissal profile: "
+              << (WindowsSaverClose::close_supported() ? "Wallpaper Engine" : "unsupported")
+              << ". Requires a verified fullscreen saver on an unlocked local console, "
+                 "non-password policy and authorization for all active displays.\n";
     return status.enabled && status.running && status.secure_resume ? 0 : 1;
 }

@@ -54,7 +54,10 @@ In Settings, check the Windows screensaver status before selecting System
 Screensaver. This opt-in mode requires all active outputs to be selected.
 On confirmed Away it can request the signed Windows-configured saver. PresSense
 refuses automatic start if a Windows policy specifies a saver executable.
-Use ordinary Windows input to dismiss the saver. Confirmed Return can request
+On confirmed Return, PresSense can dismiss the verified Wallpaper Engine
+saver on its dedicated fullscreen desktop. This requires an unlocked local
+console, non-password resume policy and all active displays selected. Other
+savers use ordinary Windows input. Confirmed Return can request
 display wake independently when Windows reports the displays off. The configured
 auto-lock delay still applies, and Windows handles sign-in.
 

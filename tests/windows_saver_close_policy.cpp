@@ -26,6 +26,16 @@ struct Fake {
 void check(bool condition) { if (!condition) std::abort(); }
 
 int main() {
+    const RECT screen{-1920, 0, 2560, 1440};
+    const RECT preview{0, 0, 640, 480};
+    check(wallpaper_saver::desktop(L"Screen-saver"));
+    check(!wallpaper_saver::desktop(L"Default"));
+    check(!wallpaper_saver::desktop(L"Winlogon"));
+    check(wallpaper_saver::window(L"WindowsScreenSaverClass", true, WS_POPUP, screen, screen));
+    check(!wallpaper_saver::window(L"WindowsScreenSaverClass", true, WS_POPUP, preview, screen));
+    check(!wallpaper_saver::window(L"WindowsScreenSaverClass", false, WS_POPUP, screen, screen));
+    check(!wallpaper_saver::window(L"WindowsScreenSaverClass", true, WS_CHILD, screen, screen));
+    check(!wallpaper_saver::window(L"WallpaperEnginePreview", true, WS_POPUP, screen, screen));
     WindowsSaverClose adapter(nullptr, nullptr);
     SaverCloseEpisode production;
     check(production.confirmed_return(adapter, false) == SaverCloseResult::skipped);
@@ -61,5 +71,5 @@ int main() {
     check(episode.confirmed_return(timeout, true) == SaverCloseResult::failed);
     check(episode.confirmed_return(timeout, true) == SaverCloseResult::skipped);
     check(timeout.sends == 1);
-    std::cout << "11 fake scenarios and production no-scope refusal passed\n";
+    std::cout << "11 fake scenarios, 8 saver profile checks and production no-scope refusal passed\n";
 }

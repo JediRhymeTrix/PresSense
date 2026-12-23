@@ -342,8 +342,11 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
     // already-qualified verifier but cannot promote a cached Present reading.
     const bool dark = session_display_ == SessionDisplay::off;
     const bool system_saver = defaults_.away_action == AwayAction::system_screensaver;
+    const bool saver_running = system_saver && power_->saver_running();
+    if (system_saver && !saver_running) saver_return_attempted_ = false;
     const auto close_saver = [&] {
-        if (system_saver && !locked_ && !saver_return_attempted_ && power_->saver_running()) {
+        if (system_saver && !locked_ && !just_locked && !saver_return_attempted_ &&
+            power_->supports_wake(selected_) && saver_running) {
             saver_return_attempted_ = true;
             power_->close_system_saver(selected_);
         }
@@ -392,7 +395,6 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
         }
         if (quiet) {
             cancel_saver_candidate();
-            saver_return_attempted_ = false;
             wake_vetoed_ = false;
             if (!dark && !saver_start_attempted_ && power_->supports_wake(selected_)) {
                 const auto decision = check_departure(now);
@@ -401,10 +403,10 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
                     if (decision == CameraDecision::proceed) power_->start_system_saver(selected_);
                 }
             }
-        } else if (confirmed) {
-            saver_start_attempted_ = false;
+        } else if (confirmed || return_evidence) {
+            if (confirmed) saver_start_attempted_ = false;
             if (!dark && !saver_return_attempted_ && power_->supports_wake(selected_) &&
-                power_->saver_running()) {
+                saver_running) {
                 if (report && !saver_positive_) saver_positive_ = now;
                 if (confirmed && saver_positive_ && now - *saver_positive_ >= defaults_.return_ms &&
                     (report || camera_.active()) && camera_allows_return(now, true, false)) {
@@ -412,7 +414,6 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
                     cancel_saver_candidate();
                 }
             } else {
-                if (!power_->saver_running()) saver_return_attempted_ = false;
                 cancel_saver_candidate();
             }
         } else if (!verifying_dark_) {
