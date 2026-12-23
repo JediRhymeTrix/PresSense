@@ -484,6 +484,29 @@ mod tests {
         }
     }
 
+    impl Wizard {
+        pub(crate) fn assert_recovery_armed(&self) {
+            assert!(self.simulated && self.recovery_confirmed && !self.busy());
+            assert!(self.known.as_ref().is_some_and(Inspect::recovery_eligible));
+        }
+
+        pub(crate) fn assert_recovery_cleared(&self) {
+            assert!(!self.recovery_confirmed && !self.confirmed && self.known.is_none());
+        }
+
+        pub(crate) fn replace_simulated_health_with_heartbeat_only(&mut self) {
+            assert!(self.simulated);
+            let task = self.task.as_mut().unwrap();
+            assert!(matches!(task.events.try_recv(), Ok(Event::Done(result))
+                if matches!(*result, Ok(ResultKind::Health(_)))));
+            let (send, events) = mpsc::channel();
+            let mut observed = reading(true, 0, Some("esp32s3"));
+            observed.version = Some(env!("CARGO_PKG_VERSION").into());
+            send.send(Event::Done(Box::new(Ok(ResultKind::Health(observed))))).unwrap();
+            task.events = events;
+        }
+    }
+
     #[test]
     fn simulated_wizard_uses_production_consent_without_a_runtime() {
         let mut wizard = Wizard { simulated: true, ..Default::default() };

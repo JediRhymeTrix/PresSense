@@ -4329,6 +4329,158 @@ mod profile_tests {
         assert!(!app.tuning.validation.accepted && !app.paths.root.exists());
     }
 
+    // Exercise the normal workspace, including navigation and clipping. Position
+    // pointer events from the visible text rather than fixed pixel coordinates.
+    struct Workspace {
+        ctx: egui::Context,
+        size: Vec2,
+        time: f64,
+    }
+
+    impl Workspace {
+        fn draw(&mut self, app: &mut Desktop, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+            self.time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let out = self.ctx.run(input, |ctx| {
+                app.draw_workspace(ctx, Instant::now(), false, Observation::default());
+            });
+            out.shapes.iter().filter_map(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else { return None };
+                let point = text.pos + egui::vec2(5., text.galley.size().y.min(16.) / 2.);
+                shape.clip_rect.contains(point).then(|| (text.galley.text().to_owned(), point))
+            }).collect()
+        }
+
+        fn visible(&mut self, app: &mut Desktop, label: &str) -> bool {
+            self.draw(app, vec![]).iter().any(|(text, _)| text.contains(label))
+        }
+
+        fn click(&mut self, app: &mut Desktop, label: &str) {
+            use egui::{Event, Modifiers, PointerButton};
+            self.draw(app, vec![]);
+            let labels = self.draw(app, vec![]);
+            let pos = labels.iter().find(|(s, _)| s == label)
+                .unwrap_or_else(|| panic!("missing {label} in {labels:?}")).1;
+            self.draw(app, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.draw(app, vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+                }]);
+            }
+        }
+
+        fn scroll(&mut self, app: &mut Desktop, distance: f32) {
+            let pos = egui::pos2(self.size.x / 2., self.size.y - 80.);
+            self.draw(app, vec![egui::Event::PointerMoved(pos), egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0., distance),
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            for _ in 0..8 { self.draw(app, vec![]); }
+        }
+    }
+
+    #[test]
+    fn workspace_bridge_reentry_and_recovery_consent() {
+        for width in [482., 1060.] {
+            let temp = tempfile::tempdir().unwrap();
+            let paths = Paths::new(temp.path().join("absent"), temp.path().join("empty"), true);
+            let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(width, 720.), time: 0. };
+            let mut app = Desktop::new(&ui.ctx, paths, PathBuf::new(), true, false);
+            app.prefs.port = "simulation".into();
+            ui.click(&mut app, "Devices");
+            ui.click(&mut app, "Set up & validate radar");
+            assert_eq!(app.wizard.port, "simulation");
+            ui.click(&mut app, "Close setup");
+            ui.click(&mut app, "Overview");
+            assert!(app.page == Page::Live && !app.wizard.open);
+            ui.click(&mut app, "Devices");
+            ui.scroll(&mut app, -1200.);
+            ui.click(&mut app, "Open setup to validate");
+            assert!(app.wizard.open && !app.wizard.busy());
+            ui.click(&mut app, "Validate bridge & radar");
+            app.wizard.replace_simulated_health_with_heartbeat_only();
+            app.wizard.advance();
+            assert!(ui.visible(&mut app, "Observed 0 fresh radar reports"));
+            assert!(!ui.visible(&mut app, "Use this bridge"));
+            ui.scroll(&mut app, -1200.);
+            assert!(ui.visible(&mut app, "heartbeat received, zero fresh"));
+            ui.scroll(&mut app, 1200.);
+            ui.click(&mut app, "Identify and check board");
+            app.wizard.advance();
+            ui.scroll(&mut app, -1200.);
+            ui.click(&mut app, "Advanced firmware recovery");
+            ui.scroll(&mut app, -1200.);
+            ui.click(&mut app, "Reflash current firmware");
+            assert!(!app.wizard.busy());
+            ui.click(&mut app, "I confirm a same-version recovery write to this board. The radar is disconnected and USB is secure.");
+            app.wizard.assert_recovery_armed();
+            // Reset is hidden in demo. Exercise only the local reset in an empty
+            // temporary profile, with no runtime, native agent or setup job.
+            app.ports.clear(); // No selectable job target while exercising the real local reset.
+            app.wizard.simulated = false;
+            ui.scroll(&mut app, -1200.);
+            ui.click(&mut app, "Reset setup tools");
+            ui.scroll(&mut app, 1200.);
+            assert!(ui.visible(&mut app, "app-managed environment was reset"), "width {width}");
+            app.wizard.simulated = true;
+            ui.scroll(&mut app, -1200.);
+            assert!(!ui.draw(&mut app, vec![]).iter().any(|(text, _)|
+                text == "Advanced firmware recovery" || text == "Reflash current firmware"));
+            app.wizard.assert_recovery_cleared();
+            assert!(!app.wizard.busy() && app.live.is_none() && !app.paths.root.exists());
+        }
+    }
+
+    #[test]
+    fn workspace_saver_selection_requires_status_and_preserves_legacy_fields() {
+        for migrated in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let paths = Paths::new(temp.path().join("absent"), temp.path().join("profile"), true);
+            let legacy = "animation=crt\nkeep_awake_display=true\n";
+            if migrated {
+                std::fs::create_dir_all(&paths.root).unwrap();
+                std::fs::write(&paths.profile, legacy).unwrap();
+            }
+            let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(1060., 1000.), time: 0. };
+            let mut app = Desktop::new(&ui.ctx, paths, PathBuf::new(), true, false);
+            let initial = if migrated { "os_idle" } else { "sleep" };
+            assert_eq!(app.profile.value("away_action"), initial);
+            ui.click(&mut app, "Settings");
+            ui.click(&mut app, "System Screensaver");
+            assert_eq!(app.profile.value("away_action"), initial);
+            let id = egui::Id::new("system_screensaver_status");
+            ui.ctx.data_mut(|data| data.insert_temp(id,
+                String::from("Screen saving enabled: yes\nConfigured saver path: no")));
+            ui.click(&mut app, "System Screensaver");
+            assert_eq!(app.profile.value("away_action"), initial);
+            ui.ctx.data_mut(|data| data.insert_temp(id,
+                String::from("Screen saving enabled: yes\nConfigured saver path: yes")));
+            ui.click(&mut app, "System Screensaver");
+            if cfg!(windows) {
+                assert_eq!(app.profile.value("away_action"), "system_screensaver");
+            } else {
+                assert_eq!(app.profile.value("away_action"), initial);
+                // A saved Windows profile can be opened on an unsupported host.
+                app.profile.set("away_action", "system_screensaver");
+            }
+            assert!(ui.visible(&mut app, "use ordinary Windows input"));
+            ui.click(&mut app, "OS idle");
+            assert_eq!(app.profile.value("away_action"), "os_idle");
+            if migrated {
+                assert_eq!(app.profile.value("animation"), "crt");
+                assert_eq!(app.profile.value("keep_awake_display"), "true");
+                assert_eq!(std::fs::read_to_string(&app.paths.profile).unwrap(), legacy);
+            } else {
+                assert!(!app.paths.profile.exists());
+            }
+        }
+    }
+
     #[test]
     fn first_run_page_matrix() {
         let temp = tempfile::tempdir().unwrap();
