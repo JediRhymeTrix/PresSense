@@ -71,7 +71,7 @@ inline bool valid_energies(const Energies& energies) {
 
 using Windows = std::array<std::span<const Row>, classes>;
 
-enum class FitError : std::uint8_t { none, support, frame_order, source_epoch, invalid_energy, no_signal };
+enum class FitError : std::uint8_t { none, support, frame_order, source_epoch, window_overlap, invalid_energy, no_signal };
 
 struct Fit {
     std::optional<Model> model;
@@ -84,12 +84,14 @@ struct Fit {
 inline Fit fit(const Windows& windows) {
     Model model;
     std::optional<std::uint64_t> epoch;
-    std::optional<std::uint64_t> sequence;
+    struct Interval { Time first, last; std::uint64_t first_sequence, last_sequence; };
+    std::array<Interval, classes> intervals{};
     for (std::size_t s = 0; s < classes; ++s) {
         const auto window = windows[s];
         if (window.size() < minimum_rows || window.size() > maximum_rows)
             return {std::nullopt, FitError::support, {}};
         std::optional<Time> prev;
+        std::optional<std::uint64_t> sequence;
         for (const auto& row : window) {
             if (!epoch) epoch = row.epoch;
             if (row.epoch != *epoch) return {std::nullopt, FitError::source_epoch, {}};
@@ -103,6 +105,8 @@ inline Fit fit(const Windows& windows) {
         }
         if (window.back().time - window.front().time < minimum_capture_span_ms)
             return {std::nullopt, FitError::support, {}};
+        intervals[s] = {window.front().time, window.back().time,
+                        window.front().sequence, window.back().sequence};
         std::array<std::uint8_t, maximum_rows> values{};
         for (std::size_t g = 0; g < gates; ++g) {
             for (std::size_t n = 0; n < window.size(); ++n) values[n] = window[n].energies[g];
@@ -112,6 +116,17 @@ inline Fit fit(const Windows& windows) {
             model.states[s].bands[g] = Band{quantile(10), quantile(50), quantile(90), 0};
         }
     }
+    // A user can redo any pose after completing later-labelled captures.
+    // Require each pair to occupy a distinct, consistently ordered slice of
+    // the same transport epoch, independently of the label order.
+    const auto before = [](Interval a, Interval b) {
+        return a.last_sequence < b.first_sequence && a.last <= b.first;
+    };
+    for (std::size_t i = 0; i < classes; ++i)
+        for (std::size_t j = i + 1; j < classes; ++j)
+            if (!before(intervals[i], intervals[j]) && !before(intervals[j], intervals[i]))
+                return {std::nullopt, FitError::window_overlap, {}};
+
     // Use common, symmetric weights for fair initial comparisons, favoring
     // separated channels and suppressing a wholly non-discriminating channel.
     // Per-state tuning may subsequently change the weights and tolerances.
@@ -223,9 +238,11 @@ struct Timing {
     Time return_ms = 80;
     Time posture_ms = 250;
     Time stale_ms = 900;
+    Time return_indication_ms = 1500;
     bool valid() const {
         return away_ms <= 3'600'000 && return_ms <= 3'600'000 &&
-            posture_ms <= 3'600'000 && stale_ms >= 1 && stale_ms <= 60'000;
+            posture_ms <= 3'600'000 && stale_ms >= 1 && stale_ms <= 60'000 &&
+            return_indication_ms >= 1 && return_indication_ms <= 5000;
     }
 };
 
@@ -244,23 +261,26 @@ struct Observation {
 
 class Evaluator {
 public:
-    explicit Evaluator(Model model, Timing timing = {})
-        : model_(model), timing_(timing), valid_(model.valid() && timing.valid()) {}
+    explicit Evaluator(Model model, std::uint64_t expected_epoch, Timing timing = {})
+        : model_(model), timing_(timing), valid_(model.valid() && timing.valid()),
+          expected_epoch_(expected_epoch) {}
 
-    void reset() {
+    // The owner supplies the epoch at a verified transport change. Do not
+    // learn it from arriving frames: a late queued frame could poison startup.
+    void reset(std::uint64_t expected_epoch) {
         clear_evidence();
-        watermark_.reset();
-        epoch_.reset();
-        sequence_.reset();
+        if (expected_epoch != expected_epoch_) {
+            watermark_.reset();
+            sequence_.reset();
+            expected_epoch_ = expected_epoch;
+        }
     }
 
     Observation observe(Row row) {
         if (!valid_) return {};
-        if (!epoch_) epoch_ = row.epoch;
-        if (row.epoch != *epoch_) {
-            // The owner must explicitly reset at a verified transport change.
-            clear_evidence();
-            return {};
+        if (row.epoch != expected_epoch_) {
+            pending_.reset();
+            return snapshot({});
         }
         if ((watermark_ && row.time < *watermark_) || (sequence_ && row.sequence <= *sequence_)) {
             // Duplicate or out-of-order input cannot sustain any transition.
@@ -270,6 +290,7 @@ public:
         watermark_ = row.time;
         sequence_ = row.sequence;
         if (last_ && row.time - *last_ >= timing_.stale_ms) clear_evidence();
+        expire_return_indication(row.time);
         if (!valid_energies(row.energies)) { pending_.reset(); return snapshot({}); }
         last_ = row.time;
 
@@ -304,9 +325,11 @@ public:
         }
         if (target == Pose::returning) {
             phase_ = Phase::return_confirmed;
+            return_indication_ = row.time;
             return snapshot(match, 0, Transition::confirm_return);
         }
         phase_ = Phase::occupied;
+        return_indication_.reset();
         return snapshot(match);
     }
 
@@ -315,6 +338,7 @@ public:
         if (watermark_ && now < *watermark_) return snapshot({});
         watermark_ = now;
         if (last_ && now >= *last_ && now - *last_ >= timing_.stale_ms) clear_evidence();
+        expire_return_indication(now);
         // A clock alone may clear stale evidence but cannot confirm an action.
         Time remaining = 0;
         if (pending_ && now >= pending_->since) {
@@ -333,6 +357,15 @@ private:
         stable_.reset();
         pending_.reset();
         last_.reset();
+        return_indication_.reset();
+    }
+    void expire_return_indication(Time now) {
+        if (!return_indication_ || now - *return_indication_ < timing_.return_indication_ms) return;
+        return_indication_.reset();
+        if (phase_ == Phase::return_confirmed) {
+            phase_ = Phase::occupied;
+            stable_.reset(); // awaiting a known Sit/Lean posture, but still occupied
+        }
     }
     Observation snapshot(Match match, Time remaining = 0,
                          Transition transition = Transition::none) const {
@@ -347,8 +380,9 @@ private:
     std::optional<Pending> pending_;
     std::optional<Time> last_;
     std::optional<Time> watermark_;
-    std::optional<std::uint64_t> epoch_;
+    std::uint64_t expected_epoch_;
     std::optional<std::uint64_t> sequence_;
+    std::optional<Time> return_indication_;
 };
 
 } // namespace pressense::calibrated

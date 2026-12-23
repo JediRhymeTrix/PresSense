@@ -26,7 +26,7 @@ static Dataset examples() {
             auto x = features(static_cast<std::uint8_t>(motion[pose] + i % 3),
                               static_cast<std::uint8_t>(still[pose] + i % 3));
             if (i == 15) x[1] = 100; // a single artifact shouldn't widen the robust band
-            data[pose].push_back({400 * i, pose * 16 + i, 42, x});
+            data[pose].push_back({8000 * pose + 400 * i, pose * 16 + i, 42, x});
         }
     }
     return data;
@@ -103,7 +103,7 @@ static void ambiguity_and_tuning() {
 }
 
 static void transition_order_and_freshness() {
-    Evaluator model(*fitted(examples()).model, Timing{500, 100, 100, 300});
+    Evaluator model(*fitted(examples()).model, 42, Timing{500, 100, 100, 300});
     const auto away = features(3, 3);
     const auto sit = features(31, 69);
     const auto lean = features(13, 38);
@@ -138,7 +138,7 @@ static void transition_order_and_freshness() {
 static void separation_and_zero_delay_require_more_than_one_sample() {
     auto data = examples();
     auto model = *fitted(data).model;
-    Evaluator state(model, Timing{0, 0, 0, 100});
+    Evaluator state(model, 42, Timing{0, 0, 0, 100});
     const auto away = features(3, 3);
     const auto sit = features(31, 69);
     CHECK(state.observe({0, 0, 42, sit}).phase == Phase::unobserved);
@@ -148,7 +148,7 @@ static void separation_and_zero_delay_require_more_than_one_sample() {
     CHECK(state.observe({3, 3, 42, away}).transition == Transition::enter_away);
     CHECK(state.observe({4, 4, 42, sit}).pending == Pose::returning);
     CHECK(state.observe({5, 5, 42, sit}).transition == Transition::confirm_return);
-    state.reset();
+    state.reset(42);
     CHECK(state.observe({6, 6, 42, away}).phase == Phase::unobserved);
 }
 
@@ -157,7 +157,7 @@ static void source_epochs_stale_boundary_and_batched_frames() {
     const auto sit = features(31, 69);
     const auto away = features(3, 3);
     for (Time extra : {99u, 100u, 101u}) {
-        Evaluator by_tick(*fit_result.model, Timing{90, 0, 0, 100});
+        Evaluator by_tick(*fit_result.model, 42, Timing{90, 0, 0, 100});
         CHECK(by_tick.observe({1000, 1, 42, sit}).pending == Pose::sit);
         CHECK(by_tick.observe({1001, 2, 42, sit}).stable == Pose::sit);
         CHECK(by_tick.observe({1002, 3, 42, away}).pending == Pose::away);
@@ -165,14 +165,14 @@ static void source_epochs_stale_boundary_and_batched_frames() {
         CHECK(by_tick.observe({1002 + extra, 4, 42, away}).transition ==
             (extra < 100 ? Transition::enter_away : Transition::none));
 
-        Evaluator by_frame(*fit_result.model, Timing{90, 0, 0, 100});
+        Evaluator by_frame(*fit_result.model, 42, Timing{90, 0, 0, 100});
         CHECK(by_frame.observe({1000, 1, 42, sit}).pending == Pose::sit);
         CHECK(by_frame.observe({1001, 2, 42, sit}).stable == Pose::sit);
         CHECK(by_frame.observe({1002, 3, 42, away}).pending == Pose::away);
         CHECK(by_frame.observe({1002 + extra, 4, 42, away}).transition ==
             (extra < 100 ? Transition::enter_away : Transition::none));
     }
-    Evaluator model(*fit_result.model, Timing{0, 0, 0, 100});
+    Evaluator model(*fit_result.model, 42, Timing{0, 0, 0, 100});
     CHECK(model.observe({0, 1, 42, sit}).pending == Pose::sit);
     CHECK(model.observe({0, 2, 42, sit}).pending == Pose::sit);
     CHECK(model.observe({1, 3, 42, sit}).stable == Pose::sit);
@@ -180,10 +180,45 @@ static void source_epochs_stale_boundary_and_batched_frames() {
     CHECK(model.observe({2, 5, 42, away}).transition == Transition::none);
     CHECK(model.observe({3, 5, 42, away}).transition == Transition::none);
     CHECK(model.observe({4, 6, 42, away}).pending == Pose::away);
-    CHECK(model.observe({5, 7, 43, away}).phase == Phase::unobserved);
+    CHECK(model.observe({5, 7, 43, away}).phase == Phase::occupied);
     CHECK(!model.observe({6, 8, 43, sit}).pending);
-    model.reset();
+    model.reset(43);
+    CHECK(!model.observe({0, 1, 42, sit}).pending); // stale queued row before expected epoch's first frame
     CHECK(model.observe({0, 1, 43, sit}).pending == Pose::sit);
+    model.reset(43); // same epoch does not erase duplicate protection
+    CHECK(!model.observe({0, 1, 43, sit}).pending);
+    CHECK(model.observe({1, 2, 43, sit}).pending == Pose::sit);
+}
+
+static void training_windows_and_bounded_return() {
+    auto dataset = examples();
+    for (auto& row : dataset[index(Pose::lean)]) {
+        row.sequence += 80;
+        row.time += 48'000;
+    }
+    CHECK(fitted(dataset).model); // Lean was redone after Return.
+    dataset = examples();
+    dataset[2][0].sequence = dataset[1].back().sequence;
+    CHECK(fitted(dataset).error == FitError::window_overlap);
+    dataset = examples();
+    for (auto& row : dataset[2]) row.time -= 4'000;
+    CHECK(fitted(dataset).error == FitError::window_overlap);
+
+    const auto result = fitted(examples());
+    Evaluator model(*result.model, 42, Timing{0, 0, 0, 100, 25});
+    const auto away = features(3, 3);
+    const auto sit = features(31, 69);
+    const auto incoming = features(83, 31);
+    CHECK(model.observe({0, 1, 42, sit}).pending == Pose::sit);
+    CHECK(model.observe({1, 2, 42, sit}).phase == Phase::occupied);
+    CHECK(model.observe({2, 3, 42, away}).pending == Pose::away);
+    CHECK(model.observe({3, 4, 42, away}).transition == Transition::enter_away);
+    CHECK(model.observe({4, 5, 42, incoming}).pending == Pose::returning);
+    CHECK(model.observe({5, 6, 42, incoming}).transition == Transition::confirm_return);
+    CHECK(model.tick(29).stable == Pose::returning);
+    const auto expired = model.tick(30);
+    CHECK(!expired.stable && expired.phase == Phase::occupied && expired.transition == Transition::none);
+    CHECK(model.observe({31, 7, 42, incoming}).transition == Transition::none);
 }
 
 int main() {
@@ -192,5 +227,6 @@ int main() {
     transition_order_and_freshness();
     separation_and_zero_delay_require_more_than_one_sample();
     source_epochs_stale_boundary_and_batched_frames();
+    training_windows_and_bounded_return();
     std::cout << "calibrated presence synthetic fixtures passed\n";
 }
