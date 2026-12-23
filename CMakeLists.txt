@@ -197,6 +197,10 @@ if(BUILD_TESTING)
     add_test(NAME kde-wayland-wire COMMAND pressense_kde_wire_tests)
     set_tests_properties(kde-wayland-wire PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
   endif()
+  add_executable(pressense_calibrated_presence_tests tests/calibrated_presence.cpp)
+  target_include_directories(pressense_calibrated_presence_tests PRIVATE src)
+  strict_warnings(pressense_calibrated_presence_tests)
+  add_test(NAME calibrated-presence COMMAND pressense_calibrated_presence_tests)
   add_test(NAME replay COMMAND ${CMAKE_COMMAND}
     -DAPP=$<TARGET_FILE:pressense> -DFIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures
     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.cmake)

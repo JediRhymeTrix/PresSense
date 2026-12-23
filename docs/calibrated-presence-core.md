@@ -1,0 +1,10 @@
+# Calibrated presence core v1 (development checkpoint)
+
+This is a device-free evaluator and fixture, **not a release, user-visible option, or hardware accuracy claim**. The existing profile and its binary gate classifier continue unchanged.
+
+- Four operator-labeled, time-spanning training windows fit motion/still radar-gate p10, median, and p90 bands separately. A single spike cannot set a band edge. Sparse, duplicate, invalid, or unseparated data is rejected or identified as a pairwise warning. The initial weights favor discriminating gates, and the draft can tune state-local weights and tolerance.
+- A report outside all eligible bands is **unclassified**, not Away. Near ties are also unclassified. Sit and Lean are distinct occupied postures. Return is an acquisition transition available only after confirmed Away. A clearly classified Sit or Lean after Away may satisfy the Return hold as well, so missing the brief approach pattern does not trap an otherwise clear return.
+- A transition needs continuing fresh matching evidence across its configured delay. The elapsed clock alone cannot approve it. A duplicate, out-of-order value, nonmatching or ambiguous value clears pending evidence. Staleness or explicit reset clears state and prevents startup Away from requesting an action.
+- Fit and synthetic diagnostics give no authority to apply or operate a display. Normal profiles, live saved/draft comparisons, and held-out replay still need integration through the same evaluator. A source-bound, genuinely separate timed holdout, plus explicit Apply, remain required. Any draft, capture-source, or configuration change invalidates its approval. Demo and fixtures never approve the installed profile. Camera and display authorization are outside this core.
+
+Synthetic rows test deterministic behavior, not detection efficacy or real-room variation. Qualify the path after mounting with multiple independent radar sessions; the previously recorded pre-mount samples alone cannot prove performance. Record per-pose confusion, reject rate, stable support, and Away/Return false transitions and latency.
