@@ -89,10 +89,13 @@ impl Appearance {
         let mut colors = palette(self != Self::Light);
         if self == Self::Oled {
             colors.back = Color32::BLACK;
-            colors.panel = Color32::BLACK;
             colors.panel = Color32::from_rgb(13, 17, 17);
             colors.border = Color32::from_gray(71);
-            colors.hero = Color32::from_rgb(13, 30, 25);
+            colors.hero = Color32::from_rgb(16, 43, 34);
+            colors.text = Color32::from_rgb(243, 250, 247);
+            colors.muted = Color32::from_rgb(177, 198, 190);
+            colors.mint = Color32::from_rgb(125, 245, 189);
+            colors.amber = Color32::from_rgb(255, 200, 113);
         }
         colors
     }
@@ -384,6 +387,20 @@ fn theme(ctx: &egui::Context, appearance: Appearance) {
     style.visuals.extreme_bg_color = colors.back;
     style.visuals.override_text_color = Some(colors.text);
     style.visuals.selection.bg_fill = colors.hero;
+    if appearance == Appearance::Oled {
+        let widgets = &mut style.visuals.widgets;
+        widgets.inactive.weak_bg_fill = colors.panel;
+        widgets.inactive.bg_stroke = Stroke::new(1_f32, colors.border);
+        widgets.hovered.weak_bg_fill = colors.hero;
+        widgets.hovered.bg_fill = colors.hero;
+        widgets.hovered.bg_stroke = Stroke::new(1_f32, colors.mint);
+        widgets.active.weak_bg_fill = colors.hero;
+        widgets.active.bg_fill = colors.hero;
+        widgets.active.bg_stroke = Stroke::new(2_f32, colors.mint);
+        style.visuals.selection.stroke = Stroke::new(1_f32, colors.mint);
+        style.visuals.hyperlink_color = colors.mint;
+        style.visuals.warn_fg_color = colors.amber;
+    }
     ctx.set_style(style);
 }
 
@@ -1580,14 +1597,20 @@ impl Desktop {
             }
             if let Some(frame) = self.tuning.frame {
                 graph(ui, Some(frame));
-                let above = |values: &[u8], thresholds: &[u8]| values.iter().zip(thresholds)
-                    .filter(|(energy, threshold)| **threshold > 0 && energy > threshold).count();
-                if let Some(base) = &self.tuning.baseline {
-                    ui.label(format!("Saved thresholds: {} active channels", above(&frame.motion, &base.motion) + above(&frame.still, &base.still)));
-                }
-                if let Some(draft) = &self.tuning.draft {
-                    ui.label(format!("Draft thresholds: {} active channels", above(&frame.motion, &draft.motion) + above(&frame.still, &draft.still)));
-                }
+            }
+            if self.tuning.has_live() {
+                ui.horizontal_wrapped(|ui| {
+                    for (label, lane) in [
+                        ("Saved", &self.tuning.comparison.saved),
+                        ("Draft", &self.tuning.comparison.draft),
+                    ] {
+                        ui.group(|ui| {
+                            ui.strong(format!("{label} · {}", presence_title(lane.state)));
+                            muted(ui, lane.reason);
+                        });
+                    }
+                });
+                muted(ui, "Both profiles use the same readings. Editing a radar setting restarts that profile’s timing.");
             }
 
         });
@@ -2335,8 +2358,15 @@ impl Desktop {
                 ui.selectable_value(&mut policy, "sleep".into(), "Sleep & wake");
                 ui.selectable_value(&mut policy, "os_idle".into(), "OS idle");
                 ui.add_enabled_ui(cfg!(windows), |ui| {
-                    ui.selectable_value(&mut policy, "software_shade".into(), "Software dim / blank");
+                    ui.selectable_value(&mut policy, "software_shade".into(), "Custom");
                 });
+            });
+            ui.add_enabled(false, egui::Button::new("System Screensaver"))
+                .on_disabled_hover_text("Requires a verified native screensaver provider for this platform.");
+            muted(ui, if cfg!(windows) {
+                "System Screensaver · Windows documents start only. Use Custom for dimming or blanking with automatic restore."
+            } else {
+                "System Screensaver · No verified app-controlled provider on this platform."
             });
             if policy != self.profile.value("away_action") { self.profile.set("away_action", &policy); }
             let away = policy == "sleep";

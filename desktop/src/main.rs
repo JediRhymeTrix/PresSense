@@ -10,6 +10,7 @@ mod shortcuts;
 mod setup_runtime;
 mod wizard;
 mod telemetry;
+mod comparison;
 mod tuning;
 mod calibration;
 #[path = "../tuning/src/model.rs"]

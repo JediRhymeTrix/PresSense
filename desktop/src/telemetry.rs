@@ -154,10 +154,14 @@ pub struct Sensor {
     link: Link,
     latest: Option<(Instant, Frame)>,
     pub camera: Option<CameraCheck>,
+    pub generation: u64,
 }
 
 impl Sensor {
     pub fn accept(&mut self, now: Instant, event: Event) {
+        if matches!(event, Event::Attached | Event::Resumed | Event::Held | Event::Lost) {
+            self.generation = self.generation.wrapping_add(1);
+        }
         match event {
             Event::Attached | Event::Resumed => {
                 self.latest = None;
@@ -169,7 +173,7 @@ impl Sensor {
                 self.camera = None;
                 self.link = Link::Held;
             }
-            Event::Lost => *self = Self::default(),
+            Event::Lost => *self = Self { generation: self.generation, ..Self::default() },
             Event::Sample(value) if matches!(self.link, Link::Validating | Link::Tracking) => {
                 self.link = Link::Tracking;
                 self.latest = Some((now, value));

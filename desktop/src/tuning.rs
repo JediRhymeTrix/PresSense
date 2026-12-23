@@ -16,7 +16,9 @@ pub struct Tuning {
     original: Option<Vec<u8>>,
     pub setup: crate::calibration::Setup,
     pub frame: Option<Frame>,
+    pub comparison: crate::comparison::Comparison,
     last_sample: Option<Instant>,
+    generation: Option<u64>,
     live: Option<(Live, tempfile::TempDir, Draft)>,
 }
 
@@ -59,6 +61,8 @@ impl Tuning {
         self.setup.cancel();
         self.frame = None;
         self.last_sample = None;
+        self.generation = None;
+        self.comparison = Default::default();
     }
 
     pub fn has_live(&self) -> bool {
@@ -83,24 +87,49 @@ impl Tuning {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context, now: Instant) -> Result<(), &'static str> {
-        let Some((live, _, draft)) = &self.live else { return Ok(()); };
+        let Some((live, _, _)) = &self.live else { return Ok(()); };
         if live.finished.load(Ordering::Acquire) {
             self.stop();
             return Err("Radar preview ended. Check the data port or close other readers.");
         }
-        let update = live.inbox.lock().ok().map(|box_| box_.sensor.view(now, live.stale));
-        let Some((link, frame, expiry)) = update else { return Ok(()); };
+        let transport_stale = self.baseline.iter().chain(self.draft.iter())
+            .map(|profile| Duration::from_millis(profile.stale)).max().unwrap_or(live.stale);
+        let update = live.inbox.lock().ok().map(|box_| {
+            (box_.sensor.generation, box_.sensor.view(now, transport_stale))
+        });
+        let Some((generation, (link, frame, expiry))) = update else { return Ok(()); };
+        if self.generation.is_some_and(|previous| previous != generation) {
+            self.last_sample = None;
+            self.comparison = Default::default();
+            if self.setup.countdown(now).is_some() {
+                self.setup.cancel();
+            }
+        }
+        self.generation = Some(generation);
         self.frame = if link == Link::Tracking { frame } else { None };
         if let Some(expires) = expiry {
             ctx.request_repaint_after(expires.saturating_duration_since(now));
-            let stamp = expires - Duration::from_millis(draft.stale);
+            let stamp = expires - transport_stale;
             if self.last_sample != Some(stamp) {
                 self.last_sample = Some(stamp);
-                if let Some(frame) = self.frame {
+                if let Some(frame) = self.frame.filter(|_| now.saturating_duration_since(stamp) < live.stale) {
                     let mut energy = [0; 18];
                     energy[..9].copy_from_slice(&frame.motion);
                     energy[9..].copy_from_slice(&frame.still);
                     self.setup.sample(stamp, crate::calibration::Energy(energy));
+                }
+            }
+        }
+        let reading = self.last_sample.zip(self.frame);
+        for (lane, profile) in [
+            (&mut self.comparison.saved, self.baseline.as_ref()),
+            (&mut self.comparison.draft, self.draft.as_ref()),
+        ] {
+            if let Some(profile) = profile {
+                if let Some(deadline) = lane.update(profile, reading, now) {
+                    if deadline > now {
+                        ctx.request_repaint_after(deadline.duration_since(now));
+                    }
                 }
             }
         }
