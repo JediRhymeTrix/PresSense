@@ -287,7 +287,11 @@ fn evaluate(profile: &Draft, times: [u64; 5], transitions: &str) -> Result<[Phas
                 }
                 _ => result.wrong += elapsed,
             }
-            if state != expected { steady_wrong += high.saturating_sub(low.max(settle)); }
+            if state != expected {
+                // A blip during grace does not establish the final stable onset.
+                result.confirmation = None;
+                steady_wrong += high.saturating_sub(low.max(settle));
+            }
         }
         let requires_transition = matches!(index, 2 | 3);
         result.passed = end.saturating_sub(settle) >= 1000 && steady_wrong == 0
@@ -373,5 +377,85 @@ mod tests {
         assert!(bounds(&complete.replace("7000 return", "7000 away")).is_err());
         assert!(bounds(&complete.replace("# end 9000", "")).is_err());
         assert!(bounds(&complete.replace("# label 0 sit", "# SYNTHETIC QA fixture\n# label 0 sit")).is_err());
+    }
+
+    #[test]
+    fn confirmation_tracks_the_final_unbroken_run_at_phase_boundaries() {
+        let mut p = Draft::load("");
+        p.stale = 300;
+        p.absence = 1000;
+        p.return_delay = 80;
+        let times = [0, 2000, 4000, 7000, 9000];
+        let trace = "100 state=present reason=motion\n4000 state=pending reason=empty\n5000 state=away reason=absence\n5050 state=present reason=motion\n5100 state=pending reason=empty\n5300 state=away reason=absence\n7000 state=present reason=motion";
+        let score = evaluate(&p, times, trace).unwrap();
+        assert!(score.iter().all(|s| s.passed));
+        assert_eq!(score[2].confirmation, Some(1300));
+        assert_eq!(score[3].confirmation, Some(0));
+        assert!(!evaluate(&p, times, &trace.replace("5300", "5301")).unwrap()[2].passed);
+        let blip = evaluate(&p, times, &trace.replace("5300 state=away", "5300 state=pending")).unwrap();
+        assert!(!blip[2].passed && blip[2].confirmation.is_none());
+        let gap = evaluate(&p, times, &trace.replace("5050 state=present", "5050 state=unknown")).unwrap();
+        assert!(!gap[2].passed);
+        assert_eq!(gap[2].unavailable, 50);
+        assert!(!evaluate(&p, times, &format!("{trace}\n8500 state=unknown reason=stale")).unwrap()[3].passed);
+    }
+
+    #[test]
+    fn duplicate_and_incomplete_evidence_cannot_stand_in_for_a_new_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fit = String::from("PresSense engineering-gates 1");
+        for stage in 0..4 {
+            for row in 0..24 {
+                fit.push_str(&format!("\n{stage} {} {}", row * 220_000, ["5"; 18].join(" ")));
+            }
+        }
+        let a = dir.path().join("a.gates");
+        let b = dir.path().join("b.gates");
+        fs::write(&a, &fit).unwrap();
+        fs::write(&b, fit.replace("220000 ", "221000 ")).unwrap();
+        assert!(crate::calibration::check_holdout(&a, &b).unwrap_err().contains("identical evidence"));
+        let capture = "# PresSense continuous holdout 1\n0 disconnect\n# label 0 sit\n10 connect\n# label 2000 lean\n# label 4000 away\n# label 7000 return\n9000 tick\n# end 9000\n";
+        for invalid in [capture.repeat(2), capture.replace("# label 2000 lean\n", ""),
+            capture.replace("2000 lean", "2000 away"), capture.replace("# end 9000", ""),
+            capture.replace("10 connect", "10 connect\n400 disconnect\n401 connect")] {
+            assert!(bounds(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PRESSENSE_TEST_AGENT pointing to the matching native executable"]
+    fn frozen_profile_apply_reload_and_failure_paths() {
+        use crate::tuning::Tuning;
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = native::Paths::new(std::env::var_os("PRESSENSE_TEST_AGENT").unwrap().into(), dir.path().into(), true);
+        let source = native::DEFAULT_PROFILE.replace("opacity=65", "opacity=61");
+        fs::write(&paths.profile, &source).unwrap();
+        fs::write(&paths.prefs, b"{}").unwrap();
+        let mut tune = Tuning::default();
+        tune.load(&paths).unwrap();
+        let mut draft = tune.draft.clone().unwrap();
+        draft.hysteresis += 1;
+        tune.setup.candidate_in_draft = true;
+        // Inject only a test reviewer result. No synthetic recording can grant this in the UI.
+        let passing = || std::array::from_fn(|_| PhaseScore { passed: true, ..Default::default() });
+        tune.validation = Validation { frozen: Some(draft.clone()), accepted: true,
+            review: Some(Review { saved: passing(), draft: passing() }), ..Default::default() };
+        assert!(tune.apply(&paths).is_err());
+        tune.draft = Some(draft.clone());
+        tune.validation.practice = true;
+        assert!(tune.apply(&paths).is_err());
+        tune.validation.practice = false;
+        let original = paths.profile.clone();
+        paths.profile = dir.path().join("missing").join("profile");
+        assert!(tune.apply(&paths).is_err());
+        assert!(!paths.profile.exists());
+        paths.profile = original;
+        assert_eq!(fs::read_to_string(&paths.profile).unwrap(), source);
+        assert!(tune.apply(&paths).unwrap().contains("opacity=61"));
+        let mut restarted = Tuning::default();
+        restarted.load(&paths).unwrap();
+        assert!(restarted.baseline.as_ref() == Some(&draft));
+        assert!(!restarted.validation.approves(&draft));
+        assert_eq!(fs::read(&paths.prefs).unwrap(), b"{}");
     }
 }
