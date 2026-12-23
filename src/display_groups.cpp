@@ -158,6 +158,7 @@ void DisplayFleet::manual_pause(Millis now, bool value) {
 }
 
 void DisplayFleet::controls(Millis now, const Config& config) {
+    cancel_dark_candidate();
     if (defaults_.camera != config.camera) {
         if (software_shading()) dismiss_software_shade(now);
         camera_.cancel();
@@ -203,14 +204,14 @@ void DisplayFleet::observe(Millis now, const Sample& sample) {
     if (presence().deadline() && now >= *presence().deadline()) reset(now, Reason::stale);
     primary_.observe(now, sample);
     for (auto& output : outputs_) output.engine.observe(now, sample);
-    update_power(now, update_actions(now));
+    update_power(now, update_actions(now), true);
 }
 
 void DisplayFleet::observe_reading(Millis now, const PresenceReading& reading) {
     if (presence().deadline() && now >= *presence().deadline()) reset(now, Reason::stale);
     primary_.observe_reading(now, reading);
     for (auto& output : outputs_) output.engine.observe_reading(now, reading);
-    update_power(now, update_actions(now));
+    update_power(now, update_actions(now), true);
 }
 
 void DisplayFleet::tick(Millis now) {
@@ -238,7 +239,7 @@ void DisplayFleet::session_locked(Millis now, bool value) {
         return;
     }
     if (!sleeping_) camera_.cancel();
-    session_display_ = SessionDisplay::unknown;
+    cancel_dark_candidate();
     stop_effect(now);
     armed_ = false;
     update_actions(now);
@@ -272,6 +273,7 @@ void DisplayFleet::wake(WakeCause cause) {
         wake_basis_.reset();
         return; // Retire ownership. Never retry on a different console or topology.
     }
+    wake_sent_ = true;
     wake_cause_ = cause;
     wake_basis_ = session_display_;
     if (!power_->wake_displays()) fallback_ = backend_failed_ = true;
@@ -282,7 +284,23 @@ bool DisplayFleet::sleep_eligible() const {
            !defaults_.wake_route_port.empty() && !selected_.empty() && power_->supports_sleep(selected_);
 }
 
-void DisplayFleet::update_power(Millis now, bool just_locked) {
+void DisplayFleet::cancel_dark_candidate() {
+    if (verifying_dark_) camera_.cancel();
+    verifying_dark_ = false;
+    dark_positive_.reset();
+}
+
+void DisplayFleet::session_display(SessionDisplay status) {
+    if (status == session_display_) return;
+    cancel_dark_candidate();
+    session_display_ = status;
+    if (status == SessionDisplay::on) {
+        wake_sent_ = false;
+        if (!software_shading()) wake_vetoed_ = false;
+    }
+}
+
+void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
     if (!power_) return;
     if (just_locked) suppress_effect_ = true;
     if (!power_->healthy()) {
@@ -300,6 +318,44 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
         return output.engine.presence().state() == State::present;
     });
     const bool quiet = all_away && !return_evidence;
+    // Off is a session observation, independent of the overlay and sleep request.
+    // Only fresh sensor reports accrue confirmation time. A tick can finish an
+    // already-qualified verifier but cannot promote a cached Present reading.
+    const bool dark = session_display_ == SessionDisplay::off;
+    if (!dark || wake_sent_ || sleeping_ || software_shading() || paused() ||
+        state == State::unknown || !power_->healthy() || selected_.empty()) {
+        cancel_dark_candidate();
+    } else {
+        if (quiet) wake_vetoed_ = false;
+        if (!confirmed && !return_evidence) cancel_dark_candidate();
+        if (report && (confirmed || return_evidence) && !dark_positive_) dark_positive_ = now;
+        if (!confirmed && verifying_dark_) cancel_dark_candidate();
+        if (confirmed && dark_positive_ &&
+            (verifying_dark_ || (report && now - *dark_positive_ >= defaults_.return_ms))) {
+            if (!verifying_dark_) {
+                camera_.cancel(); // Discard a superseded departure check.
+                verifying_dark_ = true;
+            }
+            if (!camera_allows_return(now, true, false)) return;
+            cancel_dark_candidate();
+            stop_effect(now);
+            wake_sent_ = true; // No retry on a failed request or a changed selection.
+            wake_blocked_ = !power_->supports_wake(selected_);
+            if (!wake_blocked_) {
+                wake_cause_ = WakeCause::return_confirmed;
+                wake_basis_ = session_display_;
+                fallback_ = !power_->wake_displays();
+            } else fallback_ = true;
+            armed_ = !locked_;
+            attempted_ = false;
+            return;
+        }
+        if (defaults_.away_action == AwayAction::sleep && !confirmed) {
+            camera_.cancel();
+            stop_effect(now);
+            return; // Do not issue redundant standby to an already dark console.
+        }
+    }
     if (defaults_.away_action == AwayAction::software_shade) {
         const auto valid = [&] {
             return primary_.display_ok() && std::all_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
@@ -343,7 +399,6 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
             return;
         }
         custom_wake_ = CustomWake::none;
-        dark_before_shade_ = session_display_ == SessionDisplay::off;
         fallback_ = wake_vetoed_ = false;
         pre_sleep_ = true;
         shade_until_ = now + 300000;
@@ -353,6 +408,10 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
             dismiss_software_shade(now);
             fallback_ = true;
         }
+        return;
+    }
+    if (sleeping_ && dark && state != State::unknown && !confirmed) {
+        camera_allows_return(now, false, quiet);
         return;
     }
     if (sleeping_ && defaults_.camera.master && defaults_.camera.before_wake && state != State::unknown &&
@@ -371,7 +430,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
         }
         return;
     }
-    if (locked_ || sleeping_ || !armed_ || (attempted_ && !pre_sleep_)) return;
+    if (dark || locked_ || sleeping_ || !armed_ || (attempted_ && !pre_sleep_)) return;
 
     if (!pre_sleep_) {
         // Let an opted-in lock finish its grace period before display sleep.
@@ -404,6 +463,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
         return;
     }
     wake_blocked_ = false;
+    wake_sent_ = false;
     sleeping_ = true;
     if (!power_->sleep_displays()) {
         fallback_ = backend_failed_ = true;
@@ -451,13 +511,14 @@ void DisplayFleet::restore_custom(Millis now, WakeCause cause) {
     dismiss_software_shade(now); // Consume ownership before any fallible native request.
     if (session_display_ == SessionDisplay::on || session_display_ == SessionDisplay::dim) {
         custom_wake_ = CustomWake::already_on;
-    } else if (expired || locked_ || paused() || dark_before_shade_ || !power_->healthy() ||
+    } else if (expired || locked_ || paused() || (wake_sent_ && session_display_ == SessionDisplay::off) || !power_->healthy() ||
                !power_->supports_software_shade() || !power_->supports_sleep(selected_)) {
         // Session-wide power requires the same active-console/all-output scope as sleep.
         custom_wake_ = CustomWake::suppressed;
     } else {
         wake_cause_ = cause;
         wake_basis_ = session_display_;
+        wake_sent_ = true;
         custom_wake_ = power_->wake_displays() ? CustomWake::requested : CustomWake::failed;
         if (custom_wake_ == CustomWake::failed) fallback_ = true;
     }

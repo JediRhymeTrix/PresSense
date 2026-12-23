@@ -979,7 +979,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 release();
                 return 0;
             }
-            if (controls.changed_display || controls.lock_changed || controls.inactive || controls.suspended) {
+            if (controls.changed_display || controls.inactive || controls.suspended) {
                 controls.display_events = {};
             }
             // A capped message batch may have left a newer power observation queued.

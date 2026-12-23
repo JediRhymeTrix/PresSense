@@ -524,6 +524,107 @@ void custom_cancel_reopen() {
     desk.dismiss_software_shade(6310);
 }
 
+void independent_dark_episode() {
+    // A late Off after a native request must not cause another wake or standby.
+    {
+        CustomBench os;
+        DisplayFleet desk(camera_config(false, false), os, {}, {}, false, nullptr, &os, "desk");
+        departure(desk, 0);
+        desk.observe(1100, {});
+        desk.observe(1200, occupied());
+        check(os.events == "SW");
+        desk.session_display(SessionDisplay::off);
+        departure(desk, 1300);
+        desk.observe(2400, {});
+        desk.observe(2500, occupied());
+        desk.observe(2580, occupied());
+        check(os.events == "SW");
+    }
+    // The power backend receives no saver handle or authority to dismiss one.
+    for (bool locked : {false, true}) {
+        CustomBench os;
+        DisplayFleet desk(custom_config(), os, {}, {}, false, nullptr, &os, "desk");
+        desk.session_locked(0, locked);
+        desk.session_display(SessionDisplay::off);
+        desk.observe(100, occupied());
+        desk.observe(150, {});
+        desk.observe(200, occupied());
+        desk.observe(279, occupied());
+        check(os.events.empty());
+        desk.observe(280, occupied());
+        check(os.events == "W" && desk.last_wake_basis() == SessionDisplay::off);
+        // Model the independent post-request observation of a still-running saver.
+        check(saver_resume_guidance({true, true, false}, !locked).starts_with(
+            locked ? "Windows owns sign-in" : "Normal dismissal"));
+        desk.observe(380, occupied());
+        check(os.events == "W");
+    }
+    for (unsigned seed = 1; seed <= 50; ++seed) {
+        unsigned bits = seed;
+        CustomBench os;
+        auto config = custom_config();
+        config.away_action = seed % 2 ? AwayAction::os_idle : AwayAction::sleep;
+        DisplayFleet desk(config, os, {}, {}, false, nullptr, &os, "desk");
+        desk.observe(0, occupied());
+        for (Millis t = 100; t < 4100; t += 500) {
+            bits = 1664525u * bits + 1013904223u;
+            desk.session_display(SessionDisplay::on);
+            desk.session_locked(t, bits & 1);
+            desk.observe(t, occupied());
+            desk.session_display(SessionDisplay::off);
+            os.local = (bits & 2) != 0;
+            os.clone = (bits & 4) != 0;
+            os.accepted = (bits & 8) != 0;
+            const auto before = os.events;
+            desk.tick(t + 10);
+            desk.observe(t + 20, occupied());
+            desk.observe(t + 99, occupied());
+            desk.tick(t + 100);
+            check(os.events == before);
+            desk.observe(t + 101, occupied());
+            desk.session_display(SessionDisplay::off);
+            desk.observe(t + 200, occupied());
+            desk.observe(t + 400, occupied());
+            check(os.events == before + (os.local && !os.clone ? "W" : ""));
+        }
+    }
+    for (bool person : {false, true}) {
+        CustomBench os;
+        FakeCamera camera;
+        DisplayFleet desk(custom_config(false, true), os, {}, {}, false, nullptr, &os, "desk", &camera);
+        desk.session_display(SessionDisplay::off);
+        desk.observe(10, occupied());
+        desk.observe(90, occupied());
+        check(camera.open && os.events.empty());
+        camera.result = person ? CameraResult::person : CameraResult::clear;
+        desk.tick(100);
+        for (Millis t = 200; t < 5000; t += 100) desk.observe(t, occupied());
+        check(camera.starts == 1 && os.events == (person ? "W" : ""));
+    }
+    CustomBench os;
+    auto config = custom_config();
+    config.away_action = AwayAction::os_idle;
+    DisplayFleet desk(config, os, {}, {}, false, nullptr, &os, "desk");
+    departure(desk, 0);
+    desk.observe(1100, {});
+    desk.session_display(SessionDisplay::off);
+    desk.observe(1200, occupied());
+    desk.observe(1280, occupied());
+    check(os.events == "W");
+    desk.session_display(SessionDisplay::on);
+    desk.session_display(SessionDisplay::off);
+    desk.observe(1300, occupied());
+    desk.manual_pause(1310, true);
+    desk.observe(1400, occupied());
+    desk.manual_pause(1500, false);
+    desk.observe(1600, occupied());
+    desk.reset(1610, Reason::disconnected);
+    desk.observe(1700, occupied());
+    check(os.events == "W");
+    desk.observe(1780, occupied());
+    check(os.events == "WW");
+}
+
 void independent_power_notifications() {
     SessionPowerEvents batch;
     batch.observe(0);
@@ -545,6 +646,8 @@ void independent_power_notifications() {
     if (batch.take_wake()) desk.display_woke();
     check(batch.latest() == SessionDisplay::off);
     desk.observe(1200, occupied());
+    check(power.wakes == 0);
+    desk.observe(1280, occupied());
     check(power.wakes == 1); // Intermediate On did not silently discard owned sleep.
 
     CustomBench os;
@@ -570,8 +673,9 @@ void custom_return_matrix() {
             auto config = custom_config();
             if (action == 10) config.animation = Animation::linear;
             DisplayFleet desk(config, os, {}, {}, false, nullptr, &os, "desk");
-            desk.session_display(action == 9 ? SessionDisplay::off : SessionDisplay::on);
+            desk.session_display(SessionDisplay::on);
             departure(desk, 0);
+            if (action == 9) desk.session_display(SessionDisplay::off);
             desk.observe(1100, {});
             desk.tick(1150);
             check(os.events == "+");
@@ -597,10 +701,11 @@ void custom_return_matrix() {
                 desk.escape_software_shade(t + 82);
                 desk.reset(t + 83, Reason::connected);
                 desk.observe(t + 84, occupied());
-                const bool should_request = (action == 0 || action == 1 || action == 10) &&
-                    (status == SessionDisplay::off || status == SessionDisplay::unknown);
+                const bool custom = action == 0 || action == 1 || action == 9 || action == 10;
+                const bool should_request = (custom && status == SessionDisplay::unknown) ||
+                    (status == SessionDisplay::off && action != 2 && action != 7 && action != 8);
                 check(os.events == (should_request ? "+-W" : "+-"));
-                if (should_request) check(desk.last_custom_wake() ==
+                if (custom && should_request) check(desk.last_custom_wake() ==
                     (accepted ? CustomWake::requested : CustomWake::failed));
             }
         }
@@ -1086,6 +1191,7 @@ int main(int argc, char** argv) {
     camera_veto_and_cancellation();
     custom_cancel_reopen();
     scoped_sleep_restore();
+    independent_dark_episode();
     independent_power_notifications();
     custom_return_matrix();
     custom_camera();

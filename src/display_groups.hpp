@@ -89,7 +89,7 @@ public:
     void session_locked(Millis now, bool value);
     void relinquish_sleep();
     void display_woke() { relinquish_sleep(); }
-    void session_display(SessionDisplay status) { session_display_ = status; }
+    void session_display(SessionDisplay status);
     CustomWake last_custom_wake() const { return custom_wake_; }
     void escape_software_shade(Millis now) { restore_custom(now, WakeCause::manual); }
     bool wake_blocked() const { return wake_blocked_; }
@@ -112,7 +112,8 @@ private:
     };
 
     bool update_actions(Millis now);
-    void update_power(Millis now, bool just_locked = false);
+    void update_power(Millis now, bool just_locked = false, bool report = false);
+    void cancel_dark_candidate();
     void stop_effect(Millis now);
     void wake(WakeCause cause = WakeCause::recovery);
     void restore_custom(Millis now, WakeCause cause);
@@ -143,7 +144,9 @@ private:
     std::optional<SessionDisplay> wake_basis_;
     WakeCause wake_cause_ = WakeCause::none;
     CustomWake custom_wake_ = CustomWake::none;
-    bool dark_before_shade_ = false;
+    bool wake_sent_ = false;
+    bool verifying_dark_ = false;
+    std::optional<Millis> dark_positive_;
     std::optional<Millis> shade_until_;
 };
 
