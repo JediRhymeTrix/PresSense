@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "revision": null,
+  "archive_sha256": null,
+  "profile": "clean",
+  "launch_path": "packaged default launcher",
+  "platform": null,
+  "display_scale": null,
+  "session_kind": "synthetic",
+  "consented_local_trace_reference": null,
+  "cases": [
+    {
+      "requirement": "Guided Setup",
+      "test": "Independent review with unavailable evidence",
+      "expected": "Actionable review and Apply unavailable",
+      "observed": null,
+      "evidence": [],
+      "status": "not_run"
+    }
+  ],
+  "independent_review": null
+}

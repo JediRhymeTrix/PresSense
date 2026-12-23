@@ -16,6 +16,10 @@ pub struct Tuning {
     original: Option<Vec<u8>>,
     pub setup: crate::calibration::Setup,
     pub frame: Option<Frame>,
+    pub validation: crate::validation::Validation,
+    pub fit_offsets: [i32; 2],
+    preview_link: Option<Link>,
+    seen_frame: bool,
     pub fixture_view: bool,
     pub comparison: crate::comparison::Comparison,
     last_sample: Option<Instant>,
@@ -33,9 +37,48 @@ impl Tuning {
         Ok(())
     }
 
+    pub fn preview_label(&self) -> &'static str {
+        if self.fixture_view { return "Synthetic fixture"; }
+        if self.validation.active() { return "Independent verification · preview paused"; }
+        match self.preview_link {
+            Some(Link::Tracking) => "Live · fresh radar",
+            Some(Link::Stale) => "Stale · radar reports expired",
+            Some(Link::Waiting) if self.seen_frame => "Disconnected · bridge lost",
+            Some(_) => "Waiting · no fresh radar report",
+            None => "Disconnected · connect preview",
+        }
+    }
+
+    pub fn fresh_frame(&self, draft: &Draft, now: Instant) -> Option<Frame> {
+        if self.fixture_view { return self.frame; }
+        self.last_sample.filter(|stamp| now.saturating_duration_since(*stamp) < Duration::from_millis(draft.stale))?;
+        self.frame
+    }
+
+    pub fn fit_in_draft(&mut self) {
+        self.validation.cancel();
+        self.fit_offsets = [0; 2];
+        self.adjust_fit(0, 0);
+        self.adjust_fit(1, 0);
+    }
+
+    pub fn adjust_fit(&mut self, bank: usize, points: i32) {
+        self.validation.cancel();
+        let Some(fit) = self.setup.fit.as_ref().filter(|fit| !fit.overlap) else { return; };
+        let Some(draft) = self.draft.as_mut() else { return; };
+        let thresholds = if bank == 0 { &mut draft.motion } else { &mut draft.still };
+        for (limit, fitted) in thresholds.iter_mut().zip(&fit.thresholds[bank * 9..bank * 9 + 9]) {
+            *limit = if *fitted == 0 { 0 } else { (i32::from(*fitted) - points).clamp(1, 100) as u8 };
+        }
+        self.fit_offsets[bank] = points;
+        self.setup.candidate_in_draft = true;
+    }
+
     pub fn apply(&mut self, paths: &Paths) -> Result<String, String> {
-        if self.setup.candidate_in_draft { return Err("The fitted draft needs an independent validation session before Apply.".into()); }
         let draft = self.draft.as_ref().ok_or("Open tuning first.")?;
+        if self.setup.candidate_in_draft && !self.validation.approves(draft) {
+            return Err("Complete and accept fresh verification for this exact fitted draft before Apply.".into());
+        }
         let source = self.original.as_deref().unwrap_or(native::DEFAULT_PROFILE.as_bytes());
         let result = draft.write_into(std::str::from_utf8(source).map_err(|e| e.to_string())?, self.baseline.as_ref());
         if result.len() > 8192 {
@@ -50,6 +93,8 @@ impl Tuning {
         })?;
         self.original = Some(result.as_bytes().to_vec());
         self.baseline = self.draft.clone();
+        self.setup.candidate_in_draft = false;
+        self.validation.cancel();
         Ok(result)
     }
 
@@ -59,8 +104,11 @@ impl Tuning {
 
     pub fn stop(&mut self) {
         self.live = None;
+        if self.validation.active() { self.validation.cancel(); }
         self.setup.cancel();
         self.frame = None;
+        self.preview_link = None;
+        self.seen_frame = false;
         self.last_sample = None;
         self.generation = None;
         self.comparison = Default::default();
@@ -84,6 +132,7 @@ impl Tuning {
         let mut live = Live::start(&scratch, &prefs, Duration::from_millis(draft.stale), false, ctx)?;
         live.view(true)?;
         self.live = Some((live, folder, draft));
+        self.preview_link = Some(Link::Waiting);
         Ok(())
     }
 
@@ -107,6 +156,8 @@ impl Tuning {
             }
         }
         self.generation = Some(generation);
+        self.preview_link = Some(link);
+        self.seen_frame |= link == Link::Tracking;
         self.frame = if link == Link::Tracking { frame } else { None };
         if let Some(expires) = expiry {
             ctx.request_repaint_after(expires.saturating_duration_since(now));

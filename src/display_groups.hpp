@@ -74,6 +74,7 @@ private:
     void wake();
     bool sleep_eligible() const;
     bool has_return_evidence() const;
+    std::optional<CameraPhase> capturing_phase() const { return camera_.capturing_phase(); }
 
     Agent primary_;
     PresenceActions* actions_;

@@ -26,6 +26,7 @@ pub enum Event {
     Lost,
     Sample(Frame),
     Camera(CameraCheck),
+    Detail(PresenceDetail),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,6 +34,14 @@ pub struct CameraCheck {
     pub phase: &'static str,
     pub result: &'static str,
     pub elapsed: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PresenceDetail {
+    pub reason: &'static str,
+    pub transition: &'static str,
+    pub remaining: u64,
+    pub verifying: &'static str,
 }
 
 pub fn parse(line: &[u8]) -> Option<(u64, u64, Event)> {
@@ -76,6 +85,19 @@ pub fn parse(line: &[u8]) -> Option<(u64, u64, Event)> {
                 result,
                 elapsed,
             })
+        }
+        "detail" => {
+            let reason = fields.next()?;
+            let reason = ["startup", "motion", "still", "no-evidence", "absence", "stale",
+                "disconnected", "paused", "resumed", "reloaded", "finished", "display-changed",
+                "source-present", "connected"].into_iter().find(|&value| value == reason)?;
+            let transition = fields.next()?;
+            let transition = ["none", "away", "return"].into_iter().find(|&value| value == transition)?;
+            let remaining = fields.next()?.parse().ok()?;
+            if remaining > 3_600_000 { return None; }
+            let verifying = fields.next()?;
+            let verifying = ["none", "sleep", "wake"].into_iter().find(|&value| value == verifying)?;
+            Event::Detail(PresenceDetail { reason, transition, remaining, verifying })
         }
         "frame" => {
             let presence = match fields.next()? {
@@ -154,6 +176,7 @@ pub struct Sensor {
     link: Link,
     latest: Option<(Instant, Frame)>,
     pub camera: Option<CameraCheck>,
+    pub detail: Option<(Instant, PresenceDetail)>,
     pub generation: u64,
 }
 
@@ -166,22 +189,26 @@ impl Sensor {
             Event::Attached | Event::Resumed => {
                 self.latest = None;
                 self.camera = None;
+                self.detail = None;
                 self.link = Link::Validating;
             }
             Event::Held => {
                 self.latest = None;
                 self.camera = None;
+                self.detail = None;
                 self.link = Link::Held;
             }
             Event::Lost => *self = Self { generation: self.generation, ..Self::default() },
             Event::Sample(value) if matches!(self.link, Link::Validating | Link::Tracking) => {
                 self.link = Link::Tracking;
                 self.latest = Some((now, value));
+                self.detail = None;
             }
             Event::Camera(check) if matches!(self.link, Link::Validating | Link::Tracking) => {
                 self.camera = Some(check)
             }
-            Event::Sample(_) | Event::Camera(_) => {}
+            Event::Detail(value) if self.link == Link::Tracking => self.detail = Some((now, value)),
+            Event::Sample(_) | Event::Camera(_) | Event::Detail(_) => {}
         }
     }
 
@@ -227,7 +254,7 @@ impl SessionTrace {
         self.samples += u16::from(matches!(event, Event::Sample(_)));
         self.losses += u16::from(matches!(event, Event::Lost));
         let item = match event {
-            Event::Camera(_) => return,
+            Event::Camera(_) | Event::Detail(_) => return,
             Event::Attached => "attached".into(),
             Event::Held => "hold".into(),
             Event::Resumed => "resumed".into(),
@@ -238,7 +265,7 @@ impl SessionTrace {
         let elapsed = now.saturating_duration_since(self.start.unwrap()).as_millis();
         self.events.push((elapsed as u64, match event {
             Event::Sample(_) => "sample", Event::Attached => "attached", Event::Held => "held",
-            Event::Resumed => "resumed", Event::Lost => "lost", Event::Camera(_) => return,
+            Event::Resumed => "resumed", Event::Lost => "lost", Event::Camera(_) | Event::Detail(_) => return,
         }));
         self.rows.push(format!("{elapsed} ms {item}"));
     }
@@ -486,4 +513,24 @@ mod tests {
         assert!(line(&mut reader, &mut buffer).unwrap());
         assert!(parse(&buffer).is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn native_transition_detail_is_cleared_at_the_next_frame_and_on_loss() {
+    let now = Instant::now();
+    let mut sensor = Sensor::default();
+    let (_, _, detail) = parse(b"PS2 1 300 detail no-evidence away 59700 none").unwrap();
+    sensor.accept(now, Event::Attached);
+    sensor.accept(now, detail);
+    assert!(sensor.detail.is_none());
+    let frame = Frame { presence: Presence::Pending, gate: None, display_ok: false, motion: [0; 9], still: [0; 9] };
+    sensor.accept(now, Event::Sample(frame));
+    sensor.accept(now, detail);
+    assert_eq!(sensor.detail.unwrap().1.remaining, 59700);
+    sensor.accept(now, Event::Sample(frame));
+    assert!(sensor.detail.is_none());
+    sensor.accept(now, detail);
+    sensor.accept(now, Event::Lost);
+    assert!(sensor.detail.is_none());
 }

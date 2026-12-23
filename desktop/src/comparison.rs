@@ -54,11 +54,37 @@ impl Lane {
         *self = Self { reason, ..Self::default() };
     }
 
+    pub fn evidence(&self, draft: &Draft, frame: Frame) -> Option<(&'static str, usize, i16)> {
+        let config = GatePolicy::from(draft);
+        let holding = matches!(self.state, Presence::Present | Presence::Pending);
+        let hysteresis = if holding { config.hysteresis } else { 0 };
+        [("Motion", config.motion, frame.motion), ("Still", config.still, frame.still)]
+            .into_iter().flat_map(|(bank, thresholds, values)| {
+                thresholds.into_iter().zip(values).enumerate()
+                    .filter(|(_, (threshold, _))| *threshold != 0)
+                    .map(move |(gate, (threshold, value))| {
+                        let limit = threshold.saturating_sub(hysteresis).max(1);
+                        (bank, gate, i16::from(value) - i16::from(limit))
+                    })
+            }).max_by_key(|&(_, _, margin)| margin)
+    }
+
+    pub fn remaining(&self, now: Instant) -> Option<Duration> {
+        let config = self.config?;
+        let since = self.since?;
+        let delay = match self.state {
+            Presence::Pending => config.absence,
+            Presence::Away => config.returning,
+            _ => return None,
+        };
+        Some(delay.saturating_sub(now.saturating_duration_since(since)))
+    }
+
     pub fn update(&mut self, draft: &Draft, frame: Option<(Instant, Frame)>, now: Instant) -> Option<Instant> {
         let config = GatePolicy::from(draft);
         let changed = self.config.is_some_and(|prior| prior != config);
         let previous = self.last;
-        if changed { self.reset("Thresholds or timing changed; waiting for the next reading"); }
+        if changed { self.reset("Edited profile · waiting for next report to start delay"); }
         self.config = Some(config);
         if self.last.is_some_and(|last| now.saturating_duration_since(last) >= config.stale) {
             self.reset("Radar reading expired");
@@ -81,11 +107,7 @@ impl Lane {
         }
         self.last = Some(stamp);
 
-        let holding = matches!(self.state, Presence::Present | Presence::Pending);
-        let hysteresis = if holding { config.hysteresis } else { 0 };
-        let positive = [(config.motion, frame.motion), (config.still, frame.still)]
-            .into_iter().any(|(thresholds, energy)| thresholds.into_iter().zip(energy)
-                .any(|(threshold, value)| gate_hit(threshold, value, hysteresis)));
+        let positive = self.evidence(draft, frame).is_some_and(|(_, _, margin)| margin >= 0);
         match (self.state, positive) {
             (Presence::Away, true) => {
                 let since = *self.since.get_or_insert(stamp);
@@ -178,4 +200,19 @@ mod tests {
         lane.update(&draft, Some((later, frame)), later);
         assert_eq!(lane.state, Presence::Present);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_fitted_adjustment_changes_fresh_gate_evidence_without_advancing_time() {
+    let mut saved = Draft::load("");
+    saved.motion = [20; 9];
+    saved.still = [0; 9];
+    let frame = Frame { presence: Presence::Unknown, gate: None, display_ok: false, motion: [15; 9], still: [0; 9] };
+    let lane = Lane::default();
+    assert_eq!(lane.evidence(&saved, frame).unwrap().2, -5);
+    let mut draft = saved.clone();
+    draft.motion = [14; 9];
+    assert_eq!(lane.evidence(&draft, frame).unwrap().2, 1);
+    assert_eq!(lane.state, Presence::Unknown);
 }

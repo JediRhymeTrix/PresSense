@@ -25,6 +25,10 @@ class DesktopBridge {
         int gate;
         bool display_ok;
         Sample sample;
+        std::string_view reason;
+        std::string_view transition;
+        Millis remaining;
+        std::optional<CameraPhase> verifying;
     };
     struct CameraReading {
         CameraPhase phase;
@@ -104,8 +108,13 @@ public:
         const std::lock_guard lock(mutex_);
         if (epoch != epoch_.load(std::memory_order_relaxed) || (last_ && time - *last_ < 125)) return;
         const auto& presence = agent.presence();
+        std::optional<CameraPhase> verifying;
+        if constexpr (requires { agent.capturing_phase(); }) verifying = agent.capturing_phase();
+        auto reason = name(presence.reason());
+        if (reason == "source present") reason = "source-present";
         reading_ = Record{epoch, time, link_, Reading{
-            presence.state(), presence.gate().value_or(-1), agent.display_ok(), sample}, std::nullopt};
+            presence.state(), presence.gate().value_or(-1), agent.display_ok(), sample,
+            reason, presence.pending_transition(), presence.transition_remaining(time), verifying}, std::nullopt};
         last_ = time;
         ready_.notify_one();
     }
@@ -147,6 +156,9 @@ private:
             out << "frame " << name(value->state) << ' ' << value->gate << ' ' << value->display_ok;
             for (auto energy : value->sample.motion) out << ' ' << int(energy);
             for (auto energy : value->sample.still) out << ' ' << int(energy);
+            out << '\n' << "PS2 " << record.epoch << ' ' << record.timestamp << " detail "
+                << value->reason << ' ' << value->transition << ' ' << value->remaining << ' '
+                << (value->verifying ? name(*value->verifying) : "none");
         } else if (const auto& camera = record.camera) {
             out << "camera " << name(camera->phase) << ' ' << name(camera->verdict) << ' ' << camera->elapsed;
         } else {

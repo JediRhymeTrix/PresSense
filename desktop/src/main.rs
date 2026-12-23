@@ -12,6 +12,7 @@ mod wizard;
 mod telemetry;
 mod comparison;
 mod tuning;
+mod validation;
 mod calibration;
 #[path = "../tuning/src/model.rs"]
 mod tuning_model;

@@ -21,3 +21,9 @@ Use the complete portable desktop archive for your platform. It includes both fa
 | Bridge responds, radar reports missing | Check radar power and common ground. Power down before reseating leads, then inspect GPIO4 RX, GPIO5 TX and the crossed UART. Recheck the engineering-mode status. |
 
 The private archives are checksummed and unsigned. For a separately supplied signed firmware update, use [the trusted local feed](desktop.md#signed-local-updates), verify it first, then use **Apply verified signed update** in the same wizard. Live monitor control on Linux remains scoped to KDE Plasma Wayland. Physical flash, KVM, USB consent and wiring still need bench verification.
+
+## Same-version recovery
+
+Identify reads the chip in ROM/BOOT mode. That step does not verify a live heartbeat. If the board is in BOOT, tap RESET without holding BOOT before **Validate bridge & radar**.
+
+When Identify finds a supported PresSense factory layout and exactly the bundled build's firmware version, **Advanced firmware recovery → Reflash current firmware** offers a separate confirmed write. Disconnect the radar as instructed and keep the USB data connection secure. Recovery writes only the factory app and checks the complete app image on readback. It does not change the partition table or bootloader. After reset, reconnect the radar safely and validate the bridge and radar again. A live heartbeat with zero fresh radar reports still requires checking radar power, shared ground, crossed UART wiring, and engineering mode.

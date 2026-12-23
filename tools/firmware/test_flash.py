@@ -1,4 +1,8 @@
+import contextlib
 import hashlib
+import io
+import sys
+from unittest.mock import patch
 import json
 from pathlib import Path
 import struct
@@ -212,6 +216,65 @@ class Safety(unittest.TestCase):
         with self.assertRaises(fw.Refused):
             fw.maintenance(tool, tool, lambda: None, "install", target, "0.2.0-alpha.5", images, True)
         self.assertEqual(tool.writes, 1)
+
+    def test_same_version_bundle_recovery_is_explicit_and_app_only(self):
+        version = "0.2.0-alpha.5"
+        for target in fw.TARGETS:
+            expected_app = app(target, version) + b"verified payload"
+            tool = Tool(Rom(target, existing=app(target, version) + b"corrupt payload!"))
+            seen = fw.maintenance(tool, tool, lambda: None, "inspect")
+            images = {0: b"fixture bootloader", fw.PARTITION_OFFSET: partition(), fw.APP_OFFSET: expected_app}
+            expected = [seen["state"], seen["version"]]
+            with self.assertRaises(fw.Refused):
+                fw.maintenance(tool, tool, lambda: None, "provision", target, version, images,
+                               expected_device=seen["device"], expected_state=expected)
+            self.assertEqual(tool.writes, 0)
+            diagnostic = fw.Diagnostic()
+            tool.bad_readback = True
+            with self.assertRaisesRegex(fw.Refused, "app bytes failed readback"):
+                fw.maintenance(tool, tool, lambda: None, "recover", target, version, images,
+                               expected_device=seen["device"], expected_state=expected, diagnostic=diagnostic)
+            self.assertNotEqual(diagnostic.write_state, "verified")
+            self.assertEqual(tool.offsets, ["0x10000"])
+            tool.bad_readback = False
+            fw.maintenance(tool, tool, lambda: None, "recover", target, version, images,
+                           expected_device=seen["device"], expected_state=expected, diagnostic=diagnostic)
+            self.assertEqual(tool.rom.existing, expected_app)
+            self.assertEqual(tool.offsets, ["0x10000"])
+            self.assertEqual(diagnostic.write_state, "verified")
+
+    def test_recovery_refuses_changed_rom_layout_product_versions_and_missing_consent(self):
+        target, bundled = "esp32s3", "0.2.0-alpha.5"
+        images = {0: b"fixture", fw.PARTITION_OFFSET: partition(), fw.APP_OFFSET: app(target)}
+        for case in ("newer", "older", "foreign", "layout", "chip", "identity", "unidentified", "partial"):
+            with self.subTest(case=case):
+                tool = Tool(Rom(target, existing=app(target, bundled)))
+                seen = fw.maintenance(tool, tool, lambda: None, "inspect")
+                expected = ["pressense", bundled]
+                rom_key = seen["device"]
+                recovery_images = images
+                if case in ("newer", "older"):
+                    tool.rom.existing = app(target, "0.2.0-alpha.6" if case == "newer" else "0.2.0-alpha.4")
+                elif case == "foreign":
+                    tool.rom.existing = app(target, bundled, "other")
+                elif case == "layout":
+                    tool.rom.table = b"wrong layout"
+                elif case == "chip":
+                    tool.rom.IMAGE_CHIP_ID = fw.TARGETS["esp32c3"][0]
+                elif case == "identity":
+                    tool.rom.mac = (9, 2, 3, 4, 5, 6)
+                elif case == "unidentified":
+                    rom_key = None
+                elif case == "partial":
+                    recovery_images = {fw.APP_OFFSET: app(target)}
+                with self.assertRaises(fw.Refused):
+                    fw.maintenance(tool, tool, lambda: None, "recover", target, bundled, recovery_images,
+                                   expected_device=rom_key, expected_state=expected)
+                self.assertEqual(tool.writes, 0)
+        output = io.StringIO()
+        with patch.object(sys, "argv", ["pressense_flash.py", "recover", "--target", target]), contextlib.redirect_stdout(output):
+            self.assertEqual(fw.main(), 1)
+        self.assertIn("Confirm the selected target", json.loads(output.getvalue())["error"])
 
     def test_wizard_binds_chip_and_factory_state_and_uses_app_only_for_updates(self):
         for target in fw.TARGETS:

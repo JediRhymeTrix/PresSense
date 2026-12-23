@@ -1334,6 +1334,10 @@ impl Desktop {
             self.notice = "Exit demo mode before connecting a physical radar.".into();
             return;
         }
+        if self.tuning.validation.active() {
+            self.notice = "Finish or cancel verification before starting monitoring.".into();
+            return;
+        }
         self.tuning.stop();
         if self.live.is_some() || self.wizard.open {
             return;
@@ -1460,6 +1464,9 @@ impl Desktop {
     ) {
         ui.heading(RichText::new("Presence overview").size(30.));
         let demo = self.replay.is_some();
+        let detail = if view && link == Link::Tracking && !self.prefs.paused {
+            self.live.as_ref().and_then(|live| live.inbox.lock().ok()?.sensor.detail)
+        } else { None };
         let (title, reason, next) = match (link, reading.map(|r| r.presence)) {
             _ if self.prefs.paused && self.live.is_some() =>
                 ("Paused", "Presence actions are suspended.", "Resume when you’re ready."),
@@ -1492,6 +1499,29 @@ impl Desktop {
                     ui.label(RichText::new(title).size(if compact { 31. } else { 40. }).strong());
                     muted(ui, reason);
                     ui.label(RichText::new(next).strong());
+                    if let Some((received, detail)) = detail {
+                        muted(ui, match detail.reason {
+                            "motion" => "Evidence: motion gate",
+                            "still" => "Evidence: still gate",
+                            "no-evidence" => "Evidence: below saved thresholds",
+                            "absence" => "Evidence: absence qualified",
+                            _ => "Evidence: native radar classifier",
+                        });
+                        if detail.transition != "none" {
+                            let remaining = Duration::from_millis(detail.remaining).saturating_sub(received.elapsed());
+                            let name = if detail.transition == "return" { "Return" } else { "Away" };
+                            if remaining.is_zero() {
+                                muted(ui, &format!("{name} · waiting for fresh confirmation"));
+                            } else {
+                                muted(ui, &format!("{name} pending · {:.1}s", remaining.as_secs_f32()));
+                                ctx.request_repaint_after(remaining.min(Duration::from_millis(250)));
+                            }
+                        }
+                        if detail.verifying != "none" {
+                            muted(ui, if detail.verifying == "wake" { "Camera verifying return" } else { "Camera verifying absence" });
+                        }
+                    }
+                    if self.tuning.dirty() { muted(ui, "Tune draft unapplied. Monitoring uses saved settings."); }
                 };
                 if compact {
                     body(ui);
@@ -1602,6 +1632,122 @@ impl Desktop {
         });
     }
 
+    fn tuning_readout(&self, ui: &mut egui::Ui, now: Instant) {
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(self.tuning.preview_label());
+                if self.tuning.setup.candidate_in_draft {
+                    let accepted = self.tuning.draft.as_ref().is_some_and(|draft| self.tuning.validation.approves(draft));
+                    muted(ui, if accepted { "Fitted draft · verification accepted" } else { "Fitted draft loaded · Apply locked" });
+                }
+            });
+            ui.columns(2, |columns| {
+                for (cell, title, lane, draft) in [
+                    (0, "Saved", &self.tuning.comparison.saved, self.tuning.baseline.as_ref()),
+                    (1, "Draft", &self.tuning.comparison.draft, self.tuning.draft.as_ref()),
+                ] {
+                    let ui = &mut columns[cell];
+                    ui.strong(format!("{title} · {}", presence_title(lane.state)));
+                    muted(ui, lane.reason);
+                    if let Some((bank, gate, margin)) = draft.and_then(|draft| self.tuning.fresh_frame(draft, now)
+                        .and_then(|frame| lane.evidence(draft, frame)))
+                    {
+                        let evidence = if margin >= 0 { "match" } else { "below threshold" };
+                        muted(ui, &format!("{bank} gate {gate} · {evidence} ({margin:+})"));
+                    }
+                    if let Some(remaining) = lane.remaining(now) {
+                        let label = if lane.state == Presence::Away { "Return" } else { "Away" };
+                        muted(ui, &format!("{label} delay · {:.1}s remaining", remaining.as_secs_f32()));
+                        if !remaining.is_zero() && self.tuning.has_live() {
+                            ui.ctx().request_repaint_after(remaining.min(Duration::from_millis(250)));
+                        }
+                    }
+                }
+            });
+            if let Some(frame) = self.tuning.frame {
+                graph_height(ui, Some(frame), 55.);
+            }
+        });
+    }
+
+    fn tuning_validation(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let now = Instant::now();
+        self.tuning.validation.poll(&self.paths.agent, self.tuning.baseline.as_ref());
+        if self.tuning.validation.frozen.as_ref().is_some_and(|draft| Some(draft) != self.tuning.draft.as_ref()) {
+            self.tuning.validation.cancel();
+            self.tuning.validation.message = "Draft changed. Collect a new verification session.".into();
+        }
+        if !self.tuning.setup.candidate_in_draft || self.input_demo { return; }
+        card(ui, |ui| {
+            ui.strong("Independent verification");
+            muted(ui, "Freeze the current draft and collect a new Sit, Lean, Away, Return session. The recorder owns the port and cannot control your display or camera. Mark each posture as it happens. The review allows up to half a second for the label and next report after Away or Return.");
+            let validation = &mut self.tuning.validation;
+            if let Some((phase, left, finishing)) = validation.phase(now) {
+                let names = ["Sit normally", "Lean back", "Step away", "Return to your seat"];
+                ui.heading(names[phase]);
+                if finishing {
+                    muted(ui, "Finishing the recording.");
+                } else {
+                    let actions = ["Mark Lean when in position", "Mark Away when clear", "Mark Return when seated", "Finish verification"];
+                    ui.label(format!("Hold this posture · {:.1}s", left.as_secs_f32()));
+                    if ui.add_enabled(left.is_zero(), egui::Button::new(actions[phase])).clicked() {
+                        if let Err(error) = validation.advance() {
+                            validation.cancel();
+                            validation.message = error;
+                        }
+                    }
+                }
+            }
+            if validation.active() {
+                if ui.button("Cancel verification").clicked() { validation.cancel(); }
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+            if !validation.message.is_empty() { muted(ui, &validation.message); }
+            if let Some(review) = &validation.review {
+                let phases = ["Sit", "Lean", "Away", "Return"];
+                for (index, name) in phases.into_iter().enumerate() {
+                    ui.strong(format!("{name} · expected {}", if index == 2 { "Away" } else { "Present" }));
+                    ui.columns(2, |columns| {
+                        for (column, label, score) in [(0, "Saved", &review.saved[index]), (1, "Draft", &review.draft[index])] {
+                            columns[column].label(format!("{label} · {}", if score.passed { "matched steady interval" } else { "review needed" }));
+                            muted(&mut columns[column], &format!("{:.1}s matching · {:.1}s opposite",
+                                score.matching as f32 / 1000., score.wrong as f32 / 1000.));
+                            muted(&mut columns[column], &format!("{:.1}s pending · {:.1}s unavailable",
+                                score.pending as f32 / 1000., score.unavailable as f32 / 1000.));
+                            let timing = score.confirmation.map_or("No matching in-phase transition".into(),
+                                |ms| format!("Transition at +{:.1}s", ms as f32 / 1000.));
+                            muted(&mut columns[column], &timing);
+                        }
+                    });
+                }
+                if review.passed() {
+                    ui.checkbox(&mut validation.accepted, "I reviewed the fresh evidence. Enable Apply for this exact draft.");
+                } else {
+                    muted(ui, "Each phase needs fresh matching evidence after its delay. Away and Return must both transition. Retry if evidence is missing or the state remains opposite.");
+                }
+            }
+            if !validation.active() {
+                let expected_agent = self.executable.with_file_name(format!("pressense{}", std::env::consts::EXE_SUFFIX));
+                let packaged = expected_agent.canonicalize().ok().is_some_and(|expected|
+                    self.paths.agent.canonicalize().ok() == Some(expected));
+                let can_start = packaged && self.tuning.has_live() && self.tuning.frame.is_some()
+                    && self.live.is_none() && !self.wizard.open && self.camera_task.is_none();
+                if !packaged { muted(ui, "Verification needs the native helper beside the desktop launcher."); }
+                if ui.add_enabled(can_start, egui::Button::new("Freeze draft & start seated")).clicked() {
+                    if let Some(draft) = self.tuning.draft.clone() {
+                        self.tuning.stop();
+                        if let Err(error) = self.tuning.validation.start(&self.paths.agent, &self.prefs.port, draft) {
+                            self.tuning.validation.message = error;
+                        }
+                    }
+                }
+                if !can_start && self.tuning.validation.review.is_none() {
+                    muted(ui, "Connect preview and wait for fresh reports before freezing the draft.");
+                }
+            }
+        });
+    }
+
     fn tune(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         header(ui, Page::Tune, "Check your usual range before applying radar settings.");
         if self.tuning.draft.is_none() {
@@ -1610,29 +1756,13 @@ impl Desktop {
                 return;
             }
         }
-        if self.tuning.fixture_view {
-            ui.strong("Synthetic fixture · no device or display actions");
-        }
-            if self.tuning.has_live() || self.tuning.fixture_view {
-                ui.horizontal_wrapped(|ui| {
-                    for (label, lane) in [
-                        ("Saved", &self.tuning.comparison.saved),
-                        ("Draft", &self.tuning.comparison.draft),
-                    ] {
-                        ui.group(|ui| {
-                            ui.strong(format!("{label} · {}", presence_title(lane.state)));
-                            muted(ui, lane.reason);
-                        });
-                    }
-                });
-                muted(ui, "Both profiles use the same readings. Editing a radar setting restarts that profile’s timing.");
-            }
         card(ui, |ui| {
             let names = ["Sit normally", "Lean back", "Step away", "Return to your seat"];
             let stage = self.tuning.setup.stage();
             let countdown = self.tuning.setup.countdown(Instant::now());
             Frame::new().fill(colors(ui).hero).corner_radius(11).inner_margin(14).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                ui.label("Guided posture · operator label");
                 ui.heading(names.get(stage).copied().unwrap_or("Review your captures"));
                 if let Some((capturing, remaining)) = countdown {
                     ui.label(RichText::new(format!("{}", remaining.as_secs_f32().ceil() as u32)).size(58.).strong());
@@ -1641,6 +1771,7 @@ impl Desktop {
             });
             let blocker = if self.input_demo { Some("Exit demo mode to connect a radar.") }
                 else if !platform::live_supported() { Some("Live radar preview is unavailable in this desktop session.") }
+                else if self.tuning.validation.active() { Some("Finish or cancel independent verification before reconnecting preview.") }
                 else if self.wizard.open { Some("Close the setup wizard in Devices before opening preview.") }
                 else if self.prefs.port.is_empty() { Some("Select your radar bridge in Devices.") }
                 else if self.live.is_some() { Some("Stop monitoring to release the radar port.") }
@@ -1661,6 +1792,7 @@ impl Desktop {
                     if countdown.is_some() {
                         if ui.button("Cancel capture").clicked() { self.tuning.setup.cancel(); }
                     } else if stage < 4 && ui.button("Start capture").clicked() {
+                        self.tuning.validation.cancel();
                         self.tuning.setup.start(stage, Instant::now());
                     }
                     if ui.button("Disconnect preview").clicked() { self.tuning.stop(); }
@@ -1671,6 +1803,7 @@ impl Desktop {
                     ui.label(format!("{label} · {} reports", self.tuning.setup.count(index)));
                     if ui.add_enabled(self.tuning.has_live() && countdown.is_none() && self.tuning.setup.count(index) > 0,
                         egui::Button::new("Retry")).clicked() {
+                        self.tuning.validation.cancel();
                         self.tuning.setup.start(index, Instant::now());
                     }
                 });
@@ -1693,30 +1826,41 @@ impl Desktop {
                     }
                 });
                 if ui.add_enabled(!fit.overlap, egui::Button::new("Compare as draft")).clicked() {
-                    if let Some(draft) = &mut self.tuning.draft {
-                        draft.motion.copy_from_slice(&fit.thresholds[..9]);
-                        draft.still.copy_from_slice(&fit.thresholds[9..]);
-                        self.tuning.setup.candidate_in_draft = true;
-                    }
+                    self.tuning.fit_in_draft();
                 }
+                muted(ui, "Review each posture and the gate medians before changing sensitivity.");
             }
-            if let Some(frame) = self.tuning.frame {
-                graph(ui, Some(frame));
-            }
-
-
         });
         card(ui, |ui| {
+            ui.strong("Fine-tune presence");
+            if self.tuning.setup.candidate_in_draft && self.tuning.setup.fit.is_some() {
+                muted(ui, "Higher sensitivity lowers the fitted thresholds. Watch the pinned gate match while making a change. Each slider reapplies its fitted bank and leaves disabled gates off.");
+                for (bank, label) in ["Motion sensitivity", "Still sensitivity"].into_iter().enumerate() {
+                    let mut points = self.tuning.fit_offsets[bank];
+                    if ui.add(egui::Slider::new(&mut points, -15..=15).text(label)).changed() {
+                        self.tuning.adjust_fit(bank, points);
+                        ui.ctx().request_repaint();
+                    }
+                }
+            } else {
+                muted(ui, "Choose Compare as draft to adjust the fitted thresholds.");
+            }
+            if let Some(draft) = &mut self.tuning.draft {
+                ui.add(egui::Slider::new(&mut draft.hysteresis, 0..=30).text("Hold sensitivity"))
+                    .on_hover_text("Higher values let an existing presence survive weaker signals. They do not make a new arrival easier to detect.");
+            }
+        });
+        self.tuning_validation(ui, ctx);
+        card(ui, |ui| {
             let Some(draft) = self.tuning.draft.as_mut() else { return; };
-            ui.strong("Radar settings draft");
-            ui.add(egui::Slider::new(&mut draft.absence, 1000..=3_600_000).logarithmic(true).text("Away delay (ms)"));
-            ui.add(egui::Slider::new(&mut draft.stale, 200..=10_000).text("Report timeout (ms)"));
-            let max_return = (draft.stale - 1).min(2000);
-            draft.return_delay = draft.return_delay.min(max_return);
-            ui.add(egui::Slider::new(&mut draft.return_delay, 0..=max_return).text("Return debounce (ms)"));
-            ui.add(egui::Slider::new(&mut draft.hysteresis, 0..=30).text("Gate hysteresis"));
-            ui.checkbox(&mut draft.reduced_motion, "Reduce motion");
-            egui::CollapsingHeader::new("Advanced gate thresholds").show(ui, |ui| {
+            ui.strong("Radar draft");
+            egui::CollapsingHeader::new("Advanced timing and gate thresholds").show(ui, |ui| {
+                ui.add(egui::Slider::new(&mut draft.absence, 1000..=3_600_000).logarithmic(true).text("Away delay (ms)"));
+                ui.add(egui::Slider::new(&mut draft.stale, 200..=10_000).text("Report timeout (ms)"));
+                let max_return = (draft.stale - 1).min(2000);
+                draft.return_delay = draft.return_delay.min(max_return);
+                ui.add(egui::Slider::new(&mut draft.return_delay, 0..=max_return).text("Return debounce (ms)"));
+                ui.checkbox(&mut draft.reduced_motion, "Reduce motion");
                 for (bank, label) in [(&mut draft.motion, "Motion"), (&mut draft.still, "Still")] {
                     ui.strong(label);
                     ui.horizontal_wrapped(|ui| {
@@ -1729,10 +1873,11 @@ impl Desktop {
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                if self.tuning.setup.candidate_in_draft {
-                    muted(ui, "Apply is locked for fitted thresholds until independent validation.");
+                let verified = self.tuning.draft.as_ref().is_some_and(|draft| self.tuning.validation.approves(draft));
+                if self.tuning.setup.candidate_in_draft && !verified {
+                    muted(ui, "Apply is locked until you accept fresh verification for this draft.");
                 }
-                if ui.add_enabled(self.tuning.dirty() && !self.tuning.setup.candidate_in_draft && !self.input_demo && self.live.is_none() && !self.tuning.has_live(),
+                if ui.add_enabled(self.tuning.dirty() && (!self.tuning.setup.candidate_in_draft || verified) && !self.input_demo && self.live.is_none() && !self.tuning.has_live() && !self.tuning.validation.active(),
                     egui::Button::new("Apply radar draft")).clicked() {
                     let old = self.tuning.baseline.clone();
                     let edit = self.tuning.draft.clone();
@@ -1749,6 +1894,7 @@ impl Desktop {
                 if ui.button("Reset draft to defaults").clicked() {
                     self.tuning.draft = Some(Draft::load(DEFAULT_PROFILE));
                     self.tuning.setup.candidate_in_draft = false;
+                    self.tuning.validation.cancel();
                 }
                 if ui.button("Cancel draft").clicked() {
                     self.tuning = Tuning::default();
@@ -3400,7 +3546,7 @@ impl eframe::App for Desktop {
         }
         let view = self.sync_view(ctx);
         if self.page != Page::Tune || !view.focused || view.hidden || view.minimized || view.closing {
-            if self.tuning.has_live() { self.tuning.stop(); }
+            if self.tuning.has_live() || self.tuning.validation.active() { self.tuning.stop(); }
         }
         if view.hidden || view.minimized {
             return;
@@ -3435,6 +3581,7 @@ impl eframe::App for Desktop {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(visual_palette(&ctx.style().visuals).back).inner_margin(22))
             .show(ctx, |ui| {
+                if self.page == Page::Tune { self.tuning_readout(ui, now); }
                 egui::ScrollArea::vertical()
                     .id_salt(self.page.label())
                     .show(ui, |ui| match self.page {
@@ -3503,8 +3650,12 @@ fn metric(ui: &mut egui::Ui, label: &str, value: &str) {
 }
 
 fn graph(ui: &mut egui::Ui, reading: Option<Reading>) {
+    graph_height(ui, reading, 157.);
+}
+
+fn graph_height(ui: &mut egui::Ui, reading: Option<Reading>, height: f32) {
     let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 157.), Sense::hover());
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
     let bottom = rect.bottom() - 22.;
     let top = rect.top() + 8.;
     let width = rect.width() / 9.;

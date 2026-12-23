@@ -92,6 +92,17 @@ public:
     bool borderline_gates() const { return gate_evidence_ && margin_ >= -2 && margin_ <= 2; }
     std::optional<int> gate() const { return gate_; }
     bool has_return_evidence() const { return return_since_.has_value(); }
+    std::string_view pending_transition() const {
+        if (return_since_) return "return";
+        return state_ == State::pending && absent_since_ ? "away" : "none";
+    }
+    Millis transition_remaining(Millis now) const {
+        const auto remaining = [now](Millis began, Millis delay) {
+            return now >= began + delay ? 0 : began + delay - now;
+        };
+        if (return_since_) return remaining(*return_since_, config_.return_ms);
+        return state_ == State::pending && absent_since_ ? remaining(*absent_since_, config_.absence_ms) : 0;
+    }
 
 private:
     void observe_evidence(Millis now, Evidence evidence);
