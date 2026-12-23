@@ -1892,7 +1892,27 @@ impl Desktop {
             }
             if let Some(warning) = self.tuning.setup.warning { muted(ui, warning); }
             if let Some(fit) = &self.tuning.setup.fit {
-                ui.strong("Calibration candidate · awaiting independent validation");
+                ui.strong("Capture quality · original fit");
+                muted(ui, "These short samples show how often a report reached an entry threshold. Timing, hold sensitivity and camera checks are excluded. Verify separately.");
+                let away = &fit.quality[2];
+                if away.hits > 0 {
+                    ui.colored_label(colors(ui).amber, format!(
+                        "Away · {} of {} reports matched presence", away.hits, away.total));
+                    ui.label(format!("First 3 seconds · {}/{}    Last 3 seconds · {}/{}",
+                        away.early_hits, away.early_total,
+                        away.hits - away.early_hits, away.total - away.early_total));
+                    muted(ui, "Retry Away. Use the countdown to clear the area and let the scene settle before capture.");
+                }
+                if fit.quality.iter().any(|q| q.near > 0) {
+                    muted(ui, "Some readings are within one energy point of the cutoff. Small changes can flip a match.");
+                }
+                egui::CollapsingHeader::new("Review matches by posture").show(ui, |ui| {
+                    for (label, quality) in names.into_iter().zip(&fit.quality) {
+                        ui.label(format!("{label} · {}/{} matched · {} near cutoff",
+                            quality.hits, quality.total, quality.near));
+                    }
+                    muted(ui, "Each report counts once, using the strongest margin across enabled channels. Draft edits leave these original counts intact.");
+                });
                 if !self.input_demo && ui.button("Save local engineering capture").on_hover_text(
                     "Writes stage labels, relative timestamps and gate energies to the local profile. No images or device IDs."
                 ).clicked() {
@@ -4141,6 +4161,45 @@ mod profile_tests {
             assert!(app.live.is_none() && app.camera_task.is_none() && app.input_task.is_none());
             assert!(!app.paths.root.exists());
         }
+    }
+
+    #[test]
+    fn tune_shows_original_fit_warning_without_approving_or_relabeling() {
+        use crate::calibration::{Energy, PREPARE, CAPTURE};
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path().join("absent"), temp.path().join("empty"), true);
+        let ctx = egui::Context::default();
+        let mut app = Desktop::new(&ctx, paths, PathBuf::new(), true, false);
+        app.open_tuning();
+        app.tuning.load(&app.paths).unwrap();
+        let start = Instant::now();
+        for stage in 0..4 {
+            let begin = start + Duration::from_secs(12 * stage as u64);
+            app.tuning.setup.start(stage, begin);
+            for index in 0..30 {
+                let mut values = [0; 18];
+                values[2] = if stage == 2 && index >= 2 { 10 } else { 30 };
+                app.tuning.setup.sample(begin + PREPARE + Duration::from_millis(index * 200), Energy(values));
+            }
+            app.tuning.setup.finish(begin + PREPARE + CAPTURE);
+        }
+        app.tuning.fit_in_draft();
+        app.tuning.adjust_fit(0, 12);
+        for width in [482., 1060.] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 2400.))),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| app.draw_workspace(ctx, start, false, Observation::default()));
+            let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text()), _ => None,
+            }).collect();
+            for expected in ["Capture quality · original fit", "Away · 2 of 30 reports matched presence",
+                "First 3 seconds · 2/15", "Retry Away."] {
+                assert!(labels.iter().any(|s| s.starts_with(expected)), "{expected}");
+            }
+        }
+        assert!(!app.tuning.validation.accepted && !app.paths.root.exists());
     }
 
     #[test]

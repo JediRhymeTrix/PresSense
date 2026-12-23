@@ -22,6 +22,38 @@ pub struct Fit {
     pub baseline: [[u8; 18]; 4],
     pub thresholds: [u8; 18],
     pub overlap: bool,
+    pub quality: [WindowQuality; 4],
+}
+
+#[derive(Default)]
+pub struct WindowQuality {
+    pub hits: usize,
+    pub total: usize,
+    pub near: usize,
+    pub early_hits: usize,
+    pub early_total: usize,
+}
+
+impl WindowQuality {
+    fn summarize(rows: &[(Duration, Energy)], thresholds: &[u8; 18]) -> Self {
+        let mut result = Self::default();
+        for (offset, energy) in rows {
+            // The strongest enabled channel determines the entry decision for a report.
+            let margin = energy.0.iter().zip(thresholds)
+                .filter(|(_, limit)| **limit != 0)
+                .map(|(&value, &limit)| i16::from(value) - i16::from(limit))
+                .max();
+            let hit = margin.is_some_and(|value| value >= 0);
+            result.total += 1;
+            result.hits += usize::from(hit);
+            result.near += usize::from(margin.is_some_and(|value| value.abs() <= 1));
+            if *offset < CAPTURE / 2 {
+                result.early_total += 1;
+                result.early_hits += usize::from(hit);
+            }
+        }
+        result
+    }
 }
 
 impl Setup {
@@ -92,7 +124,8 @@ impl Setup {
         });
         let overlap = [0, 1, 3].into_iter().any(|s|
             !(0..18).any(|g| thresholds[g] > 0 && quantile(s, g, 20) > thresholds[g]));
-        self.fit = Some(Fit { baseline, thresholds, overlap });
+        let quality = self.windows.each_ref().map(|rows| WindowQuality::summarize(rows, &thresholds));
+        self.fit = Some(Fit { baseline, thresholds, overlap, quality });
     }
 }
 
@@ -200,6 +233,49 @@ fn describe_holdout(train_session: &Setup, validation: &Setup) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_capture_quality_keeps_early_hits_and_uses_original_entry_thresholds() {
+        let mut session = Setup::default();
+        for stage in 0..4 {
+            for i in 0..30 {
+                let mut values = [0; 18];
+                values[2] = match stage {
+                    2 if i < 3 => 14,
+                    2 => 10,
+                    1 if i == 0 => 13,
+                    _ => 30,
+                };
+                values[17] = 100; // Disabled by the empty-desk ceiling.
+                session.windows[stage].push((Duration::from_millis(i * 200), Energy(values)));
+            }
+        }
+        session.refit();
+        let fit = session.fit.as_ref().unwrap();
+        assert!(!fit.overlap && !session.candidate_in_draft);
+        assert_eq!((fit.thresholds[2], fit.thresholds[17]), (14, 0));
+        let away = &fit.quality[2];
+        assert_eq!((away.hits, away.total, away.near), (3, 30, 3));
+        assert_eq!((away.early_hits, away.early_total), (3, 15));
+        assert_eq!((fit.quality[1].hits, fit.quality[1].near), (29, 1));
+        for (quality, expected) in fit.quality.iter().zip(evidence_counts(fit, &session, 0)) {
+            assert_eq!((quality.hits, quality.total), expected);
+        }
+        assert_eq!(session.windows[2][0].1.0[2], 14);
+        session.start(2, Instant::now());
+        assert!(session.fit.is_none() && session.count(2) == 0 && session.count(1) == 30);
+    }
+
+    #[test]
+    fn quality_splits_by_elapsed_time_and_counts_each_report_once() {
+        let rows = [(Duration::from_millis(2999), Energy([50; 18])),
+                    (Duration::from_millis(3000), Energy([50; 18])),
+                    (Duration::from_millis(3001), Energy([49; 18]))];
+        let q = WindowQuality::summarize(&rows, &[50; 18]);
+        assert_eq!((q.early_hits, q.early_total, q.hits, q.near), (1, 1, 2, 3));
+        let disabled = WindowQuality::summarize(&rows, &[0; 18]);
+        assert_eq!((disabled.hits, disabled.near), (0, 0));
+    }
 
     #[test]
     fn equality_counts_away_evidence_without_approving_a_model() {
