@@ -138,6 +138,8 @@ pub struct Validation {
     pub review: Option<Review>,
     frozen_learned: Option<std::sync::Arc<crate::posture_holdout::FrozenPosture>>,
     pub learned_review: Option<crate::posture_holdout::Score>,
+    learned_live_pass: bool,
+    learned_confirmed: bool,
     pub accepted: bool,
     practice: bool,
     pub message: String,
@@ -270,6 +272,13 @@ impl Validation {
                     } else {
                         "The learned draft did not pass this independent recording. Review the evidence and repeat."
                     }.into();
+                    // This branch is reachable only from the owned native recorder
+                    // after successful termination with operator completion. Replay,
+                    // imports and fixture paths never construct this worker result.
+                    self.learned_live_pass = review.continuous_match() && !self.practice
+                        && self.frozen_learned.is_some()
+                        && self.source.as_ref().is_some_and(|s| s.concrete() && s.verified.is_some());
+                    self.learned_confirmed = false;
                     self.learned_review = Some(review);
                 }
                 Err(error) => self.message = error,
@@ -320,6 +329,30 @@ impl Validation {
             self.cancel();
             self.message = "Bridge or firmware changed. Verify the draft again on the selected bridge.".into();
         }
+    }
+
+    pub fn can_confirm_learned(&self, draft: &Draft, current: &Source) -> bool {
+        !self.active() && !self.practice && !native::simulation_active()
+            && current.concrete() && current.verified.is_some() && self.source.as_ref() == Some(current)
+            && self.frozen.as_ref() == Some(draft) && self.learned_live_pass
+            && self.frozen_learned.is_some()
+            && self.learned_review.as_ref().is_some_and(crate::posture_holdout::Score::continuous_match)
+    }
+
+    // Separate explicit consent; accepting legacy evidence must never authorize
+    // a different classifier. The resulting approval is in-memory and one-shot.
+    pub fn confirm_learned(&mut self, draft: &Draft, current: &Source) -> bool {
+        self.learned_confirmed = self.can_confirm_learned(draft, current);
+        self.learned_confirmed
+    }
+
+    pub fn learned_profile(&self, profile: &str, draft: &Draft, baseline: Option<&Draft>,
+                           current: &Source) -> Result<String, String> {
+        if !self.learned_confirmed || !self.can_confirm_learned(draft, current) {
+            return Err("Complete and explicitly accept fresh verification of this exact learned draft and bridge.".into());
+        }
+        let frozen = self.frozen_learned.as_ref().ok_or("Missing frozen learned draft.")?;
+        frozen.write_profile(profile, draft, baseline, current)
     }
 
     pub fn approves(&self, draft: &Draft, current: &Source) -> bool {
@@ -602,6 +635,63 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn learned_approval_pins_live_origin_draft_and_route_before_atomic_profile_save() {
+        let (learned, score, draft) = crate::posture_holdout::tests::learned_profile_fixture();
+        let source = Source { port: "COM9".into(), verified: Some(("esp32s3".into(), "0.2.0-alpha.13".into())) };
+        let other = Source { port: "COM11".into(), ..source.clone() };
+        let other_version = Source { verified: Some(("esp32s3".into(), "0.2.0-alpha.14".into())), ..source.clone() };
+        let changed = Draft { stale: draft.stale + 1, ..draft.clone() };
+        let dir = tempfile::tempdir().unwrap();
+        let paths = native::Paths::new(dir.path().join("unused"), dir.path().join("profile"), true);
+        std::fs::create_dir(&paths.root).unwrap();
+        let original = "# preserved\r\naway_action=os_idle\r\ncalibration_v1_sit=old # retain note\r\n";
+        std::fs::write(&paths.profile, original).unwrap();
+        let mut tune = crate::tuning::Tuning::default();
+        tune.load(&paths).unwrap();
+        tune.draft = Some(draft.clone());
+        tune.validation = Validation {
+            source: Some(source.clone()), frozen: Some(draft.clone()), accepted: true,
+            frozen_learned: Some(std::sync::Arc::new(learned)), learned_review: Some(score), ..Default::default()
+        };
+        // A passing score loaded from a replay is not a live origin or consent.
+        assert!(!tune.validation.confirm_learned(&draft, &source));
+        assert!(tune.apply_learned_with(&paths, &source, |_, _| panic!("would validate unapproved profile")).is_err());
+        assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), original);
+        // Inject only the proven-origin bit for this pure transaction fixture.
+        tune.validation.learned_live_pass = true;
+        assert!(!tune.validation.confirm_learned(&draft, &other));
+        assert!(!tune.validation.confirm_learned(&draft, &other_version));
+        assert!(!tune.validation.confirm_learned(&changed, &source));
+        assert!(!tune.validation.approves(&draft, &source));
+        assert!(tune.validation.confirm_learned(&draft, &source));
+        assert!(tune.apply_learned_with(&paths, &other, |_, _| panic!("would validate a wrong port")).is_err());
+        assert!(tune.apply_learned(&paths, &source).is_err(), "an absent capability returns no authorization");
+        assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), original);
+        let concurrent = format!("{original}# another settings screen\r\n");
+        std::fs::write(&paths.profile, &concurrent).unwrap();
+        assert!(tune.apply_learned_with(&paths, &source, |_, _| Ok(())).unwrap_err().contains("Another settings screen"));
+        assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), concurrent);
+        std::fs::write(&paths.profile, original).unwrap();
+        let committed = tune.apply_learned_with(&paths, &source, |staged, port| {
+            assert_eq!(port, source.port);
+            let written = std::fs::read_to_string(staged).unwrap();
+            assert!(written.contains("# preserved\r\naway_action=os_idle\r\n# retain note\r\n"));
+            for setting in ["calibration_v1_approval=guided-holdout-v1", "calibration_v1_port=COM9",
+                "calibration_v1_board=esp32s3", "calibration_v1_firmware=0.2.0-alpha.13",
+                "calibration_v1_timing=1000,100,350"] {
+                assert!(written.lines().any(|line| line == setting), "{setting}");
+            }
+            assert_eq!(written.lines().filter(|line| line.starts_with("calibration_v1_")).count(), 10);
+            assert_eq!(written.lines().filter(|line| line.starts_with("calibration_v1_sit=")).count(), 1);
+            assert!(written.lines().all(|line| line.len() <= 256));
+            assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), original);
+            Ok(())
+        }).unwrap();
+        assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), committed);
+        assert!(tune.apply_learned_with(&paths, &source, |_, _| panic!("consent must be consumed")).is_err());
+    }
 
     #[test]
     fn guided_freeze_checks_the_full_timing_budget_before_opening_recorder() {
@@ -904,3 +994,4 @@ mod tests {
         assert!(!Validation { review: Some(result), ..Default::default() }.approves(&draft, &Source::default()));
     }
 }
+

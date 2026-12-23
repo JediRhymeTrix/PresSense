@@ -33,6 +33,53 @@ impl FrozenPosture {
         Some(Self { model, timing, fit_epoch, training: training.map(<[ModelRow]>::to_vec) })
     }
 
+    pub(super) fn write_profile(&self, profile: &str, draft: &crate::tuning_model::Draft,
+        baseline: Option<&crate::tuning_model::Draft>, source: &crate::validation::Source) -> Result<String, String>
+    {
+        if self.timing != crate::posture_preview::timing(draft) {
+            return Err("The timing changed since the learned draft was frozen. Verify it again.".into());
+        }
+        let metadata = |text: &str| !text.is_empty() && text.len() <= 64 &&
+            text.bytes().all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c));
+        let (board, version) = source.verified.as_ref().ok_or("Verify the selected bridge first.")?;
+        if !source.concrete() || source.port.len() > 128 ||
+            !source.port.bytes().all(|c| c.is_ascii_graphic() && c != b'#' && c != b'=') ||
+            !metadata(board) || !metadata(version)
+        {
+            return Err("The validated bridge identity cannot be stored in this profile.".into());
+        }
+        let mut fields = self.model.profile_fields().to_vec();
+        fields.extend([
+            ("calibration_v1_approval", "guided-holdout-v1".into()),
+            ("calibration_v1_port", source.port.clone()),
+            ("calibration_v1_board", board.clone()),
+            ("calibration_v1_firmware", version.clone()),
+            ("calibration_v1_timing", format!("{},{},{}", draft.absence, draft.return_delay, draft.stale)),
+        ]);
+        let original = draft.write_into(profile, baseline);
+        let newline = if original.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut result = String::with_capacity(original.len() + 1024);
+        for line in original.split_inclusive('\n') {
+            let assignment = line.split_once('#').map_or(line, |(assignment, _)| assignment);
+            let owned = assignment.split_once('=').is_some_and(|(key, _)|
+                fields.iter().any(|(name, _)| key.trim() == *name));
+            if !owned {
+                result.push_str(line);
+            } else if let Some((_, comment)) = line.split_once('#') {
+                result.push('#');
+                result.push_str(comment);
+            }
+        }
+        if !result.is_empty() && !result.ends_with('\n') { result.push_str(newline); }
+        for (key, value) in fields {
+            result.push_str(key);
+            result.push('=');
+            result.push_str(&value);
+            result.push_str(newline);
+        }
+        Ok(result)
+    }
+
     pub fn review(&self, recording: &str) -> Result<Score, Failure> {
         // Distinct acquisition identity supplied by the owned native recorder.
         // This counter alone is not a physical-device attestation.
@@ -374,7 +421,7 @@ fn account(scores: &mut [PhaseScore; 4], starts: [u64; 4], ends: [u64; 4],
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const SIGNALS: [(u8, u8); 4] = [(31, 69), (13, 38), (3, 3), (83, 31)];
@@ -515,6 +562,24 @@ mod tests {
         assert_eq!(score(&model, timing, 3, stages, short_move, &rows), Err(Failure::MovementWindow));
     }
 
+    // Only compiled in tests. Useful to exercise the statically separate
+    // approval and disk transaction after forcing a passing score in memory.
+    // This does not dispatch a recorder or attest a real sensor.
+    pub(crate) fn learned_profile_fixture() -> (FrozenPosture, Score, crate::tuning_model::Draft) {
+        let original = training();
+        let stages = original.each_ref().map(Vec::as_slice);
+        let model = CalibratedModel::fit(stages).unwrap().model;
+        let (_, bounds, rows) = fixture();
+        let mut draft = crate::tuning_model::Draft::load("");
+        draft.absence = 1000;
+        draft.return_delay = 100;
+        draft.stale = 350;
+        let timing = crate::posture_preview::timing(&draft);
+        let review = score(&model, timing, 3, stages, bounds, &rows).unwrap();
+        assert!(review.continuous_match(), "{review:?}");
+        (FrozenPosture::new(model, timing, 2, stages).unwrap(), review, draft)
+    }
+
     #[test]
     fn frozen_model_scores_a_fresh_native_recorder_shape_without_granting_authority() {
         use std::fmt::Write;
@@ -573,3 +638,4 @@ mod tests {
         assert_eq!(score(&model, timing, 3, stages, bounds, &rows), Err(Failure::NotIndependent));
     }
 }
+

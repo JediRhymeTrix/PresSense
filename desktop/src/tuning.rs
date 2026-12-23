@@ -266,6 +266,48 @@ impl Tuning {
         Ok(result)
     }
 
+    // Future capability handshake: launchers lacking a native learned evaluator
+    // must not persist model keys or claim this draft controls the display.
+    // A plain, successful "validate" is not evidence of this capability.
+    pub fn apply_learned(&mut self, paths: &Paths, current: &crate::validation::Source) -> Result<String, String> {
+        self.apply_learned_with(paths, current, |file, port| {
+            let result = native::output(native::command(&paths.agent).arg("validate-learned").arg(file).arg(port))
+                .map_err(|_| "The native monitor cannot confirm this learned mode. Saved settings are unchanged.".to_string())?;
+            if result.stdout != b"PS-CALIBRATION-V1 ready\n" && result.stdout != b"PS-CALIBRATION-V1 ready\r\n" {
+                return Err("The native monitor did not confirm this learned profile. Saved settings are unchanged.".into());
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn apply_learned_with(&mut self, paths: &Paths, current: &crate::validation::Source,
+        validate: impl FnOnce(&std::path::Path, &str) -> Result<(), String>,
+    ) -> Result<String, String> {
+        if self.has_live() || self.validation.active() || native::simulation_active() {
+            return Err("Stop preview and finish live verification before applying learned settings.".into());
+        }
+        let draft = self.draft.as_ref().ok_or("Open tuning first.")?;
+        let original = self.original.as_deref().unwrap_or(native::DEFAULT_PROFILE.as_bytes());
+        let original = std::str::from_utf8(original).map_err(|e| e.to_string())?;
+        let profile = self.validation.learned_profile(original, draft, self.baseline.as_ref(), current)?;
+        if profile.len() > 8192 {
+            return Err("The edited profile exceeds its size limit.".into());
+        }
+        native::with_profile(&profile, |file| {
+            validate(file, &current.port)?;
+            let _writer = native::profile_writer(paths)?;
+            if native::read(&paths.profile, 8192)? != self.original {
+                return Err("Another settings screen saved changes. Cancel the draft to reload before applying.".into());
+            }
+            native::save_file(&paths.profile, profile.as_bytes())
+        })?;
+        self.original = Some(profile.as_bytes().to_vec());
+        self.baseline = self.draft.clone();
+        self.setup.candidate_in_draft = false;
+        self.validation.cancel();
+        Ok(profile)
+    }
+
     pub fn dirty(&self) -> bool {
         self.draft != self.baseline
     }
@@ -295,6 +337,7 @@ impl Tuning {
     }
 
     pub fn start(&mut self, paths: &Paths, port: &str, ctx: &egui::Context) -> Result<(), String> {
+        if self.validation.learned_mode() { self.validation.cancel(); }
         self.stop();
         let draft = self.draft.as_ref().ok_or("Open tuning first.")?.clone();
         let folder = tempfile::tempdir().map_err(|e| e.to_string())?;

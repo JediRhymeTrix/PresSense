@@ -163,7 +163,7 @@ impl PosturePreview {
     }
 }
 
-fn timing(draft: &Draft) -> Timing {
+pub(super) fn timing(draft: &Draft) -> Timing {
     Timing { away_ms: draft.absence, return_ms: draft.return_delay, posture_ms: 250,
         stale_ms: draft.stale, return_indication_ms: 1500 }
 }
@@ -215,3 +215,4 @@ mod tests {
         });
     }
 }
+
