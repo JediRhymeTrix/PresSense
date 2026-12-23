@@ -646,12 +646,58 @@ void borderline_camera_uses_current_candidate() {
 }
 
 void screensaver_resume_is_owned_by_windows() {
-    check(saver_resume_guidance({true, true, true}, true) == "Windows owns sign-in after normal dismissal.");
-    check(saver_resume_guidance({true, true, false}, false) == "Windows owns sign-in after normal dismissal.");
-    check(saver_resume_guidance({true, true, false}, true) ==
-          "Normal dismissal can return to the desktop while Windows stays unlocked.");
-    check(saver_resume_guidance({true, std::nullopt, false}, true).starts_with("Screen saver state or policy unavailable."));
-    check(saver_resume_guidance({false, false, false}, true) == "Windows screen saving is disabled.");
+    struct Fake {
+        SaverStatus snapshot{true, false, false};
+        SaverSession active = SaverSession::unlocked;
+        bool start_ok = true, wake_ok = true, secure_flag = false;
+        int starts = 0, wakes = 0;
+        SaverSession session() const { return active; }
+        SaverStatus status() const { return snapshot; }
+        bool request_start(bool secure) { ++starts; secure_flag = secure; return start_ok; }
+        bool request_power_on() { ++wakes; return wake_ok; }
+    };
+    for (bool secure : {false, true}) {
+        for (auto current : {SaverSession::locked, SaverSession::unlocked}) {
+            Fake os;
+            SaverTrial trial;
+            os.snapshot.secure_resume = secure;
+            check(!trial.returned(os) && !trial.away(os, false));
+            check(trial.away(os, true) && !trial.away(os, true));
+            check(os.starts == 1 && os.secure_flag == secure);
+            os.snapshot.running = true;
+            os.active = current;
+            check(trial.returned(os) && !trial.returned(os) && os.wakes == 1);
+            check(saver_resume_guidance(os.status(), current).starts_with("Saver still active"));
+            os.snapshot.running = false; // Windows/user, never the power request.
+            check(saver_resume_guidance(os.status(), current).starts_with(
+                current == SaverSession::locked ? "Session locked" : "No running saver"));
+        }
+    }
+    Fake os;
+    SaverTrial trial;
+    for (auto state : {SaverStatus{false, false, false}, SaverStatus{true, true, false},
+                       SaverStatus{true, {}, true}, SaverStatus{true, false, {}},
+                       SaverStatus{{}, false, false}}) {
+        os.snapshot = state;
+        check(!trial.away(os, true) && !trial.returned(os));
+    }
+    os.snapshot = {true, false, true};
+    for (auto session : {SaverSession::unavailable, SaverSession::locked}) {
+        os.active = session;
+        check(!trial.away(os, true));
+    }
+    check(os.starts == 0 && os.wakes == 0);
+    os.active = SaverSession::unlocked;
+    os.start_ok = false;
+    check(!trial.away(os, true) && !trial.returned(os));
+    os.start_ok = true;
+    check(trial.away(os, true));
+    os.active = SaverSession::unavailable;
+    check(!trial.returned(os) && os.wakes == 0);
+    os.active = SaverSession::unlocked;
+    os.wake_ok = false;
+    check(trial.away(os, true) && !trial.returned(os) && !trial.returned(os) && os.wakes == 1);
+    check(saver_resume_guidance({true, {}, true}, os.active).starts_with("Resume state unknown"));
 }
 
 void frozen_gate_evidence_equality() {

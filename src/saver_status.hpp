@@ -11,14 +11,43 @@ struct SaverStatus {
     std::optional<bool> secure_resume;
 };
 
-inline std::string_view saver_resume_guidance(const SaverStatus& status, bool active_unlocked) {
-    if (!status.enabled || !status.running || !status.secure_resume)
-        return "Screen saver state or policy unavailable. Use normal Windows input and sign-in.";
-    if (!active_unlocked || *status.secure_resume)
-        return "Windows owns sign-in after normal dismissal.";
-    if (!*status.enabled && !*status.running)
+enum class SaverSession { unavailable, locked, unlocked };
+
+inline std::string_view saver_resume_guidance(const SaverStatus& status, SaverSession session) {
+    if (status.running == true)
+        return "Saver still active. Use a real key or mouse. Windows handles any sign-in.";
+    if (session == SaverSession::locked)
+        return "Session locked. Use Windows sign-in.";
+    if (!status.running || session == SaverSession::unavailable)
+        return "Resume state unknown. Use normal Windows input and sign-in.";
+    if (status.enabled == false)
         return "Windows screen saving is disabled.";
-    return "Normal dismissal can return to the desktop while Windows stays unlocked.";
+    return "No running saver reported. Session currently unlocked. Windows controls sign-in.";
 }
+
+// Attended QA only. A request is never proof of a running saver or of panel power.
+// A paired return may request display power once, never dismissal or authentication.
+class SaverTrial {
+public:
+    template<class Backend>
+    bool away(Backend& os, bool consent) {
+        if (!consent || pending_ || os.session() != SaverSession::unlocked) return false;
+        const auto state = os.status();
+        if (state.enabled != true || state.running != false || !state.secure_resume.has_value())
+            return false;
+        pending_ = os.request_start(*state.secure_resume);
+        return pending_;
+    }
+
+    template<class Backend>
+    bool returned(Backend& os) {
+        if (!pending_) return false;
+        pending_ = false;
+        return os.session() != SaverSession::unavailable && os.request_power_on();
+    }
+
+private:
+    bool pending_ = false;
+};
 
 } // namespace pressense

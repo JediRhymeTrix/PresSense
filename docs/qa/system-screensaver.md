@@ -1,10 +1,35 @@
-# System screensaver support
+# Windows screen saver and display wake
 
-Windows documents `WM_SYSCOMMAND/SC_SCREENSAVE` for starting the configured saver and `SC_MONITORPOWER(-1)` for powering on the display. PresSense already uses the display-power command for its existing sleep/wake mode. Waking the display can leave the saver running. The documented `DefScreenSaverProc` behavior applies inside a saver window and does not define an external API for safely dismissing the configured saver. The [system command reference](https://learn.microsoft.com/windows/win32/menurc/wm-syscommand) and [saver window procedure reference](https://learn.microsoft.com/windows/win32/api/scrnsave/nf-scrnsave-defscreensaverproc) describe those boundaries.
+**Unavailable in the app.** Custom remains independent. The standalone attended trial is excluded from normal builds, CI, packages and presence automation. There is no saved opt-in or automatic activation.
 
-Use `pressense screensaver-status` on Windows for a read-only snapshot of screen saving enabled, running state, and secure resume. A query failure reports unknown and exits nonzero. Windows controls normal resume. If sign-in is required or the session is already locked, leave sign-in to Windows. Where Windows remains unlocked, ordinary input can return to the desktop. The command does not start a saver, wake a screen, or change any settings. See [Windows saver settings](https://support.microsoft.com/en-us/windows/experience/configure-a-screen-saver-in-windows) and [read-only parameter definitions](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-systemparametersinfow).
+## What Windows can do
 
-The automatic option remains unavailable. Native attendance is needed to confirm the documented start/wake behavior for the configured saver, including secure-resume on and off, already running, no saver, an unavailable query, and a failed wake. Keep the ordinary physical input exit available. A native bench can confirm the documented behavior. Automatic dismissal still needs a supported external API that preserves Windows session policy and respects ownership of the running saver.
+- [WM_SYSCOMMAND](https://learn.microsoft.com/windows/win32/menurc/wm-syscommand) documents SC_SCREENSAVE and SC_MONITORPOWER (−1). The trial forwards the secure flag according to the current setting and requests start through Windows on its own hidden window. No .scr path, timeout change, password change or process control. Dispatch guarantees neither launch nor physical panel illumination.
+- [Handling Screen Savers](https://learn.microsoft.com/windows/win32/lwef/screen-saver-library) and [DefScreenSaverProc](https://learn.microsoft.com/windows/win32/api/scrnsave/nf-scrnsave-defscreensaverproc) describe how the saver itself handles ordinary input and activation. They provide no session-safe external dismissal handle or ownership token. Do not manipulate focus, close another window, send synthetic input, or interact with a secure desktop.
+- [SetThreadExecutionState](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-setthreadexecutionstate) can reset the display idle timer. [PowerSetRequest](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-powersetrequest) can request that a display stay on. Neither promises saver dismissal. In a separate attended observation with secure resume off, Windows accepted a continuous display request. The saver still reported running after two seconds and the request was released. Illumination was unobserved. That trial did not test SC_MONITORPOWER.
+- Run `pressense screensaver-status` for a read-only snapshot. [SystemParametersInfo](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-systemparametersinfow) reports enabled, running on this window station, and secure resume. Enabled alone does not prove a working configured saver. [WTS session flags](https://learn.microsoft.com/windows/win32/api/wtsapi32/ns-wtsapi32-wtsinfoex_level1_w) report current lock independently on Windows 10/11. Unknown status returns nonzero. Neither query tells us which pixels are visible.
+
+## Attended Windows acceptance, pending
+
+Only with explicit permission on an isolated active local console, host awake, all displays in scope, no competing automation and a real keyboard/mouse available. Use already configured profiles for each case. Never modify the user's policy. From an MSVC developer shell at the repository root, build this standalone source only for the attended trial.
+
+```bat
+cl /std:c++20 /EHsc /W4 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /Isrc tests\windows_saver_trial.cpp user32.lib wtsapi32.lib
+windows_saver_trial.exe
+```
+
+Consent applies once. The bench simulates Away and Return with a 15-second interval after start dispatch returns. It uses no sensor. Record timings, actual saver visible, panel lit before/after, running status at Return and two seconds later, and the result of normal user dismissal separately. A zero exit means dispatch only. If start blocks or fails, use normal input and mark the trial inconclusive. An already lit panel cannot prove wake from dark.
+
+| Case | Expected outcome |
+|---|---|
+| Cancel, disabled, already running, status unknown, locked before Away, nonlocal | No start or power request. Exercise refusal with doubles when entering commands would dismiss an existing saver. |
+| Secure resume off, unlocked | Confirm configured saver actually starts. If it persists after power request, use a real key or mouse. Desktop only if Windows remains unlocked. |
+| Secure resume on, including normal policy grace | Windows decides whether sign-in is required. Record observed lock separately. Never dismiss sign-in. |
+| Locked between start and Return | Power request only on active local session. If still locked after ordinary dismissal, leave at sign-in. |
+| Session lost, request failure or ignored, repeated Return | No retry loop, no attempt to clear the saver. Verify ordinary input remains available. |
+| Panel already dark when Return occurs | Observe illumination separately from saver disappearance. If unavailable keep wake unverified. |
+
+The display suite uses fake snapshots and request results. It cannot validate Windows launch, user policy, timing or hardware. Even an attended start/wake pass would qualify only a separately consented wake-only mode. Automatic dismissal remains unsupported.
 
 ## macOS feasibility
 

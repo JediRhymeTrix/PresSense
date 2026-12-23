@@ -2765,7 +2765,7 @@ impl Desktop {
             ui.add_enabled(saver.automatic(), egui::Button::new("System Screensaver"))
                 .on_disabled_hover_text("Requires a verified native screensaver provider for this platform.");
             muted(ui, if saver.fallback("system_screensaver") == "software_shade" {
-                "System Screensaver · Windows supports start and display wake. Dismiss with normal input. Windows handles sign-in."
+                "System Screensaver · Unavailable. Waking the display can leave the saver active. Use a key or mouse. Windows handles sign-in."
             } else {
                 "System Screensaver · No verified app-controlled provider on this platform."
             });

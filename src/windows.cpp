@@ -4,7 +4,7 @@
 #include "monitor_input.hpp"
 #include "calibration.hpp"
 #include "session.hpp"
-#include "saver_status.hpp"
+#include "windows_saver.hpp"
 #include "recording.hpp"
 
 #include <windows.h>
@@ -620,16 +620,7 @@ LRESULT CALLBACK control_proc(HWND window, UINT message, WPARAM wparam, LPARAM l
 }
 
 bool session_unlocked() {
-    WCHAR* bytes = nullptr;
-    DWORD length = 0;
-    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
-                                     WTSSessionInfoEx, &bytes, &length)) return false;
-    const auto* info = reinterpret_cast<const WTSINFOEXW*>(bytes);
-    const bool unlocked = length >= sizeof(*info) && info->Level == 1 &&
-                          info->Data.WTSInfoExLevel1.SessionState == WTSActive &&
-                          info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_UNLOCK;
-    WTSFreeMemory(bytes);
-    return unlocked;
+    return windows_saver_session() == SaverSession::unlocked;
 }
 
 struct Notifications {
@@ -1147,22 +1138,17 @@ int record_serial(const char* port) {
 }
 
 int screensaver_status() {
-    const auto query = [](UINT action) -> std::optional<bool> {
-        BOOL value = FALSE;
-        if (!SystemParametersInfoW(action, 0, &value, 0)) return std::nullopt;
-        return value != FALSE;
-    };
-    const SaverStatus status{
-        query(SPI_GETSCREENSAVEACTIVE), query(SPI_GETSCREENSAVERRUNNING),
-        query(SPI_GETSCREENSAVESECURE),
-    };
+    const auto status = windows_saver_status();
+    const auto session = windows_saver_session();
     const auto report = [](std::optional<bool> state) {
         return state ? (*state ? "yes" : "no") : "unknown";
     };
     std::cout << "Screen saving enabled: " << report(status.enabled)
               << "\nSaver running: " << report(status.running)
               << "\nSecure resume: " << report(status.secure_resume)
-              << '\n' << saver_resume_guidance(status, session_unlocked())
+              << "\nSession: " << (session == SaverSession::locked ? "locked" :
+                                      session == SaverSession::unlocked ? "unlocked" : "unknown")
+              << '\n' << saver_resume_guidance(status, session)
               << "\nAutomatic saver dismissal: unavailable.\n";
-    return status.enabled && status.running && status.secure_resume ? 0 : 1;
+    return status.enabled && status.running && status.secure_resume && session != SaverSession::unavailable ? 0 : 1;
 }
