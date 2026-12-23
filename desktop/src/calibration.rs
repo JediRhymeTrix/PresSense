@@ -179,19 +179,50 @@ pub fn check_holdout(train: &std::path::Path, holdout: &std::path::Path) -> Resu
         a.len() == b.len() && a.iter().zip(b).all(|(a,b)| a.1.0 == b.1.0)) {
         return Err("A fitted and held-out stage has identical evidence. Collect a separate session.".into());
     }
-    let fit = train_session.fit.ok_or("Fit is unavailable.")?;
-    let counts: [(usize,usize);4] = std::array::from_fn(|stage| {
+    describe_holdout(&train_session, &validation)
+}
+
+fn evidence_counts(fit: &Fit, validation: &Setup, hysteresis: u8) -> [(usize, usize); 4] {
+    std::array::from_fn(|stage| {
         let rows = &validation.windows[stage];
         let occupied = rows.iter().filter(|(_, energy)| energy.0.iter().zip(&fit.thresholds)
-            .any(|(value, threshold)| *threshold > 0 && value > threshold)).count();
+            .any(|(&value, &threshold)| crate::comparison::gate_hit(threshold, value, hysteresis))).count();
         (occupied, rows.len())
-    });
-    Ok(format!("Training overlap: {}. Held-out occupied reports (Sit, Lean, Away, Return): {:?}. Diagnostic only. No profile changes.", fit.overlap, counts))
+    })
+}
+
+fn describe_holdout(train_session: &Setup, validation: &Setup) -> Result<String, String> {
+    let fit = train_session.fit.as_ref().ok_or("Fit is unavailable.")?;
+    let counts = evidence_counts(fit, validation, 0);
+    Ok(format!("Training overlap: {}. Held-out gate evidence (Sit, Lean, Away, Return): {:?}. Entry thresholds only. Diagnostic only. Model approval: false. No profile changes.", fit.overlap, counts))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equality_counts_away_evidence_without_approving_a_model() {
+        fn windows(levels: [u8; 4]) -> Setup {
+            let mut data = format!("{HEADER}\n");
+            for (stage, level) in levels.into_iter().enumerate() {
+                for i in 0..24 {
+                    data.push_str(&format!("{stage} {} {level}{}\n", i * 220000, " 0".repeat(17)));
+                }
+            }
+            Setup::parse(&data).unwrap()
+        }
+        let fit = windows([30, 30, 10, 30]);
+        let validation = windows([31, 31, 14, 31]);
+        let frozen = fit.fit.as_ref().unwrap();
+        assert_eq!(frozen.thresholds[0], 14);
+        assert_eq!(evidence_counts(frozen, &validation, 0)[2], (24, 24));
+        let below = windows([31, 31, 13, 31]);
+        assert_eq!(evidence_counts(frozen, &below, 0)[2], (0, 24));
+        assert_eq!(evidence_counts(frozen, &below, 1)[2], (24, 24));
+        assert_eq!(frozen.thresholds[0], 14);
+        assert!(describe_holdout(&fit, &validation).unwrap().contains("Model approval: false"));
+    }
 
     #[test]
     fn synthetic_sessions_capture_timed_energy_without_a_classifier() {

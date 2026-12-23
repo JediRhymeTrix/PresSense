@@ -644,6 +644,20 @@ void borderline_camera_uses_current_candidate() {
     check(!camera.open);
 }
 
+void frozen_gate_evidence_equality() {
+    Config config;
+    config.motion = {14};
+    config.still = {};
+    config.hysteresis = 1;
+    Sample frame{};
+    frame.motion[0] = 14;
+    for (int report = 0; report < 24; ++report) check(strongest(config, frame, false).margin >= 0);
+    frame.motion[0] = 13;
+    check(strongest(config, frame, false).margin < 0);
+    check(strongest(config, frame, true).margin >= 0);
+    check(config.motion[0] == 14);
+}
+
 void camera_radar_evidence_matrix() {
     for (const auto phase : {CameraPhase::sleep, CameraPhase::wake}) {
         for (const auto verdict : {CameraResult::dark, CameraResult::uncertain, CameraResult::denied,
@@ -708,6 +722,7 @@ int main(int argc, char** argv) {
     camera_wake_cannot_trap();
     camera_clear_vetoes_repeated_source_presence();
     borderline_camera_uses_current_candidate();
+    frozen_gate_evidence_equality();
     camera_radar_evidence_matrix();
     camera_failures_and_independent_switches();
 }

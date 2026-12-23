@@ -45,6 +45,10 @@ impl Default for Lane {
     }
 }
 
+pub fn gate_hit(threshold: u8, value: u8, hysteresis: u8) -> bool {
+    threshold != 0 && value >= threshold.saturating_sub(hysteresis).max(1)
+}
+
 impl Lane {
     pub fn reset(&mut self, reason: &'static str) {
         *self = Self { reason, ..Self::default() };
@@ -81,7 +85,7 @@ impl Lane {
         let hysteresis = if holding { config.hysteresis } else { 0 };
         let positive = [(config.motion, frame.motion), (config.still, frame.still)]
             .into_iter().any(|(thresholds, energy)| thresholds.into_iter().zip(energy)
-                .any(|(threshold, value)| threshold != 0 && value >= threshold.saturating_sub(hysteresis).max(1)));
+                .any(|(threshold, value)| gate_hit(threshold, value, hysteresis)));
         match (self.state, positive) {
             (Presence::Away, true) => {
                 let since = *self.since.get_or_insert(stamp);
