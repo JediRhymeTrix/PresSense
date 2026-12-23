@@ -2794,7 +2794,7 @@ impl Desktop {
                 muted(ui, status.trim());
             }
             if policy == "system_screensaver" {
-                muted(ui, "Uses the configured Windows saver. Select all active displays to authorize it. Secure resume uses ordinary Windows dismissal and sign-in.");
+                muted(ui, "Uses the configured Windows saver. Select all active displays to authorize it. Use ordinary Windows input to dismiss the saver. Windows handles sign-in.");
             }
             if policy != self.profile.value("away_action") { self.profile.set("away_action", &policy); }
             let away = policy == "sleep";

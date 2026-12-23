@@ -52,12 +52,11 @@ An unavailable display power subscription and a subscription awaiting a usable e
 
 In Settings, check the Windows screensaver status before selecting System
 Screensaver. This opt-in mode requires all active outputs to be selected.
-On confirmed Away it requests the Windows-configured signed saver. On confirmed
-Return it can request one cooperative close of the exact configured, signed,
-non-password saver on an eligible unlocked local console. The same checks apply
-to a saver started by Windows. If the target or desktop cannot be verified, use
-normal Windows input. Display wake follows its existing scope and confirmation
-checks independently. Windows owns secure dismissal and sign-in.
+On confirmed Away it can request the signed Windows-configured saver. PresSense
+refuses automatic start if a Windows policy specifies a saver executable.
+Use ordinary Windows input to dismiss the saver. Confirmed Return can request
+display wake independently when Windows reports the displays off. The configured
+auto-lock delay still applies, and Windows handles sign-in.
 
-Treat "start requested" and "close dispatched" as request status. Check the native
-running flag separately. Panel illumination remains a physical observation.
+The native running flag reports whether a saver started. Panel illumination
+requires a physical observation.

@@ -131,6 +131,7 @@ private:
     bool update_actions(Millis now);
     void update_power(Millis now, bool just_locked = false, bool report = false);
     void cancel_dark_candidate();
+    void cancel_saver_candidate();
     void stop_effect(Millis now);
     void wake(WakeCause cause = WakeCause::recovery);
     void restore_custom(Millis now, WakeCause cause);
@@ -166,6 +167,7 @@ private:
     bool wake_sent_ = false;
     bool verifying_dark_ = false;
     std::optional<Millis> dark_positive_;
+    std::optional<Millis> saver_positive_;
     std::optional<Millis> shade_until_;
 };
 

@@ -50,7 +50,7 @@ public:
         DWORD pid = 0;
         if (!GetWindowThreadProcessId(owner, &pid) || pid != GetCurrentProcessId()) return false;
         const auto secure = get_flag(SPI_GETSCREENSAVESECURE);
-        if (!secure || !start_eligible()) return false;
+        if (!secure || !start_eligible() || configured_path() != path) return false;
         (void)DefWindowProcW(owner, WM_SYSCOMMAND, SC_SCREENSAVE | (*secure ? SCF_ISSECURE : 0), 0);
         return true;
     }
@@ -154,13 +154,8 @@ private:
     static bool policy_allows_close() {
         constexpr auto key = L"Software\\Policies\\Microsoft\\Windows\\Control Panel\\Desktop";
         for (HKEY hive : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
-            DWORD size = 0;
-            const auto override_status = RegGetValueW(hive, key, L"SCRNSAVE.EXE",
-                                                     RRF_RT_ANY, nullptr, nullptr, &size);
-            if (override_status != ERROR_FILE_NOT_FOUND && override_status != ERROR_PATH_NOT_FOUND)
-                return false;
             wchar_t secure[8]{};
-            size = sizeof(secure);
+            DWORD size = sizeof(secure);
             const auto status = RegGetValueW(hive, key, L"ScreenSaverIsSecure",
                                              RRF_RT_REG_SZ, nullptr, secure, &size);
             if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) continue;
@@ -170,6 +165,13 @@ private:
     }
 
     static std::wstring configured_path() {
+        constexpr auto policy_key = L"Software\\Policies\\Microsoft\\Windows\\Control Panel\\Desktop";
+        for (HKEY hive : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
+            DWORD size = 0;
+            const auto status = RegGetValueW(hive, policy_key, L"SCRNSAVE.EXE",
+                                              RRF_RT_ANY, nullptr, nullptr, &size);
+            if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND) return {};
+        }
         wchar_t path[32768]{};
         DWORD size = sizeof(path);
         if (RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"SCRNSAVE.EXE",
@@ -191,7 +193,7 @@ private:
     }
 
     static bool permitted_name(std::wstring_view name) {
-        return name == L"Screen-saver" || name == L"Default";
+        return name == L"Screen-saver";
     }
 
     static Handle open_image(const std::wstring& path) {

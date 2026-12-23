@@ -934,6 +934,40 @@ void system_saver_transitions() {
         desk.observe(1400, occupied());
         check(os.events == (external ? "C" : "AC"));
     }
+    {
+        CustomBench os;
+        os.saver = true;
+        DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
+        desk.observe(0, occupied());
+        desk.tick(100);
+        check(os.events.empty());
+        desk.observe(110, {});
+        desk.observe(120, occupied());
+        desk.pause(130, true);
+        desk.pause(140, false);
+        desk.observe(150, occupied());
+        desk.observe(160, occupied());
+        check(os.events.empty());
+        desk.observe(350, occupied());
+        check(os.events == "C");
+    }
+    for (int configuration = 0; configuration < 3; ++configuration) {
+        CustomBench os;
+        LockCallback lock;
+        auto initial = cfg;
+        if (configuration != 0) initial.away_action = AwayAction::software_shade;
+        cfg.power.lock_ms = 100;
+        initial.power = cfg.power;
+        PresenceActions actions(initial.power, lock);
+        DisplayFleet desk(initial, os, {}, {}, false, &actions, &os, "desk");
+        if (configuration == 1) desk.controls(0, cfg);
+        if (configuration == 2) desk.reconfigure(0, cfg, false);
+        departure(desk, 0);
+        desk.observe(1100, {});
+        check(actions.deadline() == 1200 && os.events == "A");
+        desk.tick(1200);
+        check(lock.attempts == 1);
+    }
     for (const bool locked : {false, true}) {
         CustomBench os;
         os.saver = true;

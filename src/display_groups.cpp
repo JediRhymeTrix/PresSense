@@ -123,7 +123,7 @@ DisplayFleet::DisplayFleet(Config defaults, Display& primary, std::vector<Displa
     : primary_(system_motion(defaults, force_reduced_motion), primary, power != nullptr),
       actions_(actions), power_(power), defaults_(defaults), camera_(camera, std::move(camera_report)) {
     if (primary_id) selected_.emplace_back(primary_id);
-    if (actions_ && (defaults.away_action == AwayAction::software_shade || defaults.away_action == AwayAction::system_screensaver)) {
+    if (actions_ && defaults.away_action == AwayAction::software_shade) {
         auto policy = defaults.power;
         policy.lock_ms = 0;
         actions_->configure(policy);
@@ -158,6 +158,7 @@ void DisplayFleet::manual_pause(Millis now, bool value) {
 }
 
 void DisplayFleet::controls(Millis now, const Config& config) {
+    cancel_saver_candidate();
     cancel_dark_candidate();
     if (defaults_.camera != config.camera) {
         if (software_shading()) dismiss_software_shade(now);
@@ -166,8 +167,7 @@ void DisplayFleet::controls(Millis now, const Config& config) {
     }
     if (actions_ && (defaults_.power != config.power || defaults_.away_action != config.away_action)) {
         auto policy = config.power;
-        if (config.away_action == AwayAction::software_shade ||
-            config.away_action == AwayAction::system_screensaver) policy.lock_ms = 0;
+        if (config.away_action == AwayAction::software_shade) policy.lock_ms = 0;
         actions_->configure(policy);
     }
     if (defaults_.away_action != config.away_action) {
@@ -192,8 +192,7 @@ void DisplayFleet::reconfigure(Millis now, Config defaults, bool force_reduced_m
     fallback_ = backend_failed_;
     if (actions_) {
         auto policy = defaults.power;
-        if (defaults.away_action == AwayAction::software_shade ||
-            defaults.away_action == AwayAction::system_screensaver) policy.lock_ms = 0;
+        if (defaults.away_action == AwayAction::software_shade) policy.lock_ms = 0;
         actions_->configure(policy);
     }
     primary_.reconfigure(now, system_motion(defaults, force_reduced_motion));
@@ -224,12 +223,14 @@ void DisplayFleet::tick(Millis now) {
 }
 
 void DisplayFleet::reset(Millis now, Reason reason) {
+    cancel_saver_candidate();
     primary_.reset(now, reason);
     for (auto& output : outputs_) output.engine.reset(now, reason);
     update_power(now, update_actions(now));
 }
 
 void DisplayFleet::pause(Millis now, bool value) {
+    cancel_saver_candidate();
     primary_.pause(now, value);
     for (auto& output : outputs_) output.engine.pause(now, value);
     update_power(now, update_actions(now));
@@ -293,6 +294,11 @@ void DisplayFleet::cancel_dark_candidate() {
     dark_positive_.reset();
 }
 
+void DisplayFleet::cancel_saver_candidate() {
+    if (saver_positive_) camera_.cancel();
+    saver_positive_.reset();
+}
+
 void DisplayFleet::session_power_events(SessionPowerEvents& events, bool subscribed) {
     if (subscribed && events.take_new_off()) {
         cancel_dark_candidate();
@@ -305,6 +311,7 @@ void DisplayFleet::session_power_events(SessionPowerEvents& events, bool subscri
 void DisplayFleet::session_display(SessionDisplay status) {
     if (status == session_display_) return;
     cancel_dark_candidate();
+    cancel_saver_candidate();
     session_display_ = status;
     if (status == SessionDisplay::on) {
         wake_sent_ = false;
@@ -377,11 +384,14 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
         }
     }
     if (system_saver) {
-        if (paused() || locked_ || state == State::unknown || backend_failed_) {
+        if ((!confirmed && !return_evidence) || paused() || locked_ || just_locked || backend_failed_)
+            cancel_saver_candidate();
+        if (paused() || locked_ || just_locked || state == State::unknown || backend_failed_) {
             if (!verifying_dark_) camera_.cancel();
             return;
         }
         if (quiet) {
+            cancel_saver_candidate();
             saver_return_attempted_ = false;
             wake_vetoed_ = false;
             if (!dark && !saver_start_attempted_ && power_->supports_wake(selected_)) {
@@ -393,13 +403,17 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
             }
         } else if (confirmed) {
             saver_start_attempted_ = false;
-            if (!dark && (report || camera_.active())) {
-                if (!power_->saver_running()) {
-                    saver_return_attempted_ = false;
-                    camera_.cancel();
-                } else if (!saver_return_attempted_ && camera_allows_return(now, true, false)) {
+            if (!dark && !saver_return_attempted_ && power_->supports_wake(selected_) &&
+                power_->saver_running()) {
+                if (report && !saver_positive_) saver_positive_ = now;
+                if (confirmed && saver_positive_ && now - *saver_positive_ >= defaults_.return_ms &&
+                    (report || camera_.active()) && camera_allows_return(now, true, false)) {
                     close_saver();
+                    cancel_saver_candidate();
                 }
+            } else {
+                if (!power_->saver_running()) saver_return_attempted_ = false;
+                cancel_saver_candidate();
             }
         } else if (!verifying_dark_) {
             camera_.cancel();

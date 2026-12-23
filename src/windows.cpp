@@ -287,16 +287,6 @@ public:
                      "Windows saver start refused: policy, scope or configured image unavailable.\n");
     }
 
-    void close_system_saver(std::span<const std::string> selected) override {
-        SaverScope scope{*this, selected};
-        WindowsSaverClose saver(check_saver_scope, &scope);
-        SaverCloseEpisode episode; // DisplayFleet owns the one attempt per observed episode.
-        const auto result = episode.confirmed_return(saver, true);
-        std::cerr << (result == SaverCloseResult::dispatched ? "Windows saver close dispatched.\n" :
-                     result == SaverCloseResult::failed ? "Windows saver close failed or timed out.\n" :
-                     "Windows saver close refused. Windows handles normal dismissal and sign-in.\n");
-    }
-
     bool sleep_displays() override {
         (void)DefWindowProcW(window_, WM_SYSCOMMAND, SC_MONITORPOWER, 2);
         return true; // Dispatch has no panel acknowledgement.
@@ -1235,6 +1225,6 @@ int screensaver_status() {
               << "\nSaver running: " << report(status.running)
               << "\nSecure resume: " << report(status.secure_resume)
               << '\n' << saver_resume_guidance(status, session_unlocked())
-              << "\nAutomatic saver dismissal: requires unlocked local console, non-password policy, trusted configured saver and all active displays selected.\n";
+              << "\nAutomatic saver dismissal unavailable in this build. Use ordinary Windows input.\n";
     return status.enabled && status.running && status.secure_resume ? 0 : 1;
 }
