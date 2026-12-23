@@ -28,6 +28,8 @@ constexpr std::size_t index(Pose p) { return static_cast<std::size_t>(p); }
 
 struct Row {
     Time time;
+    std::uint64_t sequence; // increases within one source epoch; timestamps may tie
+    std::uint64_t epoch; // transport identity, not wall time or hardware serial
     Energies energies;
 };
 
@@ -69,7 +71,7 @@ inline bool valid_energies(const Energies& energies) {
 
 using Windows = std::array<std::span<const Row>, classes>;
 
-enum class FitError : std::uint8_t { none, support, time_order, invalid_energy, no_signal };
+enum class FitError : std::uint8_t { none, support, frame_order, source_epoch, invalid_energy, no_signal };
 
 struct Fit {
     std::optional<Model> model;
@@ -81,13 +83,19 @@ struct Fit {
 
 inline Fit fit(const Windows& windows) {
     Model model;
+    std::optional<std::uint64_t> epoch;
+    std::optional<std::uint64_t> sequence;
     for (std::size_t s = 0; s < classes; ++s) {
         const auto window = windows[s];
         if (window.size() < minimum_rows || window.size() > maximum_rows)
             return {std::nullopt, FitError::support, {}};
         std::optional<Time> prev;
         for (const auto& row : window) {
-            if (prev && row.time <= *prev) return {std::nullopt, FitError::time_order, {}};
+            if (!epoch) epoch = row.epoch;
+            if (row.epoch != *epoch) return {std::nullopt, FitError::source_epoch, {}};
+            if ((prev && row.time < *prev) || (sequence && row.sequence <= *sequence))
+                return {std::nullopt, FitError::frame_order, {}};
+            sequence = row.sequence;
             if (prev && row.time - *prev > maximum_capture_gap_ms)
                 return {std::nullopt, FitError::support, {}};
             if (!valid_energies(row.energies)) return {std::nullopt, FitError::invalid_energy, {}};
@@ -133,12 +141,33 @@ inline Fit fit(const Windows& windows) {
 inline constexpr int rejected_score = std::numeric_limits<int>::max();
 inline constexpr int score_limit = 1000;
 
+struct Ranked {
+    Pose pose = Pose::sit;
+    int score = rejected_score;
+    bool within_band = false;
+};
+
+struct Match {
+    std::optional<Pose> pose;
+    int best = rejected_score;
+    int runner_up = rejected_score;
+    bool overlap = false;
+    // All eligible poses, including out-of-band candidates. A caller may use
+    // plausible alternatives for explaining uncertainty or choosing whether a
+    // camera check is relevant. Ranks alone grant no presence or action.
+    std::array<Ranked, classes> ranked{};
+    std::size_t ranked_count = 0;
+};
+
+namespace detail {
 // Distance from the median relative to that side of the robust band, with
-// tolerance included. Do not dilute one clear mismatch over 18 quiet channels.
-inline int normalized_score(const StateModel& state, const Energies& energies) {
+// tolerance included. A single out-of-band channel disqualifies a pose rather
+// than diluting it across 18 quiet channels, but its distance remains useful.
+inline Ranked score(Pose pose, const StateModel& state, const Energies& energies) {
     int weighted = 0;
     int weights = 0;
     int worst = 0;
+    bool within_band = true;
     for (std::size_t g = 0; g < gates; ++g) {
         const auto& band = state.bands[g];
         if (!band.weight) continue;
@@ -146,42 +175,40 @@ inline int normalized_score(const StateModel& state, const Energies& energies) {
         const int width = (delta < 0 ? int(band.median) - int(band.lower) :
             int(band.upper) - int(band.median)) + int(state.tolerance);
         const int magnitude = delta < 0 ? -delta : delta;
-        if (magnitude > width) return rejected_score;
-        const int score = magnitude * score_limit / width;
-        worst = std::max(worst, score);
-        weighted += int(band.weight) * score;
+        within_band = within_band && magnitude <= width;
+        const int ratio = magnitude * score_limit / width;
+        worst = std::max(worst, ratio);
+        weighted += int(band.weight) * ratio;
         weights += band.weight;
     }
-    if (weights == 0) return rejected_score;
-    return (weighted / weights + worst) / 2;
+    if (!weights) return {pose, rejected_score, false};
+    const auto ratio = (weighted / weights + worst) / 2;
+    return {pose, within_band ? ratio : std::max(ratio, score_limit + 1), within_band};
 }
 
-struct Match {
-    std::optional<Pose> pose;
-    int best = rejected_score;
-    int runner_up = rejected_score;
-    bool overlap = false;
-};
-
-namespace detail {
 inline Match classify_validated(const Model& model, const Energies& energies, Phase phase) {
     Match result;
     for (std::size_t s = 0; s < classes; ++s) {
         const auto pose = static_cast<Pose>(s);
         if (pose == Pose::returning && phase != Phase::away && phase != Phase::return_confirmed) continue;
-        const int score = normalized_score(model.states[s], energies);
-        if (score < result.best) {
-            result.runner_up = result.best;
-            result.best = score;
-            result.pose = pose;
-        } else if (score < result.runner_up) {
-            result.runner_up = score;
-        }
+        result.ranked[result.ranked_count++] = score(pose, model.states[s], energies);
     }
-    if (result.runner_up != rejected_score && result.runner_up - result.best < model.separation) {
-        result.pose.reset();
-        result.overlap = true;
+    const auto precedes = [](const Ranked& a, const Ranked& b) {
+        if (a.within_band != b.within_band) return a.within_band;
+        if (a.score != b.score) return a.score < b.score;
+        return index(a.pose) < index(b.pose); // deterministic display order, never break a decision tie
+    };
+    for (std::size_t i = 1; i < result.ranked_count; ++i) {
+        for (std::size_t j = i; j > 0 && precedes(result.ranked[j], result.ranked[j - 1]); --j)
+            std::swap(result.ranked[j], result.ranked[j - 1]);
     }
+    const auto& first = result.ranked[0];
+    const auto& second = result.ranked[1];
+    if (!first.within_band) return result;
+    result.best = first.score;
+    if (second.within_band) result.runner_up = second.score;
+    result.overlap = result.runner_up != rejected_score && result.runner_up - result.best < model.separation;
+    if (!result.overlap) result.pose = first.pose;
     return result;
 }
 } // namespace detail
@@ -223,17 +250,26 @@ public:
     void reset() {
         clear_evidence();
         watermark_.reset();
+        epoch_.reset();
+        sequence_.reset();
     }
 
     Observation observe(Row row) {
         if (!valid_) return {};
-        if ((watermark_ && row.time < *watermark_) || (last_ && row.time <= *last_)) {
+        if (!epoch_) epoch_ = row.epoch;
+        if (row.epoch != *epoch_) {
+            // The owner must explicitly reset at a verified transport change.
+            clear_evidence();
+            return {};
+        }
+        if ((watermark_ && row.time < *watermark_) || (sequence_ && row.sequence <= *sequence_)) {
             // Duplicate or out-of-order input cannot sustain any transition.
             pending_.reset();
             return snapshot({});
         }
         watermark_ = row.time;
-        if (last_ && row.time - *last_ > timing_.stale_ms) clear_evidence();
+        sequence_ = row.sequence;
+        if (last_ && row.time - *last_ >= timing_.stale_ms) clear_evidence();
         if (!valid_energies(row.energies)) { pending_.reset(); return snapshot({}); }
         last_ = row.time;
 
@@ -258,7 +294,7 @@ public:
             return snapshot(match, delay);
         }
         const Time elapsed = row.time - pending_->since;
-        if (elapsed < delay) return snapshot(match, delay - elapsed);
+        if (elapsed == 0 || elapsed < delay) return snapshot(match, delay - elapsed);
 
         stable_ = target;
         pending_.reset();
@@ -278,7 +314,7 @@ public:
         if (!valid_) return {};
         if (watermark_ && now < *watermark_) return snapshot({});
         watermark_ = now;
-        if (last_ && now >= *last_ && now - *last_ > timing_.stale_ms) clear_evidence();
+        if (last_ && now >= *last_ && now - *last_ >= timing_.stale_ms) clear_evidence();
         // A clock alone may clear stale evidence but cannot confirm an action.
         Time remaining = 0;
         if (pending_ && now >= pending_->since) {
@@ -311,6 +347,8 @@ private:
     std::optional<Pending> pending_;
     std::optional<Time> last_;
     std::optional<Time> watermark_;
+    std::optional<std::uint64_t> epoch_;
+    std::optional<std::uint64_t> sequence_;
 };
 
 } // namespace pressense::calibrated

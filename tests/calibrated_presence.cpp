@@ -26,7 +26,7 @@ static Dataset examples() {
             auto x = features(static_cast<std::uint8_t>(motion[pose] + i % 3),
                               static_cast<std::uint8_t>(still[pose] + i % 3));
             if (i == 15) x[1] = 100; // a single artifact shouldn't widen the robust band
-            data[pose].push_back({400 * i, x});
+            data[pose].push_back({400 * i, pose * 16 + i, 42, x});
         }
     }
     return data;
@@ -55,7 +55,15 @@ static void fit_and_match() {
     CHECK(fitted(data).error == FitError::invalid_energy);
     data = examples();
     data[2][1].time = data[2][0].time;
-    CHECK(fitted(data).error == FitError::time_order);
+    CHECK(fitted(data).model); // distinct sequence at the same millisecond
+    data[2][1].sequence = data[2][0].sequence;
+    CHECK(fitted(data).error == FitError::frame_order);
+    data = examples();
+    data[2][1].epoch += 1;
+    CHECK(fitted(data).error == FitError::source_epoch);
+    data = examples();
+    data[2][1].time = 900;
+    CHECK(fitted(data).error == FitError::frame_order);
     data = examples();
     data[1].resize(8);
     CHECK(fitted(data).error == FitError::support);
@@ -72,12 +80,16 @@ static void fit_and_match() {
 
 static void ambiguity_and_tuning() {
     auto d = examples();
-    d[1] = d[0];
+    for (std::size_t i = 0; i < d[0].size(); ++i) d[1][i].energies = d[0][i].energies;
     auto answer = fitted(d);
     CHECK(answer.model && !answer.pair_separated[index(Pose::sit)][index(Pose::lean)]);
     auto model = *answer.model;
     auto match = classify(model, features(31, 69), Phase::occupied);
     CHECK(!match.pose && match.overlap);
+    CHECK(match.ranked_count == 3 && match.ranked[0].pose == Pose::sit && match.ranked[1].pose == Pose::lean);
+    CHECK(match.ranked[0].within_band && match.ranked[1].within_band);
+    const auto far = classify(model, features(95, 5), Phase::away);
+    CHECK(!far.pose && !far.overlap && far.ranked_count == 4 && !far.ranked[0].within_band);
     model = *fitted(examples()).model;
     model.states[index(Pose::lean)].tolerance = 1;
     CHECK(!classify(model, features(15, 41), Phase::occupied).pose);
@@ -96,31 +108,31 @@ static void transition_order_and_freshness() {
     const auto sit = features(31, 69);
     const auto lean = features(13, 38);
     const auto incoming = features(83, 31);
-    CHECK(model.observe({0, away}).phase == Phase::unobserved);
-    CHECK(model.observe({100, away}).transition == Transition::none);
-    CHECK(model.observe({200, sit}).pending == Pose::sit);
-    CHECK(model.observe({300, sit}).stable == Pose::sit);
-    CHECK(model.observe({400, lean}).pending == Pose::lean);
-    CHECK(model.observe({500, lean}).stable == Pose::lean);
-    CHECK(model.observe({600, away}).remaining_ms == 500);
-    CHECK(model.observe({850, away}).remaining_ms == 250);
+    CHECK(model.observe({0, 0, 42, away}).phase == Phase::unobserved);
+    CHECK(model.observe({100, 100, 42, away}).transition == Transition::none);
+    CHECK(model.observe({200, 200, 42, sit}).pending == Pose::sit);
+    CHECK(model.observe({300, 300, 42, sit}).stable == Pose::sit);
+    CHECK(model.observe({400, 400, 42, lean}).pending == Pose::lean);
+    CHECK(model.observe({500, 500, 42, lean}).stable == Pose::lean);
+    CHECK(model.observe({600, 600, 42, away}).remaining_ms == 500);
+    CHECK(model.observe({850, 850, 42, away}).remaining_ms == 250);
     CHECK(model.tick(1100).transition == Transition::none);
-    CHECK(model.observe({1100, away}).transition == Transition::enter_away);
-    CHECK(model.observe({1150, incoming}).pending == Pose::returning);
-    CHECK(model.observe({1150, incoming}).transition == Transition::none);
-    CHECK(model.observe({1200, incoming}).remaining_ms == 100);
-    CHECK(model.observe({1300, incoming}).transition == Transition::confirm_return);
-    CHECK(model.observe({1350, incoming}).transition == Transition::none);
-    CHECK(model.observe({1450, sit}).pending == Pose::sit);
-    CHECK(model.observe({1550, sit}).stable == Pose::sit);
-    CHECK(model.observe({1600, away}).pending == Pose::away);
-    CHECK(model.observe({1700, features(96, 5)}).pending == std::nullopt);
-    CHECK(model.observe({1800, away}).remaining_ms == 500);
-    CHECK(model.observe({2300, away}).phase == Phase::unobserved);
-    CHECK(model.observe({2400, away}).transition == Transition::none);
+    CHECK(model.observe({1100, 1100, 42, away}).transition == Transition::enter_away);
+    CHECK(model.observe({1150, 1150, 42, incoming}).pending == Pose::returning);
+    CHECK(model.observe({1150, 1150, 42, incoming}).transition == Transition::none);
+    CHECK(model.observe({1200, 1200, 42, incoming}).remaining_ms == 100);
+    CHECK(model.observe({1300, 1300, 42, incoming}).transition == Transition::confirm_return);
+    CHECK(model.observe({1350, 1350, 42, incoming}).transition == Transition::none);
+    CHECK(model.observe({1450, 1450, 42, sit}).pending == Pose::sit);
+    CHECK(model.observe({1550, 1550, 42, sit}).stable == Pose::sit);
+    CHECK(model.observe({1600, 1600, 42, away}).pending == Pose::away);
+    CHECK(model.observe({1700, 1700, 42, features(96, 5)}).pending == std::nullopt);
+    CHECK(model.observe({1800, 1800, 42, away}).remaining_ms == 500);
+    CHECK(model.observe({2300, 2300, 42, away}).phase == Phase::unobserved);
+    CHECK(model.observe({2400, 2400, 42, away}).transition == Transition::none);
     CHECK(model.tick(3000).phase == Phase::unobserved);
-    CHECK(!model.observe({2800, sit}).pending); // older than the current session clock
-    CHECK(model.observe({3000, sit}).pending == Pose::sit);
+    CHECK(!model.observe({2800, 2800, 42, sit}).pending); // older than the current session clock
+    CHECK(model.observe({3000, 3000, 42, sit}).pending == Pose::sit);
 }
 
 static void separation_and_zero_delay_require_more_than_one_sample() {
@@ -129,15 +141,49 @@ static void separation_and_zero_delay_require_more_than_one_sample() {
     Evaluator state(model, Timing{0, 0, 0, 100});
     const auto away = features(3, 3);
     const auto sit = features(31, 69);
-    CHECK(state.observe({0, sit}).phase == Phase::unobserved);
-    CHECK(state.observe({1, sit}).phase == Phase::occupied);
-    CHECK(state.observe({2, away}).transition == Transition::none);
+    CHECK(state.observe({0, 0, 42, sit}).phase == Phase::unobserved);
+    CHECK(state.observe({1, 1, 42, sit}).phase == Phase::occupied);
+    CHECK(state.observe({2, 2, 42, away}).transition == Transition::none);
     CHECK(state.tick(3).transition == Transition::none);
-    CHECK(state.observe({3, away}).transition == Transition::enter_away);
-    CHECK(state.observe({4, sit}).pending == Pose::returning);
-    CHECK(state.observe({5, sit}).transition == Transition::confirm_return);
+    CHECK(state.observe({3, 3, 42, away}).transition == Transition::enter_away);
+    CHECK(state.observe({4, 4, 42, sit}).pending == Pose::returning);
+    CHECK(state.observe({5, 5, 42, sit}).transition == Transition::confirm_return);
     state.reset();
-    CHECK(state.observe({6, away}).phase == Phase::unobserved);
+    CHECK(state.observe({6, 6, 42, away}).phase == Phase::unobserved);
+}
+
+static void source_epochs_stale_boundary_and_batched_frames() {
+    const auto fit_result = fitted(examples());
+    const auto sit = features(31, 69);
+    const auto away = features(3, 3);
+    for (Time extra : {99u, 100u, 101u}) {
+        Evaluator by_tick(*fit_result.model, Timing{90, 0, 0, 100});
+        CHECK(by_tick.observe({1000, 1, 42, sit}).pending == Pose::sit);
+        CHECK(by_tick.observe({1001, 2, 42, sit}).stable == Pose::sit);
+        CHECK(by_tick.observe({1002, 3, 42, away}).pending == Pose::away);
+        CHECK((by_tick.tick(1002 + extra).phase == Phase::occupied) == (extra < 100));
+        CHECK(by_tick.observe({1002 + extra, 4, 42, away}).transition ==
+            (extra < 100 ? Transition::enter_away : Transition::none));
+
+        Evaluator by_frame(*fit_result.model, Timing{90, 0, 0, 100});
+        CHECK(by_frame.observe({1000, 1, 42, sit}).pending == Pose::sit);
+        CHECK(by_frame.observe({1001, 2, 42, sit}).stable == Pose::sit);
+        CHECK(by_frame.observe({1002, 3, 42, away}).pending == Pose::away);
+        CHECK(by_frame.observe({1002 + extra, 4, 42, away}).transition ==
+            (extra < 100 ? Transition::enter_away : Transition::none));
+    }
+    Evaluator model(*fit_result.model, Timing{0, 0, 0, 100});
+    CHECK(model.observe({0, 1, 42, sit}).pending == Pose::sit);
+    CHECK(model.observe({0, 2, 42, sit}).pending == Pose::sit);
+    CHECK(model.observe({1, 3, 42, sit}).stable == Pose::sit);
+    CHECK(model.observe({2, 4, 42, away}).pending == Pose::away);
+    CHECK(model.observe({2, 5, 42, away}).transition == Transition::none);
+    CHECK(model.observe({3, 5, 42, away}).transition == Transition::none);
+    CHECK(model.observe({4, 6, 42, away}).pending == Pose::away);
+    CHECK(model.observe({5, 7, 43, away}).phase == Phase::unobserved);
+    CHECK(!model.observe({6, 8, 43, sit}).pending);
+    model.reset();
+    CHECK(model.observe({0, 1, 43, sit}).pending == Pose::sit);
 }
 
 int main() {
@@ -145,5 +191,6 @@ int main() {
     ambiguity_and_tuning();
     transition_order_and_freshness();
     separation_and_zero_delay_require_more_than_one_sample();
+    source_epochs_stale_boundary_and_batched_frames();
     std::cout << "calibrated presence synthetic fixtures passed\n";
 }
