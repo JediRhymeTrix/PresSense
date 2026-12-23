@@ -97,11 +97,26 @@ impl Source {
     pub fn concrete(&self) -> bool { !self.port.is_empty() && self.port != "auto" }
 }
 
+struct ReviewWorker {
+    results: Receiver<Result<Review, String>>,
+    stop: mpsc::Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ReviewWorker {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.thread.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Validation {
     source: Option<Source>,
     capture: Option<Capture>,
-    checking: Option<Receiver<Result<Review, String>>>,
+    checking: Option<ReviewWorker>,
     pub frozen: Option<Draft>,
     pub review: Option<Review>,
     pub accepted: bool,
@@ -140,8 +155,8 @@ impl Validation {
         writeln!(file, "{} tick", times[4]).map_err(|e| e.to_string())?;
         drop(file);
         self.review = Some(Review {
-            saved: evaluate(saved, times, &replay(agent, directory.path(), &trace, saved)?)?,
-            draft: evaluate(draft, times, &replay(agent, directory.path(), &trace, draft)?)?,
+            saved: evaluate(saved, times, &replay(agent, directory.path(), &trace, saved, None)?)?,
+            draft: evaluate(draft, times, &replay(agent, directory.path(), &trace, draft, None)?)?,
         });
         self.message = "Synthetic review only. Approval requires a new live verification session.".into();
         Ok(())
@@ -199,7 +214,7 @@ impl Validation {
             }
         }
         if let Some(receiver) = &self.checking {
-            let result = match receiver.try_recv() {
+            let result = match receiver.results.try_recv() {
                 Ok(result) => result,
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => Err("The review worker ended before returning a result.".into()),
@@ -235,11 +250,12 @@ impl Validation {
         let (Some(draft), Some(saved)) = (self.frozen.clone(), saved.cloned()) else { return; };
         let agent = agent.to_owned();
         let (send, receiver) = mpsc::channel();
+        let (stop, cancelled) = mpsc::channel();
         match std::thread::Builder::new().name("pressense-validation".into()).spawn(move || {
-            let _ = send.send(review(&agent, &mut capture.recording, &saved, &draft));
+            let _ = send.send(review(&agent, &mut capture.recording, &saved, &draft, Some(&cancelled)));
         }) {
-            Ok(_) => {
-                self.checking = Some(receiver);
+            Ok(thread) => {
+                self.checking = Some(ReviewWorker { results: receiver, stop, thread: Some(thread) });
                 self.message = "Checking saved and draft profiles against the same recording.".into();
             }
             Err(error) => self.message = format!("Cannot start replay review. {error}"),
@@ -417,7 +433,31 @@ fn score(profile: &Draft, times: [u64; 5], moves: [u64; 2], transitions: &str) -
     }))
 }
 
-fn replay(agent: &Path, directory: &Path, trace: &Path, profile: &Draft) -> Result<String, String> {
+fn await_replay(child: &mut Child, stop: Option<&Receiver<()>>, limit: Duration) -> Result<bool, String> {
+    let started = Instant::now();
+    let error = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.success()),
+            Ok(None) => (),
+            Err(e) => break format!("Could not check native replay. {e}"),
+        }
+        let remaining = limit.saturating_sub(started.elapsed());
+        if remaining.is_zero() { break "Verification replay timed out. Retry verification.".into(); }
+        let delay = remaining.min(Duration::from_millis(20));
+        if let Some(stop) = stop {
+            if !matches!(stop.recv_timeout(delay), Err(mpsc::RecvTimeoutError::Timeout)) {
+                break "Verification cancelled.".into();
+            }
+        } else {
+            std::thread::sleep(delay);
+        }
+    };
+    let _ = child.kill();
+    child.wait().map_err(|e| format!("Could not reap verification helper. {e}"))?;
+    Err(error)
+}
+
+fn replay(agent: &Path, directory: &Path, trace: &Path, profile: &Draft, stop: Option<&Receiver<()>>) -> Result<String, String> {
     // Each side of the comparison writes new files, never reopened paths.
     let run = review_directory_in(Some(directory))?;
     let directory = run.path();
@@ -425,14 +465,18 @@ fn replay(agent: &Path, directory: &Path, trace: &Path, profile: &Draft) -> Resu
     let output_path = directory.join("states.txt");
     private_output(&profile_path)?.write_all(profile.preview_profile().as_bytes()).map_err(|e| e.to_string())?;
     let output = private_output(&output_path)?;
-    let success = native::command(agent).arg("replay").arg(trace).arg(profile_path)
+    if stop.is_some_and(|rx| !matches!(rx.try_recv(), Err(TryRecvError::Empty))) {
+        return Err("Verification cancelled.".into());
+    }
+    let mut child = native::command(agent).arg("replay").arg(trace).arg(profile_path)
         .stdin(Stdio::null()).stdout(output).stderr(Stdio::null())
-        .status().map_err(|e| e.to_string())?.success();
+        .spawn().map_err(|e| e.to_string())?;
+    let success = await_replay(&mut child, stop, Duration::from_secs(15))?;
     if !success { return Err("Native replay rejected the captured session or frozen settings.".into()); }
     bounded(&output_path, MAX_CAPTURE)
 }
 
-fn review(agent: &Path, recording: &mut File, saved: &Draft, draft: &Draft) -> Result<Review, String> {
+fn review(agent: &Path, recording: &mut File, saved: &Draft, draft: &Draft, stop: Option<&Receiver<()>>) -> Result<Review, String> {
     recording.rewind().map_err(|e| e.to_string())?;
     let mut capture = String::new();
     recording.take(MAX_CAPTURE + 1).read_to_string(&mut capture).map_err(|e| e.to_string())?;
@@ -442,7 +486,7 @@ fn review(agent: &Path, recording: &mut File, saved: &Draft, draft: &Draft) -> R
     let trace = directory.path().join("holdout.replay");
     private_output(&trace)?.write_all(capture.as_bytes()).map_err(|e| e.to_string())?;
     let check = |profile: &Draft| {
-        let states = replay(agent, directory.path(), &trace, profile)?;
+        let states = replay(agent, directory.path(), &trace, profile, stop)?;
         if bounded(&trace, MAX_CAPTURE)? != capture {
             return Err("Recording changed during verification. Start a fresh session.".into());
         }
@@ -470,6 +514,47 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"fixture");
         drop(directory);
         assert!(!path.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn validation_cancel_joins_replay_before_returning() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let (stop, rx) = mpsc::channel();
+        let (_tx, results) = mpsc::channel();
+        let (done, receipt) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let result = await_replay(&mut child, Some(&rx), Duration::from_secs(5));
+            done.send((result, child.try_wait().unwrap().is_some())).unwrap();
+        });
+        let mut validation = Validation {
+            checking: Some(ReviewWorker { results, stop, thread: Some(thread) }),
+            ..Default::default()
+        };
+        validation.cancel();
+        let (result, exited) = receipt.try_recv().unwrap();
+        assert!(exited && result.unwrap_err().contains("cancelled") && !validation.active());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cancelled_and_expired_replays_reap_the_owned_child() {
+        for cancel in [false, true] {
+            let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+            let (stop, rx) = mpsc::channel();
+            let (send, results) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let limit = Duration::from_millis(if cancel { 5000 } else { 30 });
+                let error = await_replay(&mut child, Some(&rx), limit).unwrap_err();
+                assert!(child.try_wait().unwrap().is_some());
+                let _ = send.send(Err(error));
+                true
+            });
+            if cancel { stop.send(()).unwrap(); }
+            let result: Result<Review, String> = results.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(result.err().unwrap().contains(if cancel { "cancelled" } else { "timed out" }));
+            assert!(thread.join().unwrap());
+        }
     }
 
     #[test]
@@ -693,7 +778,7 @@ mod tests {
         // Test-only file descriptor. No UI import, persisted profile or acceptance.
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(text.as_bytes()).unwrap();
-        let result = review(Path::new(&agent), &mut file, &draft, &draft).unwrap();
+        let result = review(Path::new(&agent), &mut file, &draft, &draft, None).unwrap();
         assert!(result.passed(), "{:?}", result.draft);
         assert_eq!(result.draft[1].pending, 0);
         assert!(result.draft[2].during_move && result.draft[3].during_move);
