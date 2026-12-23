@@ -13,6 +13,7 @@ struct LearnedTicket {
     std::uint64_t id;
     LearnedDirection direction;
     LearnedCertainty certainty;
+    Time issued_at;
     bool operator==(const LearnedTicket&) const = default;
 };
 
@@ -28,12 +29,14 @@ struct LearnedOutput {
 // active-session backend and its existing display ownership/scope checks.
 class LearnedHandoff {
 public:
-    explicit LearnedHandoff(Timing timing) : timing_(timing) {}
+    explicit LearnedHandoff(Timing timing, Time camera_window_ms = 3000)
+        : timing_(timing), camera_window_ms_(camera_window_ms) {}
 
     // Proof owner supplies strictly newer attached, verified epochs. An
     // unproven port, queued old epoch or candidate profile can't bind itself.
     bool bind_verified_epoch(std::uint64_t epoch) {
-        if (!timing_.valid() || epoch == 0 || epoch <= epoch_) return false;
+        if (!timing_.valid() || camera_window_ms_ == 0 || camera_window_ms_ > 10000 ||
+            epoch == 0 || epoch <= epoch_) return false;
         epoch_ = epoch;
         seen_.reset();
         last_.reset();
@@ -41,6 +44,7 @@ public:
         synchronized_ = false;
         away_ = false;
         blocked_.reset();
+        require_retry_hold_ = false;
         cancel();
         return true;
     }
@@ -65,6 +69,7 @@ public:
             return {observation, {}, false, true};
         }
         last_ = frame.received_at;
+        expire_ticket(frame.received_at);
         const auto match = observation.match.pose;
         if (!synchronized_) {
             synchronized_ = legacy_safe_occupied && observation.phase == Phase::occupied &&
@@ -89,10 +94,18 @@ public:
         // Camera-only confirmation of an overlap can change the dispatched
         // state without promoting the model's independent internal phase. A
         // later clear match still needs its transition or its own evidence hold.
-        if (blocked_ == direction) {
+        if (blocked_ && blocked_->direction == direction) {
             if (match && !matching) blocked_.reset();
-            cancel();
-            return {observation, {}, true, false};
+            // An inconclusive camera on ambiguous radar only blocks that
+            // ambiguous episode. Independently clear radar may qualify now,
+            // but neither an explicit veto nor an unchanged tie may retry.
+            const bool independent_clear = matching &&
+                blocked_ && blocked_->certainty == LearnedCertainty::camera_boundary &&
+                blocked_->verdict == LearnedVerdict::unavailable_or_inconclusive;
+            if (!independent_clear) {
+                cancel();
+                return {observation, {}, true, false};
+            }
         }
 
         const bool camera_allowed = direction == LearnedDirection::away ? camera_away : camera_return;
@@ -110,31 +123,53 @@ public:
         const auto elapsed = frame.received_at - pending_->since;
         const auto delay = direction == LearnedDirection::away ? timing_.away_ms : timing_.return_ms;
         const bool elapsed_hold = elapsed != 0 && elapsed >= delay;
-        if (!ticket_ && ((!boundary && settled && explicitly_settled) || elapsed_hold)) {
+        if (!ticket_ && !approved_ &&
+            ((!require_retry_hold_ && !boundary && settled && explicitly_settled) || elapsed_hold)) {
             if (next_id_ == UINT64_MAX) {
                 freeze();
                 return {observation, {}, false, true};
             }
-            ticket_ = LearnedTicket{epoch_, ++next_id_, direction, certainty};
+            blocked_.reset();
+            ticket_ = LearnedTicket{epoch_, ++next_id_, direction, certainty, frame.received_at};
         }
         return {observation, ticket_, true, false};
     }
 
+    // Consume one camera/settled-radar outcome without changing logical state.
+    // A backend may still deny scope or fail, and the ticket must not then be
+    // mistaken for a previous physical or logical display transition.
     std::optional<LearnedDirection> complete(LearnedTicket ticket, LearnedVerdict verdict, Time now) {
-        if (!bound_ || !synchronized_ || !ticket_ || ticket != *ticket_ || !last_ ||
-            now < *last_ || now - *last_ >= timing_.stale_ms) return std::nullopt;
+        expire_ticket(now);
+        if (!fresh_at(now) || !ticket_ || ticket != *ticket_) return std::nullopt;
         const bool resolved = verdict == LearnedVerdict::confirms ||
             (verdict == LearnedVerdict::unavailable_or_inconclusive && ticket.certainty == LearnedCertainty::settled_radar);
-        cancel();
         if (!resolved) {
-            blocked_ = ticket.direction; // no repeated camera requests for this unchanged episode
+            cancel();
+            blocked_ = Blocked{ticket.direction, ticket.certainty, verdict};
             return std::nullopt;
         }
-        away_ = ticket.direction == LearnedDirection::away;
+        ticket_.reset();
+        approved_ = ticket;
         return ticket.direction;
     }
 
+    bool can_dispatch(LearnedTicket ticket, Time now) {
+        expire_ticket(now);
+        return fresh_at(now) && approved_ && ticket == *approved_;
+    }
+
+    // This is acknowledgment of accepted policy dispatch, not proof of
+    // physical illumination or native operation completion.
+    bool acknowledge_dispatch(LearnedTicket ticket, Time now, bool accepted) {
+        if (!can_dispatch(ticket, now)) return false;
+        cancel();
+        require_retry_hold_ = !accepted;
+        if (accepted) away_ = ticket.direction == LearnedDirection::away;
+        return true;
+    }
+
 private:
+    struct Blocked { LearnedDirection direction; LearnedCertainty certainty; LearnedVerdict verdict; };
     struct Pending { LearnedDirection direction; LearnedCertainty certainty; Time since; };
 
     // Camera cannot arbitrate Sit vs Lean. A meaningful boundary needs at
@@ -152,19 +187,34 @@ private:
         return saw_away && saw_occupied;
     }
 
-    void cancel() { pending_.reset(); ticket_.reset(); }
+    bool fresh_at(Time now) const {
+        return bound_ && synchronized_ && last_ && now >= *last_ && now - *last_ < timing_.stale_ms;
+    }
+
+    void expire_ticket(Time now) {
+        const auto candidate = ticket_ ? ticket_ : approved_;
+        if (candidate && now >= candidate->issued_at && now - candidate->issued_at >= camera_window_ms_) {
+            blocked_ = Blocked{candidate->direction, candidate->certainty, LearnedVerdict::unavailable_or_inconclusive};
+            cancel();
+        }
+    }
+
+    void cancel() { pending_.reset(); ticket_.reset(); approved_.reset(); }
 
     Timing timing_;
+    Time camera_window_ms_;
     std::uint64_t epoch_ = 0;
     std::uint64_t next_id_ = 0;
     bool bound_ = false;
     bool synchronized_ = false;
     bool away_ = false;
+    bool require_retry_hold_ = false;
     std::optional<NativeFrameIdentity> seen_;
     std::optional<Time> last_;
-    std::optional<LearnedDirection> blocked_;
+    std::optional<Blocked> blocked_;
     std::optional<Pending> pending_;
     std::optional<LearnedTicket> ticket_;
+    std::optional<LearnedTicket> approved_;
 };
 
 } // namespace pressense::calibrated

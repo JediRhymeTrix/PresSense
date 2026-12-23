@@ -478,6 +478,7 @@ static void learned_dispatch_handoff() {
     const auto fresh_leave = gate.observe({45, 8, 7}, away, true, true, true).request;
     CHECK(fresh_leave && !gate.complete(*leave, LearnedVerdict::confirms, 45)); // stale ticket
     CHECK(gate.complete(*fresh_leave, LearnedVerdict::unavailable_or_inconclusive, 46) == LearnedDirection::away);
+    CHECK(gate.acknowledge_dispatch(*fresh_leave, 46, true));
     const auto ambiguous_return = tied(Phase::away, Pose::returning, Pose::away);
     CHECK(!gate.observe({50, 9, 7}, ambiguous_return, false, true, false).request); // camera off
     CHECK(!gate.observe({71, 10, 7}, ambiguous_return, false, true, false).request);
@@ -485,8 +486,8 @@ static void learned_dispatch_handoff() {
     const auto boundary = gate.observe({92, 12, 7}, ambiguous_return, false, true, true).request;
     CHECK(boundary && boundary->certainty == LearnedCertainty::camera_boundary);
     CHECK(!gate.complete(*boundary, LearnedVerdict::unavailable_or_inconclusive, 93)); // hold Away
-    CHECK(!gate.observe({94, 13, 7}, away, false, true, true).request); // end the disputed return episode
-    const auto confirmed = gate.observe({95, 14, 7}, returning, false, true, true).request;
+    CHECK(!gate.observe({94, 13, 7}, ambiguous_return, false, true, true).request); // do not retry unchanged tie
+    const auto confirmed = gate.observe({95, 14, 7}, returning, false, true, true).request; // independently settled, no opposite frame
     CHECK(confirmed && confirmed->certainty == LearnedCertainty::settled_radar);
     CHECK(!gate.observe({95, 14, 7}, returning, false, true, true).request); // duplicate clears
     CHECK(!gate.complete(*confirmed, LearnedVerdict::confirms, 95));
@@ -507,9 +508,45 @@ static void learned_dispatch_handoff() {
     const auto boundary_away = boundary_gate.observe({31, 3, 1}, ambiguity, true, true, false).request;
     CHECK(boundary_away && boundary_away->certainty == LearnedCertainty::camera_boundary);
     CHECK(boundary_gate.complete(*boundary_away, LearnedVerdict::confirms, 32) == LearnedDirection::away);
+    CHECK(boundary_gate.acknowledge_dispatch(*boundary_away, 32, true));
     CHECK(!boundary_gate.observe({33, 4, 1}, sit, false, true, false).request);
     const auto restored = boundary_gate.observe({53, 5, 1}, sit, false, true, false).request;
     CHECK(restored && boundary_gate.complete(*restored, LearnedVerdict::confirms, 53) == LearnedDirection::returning);
+
+    LearnedHandoff inconclusive_away(timing);
+    CHECK(inconclusive_away.bind_verified_epoch(1));
+    CHECK(inconclusive_away.observe({0, 1, 1}, sit, true, true, false).synchronized);
+    CHECK(!inconclusive_away.observe({1, 2, 1}, ambiguity, true, true, false).request);
+    const auto tie = inconclusive_away.observe({31, 3, 1}, ambiguity, true, true, false).request;
+    CHECK(tie && !inconclusive_away.complete(*tie, LearnedVerdict::unavailable_or_inconclusive, 32));
+    CHECK(!inconclusive_away.observe({33, 4, 1}, ambiguity, true, true, false).request);
+    const auto clear_away_hint = pose_result(Phase::occupied, Pose::away);
+    CHECK(!inconclusive_away.observe({34, 5, 1}, clear_away_hint, true, true, false).request);
+    CHECK(!inconclusive_away.observe({63, 6, 1}, clear_away_hint, true, true, false).request);
+    const auto independently_away = inconclusive_away.observe({64, 7, 1}, clear_away_hint, true, true, false).request;
+    CHECK(independently_away && independently_away->certainty == LearnedCertainty::settled_radar);
+    CHECK(inconclusive_away.complete(*independently_away, LearnedVerdict::unavailable_or_inconclusive, 64)
+          == LearnedDirection::away);
+
+    LearnedHandoff backend(timing, 60);
+    CHECK(backend.bind_verified_epoch(5));
+    CHECK(backend.observe({0, 1, 5}, sit, true, true, true).synchronized);
+    const auto candidate = backend.observe({5, 2, 5}, away, true, true, true).request;
+    CHECK(candidate && backend.observe({6, 3, 5}, away, true, true, true).request == candidate);
+    CHECK(backend.complete(*candidate, LearnedVerdict::confirms, 7) == LearnedDirection::away);
+    CHECK(!backend.complete(*candidate, LearnedVerdict::confirms, 7)); // single camera verdict only
+    CHECK(backend.acknowledge_dispatch(*candidate, 7, false)); // selected backend denied
+    CHECK(!backend.can_dispatch(*candidate, 8));
+    CHECK(!backend.observe({8, 4, 5}, away, true, true, true).request);
+    CHECK(!backend.observe({37, 5, 5}, away, true, true, true).request);
+    const auto retry = backend.observe({38, 6, 5}, away, true, true, true).request;
+    CHECK(retry && retry != candidate);
+    CHECK(backend.complete(*retry, LearnedVerdict::confirms, 39) == LearnedDirection::away);
+    CHECK(backend.can_dispatch(*retry, 39) && backend.acknowledge_dispatch(*retry, 39, true));
+    const auto wake = backend.observe({50, 7, 5}, returning, false, true, true).request;
+    CHECK(wake && backend.observe({109, 8, 5}, returning, false, true, true).request == wake);
+    CHECK(!backend.complete(*wake, LearnedVerdict::confirms, 110)); // absolute camera window, still fresh radar
+    CHECK(!backend.can_dispatch(*wake, 110));
 }
 
 int main() {
