@@ -152,6 +152,31 @@ void epoch_expiry_discards_partial_frames() {
             "a complete post-stale report still recovers without renegotiation");
 }
 
+void read_spanning_deadline() {
+    BridgeRecovery recovery(2500, 1500);
+    RadarParser parser;
+    const auto report = std::span<const std::uint8_t>(engineering);
+    recovery.finished_attempt(0, true);
+    require(ingest(report, 100, parser, recovery) == 1, "initial known good report");
+    require(ingest(report.first(18), 2400, parser, recovery) == 0, "pre-deadline buffered prefix");
+    // A UART read began before this deadline. The firmware expires the epoch
+    // after the read completes but before parser ingestion at the observed tick.
+    require(!recovery.expire(2599, parser), "one tick before deadline retains the same epoch");
+    require(recovery.expire(2600, parser), "completion exactly at deadline invalidates old prefix");
+    require(recovery.listen_for_reports()
+            && ingest(report.subspan(18), 2600, parser, recovery) == 0 && !recovery.ready(),
+            "in-flight suffix alone must not extend readiness");
+    require(ingest(report, 2600, parser, recovery) == 1 && recovery.ready(),
+            "a full report returned at the boundary safely restores established stream");
+
+    BridgeRecovery startup(2500, 1500);
+    RadarParser startup_parser;
+    startup.finished_attempt(0, true);
+    require(ingest(report.first(18), 2400, startup_parser, startup) == 0, "startup prefix is not a report");
+    require(startup.expire(2500, startup_parser) && !startup.listen_for_reports()
+            && !startup.ready(), "expired startup ACK must return to negotiation, not accept suffix");
+}
+
 void read_error_rate() {
     require(pressense::bridge_read_error_pause(0) == 1, "always yield on driver error");
     constexpr std::uint32_t wait_ticks = pressense::bridge_read_error_pause(2);
@@ -179,6 +204,7 @@ int main() {
     valid_radar_and_independent_usb_lifecycle();
     lost_ack_and_spontaneous_resume();
     epoch_expiry_discards_partial_frames();
+    read_spanning_deadline();
     read_error_rate();
     tick_wrap();
 }

@@ -188,6 +188,11 @@ extern "C" void app_main() {
         }
         recovery.finished_attempt(xTaskGetTickCount(), configured);
     };
+    const auto expire_epoch = [&] {
+        if (recovery.expire(xTaskGetTickCount(), parser)) {
+            radar_ready.store(false, std::memory_order_relaxed);
+        }
+    };
     for (;;) {
         if (!recovery.listen_for_reports()) {
             if (recovery.should_attempt(xTaskGetTickCount())) {
@@ -205,10 +210,13 @@ extern "C" void app_main() {
                 extra = uart_read_bytes(radar_port, input.data() + 1,
                                         std::min(queued, input.size() - 1), 0);
             }
+            // The read can span the freshness deadline. Discard any old
+            // parser prefix before using newly delivered bytes as evidence.
+            expire_epoch();
             if (extra < 0) {
                 parser.reset();
                 vTaskDelay(error_pause);
-            } else {
+            } else if (recovery.listen_for_reports()) {
                 const auto bytes = Bytes(input.data(), 1 + extra);
                 for (const auto byte : bytes) {
                     if (const auto report = parser.push(byte)) {
@@ -223,9 +231,7 @@ extern "C" void app_main() {
             parser.reset();
             vTaskDelay(error_pause);
         }
-        if (recovery.expire(xTaskGetTickCount(), parser)) {
-            radar_ready.store(false, std::memory_order_relaxed);
-        }
+        expire_epoch();
         // During recovery, let fresh reports cancel the retry. The radar can
         // be sending engineering frames even when its final ACK was lost.
         if (recovery.should_attempt(xTaskGetTickCount())) configure_engineering();
