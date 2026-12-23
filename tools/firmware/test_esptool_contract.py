@@ -174,6 +174,7 @@ def exercise(target, package):
                     esptool, opened, lambda: None, "provision", target, version, images,
                     initial=True, auto=True, reset=True, expected_device=known["device"],
                     expected_state=[known["state"], known["version"]], diagnostic=diagnostic,
+                    confirm_write=True,
                 )
             except SerialException as failure:
                 assert interrupted
