@@ -55,3 +55,5 @@ Run `pressense-desktop.exe --tray-event-loop-self-test` from a debug build in a 
 The Windows Monitor Tools snapshot shows target active resolution, configured refresh and the OS advanced-color flag where the target exposes those fields. Advanced color alone does not establish HDR or Dolby Vision. The tray tooltip can show the last single-output snapshot. Without measured live panel timing the tray retains the branded status glyph.
 
 Capture stderr from the debug probe. On timeout it reports the current stage, root availability/visibility/minimization and the last 24 fixed dispatch and egui milestones. The snapshot includes no handle, title, device identifier or profile path. A timeout during hidden actions alone does not establish that repaint was the failing stage.
+
+Windows non-window tray commands and global shortcuts wake the desktop queue with a message sent to the existing root window. Egui repaint is the fallback if posting fails. In the debug probe, look for native tray wake posted and consumed before hidden camera and pause complete. The message carries no action payload. The signed-in Shell check is still separate.

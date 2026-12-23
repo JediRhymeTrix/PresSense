@@ -26,6 +26,7 @@ strip = "symbols"
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "=0.6.2"
+winit = { version = "=0.30.13", default-features = false }
 windows-sys = { version = "=0.61.2", features = ["Win32_UI_Controls_Dialogs", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
 
 [target.'cfg(windows)'.build-dependencies]

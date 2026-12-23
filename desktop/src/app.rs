@@ -250,6 +250,7 @@ pub struct Desktop {
     camera_task: Option<mpsc::Receiver<CameraSetupResult>>,
     jump_to_camera: bool,
     hidden: bool,
+    pending_tray_reopen: bool,
     #[cfg(all(windows, debug_assertions))]
     tray_probe: Option<TrayProbe>,
     feedback_until: Option<Instant>,
@@ -593,6 +594,7 @@ impl Desktop {
             replay: None,
             tray: None,
             hidden: false,
+            pending_tray_reopen: false,
             #[cfg(all(windows, debug_assertions))]
             tray_probe: None,
             feedback_until: None,
@@ -686,7 +688,7 @@ impl Desktop {
         }
         self.registered_keys = None;
         let register = |values, generation| {
-            Shortcuts::register(values, ctx, self.action_tx.clone(), generation)
+            Shortcuts::register(values, ctx, self.action_tx.clone(), self.window_route.clone(), generation)
         };
         match register(&keys, epoch) {
             Ok(registered) => {
@@ -2582,8 +2584,8 @@ impl Desktop {
                 std::process::exit(1);
             }
         });
-        let run = eframe::run_native("PresSense tray probe", eframe::NativeOptions::default(),
-            Box::new(move |cc| {
+        let run = run_window("PresSense tray probe", eframe::NativeOptions::default(),
+            move |cc| {
                 let paths = Paths::new(root.join("unused"), root, true);
                 let mut app = Self::new_inner(&cc.egui_ctx, paths, PathBuf::new(), true, false, true);
                 app.bind_root(cc);
@@ -2596,8 +2598,8 @@ impl Desktop {
                 app.tray_probe = Some(TrayProbe {
                     stage: 0, entered: None, published_stage: stage, camera: false, paused: false, result,
                 });
-                Ok(Box::new(app))
-            }));
+                Ok(app)
+            });
         let _ = cancel.send(());
         run.map_err(|e| e.to_string())?;
         if done.load(Ordering::Acquire) { Ok(()) } else { Err("Tray probe closed before finishing".into()) }
@@ -2682,6 +2684,103 @@ fn tray_probe_stage(stage: usize) -> &'static str {
     }
 }
 
+impl Desktop {
+    fn drain_tray(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.tray_rx.try_recv() {
+            self.window_route.note(if self.hidden { "dispatched while hidden" } else { "dispatched" }, event.trace_label());
+            #[cfg(all(windows, debug_assertions))]
+            if let Some(probe) = &mut self.tray_probe {
+                if matches!(event, Action::Restore | Action::Shortcut(1)) {
+                    assert!(self.hidden && !self.window_route.visible());
+                    if matches!(event, Action::Restore) { probe.paused = !probe.paused; }
+                    else { probe.camera = !probe.camera; }
+                    let tray = self.tray.as_ref().expect("scratch tray");
+                    tray.status(probe.paused, probe.camera, "");
+                    assert_eq!(tray.probe_status(), (!probe.paused, probe.camera));
+                    continue;
+                }
+            }
+            match event {
+                Action::Open | Action::CameraSettings | Action::InputSettings => {
+                    if matches!(event, Action::CameraSettings) {
+                        self.navigate(Page::Settings);
+                        self.jump_to_camera = true;
+                    } else if matches!(event, Action::InputSettings) {
+                        self.navigate(Page::Monitors);
+                    }
+                    self.pending_tray_reopen = true;
+                }
+                Action::Restore => self.toggle_presence(ctx),
+                Action::Shortcut(index) => self.toggle_feature(index, ctx),
+                Action::Input(epoch, slot) => self.switch_input(epoch, slot, ctx),
+                Action::Quit if self.tray_quit_blocked() => {
+                    self.window_route.note("maintenance guard", "quit");
+                    self.notice = "Wait for the setup operation to finish before quitting.".into();
+                }
+                Action::Quit => {
+                    self.window_route.note("orderly close", "quit");
+                    self.closing = true;
+                    self.restore();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn run_window(
+    title: &str,
+    options: eframe::NativeOptions,
+    make: impl FnOnce(&eframe::CreationContext<'_>) -> Result<Desktop, Box<dyn std::error::Error + Send + Sync>> + 'static,
+) -> eframe::Result {
+    #[cfg(not(windows))]
+    return eframe::run_native(title, options, Box::new(move |cc| Ok(Box::new(make(cc)?))));
+
+    #[cfg(windows)]
+    {
+        use std::{cell::RefCell, rc::Rc};
+        use windows_sys::Win32::UI::WindowsAndMessaging::MSG;
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+
+        struct WindowApp(Rc<RefCell<(Desktop, egui::Context)>>);
+        impl eframe::App for WindowApp {
+            fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+                eframe::App::update(&mut self.0.borrow_mut().0, ctx, frame);
+            }
+        }
+
+        // The message hook never owns a Desktop. WindowApp retains sole ownership
+        // and is dropped by eframe during normal close and renderer cleanup.
+        let slot = Rc::new(RefCell::new(std::rc::Weak::<RefCell<(Desktop, egui::Context)>>::new()));
+        let hook_slot = slot.clone();
+        let mut options = options;
+        options.event_loop_builder = Some(Box::new(move |builder| {
+            builder.with_msg_hook(move |message| {
+                // Winit supplies a pointer to an MSG for this callback only.
+                let message = unsafe { &*message.cast::<MSG>() };
+                if message.message != platform::TRAY_QUEUE_MESSAGE { return false; }
+                let Some(state) = hook_slot.borrow().upgrade() else { return false; };
+                let Ok(mut state) = state.try_borrow_mut() else { return false; };
+                let (app, ctx) = &mut *state;
+                if !app.window_route.owns_window(message.hwnd) { return false; }
+                app.window_route.note("native tray wake consumed", "queue");
+                app.drain_tray(ctx);
+                if !app.hidden { ctx.request_repaint_of(egui::ViewportId::ROOT); }
+                #[cfg(debug_assertions)]
+                if app.tray_probe.as_ref().is_some_and(|probe| matches!(probe.stage, 2 | 3)) {
+                    app.probe_step(ctx);
+                }
+                true
+            });
+        }));
+        eframe::run_native(title, options, Box::new(move |cc| {
+            let state = Rc::new(RefCell::new((make(cc)?, cc.egui_ctx.clone())));
+            *slot.borrow_mut() = Rc::downgrade(&state);
+            Ok(Box::new(WindowApp(state)))
+        }))
+    }
+}
+
 impl Drop for Desktop {
     fn drop(&mut self) {
         self.window_route.clear_root();
@@ -2708,46 +2807,8 @@ impl eframe::App for Desktop {
                 ctx.request_repaint_after(wait);
             }
         }
-        let mut reopen = false;
-        while let Ok(event) = self.tray_rx.try_recv() {
-            self.window_route.note(if self.hidden { "dispatched while hidden" } else { "dispatched" }, event.trace_label());
-            #[cfg(all(windows, debug_assertions))]
-            if let Some(probe) = &mut self.tray_probe {
-                if matches!(event, Action::Restore | Action::Shortcut(1)) {
-                    assert!(self.hidden && !self.window_route.visible());
-                    if matches!(event, Action::Restore) { probe.paused = !probe.paused; }
-                    else { probe.camera = !probe.camera; }
-                    let tray = self.tray.as_ref().expect("scratch tray");
-                    tray.status(probe.paused, probe.camera, "");
-                    assert_eq!(tray.probe_status(), (!probe.paused, probe.camera));
-                    continue;
-                }
-            }
-            match event {
-                Action::Open | Action::CameraSettings | Action::InputSettings => {
-                    if matches!(event, Action::CameraSettings) {
-                        self.navigate(Page::Settings);
-                        self.jump_to_camera = true;
-                    } else if matches!(event, Action::InputSettings) {
-                        self.navigate(Page::Monitors);
-                    }
-                    reopen = true;
-                }
-                Action::Restore => self.toggle_presence(ctx),
-                Action::Shortcut(index) => self.toggle_feature(index, ctx),
-                Action::Input(epoch, slot) => self.switch_input(epoch, slot, ctx),
-                Action::Quit if self.tray_quit_blocked() => {
-                    self.window_route.note("maintenance guard", "quit");
-                    self.notice = "Wait for the setup operation to finish before quitting.".into();
-                }
-                Action::Quit => {
-                    self.window_route.note("orderly close", "quit");
-                    self.closing = true;
-                    self.restore();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
-        }
+        self.drain_tray(ctx);
+        let reopen = std::mem::take(&mut self.pending_tray_reopen);
         if let Some(result) = self.input_task.as_ref().and_then(|task| match task.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Disconnected) => Some(Err("Monitor input worker closed unexpectedly.".into())),

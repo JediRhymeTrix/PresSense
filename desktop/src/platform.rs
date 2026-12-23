@@ -44,6 +44,9 @@ impl Action {
     }
 }
 
+#[cfg(windows)]
+pub(crate) const TRAY_QUEUE_MESSAGE: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 0x247;
+
 #[derive(Clone, Default)]
 pub struct WindowRoute {
     trace: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(&'static str, &'static str)>>>,
@@ -82,18 +85,22 @@ impl WindowRoute {
         self.hwnd.store(0, std::sync::atomic::Ordering::Release);
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub fn dispatch(&self, ctx: &egui::Context, send: &Sender<Action>, action: Action) {
         self.note("dispatch received", action.trace_label());
         if send.send(action).is_ok() {
             self.note("queued", action.trace_label());
             #[cfg(windows)]
-            self.wake(action);
+            if self.wake(action) { return; }
             ctx.request_repaint_of(egui::ViewportId::ROOT);
             self.note("egui repaint requested", action.trace_label());
         } else {
             self.note("dispatch queue closed", action.trace_label());
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn owns_window(&self, hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+        !hwnd.is_null() && self.hwnd.load(std::sync::atomic::Ordering::Acquire) == hwnd as isize
     }
 
     #[cfg(all(windows, debug_assertions))]
@@ -110,13 +117,13 @@ impl WindowRoute {
     }
 
     #[cfg(windows)]
-    pub(crate) fn wake(&self, action: Action) {
+    pub(crate) fn wake(&self, action: Action) -> bool {
         use windows_sys::Win32::{
             Graphics::Gdi::InvalidateRect,
             UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, PostMessageW, ShowWindowAsync, SW_RESTORE, SW_SHOW, WM_CLOSE},
         };
         let root = self.hwnd.load(std::sync::atomic::Ordering::Acquire) as windows_sys::Win32::Foundation::HWND;
-        if root.is_null() { self.note("native root unavailable", action.trace_label()); return; }
+        if root.is_null() { self.note("native root unavailable", action.trace_label()); return false; }
         // Only target the root HWND captured from eframe. WM_CLOSE still goes through the app's close guard.
         unsafe {
             match action {
@@ -140,9 +147,14 @@ impl WindowRoute {
                         self.note("native close failed", action.trace_label());
                     }
                 }
-                _ => {}
+                Action::Restore | Action::Shortcut(_) | Action::Input(_, _) => {
+                    let ok = PostMessageW(root, TRAY_QUEUE_MESSAGE, 0, 0) != 0;
+                    self.note(if ok { "native tray wake posted" } else { "native tray wake failed" }, action.trace_label());
+                    return ok;
+                }
             }
         }
+        false
     }
 }
 

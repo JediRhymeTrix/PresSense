@@ -280,10 +280,10 @@ fn run(args: Args) -> Result<(), String> {
         centered: true,
         ..Default::default()
     };
-    eframe::run_native(
+    app::run_window(
         &title,
         window,
-        Box::new(move |cc| {
+        move |cc| {
             let mut app = app::Desktop::new(
                 &cc.egui_ctx,
                 paths,
@@ -293,8 +293,8 @@ fn run(args: Args) -> Result<(), String> {
             );
             app.bind_root(cc);
             if args.tune { app.open_tuning(); }
-            Ok(Box::new(app))
-        }),
+            Ok(app)
+        },
     )
     .map_err(|error| error.to_string())
 }

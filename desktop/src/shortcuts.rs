@@ -214,6 +214,7 @@ impl Shortcuts {
         values: &BTreeMap<String, String>,
         ctx: &egui::Context,
         output: Sender<Action>,
+        route: crate::platform::WindowRoute,
         input_epoch: u64,
     ) -> Result<Option<Self>, String> {
         let bindings = validate_impl(values, true)?;
@@ -227,8 +228,7 @@ impl Shortcuts {
             } else {
                 Action::Input(input_epoch, id - FEATURES.len())
             };
-            let _ = output.send(action);
-            repaint.request_repaint();
+            route.dispatch(&repaint, &output, action);
         })
         .map(|native| Some(Self { _native: native }))
     }
