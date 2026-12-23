@@ -632,16 +632,20 @@ fn save_settings(
     if !prefs.overlay.is_empty() && !prefs.groups.is_empty() {
         return Err("Choose a single display or a group manifest.".into());
     }
-    native::with_profile(profile, |file| validate(file, &prefs.groups))?;
     let bytes = serde_json::to_vec_pretty(prefs).map_err(|e| e.to_string())?;
     if bytes.len() > 4096 || profile.len() > 8192 {
         return Err("Settings exceed the profile size limit. Shorten paths or remove unused entries.".into());
     }
-    let _writer = native::profile_writer(paths)?;
+    let conflict = || "The saved radar profile changed. Reopen PresSense and reapply your edits. No settings were saved.".to_string();
+    // Read the actual disk snapshot before reporting a calibration lock. Then
+    // validate without a lock and compare the same byte reference under lock
+    // before any shortcut registration or write.
     let original = native::read(&paths.profile, 8192)?;
-    if original.as_deref() != expected.map(str::as_bytes) {
-        return Err("The saved radar profile changed. Reopen PresSense and reapply your edits. No settings were saved.".into());
-    }
+    if original.as_deref() != expected.map(str::as_bytes) { return Err(conflict()); }
+    crate::posture_holdout::protect_ordinary_save(expected, profile)?;
+    native::with_profile(profile, |file| validate(file, &prefs.groups))?;
+    let _writer = native::profile_writer(paths)?;
+    if native::read(&paths.profile, 8192)? != original { return Err(conflict()); }
     register(false)?;
     let saved = native::save_file(&paths.profile, profile.as_bytes()).and_then(|()| {
         native::save_file(&paths.prefs, &bytes).map_err(|error| {
@@ -1382,7 +1386,7 @@ impl Desktop {
         self.live = None;
         self.replay = None;
         self.playing = None;
-        self.notice = "Monitoring paused. PresSense cleared its display action.".into();
+        self.notice = "Monitoring stopped. PresSense cleared its display action.".into();
         self.refresh_tray();
     }
 
@@ -2029,9 +2033,20 @@ impl Desktop {
         let expected_agent = self.executable.with_file_name(format!("pressense{}", std::env::consts::EXE_SUFFIX));
         let packaged = expected_agent.canonicalize().ok().is_some_and(|expected|
             self.paths.agent.canonicalize().ok() == Some(expected));
-        let quiet = !self.input_demo && !native::simulation_active() && self.replay.is_none()
-            && self.sim_preview.is_none() && self.live.is_none() && !self.tuning.has_live()
-            && !self.wizard.open && self.camera_task.is_none() && !self.tuning.validation.active();
+        let quiet_blocker = if self.input_demo || native::simulation_active() || self.replay.is_some() || self.sim_preview.is_some() {
+            Some("Exit practice mode before using a learned profile.")
+        } else if self.live.is_some() {
+            Some("In Tune, choose Stop monitoring. Tray Pause alone leaves the radar connection open.")
+        } else if self.tuning.has_live() {
+            Some("In Tune, choose Disconnect preview to release the radar connection.")
+        } else if self.wizard.open {
+            Some("In Devices, choose Close setup before using a learned profile.")
+        } else if self.camera_task.is_some() {
+            Some("Wait for the camera test to finish.")
+        } else if self.tuning.validation.active() {
+            Some("Finish or cancel the independent verification first.")
+        } else { None };
+        let quiet = quiet_blocker.is_none();
         let source = self.wizard.source(&self.prefs.port);
         let eligible = self.tuning.draft.as_ref().is_some_and(|draft|
             self.tuning.validation.can_confirm_learned(draft, &source));
@@ -2041,7 +2056,7 @@ impl Desktop {
                 muted(ui, "A learned model is saved. Saving it does not confirm what the native monitor is using.");
                 muted(ui, "Remove it to use the threshold detector again. Other saved settings stay unchanged.");
                 if !packaged { muted(ui, "Removal requires the bundled native monitor to check the remaining profile."); }
-                else if !quiet { muted(ui, "Pause monitoring, preview and camera testing, then close radar setup to remove the model."); }
+                else if let Some(reason) = quiet_blocker { muted(ui, reason); }
                 if ui.add_enabled(quiet && packaged, egui::Button::new("Remove saved learned model")).clicked() {
                     let tracks = self.tuning.based_on(self.profile_source.as_deref());
                     self.notice = match self.tuning.revoke_learned(&self.paths) {
@@ -2061,8 +2076,8 @@ impl Desktop {
                 muted(ui, "Not eligible to save. Complete a passing live holdout on this exact verified bridge and draft.");
             } else if !packaged {
                 muted(ui, "Not eligible to save. Use the native monitor bundled beside this launcher.");
-            } else if !quiet {
-                muted(ui, "Pause monitoring, preview and camera testing, then close radar setup.");
+            } else if let Some(reason) = quiet_blocker {
+                muted(ui, reason);
             } else {
                 muted(ui, match self.tuning.validation.learned_support() {
                     None => "Hardware activation has not been checked for this draft.",
@@ -2988,42 +3003,48 @@ impl Desktop {
         );
         card(ui, |ui| {
             ui.strong("Presence timing");
-            self.profile
-                .slider(ui, "absence_ms", "Absence delay (ms)", 1000..=3_600_000);
-            self.profile
-                .slider(ui, "stale_ms", "Heartbeat timeout (ms)", 200..=10000);
-            let max_return = self.profile.number("stale_ms").saturating_sub(1).min(2000);
-            self.profile
-                .slider(ui, "return_ms", "Return debounce (ms)", 0..=max_return);
-            self.profile.slider(ui, "hysteresis", "Hysteresis", 0..=30);
-            egui::CollapsingHeader::new("Radar thresholds").show(ui, |ui| {
-                muted(
-                    ui,
-                    "Set independent motion and still thresholds. Zero disables a gate.",
-                );
-                for (key, label) in [("motion", "Motion"), ("still", "Still")] {
-                    let raw = self
-                        .profile
-                        .value(key)
-                        .split(',')
-                        .filter_map(|value| value.trim().parse::<u8>().ok())
-                        .collect::<Vec<_>>();
-                    let mut bank: [u8; 9] = raw.try_into().unwrap_or([0; 9]);
-                    let mut changed = false;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(label);
-                        for (index, value) in bank.iter_mut().enumerate() {
-                            changed |= ui
-                                .add(egui::DragValue::new(value).range(0..=100))
-                                .on_hover_text(format!("Gate {index}"))
-                                .changed();
+            let learned = self.profile_source.as_deref().is_some_and(crate::posture_holdout::has_saved_fields);
+            if learned {
+                muted(ui, "A learned model is saved. Remove it in Tune to change presence timing or thresholds. You can still save other settings.");
+            }
+            ui.add_enabled_ui(!learned, |ui| {
+                self.profile
+                    .slider(ui, "absence_ms", "Absence delay (ms)", 1000..=3_600_000);
+                self.profile
+                    .slider(ui, "stale_ms", "Heartbeat timeout (ms)", 200..=10000);
+                let max_return = self.profile.number("stale_ms").saturating_sub(1).min(2000);
+                self.profile
+                    .slider(ui, "return_ms", "Return debounce (ms)", 0..=max_return);
+                self.profile.slider(ui, "hysteresis", "Hysteresis", 0..=30);
+                egui::CollapsingHeader::new("Radar thresholds").show(ui, |ui| {
+                    muted(
+                        ui,
+                        "Set independent motion and still thresholds. Zero disables a gate.",
+                    );
+                    for (key, label) in [("motion", "Motion"), ("still", "Still")] {
+                        let raw = self
+                            .profile
+                            .value(key)
+                            .split(',')
+                            .filter_map(|value| value.trim().parse::<u8>().ok())
+                            .collect::<Vec<_>>();
+                        let mut bank: [u8; 9] = raw.try_into().unwrap_or([0; 9]);
+                        let mut changed = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(label);
+                            for (index, value) in bank.iter_mut().enumerate() {
+                                changed |= ui
+                                    .add(egui::DragValue::new(value).range(0..=100))
+                                    .on_hover_text(format!("Gate {index}"))
+                                    .changed();
+                            }
+                        });
+                        if changed {
+                            self.profile
+                                .set(key, bank.map(|value| value.to_string()).join(","));
                         }
-                    });
-                    if changed {
-                        self.profile
-                            .set(key, bank.map(|value| value.to_string()).join(","));
                     }
-                }
+                });
             });
         });
         card(ui, |ui| {
@@ -4300,6 +4321,19 @@ mod profile_tests {
         assert_eq!(persisted(), original);
 
         install(&mut app, true); // injected live-origin bit is only a fixture
+        app.prefs.paused = true;
+        app.live = Some(Live::control_fixture(&app.prefs, "OS idle", &dir.path().join("monitor-sink")));
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.learned_profile_actions(ui));
+        });
+        assert!(output.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) => text.galley.text().contains("Tray Pause alone leaves the radar connection open."),
+            _ => false,
+        }));
+        click(&mut app, "Check learned mode support");
+        assert_eq!(call_count(), 0, "paused but open must never reach the capability helper");
+        click_control(&ctx, "Stop monitoring", |ui, ctx| app.tune(ui, ctx));
+        assert!(app.live.is_none());
         std::fs::write(dir.path().join("reply"), "generic native success, not an attestation\n").unwrap();
         click(&mut app, "Check learned mode support");
         assert_eq!(app.tuning.validation.learned_support(), Some(false));
@@ -4345,6 +4379,81 @@ mod profile_tests {
         assert!(removed.starts_with(original));
         assert!(removed.contains("absence_ms=1000"), "successfully saved ordinary radar timings are retained");
         assert!(app.live.is_none() && !app.tuning.has_live());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn settings_save_protects_actual_learned_pins_until_ui_removal() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("pressense");
+        std::fs::write(&helper, "#!/bin/sh\n[ \"$1\" = validate ] || exit 2\nprintf '%s\\n' validate >> \"${0%/*}/calls\"\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let paths = Paths::new(helper, dir.path().join("profile"), true);
+        std::fs::create_dir_all(&paths.root).unwrap();
+        let (frozen, _, draft) = crate::posture_holdout::tests::learned_profile_fixture();
+        let source = crate::validation::Source { port: "COM9".into(), verified: Some(("esp32s3".into(), "0.2.0-alpha.13".into())) };
+        let original = "# unrelated comment\naway_action=os_idle\nfuture_native_setting=keep-verbatim\n";
+        let saved = frozen.write_profile(original, &draft, None, &source).unwrap();
+        std::fs::write(&paths.profile, &saved).unwrap();
+        let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(1060., 1200.), time: 0. };
+        let mut app = Desktop::new(&ui.ctx, paths.clone(), dir.path().join("pressense-desktop"), false, false);
+        let call_count = || std::fs::read_to_string(dir.path().join("calls")).unwrap_or_default().lines().count();
+        let persisted = || std::fs::read_to_string(&paths.profile).unwrap();
+        ui.click(&mut app, "Settings");
+        assert!(ui.visible(&mut app, "Remove it in Tune to change presence timing or thresholds."));
+
+        // Drive the normal Settings Save mouse target, not just the generated
+        // disabled widgets. Inject the value changes to exercise the backstop.
+        app.profile.set("absence_ms", 1800);
+        app.profile.set("return_ms", 130);
+        app.profile.set("stale_ms", 500);
+        app.profile.set("hysteresis", 12);
+        app.profile.set("motion", "0,99,40,45,0,0,0,0,0");
+        app.profile.set("still", "0,0,37,40,0,0,0,0,0");
+        app.profile.set("camera_master", "true");
+        ui.click(&mut app, "Save settings");
+        for field in ["Remove it in Tune", "Absence delay", "Return debounce", "Heartbeat timeout",
+                      "Hysteresis", "Motion gate thresholds", "Still gate thresholds"] {
+            assert!(app.notice.contains(field), "missing {field}: {}", app.notice);
+        }
+        assert_eq!(persisted(), saved);
+        assert_eq!(call_count(), 0);
+        assert!(!paths.prefs.exists());
+
+        let changed_disk = format!("{saved}# newer write\n");
+        std::fs::write(&paths.profile, &changed_disk).unwrap();
+        ui.click(&mut app, "Save settings");
+        assert!(app.notice.contains("saved radar profile changed"), "{}", app.notice);
+        assert_eq!(persisted(), changed_disk);
+        assert_eq!(call_count(), 0);
+        std::fs::write(&paths.profile, &saved).unwrap();
+
+        // An ordinary non-model toggle may save with the exact pins retained.
+        app.profile.0.clone_from(&saved);
+        app.profile.set("camera_master", "true");
+        ui.click(&mut app, "Save settings");
+        assert_eq!(call_count(), 1);
+        assert!(app.notice.contains("Profile saved"), "{}", app.notice);
+        let camera_saved = persisted();
+        assert!(camera_saved.contains("camera_master=true") && camera_saved.contains("calibration_v1_timing="));
+        assert!(camera_saved.contains("future_native_setting=keep-verbatim") && camera_saved.contains("# unrelated comment"));
+
+        ui.click(&mut app, "Tune");
+        click_control(&ui.ctx, "Remove saved learned model", |ui, _| app.learned_profile_actions(ui));
+        assert_eq!(call_count(), 2);
+        assert!(!crate::posture_holdout::has_saved_fields(&persisted()));
+        ui.click(&mut app, "Settings");
+        assert!(!ui.visible(&mut app, "Remove it in Tune to change presence timing or thresholds."));
+        app.profile.set("absence_ms", 1800);
+        app.profile.set("still", "0,0,37,40,0,0,0,0,0");
+        ui.click(&mut app, "Save settings");
+        let final_profile = persisted();
+        assert_eq!(call_count(), 3);
+        assert!(final_profile.contains("absence_ms=1800"));
+        assert!(final_profile.contains("still=0,0,37,40,0,0,0,0,0"));
+        assert!(final_profile.contains("camera_master=true") && final_profile.contains("future_native_setting=keep-verbatim"));
+        assert!(!crate::posture_holdout::has_saved_fields(&final_profile));
     }
 
     #[test]

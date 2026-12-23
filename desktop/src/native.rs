@@ -269,8 +269,14 @@ pub fn save_profile(paths: &Paths, text: &str) -> Result<(), String> {
 
 pub fn validate_and_write_locked(paths: &Paths, text: &str, _writer: &ProfileWriter) -> Result<(), String> {
     if text.len() > 8192 { return Err("Profile exceeds the size limit.".into()); }
+    let original = read(&paths.profile, 8192)?;
+    let saved = original.as_deref().map(std::str::from_utf8).transpose().map_err(|e| e.to_string())?;
+    crate::posture_holdout::protect_ordinary_save(saved, text)?;
     let temp = temporary(text.as_bytes())?;
     output(command(&paths.agent).arg("validate").arg(temp.path()))?;
+    if read(&paths.profile, 8192)? != original {
+        return Err("The saved radar profile changed during validation. Retry before replacing any settings.".into());
+    }
     save_file(&paths.profile, text.as_bytes())
 }
 

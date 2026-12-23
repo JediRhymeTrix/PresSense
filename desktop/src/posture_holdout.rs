@@ -10,12 +10,68 @@ const PROFILE_KEYS: [&str; 10] = [
     "calibration_v1_port", "calibration_v1_board", "calibration_v1_firmware", "calibration_v1_timing",
 ];
 
+fn assignment(line: &str) -> Option<(&str, &str)> {
+    let active = line.split_once('#').map_or(line, |(assignment, _)| assignment);
+    let (key, value) = active.split_once('=')?;
+    Some((key.trim(), value.trim()))
+}
+
 fn managed_setting(line: &str) -> bool {
-    let assignment = line.split_once('#').map_or(line, |(assignment, _)| assignment);
-    assignment.split_once('=').is_some_and(|(key, _)| PROFILE_KEYS.contains(&key.trim()))
+    assignment(line).is_some_and(|(key, _)| PROFILE_KEYS.contains(&key))
 }
 
 pub fn has_saved_fields(profile: &str) -> bool { profile.lines().any(managed_setting) }
+
+// The normal Settings/tray/first-save lanes may preserve existing calibration
+// but never create, update or remove its authorization. Those are only the
+// independently verified Apply and explicit Remove actions.
+pub fn protect_ordinary_save(saved: Option<&str>, proposed: &str) -> Result<(), String> {
+    const BOUND: [(&str, &str); 6] = [
+        ("absence_ms", "Absence delay"), ("return_ms", "Return debounce"),
+        ("stale_ms", "Heartbeat timeout"), ("hysteresis", "Hysteresis"),
+        ("motion", "Motion gate thresholds"), ("still", "Still gate thresholds"),
+    ];
+    fn calibration_fields(profile: &str) -> Vec<(&str, &str)> {
+        let mut fields: Vec<_> = profile.lines().filter_map(assignment)
+            .filter(|(key, _)| PROFILE_KEYS.contains(key)).collect();
+        fields.sort_unstable();
+        fields
+    }
+    fn semantic_values<'a>(profile: &'a str, key: &str) -> Vec<Result<Vec<u64>, &'a str>> {
+        fn canonical(value: &str) -> Result<Vec<u64>, &str> {
+            value.split(',').map(|part| {
+                let part = part.trim();
+                if part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit()) {
+                    return Err(value);
+                }
+                part.parse::<u64>().map_err(|_| value)
+            }).collect()
+        }
+        let mut values: Vec<_> = profile.lines().filter_map(assignment)
+            .filter(|(name, _)| *name == key)
+            .map(|(_, value)| canonical(value)).collect();
+        if values.is_empty() {
+            if let Some((_, default)) = crate::native::DEFAULT_PROFILE.lines().filter_map(assignment)
+                .find(|(name, _)| *name == key) {
+                values.push(canonical(default));
+            }
+        }
+        values
+    }
+
+    let saved = saved.unwrap_or_default();
+    let prior = calibration_fields(saved);
+    let next = calibration_fields(proposed);
+    if prior != next {
+        return Err("Learned model settings cannot be changed in Settings or from the tray. Use Apply learned draft or Remove saved learned model in Tune. Nothing was saved.".into());
+    }
+    if prior.is_empty() { return Ok(()); }
+    let changed: Vec<_> = BOUND.iter().filter_map(|(key, label)|
+        (semantic_values(saved, key) != semantic_values(proposed, key)).then_some(*label)
+    ).collect();
+    if changed.is_empty() { return Ok(()); }
+    Err(format!("A learned model is saved. Remove it in Tune before changing: {}. To keep the model, restore those values and save your other settings. Nothing was saved.", changed.join(", ")))
+}
 
 // Learned approval is not approval of the legacy threshold-bank draft.
 pub fn write_shared_timing(draft: &crate::tuning_model::Draft, profile: &str,
@@ -448,6 +504,22 @@ fn account(scores: &mut [PhaseScore; 4], starts: [u64; 4], ends: [u64; 4],
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_calibration_guard_compares_meaningful_changes_and_all_owned_fields() {
+        let saved = "calibration_v1_approval=guided-holdout-v1 # comment\nmotion=0,45,40,45,0,0,0,0,0\n";
+        let equivalent = " calibration_v1_approval = guided-holdout-v1 # updated comment\n motion = 0, 045,40,45,0,0,0,0,0\nabsence_ms=60000\ncamera_master=true\n";
+        assert!(protect_ordinary_save(Some(saved), equivalent).is_ok());
+        assert!(protect_ordinary_save(Some(saved), &equivalent.replace("60000", "60010"))
+            .unwrap_err().contains("Absence delay"));
+        assert!(protect_ordinary_save(Some(saved), &equivalent.replace("045", "44"))
+            .unwrap_err().contains("Motion gate thresholds"));
+        assert!(protect_ordinary_save(None, saved).is_err(), "generic save may not add learned metadata");
+        assert!(protect_ordinary_save(Some(saved), "camera_master=true").is_err(), "generic save may not remove it");
+        assert!(protect_ordinary_save(Some(saved), &format!("{saved}calibration_v1_return=duplicate\n")).is_err());
+        assert!(protect_ordinary_save(Some(saved), &saved.replace("guided-holdout-v1", "not-approved")).is_err());
+        assert!(protect_ordinary_save(Some("motion=0,45,40,45,0,0,0,0,0"), "absence_ms=1700").is_ok());
+    }
 
     const SIGNALS: [(u8, u8); 4] = [(31, 69), (13, 38), (3, 3), (83, 31)];
 
