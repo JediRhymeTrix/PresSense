@@ -52,17 +52,35 @@ def score(labels, transitions, end):
     if labels[-1][0] >= end:
         raise ValueError("The last label must precede the final replay record.")
     starts = [time for time, _ in labels]
-    phases = [{"start_ms": time, "phase": phase, "confirmation_ms": None}
-              for time, phase in labels]
-    result = {"approved": False, "scope": "radar transition diagnostics only",
+    states = ("unknown", "pending", "present", "away")
+    phases = [
+        {"start_ms": time, "end_ms": stop, "phase": phase, "confirmation_ms": None,
+         "state_ms": dict.fromkeys(states, 0)}
+        for (time, phase), stop in zip(labels, [*starts[1:], end])
+    ]
+    result = {"approved": False, "scope": "replayed radar states only; no display actions observed",
               "false_sleep_candidates": 0, "false_wake_candidates": 0,
               "unknown_transitions": [], "phases": phases}
     prior = "unknown"
+    cursor = 0
+    last_event = 0
+
+    def accrue(until):
+        nonlocal cursor
+        while cursor < until:
+            index = bisect_right(starts, cursor) - 1
+            phase = phases[index]
+            stop = min(until, phase["end_ms"])
+            phase["state_ms"][prior] += stop - cursor
+            cursor = stop
+
     for time, state, reason in transitions:
-        if time > end:
-            raise ValueError("Replay transition exceeds the recorded end.")
-        if reason == "finished":
+        if not last_event <= time <= end:
+            raise ValueError("Replay transitions must be ordered and inside the recorded interval.")
+        last_event = time
+        if reason == "finished" or time == end:
             continue
+        accrue(time)
         index = bisect_right(starts, time) - 1
         phase = phases[index]
         occupied = phase["phase"] in OCCUPIED
@@ -76,6 +94,20 @@ def score(labels, transitions, end):
         if state == "unknown":
             result["unknown_transitions"].append({"ms": time, "reason": reason})
         prior = state
+
+    accrue(end)
+    totals = dict.fromkeys(("expected_ms", "unexpected_ms", "pending_ms", "unavailable_ms"), 0)
+    for phase in phases:
+        state_ms = phase["state_ms"]
+        occupied = phase["phase"] in OCCUPIED
+        phase["expected_ms"] = state_ms["present" if occupied else "away"]
+        phase["unexpected_ms"] = state_ms["away" if occupied else "present"]
+        phase["pending_ms"] = state_ms["pending"]
+        phase["unavailable_ms"] = state_ms["unknown"]
+        phase["resolved"] = phase["expected_ms"] > 0
+        for key in totals:
+            totals[key] += phase[key]
+    result["duration_ms"] = {"total_ms": end, **totals}
     return result
 
 

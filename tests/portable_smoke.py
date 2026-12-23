@@ -41,6 +41,13 @@ def smoke_holdout(folder):
         assert score["sha256"]["trace"] == manifest["files"]["synthetic.replay"]
         assert score["false_sleep_candidates"] == score["false_wake_candidates"] == 0
         assert [p["confirmation_ms"] for p in score["phases"][:5]] == [0, None, 1000, None, 100]
+        totals = score["duration_ms"]
+        assert totals["total_ms"] == 3721
+        assert sum(value for key, value in totals.items() if key != "total_ms") == 3721
+        assert totals == {"total_ms": 3721, "expected_ms": 1220, "unexpected_ms": 100,
+                          "pending_ms": 2000, "unavailable_ms": 401}
+        for phase in score["phases"]:
+            assert sum(phase["state_ms"].values()) == phase["end_ms"] - phase["start_ms"]
         incomplete = Path(cwd) / "interrupted-synthetic.replay"
         lines = (support / "synthetic.replay").read_bytes().splitlines()
         incomplete.write_bytes(b"\n".join(lines[:-1]) + b"\n")

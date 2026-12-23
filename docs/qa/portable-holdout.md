@@ -17,7 +17,9 @@ Use the native agent shipped in this private QA package and an installed Python 
    python internal/support/score_holdout.py pressense.exe frozen.conf continuous.replay
    ```
 
-The scorer reports candidate transitions, timing, and observed gaps. Keep the output local. Its `approved` field is always false and running it cannot unlock Apply.
+Keyboard labels mark when Enter was received. For finer timing, have an observer outside the radar's detection area mark each visible transition without interacting with the radar or display, or use independent observations aligned to the recording clock. Record the timing method and its uncertainty. Use coarse timing when neither method is available.
+
+Each phase covers its label timestamp up to the next label or recording end. The report splits that time into expected radar state, unexpected opposite state, pending, and unavailable. A phase is unresolved if it never holds the expected state for a positive duration. The report describes replayed radar states and candidate transitions. Keep the output local. Its `approved` field is always false and running it cannot unlock Apply.
 
 ## Synthetic smoke only
 
