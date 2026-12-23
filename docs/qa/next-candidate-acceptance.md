@@ -43,7 +43,7 @@ Use `pass`, `fail`, `not-run`, `blocked`, or `unsupported` for each case. Attach
 | Branded state and status | Green/amber hollow ring, separate true-red camera dot, transparent center when camera disabled. Match Pause/Resume/Start status, feedback expiry and real tray scale. | Screenshot at actual Windows scaling and tray parity with app. | Attended not run |
 | Hotkeys | Each displayed binding including Shift+Tab and modified punctuation, cancel Escape, clear, rebind/persist/restart, occupied/reserved/unsupported and no surprise input capture outside recording. | Native registration/activation and menu parity. | Attended not run |
 | Monitor routes | Refresh/empty, select/scan, disappearing/ambiguous target, invalid raw 0x0F0F, save/discard, direct target and two-input quick switch, DDC send versus readback and KVM reconnect. | Attended actions only after read-only gating. Preserve raw values. | Attended not run |
-| Hz and OSD | Configured monitor info, verified live glyph only after independent monitor comparison in variable and fixed ranges. | Live panel Hz, Dolby/OSD replication and unsupported preset toggles remain gated. | Live panel Hz unverified |
+| Hz and OSD | Configured monitor info, [fixed-rate negative control, VRR plateaus and below-floor behavior](performance-and-vrr.md#live-vrr-feasibility) against independently verified panel cadence. FPS overlay agreement alone is insufficient. | Live panel Hz, Dolby/OSD replication and unsupported preset toggles remain gated. | Live panel Hz unverified |
 
 ## Support and performance
 
