@@ -5,7 +5,7 @@ Use the supplied simulation and the product’s normal user documentation. Stop 
 1. Start PresSense as a new user. Find out whether it is monitoring, which device it is using and what it plans to do next.
 2. Teach it what sitting, leaning back, being away and returning look like. Compare the result with your existing setup. Change a sensitivity and explain what changed.
 3. Check whether those adjustments are ready to use. Recover from an interrupted check. Explain what it would take to use the result.
-4. Set up the way your displays should behave when you leave. Try the preview and find how to restore the display immediately.
+4. Set up the way your displays should behave when you leave. Try the preview and find how to restore the display immediately. Explain what you expect on return if Windows independently turns the displays off. Keep this exercise in simulation.
 5. Find a camera, understand the permission request and try a test. Configure the departure and return checks independently.
 6. Check the board setup and recovery guidance. Find a useful diagnostic report and check what information it contains.
 7. Set and change a shortcut. See how you would pause monitoring. Identify any actions that are unavailable in this session.

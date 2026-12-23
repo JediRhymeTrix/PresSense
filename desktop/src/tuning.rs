@@ -23,6 +23,7 @@ pub struct Tuning {
     pub fixture_view: bool,
     pub comparison: crate::comparison::Comparison,
     last_sample: Option<Instant>,
+    practice_start: Option<Instant>,
     generation: Option<u64>,
     live: Option<(Live, tempfile::TempDir, Draft)>,
 }
@@ -62,14 +63,38 @@ impl Tuning {
         self.frame
     }
 
+    pub fn ready_to_freeze(&self) -> bool {
+        let (Some((live, _, _)), Some(draft)) = (&self.live, &self.draft) else { return false; };
+        if self.fixture_view || self.practice_start.is_some() || live.finished.load(Ordering::Acquire) {
+            return false;
+        }
+        live.inbox.lock().is_ok_and(|inbox| {
+            let now = Instant::now();
+            self.fresh_frame(draft, now).is_some() &&
+                inbox.sensor.ready_to_freeze(self.generation, now, Duration::from_millis(draft.stale))
+        })
+    }
+
+    pub fn practice_label(&self, now: Instant) -> String {
+        let Some(start) = self.practice_start else { return "Starting synthetic practice".into(); };
+        let (label, left, _) = crate::practice::signal(now.saturating_duration_since(start));
+        format!("Synthetic room · {label} · {left}s left")
+    }
+
     pub fn practice(&mut self, now: Instant) {
-        let strength = [66, 30, 6, 78, 18][self.setup.stage().min(4)];
-        let mut motion = [0; 9];
-        let mut still = [0; 9];
-        motion[2] = strength;
-        still[2] = strength / 2;
-        let frame = Frame { motion, still, presence: crate::telemetry::Presence::Unknown,
-            gate: Some(2), display_ok: false };
+        let start = *self.practice_start.get_or_insert(now);
+        let (_, _, sample) = crate::practice::signal(now.saturating_duration_since(start));
+        let Some(frame) = sample else {
+            self.frame = None;
+            self.last_sample = None;
+            self.comparison = Default::default();
+            if self.setup.countdown(now).is_some() {
+                self.setup.cancel();
+                self.setup.warning = Some("Practice signal interrupted. Retry during the next cycle.");
+            }
+            return;
+        };
+        let Frame { motion, still, .. } = frame;
         self.last_sample = Some(now);
         self.frame = Some(frame);
         let mut energy = [0; 18];
@@ -141,6 +166,7 @@ impl Tuning {
         self.setup.cancel();
         self.frame = None;
         self.preview_link = None;
+        self.practice_start = None;
         self.seen_frame = false;
         self.last_sample = None;
         self.generation = None;
@@ -223,5 +249,31 @@ impl Tuning {
             ctx.request_repaint_after(remaining.min(Duration::from_millis(250)));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod practice_tests {
+    use super::*;
+
+    #[test]
+    fn away_label_and_draft_edits_do_not_drive_synthetic_reports() {
+        let mut tune = Tuning::default();
+        let start = Instant::now();
+        tune.practice(start);
+        tune.setup.start(2, start + Duration::from_secs(28));
+        let at = start + Duration::from_secs(33);
+        tune.practice(at);
+        let original = tune.frame.unwrap();
+        assert!(original.motion[2] > 50);
+        let mut draft = Draft::load(native::DEFAULT_PROFILE);
+        draft.motion[2] = 99;
+        tune.draft = Some(draft);
+        tune.practice(at);
+        assert_eq!(tune.frame, Some(original));
+        tune.practice(start + Duration::from_secs(35));
+        assert!(tune.frame.unwrap().motion[2] < 10);
+        tune.practice(start + Duration::from_secs(66));
+        assert!(tune.frame.is_none() && !tune.ready_to_freeze());
     }
 }

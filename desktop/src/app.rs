@@ -1723,7 +1723,8 @@ impl Desktop {
     fn tuning_readout(&self, ui: &mut egui::Ui, now: Instant) {
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong(if self.sim_preview.is_some() { "Synthetic practice" } else { self.tuning.preview_label() });
+                if self.sim_preview.is_some() { ui.strong(self.tuning.practice_label(now)); }
+                else { ui.strong(self.tuning.preview_label()); }
                 if let Some(age) = self.tuning.report_age(now) {
                     muted(ui, &format!("Engineering sample · {} ms ago", age.as_millis()));
                 }
@@ -1817,6 +1818,7 @@ impl Desktop {
             }
             if !validation.message.is_empty() { muted(ui, &validation.message); }
             if let Some(review) = &validation.review {
+                muted(ui, "You label each posture. Detection checks presence or absence, not posture identity.");
                 let phases = ["Sit", "Lean", "Away", "Return"];
                 for (index, name) in phases.into_iter().enumerate() {
                     ui.strong(format!("{name} · expected {}", if index == 2 { "Away" } else { "Present" }));
@@ -1849,10 +1851,10 @@ impl Desktop {
                 let expected_agent = self.executable.with_file_name(format!("pressense{}", std::env::consts::EXE_SUFFIX));
                 let packaged = expected_agent.canonicalize().ok().is_some_and(|expected|
                     self.paths.agent.canonicalize().ok() == Some(expected));
-                let can_start = packaged && self.tuning.has_live() && self.tuning.frame.is_some()
+                let can_start = packaged && self.tuning.ready_to_freeze()
                     && self.live.is_none() && !self.wizard.open && self.camera_task.is_none();
                 if !packaged { muted(ui, "Verification needs the native helper beside the desktop launcher."); }
-                if ui.add_enabled(can_start, egui::Button::new("Freeze draft & start seated")).clicked() {
+                if ui.add_enabled(can_start, egui::Button::new("Freeze draft & start seated")).clicked() && self.tuning.ready_to_freeze() {
                     if let Some(draft) = self.tuning.draft.clone() {
                         self.tuning.stop();
                         if let Err(error) = self.tuning.validation.start(&self.paths.agent, &self.prefs.port, draft) {
@@ -1861,7 +1863,7 @@ impl Desktop {
                     }
                 }
                 if !can_start && self.tuning.validation.review.is_none() {
-                    muted(ui, "Connect preview and wait for fresh reports before freezing the draft.");
+                    muted(ui, "Reconnect preview or wait for a new radar report within the draft timeout.");
                 }
             }
         });
@@ -1889,7 +1891,7 @@ impl Desktop {
                 }
             });
             if self.input_demo {
-                muted(ui, "Practice captures use synthetic posture signals. Replay and practice cannot authorize Apply.");
+                muted(ui, "The synthetic room runs on its own clock. Match captures to the room signal and allow 10 seconds per capture. Practice cannot authorize Apply.");
             }
             let blocker = if self.input_demo { None }
                 else if !platform::live_supported() { Some("Live radar preview is unavailable in this desktop session.") }

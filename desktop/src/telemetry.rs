@@ -190,6 +190,13 @@ pub struct Observation {
 }
 
 impl Sensor {
+    // Freeze requires this preview's live generation and the edited timeout,
+    // even when the saved lane can still display a longer-lived observation.
+    pub fn ready_to_freeze(&self, generation: Option<u64>, now: Instant, timeout: Duration) -> bool {
+        generation == Some(self.generation) && self.link == Link::Tracking &&
+            self.latest.is_some_and(|(at, _)| now.checked_duration_since(at).is_some_and(|age| age < timeout))
+    }
+
     pub fn observation(&self, now: Instant, stale: Duration) -> Observation {
         let (link, frame, expires) = self.view(now, stale);
         Observation {
@@ -416,6 +423,29 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn freeze_tracks_draft_expiry_and_link_generation() {
+        let mut sensor = Sensor::default();
+        let t = Instant::now();
+        sensor.accept(t, Event::Attached);
+        let epoch = Some(sensor.generation);
+        let limit = Duration::from_millis(400);
+        assert!(!sensor.ready_to_freeze(epoch, t, limit));
+        sensor.accept(t, sample());
+        for ms in [399, 400, 401] {
+            let now = t + Duration::from_millis(ms);
+            assert!(sensor.view(now, Duration::from_secs(1)).1.is_some());
+            assert_eq!(sensor.ready_to_freeze(epoch, now, limit), ms < 400);
+        }
+        let next = t + Duration::from_secs(2);
+        sensor.accept(next, Event::Lost);
+        sensor.accept(next, Event::Attached);
+        assert!(!sensor.ready_to_freeze(epoch, next, limit));
+        sensor.accept(next, sample());
+        assert!(!sensor.ready_to_freeze(epoch, next, limit));
+        assert!(sensor.ready_to_freeze(Some(sensor.generation), next, limit));
+    }
 
     fn sample() -> Event {
         parse(b"PS2 1 100 frame present 2 1 0 4 90 0 0 0 0 0 0 0 0 70 0 0 0 0 0 0")

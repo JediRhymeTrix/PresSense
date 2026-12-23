@@ -12,6 +12,7 @@ mod wizard;
 mod telemetry;
 mod comparison;
 mod tuning;
+mod practice;
 mod validation;
 mod calibration;
 #[path = "../tuning/src/model.rs"]
@@ -138,8 +139,9 @@ fn simulation_smoke(agent: &Path) -> Result<(), String> {
     let before = std::fs::read(&paths.profile).map_err(|e| e.to_string())?;
     tuning.load(&paths)?;
     let start = Instant::now();
-    for stage in 0..4 {
-        let begin = start + Duration::from_secs(stage as u64 * 11);
+    // The operator waits for each independent room interval before recording.
+    for (stage, seconds) in [0, 16, 35, 51].into_iter().enumerate() {
+        let begin = start + Duration::from_secs(seconds);
         tuning.setup.start(stage, begin);
         for index in 0..=50 {
             tuning.practice(begin + Duration::from_millis(index * 200));
