@@ -19,10 +19,12 @@ int main() {
     if (file == INVALID_HANDLE_VALUE) return 2;
     const auto check = [&]() -> int {
         WindowsHealthWrite write(file);
-        if (!write.begin(*packet, 0) || write.begin(*packet, 1)) return 3;
+        const auto scratch_file = [](HANDLE) noexcept { return true; };
+        const auto start = GetTickCount64();
+        if (!write.begin(*packet, start, scratch_file) || write.begin(*packet, start, scratch_file)) return 3;
         if (const auto event = write.signal()) {
             if (WaitForSingleObject(event, 2000) != WAIT_OBJECT_0) return 4;
-            write.service(1); // Controlled clock; no real-time latency assertion.
+            write.service(GetTickCount64());
         }
         if (write.signal() || write.take_failure()) return 5;
         LARGE_INTEGER length{};

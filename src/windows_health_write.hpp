@@ -16,6 +16,26 @@ namespace pressense {
 // Owned by one Serial, driven only by its message loop. Does not own the COM handle.
 class WindowsHealthWrite {
     static constexpr std::uint64_t budget_ms = 250;
+    // Set only for the explicit inquiry. FILE_FLAG_OVERLAPPED still permits
+    // synchronous WriteFile. COMMTIMEOUTS bounds the driver write operation,
+    // not scheduling or the duration of an arbitrary driver/API stall.
+    static constexpr DWORD write_ms = 100;
+    static bool arm_com_timeout(HANDLE port) noexcept {
+        COMMTIMEOUTS requested{};
+        if (!GetCommTimeouts(port, &requested)) return false;
+        // Serial owns this handle exclusively and initializes both to zero.
+        // Refuse an unexpected writer policy rather than replacing it.
+        if (requested.WriteTotalTimeoutMultiplier || requested.WriteTotalTimeoutConstant) return false;
+        requested.WriteTotalTimeoutConstant = write_ms;
+        if (!SetCommTimeouts(port, &requested)) return false;
+        COMMTIMEOUTS actual{};
+        return GetCommTimeouts(port, &actual) &&
+            actual.WriteTotalTimeoutMultiplier == 0 && actual.WriteTotalTimeoutConstant == write_ms &&
+            actual.ReadIntervalTimeout == requested.ReadIntervalTimeout &&
+            actual.ReadTotalTimeoutMultiplier == requested.ReadTotalTimeoutMultiplier &&
+            actual.ReadTotalTimeoutConstant == requested.ReadTotalTimeoutConstant;
+    }
+
     // The agent owns one port. Even a driver that never completes cancellation
     // can strand at most one operation; later inquiries then fail closed.
     inline static std::atomic_flag occupied = ATOMIC_FLAG_INIT;
@@ -54,7 +74,7 @@ class WindowsHealthWrite {
         DWORD used = 0;
         const bool ok = GetOverlappedResult(port_, &pending_->io, &used, FALSE) != FALSE;
         pending_.reset(); // Only called after synchronous success or a signaled event.
-        return ok && used == 14;
+        return ok && used == 14 && GetTickCount64() - started_ < budget_ms;
     }
 
 public:
@@ -63,7 +83,9 @@ public:
     WindowsHealthWrite(const WindowsHealthWrite&) = delete;
     WindowsHealthWrite& operator=(const WindowsHealthWrite&) = delete;
 
-    bool begin(std::span<const char, 14> packet, std::uint64_t now) noexcept {
+    // The standalone SDK scratch-file smoke supplies a non-COM preparation.
+    bool begin(std::span<const char, 14> packet, std::uint64_t now,
+               bool (*prepare)(HANDLE) noexcept = arm_com_timeout) noexcept {
         if (attempted_) return false;
         attempted_ = true;
         constexpr std::string_view prefix = "PSH? ";
@@ -80,9 +102,16 @@ public:
         if (!op->cleanup) return false;
         std::copy(packet.begin(), packet.end(), op->bytes.begin());
         started_ = now;
+        // No timeout changes on legacy/recording handles. Leave the verified
+        // write-only limit on this single-writer handle until Serial closes.
+        if (!prepare || !prepare(port_) || GetTickCount64() - started_ > budget_ms - write_ms) return false;
         pending_ = std::move(op);
         if (WriteFile(port_, pending_->bytes.data(), 14, nullptr, &pending_->io)) return complete();
-        if (GetLastError() == ERROR_IO_PENDING) return true;
+        if (GetLastError() == ERROR_IO_PENDING) {
+            if (GetTickCount64() - started_ < budget_ms) return true;
+            cancel(); // Submission itself consumed the budget. Caller sees false once.
+            return false;
+        }
         pending_.reset();
         return false;
     }

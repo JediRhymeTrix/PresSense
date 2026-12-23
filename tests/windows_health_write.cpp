@@ -13,6 +13,10 @@ using HANDLE = void*;
 using PTP_CALLBACK_INSTANCE = void*;
 using TP_WAIT_RESULT = DWORD;
 struct OVERLAPPED { HANDLE hEvent; };
+struct COMMTIMEOUTS {
+    DWORD ReadIntervalTimeout, ReadTotalTimeoutMultiplier, ReadTotalTimeoutConstant;
+    DWORD WriteTotalTimeoutMultiplier, WriteTotalTimeoutConstant;
+};
 struct Wait;
 using PTP_WAIT = Wait*;
 using Callback = void (*)(void*, void*, Wait*, DWORD);
@@ -23,6 +27,10 @@ constexpr DWORD ERROR_IO_PENDING = 997, WAIT_OBJECT_0 = 0, WAIT_TIMEOUT = 258;
 namespace {
 int port, event_token;
 struct Driver {
+    std::uint64_t now = 10, submit_delay{}, completion_delay{}, setup_delay{};
+    COMMTIMEOUTS timeouts{7, 11, 13, 0, 0};
+    int gets{}, sets{}, fail_get{};
+    bool fail_set{}, wrong_timeout{}, wrong_read{};
     bool no_event{}, no_wait{}, immediate{}, ready{}, error{}, cancel_lost{};
     DWORD result = 14, last_error = ERROR_IO_PENDING;
     int writes{}, cancels{}, events{}, waits{};
@@ -31,6 +39,23 @@ struct Driver {
     Wait* deferred{};
 } driver;
 
+std::uint64_t GetTickCount64() { return driver.now; }
+bool GetCommTimeouts(HANDLE h, COMMTIMEOUTS* value) {
+    CHECK(h == &port);
+    if (++driver.gets == driver.fail_get) return false;
+    *value = driver.timeouts;
+    if (driver.gets == 2 && driver.wrong_timeout) value->WriteTotalTimeoutConstant = 0;
+    if (driver.gets == 2 && driver.wrong_read) value->ReadIntervalTimeout = 0;
+    return true;
+}
+bool SetCommTimeouts(HANDLE h, COMMTIMEOUTS* value) {
+    CHECK(h == &port && ++driver.sets == 1);
+    CHECK(value->ReadIntervalTimeout == 7 && value->ReadTotalTimeoutMultiplier == 11 &&
+          value->ReadTotalTimeoutConstant == 13);
+    driver.now += driver.setup_delay;
+    driver.timeouts = *value;
+    return !driver.fail_set;
+}
 HANDLE CreateEventW(void*, bool manual, bool initial, void*) {
     CHECK(manual && !initial);
     if (driver.no_event) return nullptr;
@@ -50,6 +75,9 @@ void SetThreadpoolWait(Wait* wait, HANDLE event, void*) {
 }
 bool WriteFile(HANDLE h, const void* data, DWORD size, DWORD* used, OVERLAPPED* op) {
     CHECK(h == &port && size == 14 && !used && op->hEvent == &event_token);
+    CHECK(driver.gets == 2 && driver.sets == 1 && driver.timeouts.WriteTotalTimeoutConstant == 100 &&
+          driver.timeouts.WriteTotalTimeoutMultiplier == 0);
+    driver.now += driver.submit_delay;
     ++driver.writes;
     driver.bytes = static_cast<const char*>(data);
     driver.op = op;
@@ -62,6 +90,7 @@ DWORD WaitForSingleObject(HANDLE event, DWORD delay) {
 }
 bool GetOverlappedResult(HANDLE h, OVERLAPPED* op, DWORD* count, bool block) {
     CHECK(h == &port && op == driver.op && !block && (driver.ready || driver.immediate));
+    driver.now += driver.completion_delay;
     *count = driver.result;
     return !driver.error;
 }
@@ -100,6 +129,44 @@ int main() {
         Write idle(&port);
         idle.service(0);
         CHECK(!idle.signal() && idle.limit(999, 0) == 999 && !driver.writes);
+    }
+    CHECK(!driver.gets && !driver.sets);
+    for (int i = 0; i < 7; ++i) {
+        reset();
+        Write write(&port);
+        if (i == 0) driver.fail_get = 1;
+        if (i == 1) driver.fail_set = true;
+        if (i == 2) driver.fail_get = 2;
+        if (i == 3) driver.wrong_timeout = true;
+        if (i == 4) driver.wrong_read = true;
+        if (i == 5) driver.timeouts.WriteTotalTimeoutMultiplier = 1;
+        if (i == 6) driver.setup_delay = 151;
+        CHECK(!write.begin(inquiry(), 10) && !driver.writes && !write.signal());
+    }
+    for (const auto delay : {249u, 250u, 251u}) {
+        reset();
+        Write write(&port);
+        driver.immediate = true;
+        driver.submit_delay = delay;
+        CHECK(write.begin(inquiry(), 10) == (delay < 250));
+        CHECK(!write.take_failure() && !write.signal() && !driver.cancels);
+    }
+    for (bool immediate : {false, true}) {
+        reset();
+        Write write(&port);
+        driver.immediate = immediate;
+        driver.completion_delay = 250;
+        CHECK(write.begin(inquiry(), 10) == !immediate);
+        driver.ready = true;
+        write.service(10); // stale loop timestamp cannot hide a late full result
+        CHECK(write.take_failure() == !immediate && !write.signal());
+    }
+    reset();
+    {
+        Write write(&port);
+        driver.submit_delay = 250;
+        CHECK(!write.begin(inquiry(), 10) && !write.signal() && !write.take_failure());
+        finish_cancel();
     }
     for (int i = 0; i < 6; ++i) {
         reset();
@@ -152,6 +219,7 @@ int main() {
     }
     Write fresh(&port);
     driver.immediate = true;
+    driver.now = 500;
     CHECK(fresh.begin(inquiry(), 500) && !fresh.take_failure());
     reset();
     std::cout << "Windows inquiry state and lifetime checks passed (fake Win32).\n";
