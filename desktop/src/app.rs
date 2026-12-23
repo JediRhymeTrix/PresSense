@@ -2630,17 +2630,17 @@ impl Desktop {
         match probe.stage {
             0 => {
                 probe.stage = 1;
-                self.window_route.wake(Action::Quit);
+                self.window_route.probe_titlebar_close();
             }
             1 if self.hidden => { probe.stage = 2; self.probe_dispatch(ctx, Action::Restore); }
             2 if probe.paused => { probe.stage = 3; self.probe_dispatch(ctx, Action::Shortcut(1)); }
             3 if probe.camera => { probe.stage = 4; self.probe_dispatch(ctx, Action::Open); }
-            4 if !self.hidden => { assert!(self.window_route.visible(), "Tray probe expected the native root to be visible after restore"); probe.stage = 5; self.window_route.wake(Action::Quit); }
+            4 if !self.hidden => { assert!(self.window_route.visible(), "Tray probe expected the native root to be visible after restore"); probe.stage = 5; self.window_route.probe_titlebar_close(); }
             5 if self.hidden => { probe.stage = 6; self.probe_dispatch(ctx, Action::CameraSettings); }
             6 if !self.hidden && self.page == Page::Settings => {
                 assert!(self.window_route.visible(), "Tray probe expected the native root to be visible after restore");
                 probe.stage = 8;
-                self.window_route.wake(Action::Quit);
+                self.window_route.probe_titlebar_close();
             }
             8 if self.hidden => { probe.stage = 7; self.probe_dispatch(ctx, Action::Quit); }
             7 if events.contains(&("maintenance guard", "quit")) => {
@@ -2650,7 +2650,7 @@ impl Desktop {
             }
             9 if !self.hidden && self.page == Page::Monitors => {
                 assert!(self.window_route.visible(), "Tray probe expected the native root to be visible after restore");
-                probe.stage = 10; self.window_route.wake(Action::Quit);
+                probe.stage = 10; self.window_route.probe_titlebar_close();
             }
             10 if self.hidden => { probe.stage = 11; self.probe_dispatch(ctx, Action::Quit); }
             11 if self.closing => { probe.result.store(true, Ordering::Release); }
@@ -2685,7 +2685,8 @@ fn tray_probe_stage(stage: usize) -> &'static str {
 }
 
 impl Desktop {
-    fn drain_tray(&mut self, ctx: &egui::Context) {
+    fn drain_tray(&mut self, ctx: &egui::Context, _outside_frame: bool) {
+        if self.closing { return; }
         while let Ok(event) = self.tray_rx.try_recv() {
             self.window_route.note(if self.hidden { "dispatched while hidden" } else { "dispatched" }, event.trace_label());
             #[cfg(all(windows, debug_assertions))]
@@ -2721,7 +2722,9 @@ impl Desktop {
                     self.window_route.note("orderly close", "quit");
                     self.closing = true;
                     self.restore();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    #[cfg(windows)]
+                    if self.hidden && _outside_frame { self.window_route.prepare_hidden_exit(); }
+                    break;
                 }
             }
         }
@@ -2764,10 +2767,10 @@ pub(crate) fn run_window(
                 let (app, ctx) = &mut *state;
                 if !app.window_route.owns_window(message.hwnd) { return false; }
                 app.window_route.note("native tray wake consumed", "queue");
-                app.drain_tray(ctx);
+                app.drain_tray(ctx, true);
                 if !app.hidden { ctx.request_repaint_of(egui::ViewportId::ROOT); }
                 #[cfg(debug_assertions)]
-                if app.tray_probe.as_ref().is_some_and(|probe| matches!(probe.stage, 2 | 3)) {
+                if app.tray_probe.as_ref().is_some_and(|probe| matches!(probe.stage, 2 | 3 | 7 | 11)) {
                     app.probe_step(ctx);
                 }
                 true
@@ -2807,7 +2810,8 @@ impl eframe::App for Desktop {
                 ctx.request_repaint_after(wait);
             }
         }
-        self.drain_tray(ctx);
+        self.drain_tray(ctx, false);
+        if self.closing { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
         let reopen = std::mem::take(&mut self.pending_tray_reopen);
         if let Some(result) = self.input_task.as_ref().and_then(|task| match task.try_recv() {
             Ok(result) => Some(result),

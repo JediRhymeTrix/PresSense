@@ -116,11 +116,31 @@ impl WindowRoute {
         unsafe { (IsWindow(root) != 0, IsWindowVisible(root) != 0, IsIconic(root) != 0) }
     }
 
+    #[cfg(all(windows, debug_assertions))]
+    pub(crate) fn probe_titlebar_close(&self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        let root = self.hwnd.load(std::sync::atomic::Ordering::Acquire) as windows_sys::Win32::Foundation::HWND;
+        assert!(!root.is_null(), "Scratch root unavailable");
+        let ok = unsafe { PostMessageW(root, WM_CLOSE, 0, 0) != 0 };
+        self.note(if ok { "native close posted" } else { "native close failed" }, "scratch titlebar");
+        assert!(ok, "Could not post scratch titlebar close");
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn prepare_hidden_exit(&self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_SHOWNOACTIVATE};
+        let root = self.hwnd.load(std::sync::atomic::Ordering::Acquire) as windows_sys::Win32::Foundation::HWND;
+        // Eframe consumes its close command on a frame. A hidden HWND needs to
+        // become paintable after the guard passes; this show never activates it.
+        let ok = !root.is_null() && unsafe { ShowWindowAsync(root, SW_SHOWNOACTIVATE) != 0 };
+        self.note(if ok { "nonactivating close frame requested" } else { "nonactivating close frame failed" }, "quit");
+    }
+
     #[cfg(windows)]
     pub(crate) fn wake(&self, action: Action) -> bool {
         use windows_sys::Win32::{
             Graphics::Gdi::InvalidateRect,
-            UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, PostMessageW, ShowWindowAsync, SW_RESTORE, SW_SHOW, WM_CLOSE},
+            UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, PostMessageW, ShowWindowAsync, SW_RESTORE, SW_SHOW},
         };
         let root = self.hwnd.load(std::sync::atomic::Ordering::Acquire) as windows_sys::Win32::Foundation::HWND;
         if root.is_null() { self.note("native root unavailable", action.trace_label()); return false; }
@@ -140,14 +160,7 @@ impl WindowRoute {
                     let ok = InvalidateRect(root, std::ptr::null(), 0) != 0;
                     self.note(if ok { "native invalidation accepted" } else { "native invalidation failed" }, action.trace_label());
                 }
-                Action::Quit => {
-                    if PostMessageW(root, WM_CLOSE, 0, 0) != 0 {
-                        self.note("native close posted", action.trace_label());
-                    } else {
-                        self.note("native close failed", action.trace_label());
-                    }
-                }
-                Action::Restore | Action::Shortcut(_) | Action::Input(_, _) => {
+                Action::Quit | Action::Restore | Action::Shortcut(_) | Action::Input(_, _) => {
                     let ok = PostMessageW(root, TRAY_QUEUE_MESSAGE, 0, 0) != 0;
                     self.note(if ok { "native tray wake posted" } else { "native tray wake failed" }, action.trace_label());
                     return ok;
