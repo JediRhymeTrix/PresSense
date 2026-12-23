@@ -2710,11 +2710,12 @@ struct TrayProbe {
     camera: bool,
     paused: bool,
     result: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    visible_quit: bool,
 }
 
 #[cfg(all(windows, debug_assertions))]
 impl Desktop {
-    pub fn tray_probe() -> Result<(), String> {
+    pub fn tray_probe(visible_quit: bool) -> Result<(), String> {
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let result = done.clone();
         let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -2755,10 +2756,11 @@ impl Desktop {
                 app.tray = Some(tray);
                 app.window_route.note("scratch tray ready", "startup");
                 app.tray_probe = Some(TrayProbe {
-                    stage: 0, entered: None, native_entered: None, published_stage: stage, camera: false, paused: false, result,
+                    stage: 0, entered: None, native_entered: None, published_stage: stage, camera: false, paused: false, result, visible_quit,
                 });
                 Ok(app)
             });
+        probe_trace("shutdown event loop returned");
         let _ = cancel.send(());
         run.map_err(|e| e.to_string())?;
         if done.load(Ordering::Acquire) { Ok(()) } else { Err("Tray probe closed before finishing".into()) }
@@ -2796,7 +2798,7 @@ impl Desktop {
 
     fn probe_step(&mut self, ctx: &egui::Context) {
         let Some(probe) = &mut self.tray_probe else { return; };
-        if self.closing && probe.stage != 11 { return; }
+        if self.closing && !matches!(probe.stage, 11 | 12) { return; }
         let previous = probe.stage;
         let events = self.window_route.events();
         match probe.stage {
@@ -2838,6 +2840,11 @@ impl Desktop {
                 probe.stage = 9;
                 self.probe_dispatch(ctx, Action::InputSettings);
             }
+            9 if !self.hidden && self.page == Page::Monitors && probe.visible_quit => {
+                probe.stage = 12;
+                self.window_route.dispatch(ctx, &self.action_tx, Action::Quit);
+            }
+            12 if self.closing => { probe.result.store(true, Ordering::Release); }
             9 if !self.hidden && self.page == Page::Monitors => {
                 if !self.window_route.visible() {
                     self.fail_probe(ctx, "root still hidden after restore");
@@ -2883,6 +2890,7 @@ fn tray_probe_stage(stage: usize) -> &'static str {
         9 => "9 Monitor Tools destination",
         10 => "10 re-hide before final Quit",
         11 => "11 orderly hidden Quit",
+        12 => "12 orderly visible Quit",
         _ => "unknown stage",
     }
 }
@@ -2999,6 +3007,7 @@ pub(crate) fn run_window(
         let hook_slot = slot.clone();
         let mut options = options;
         options.event_loop_builder = Some(Box::new(move |builder| {
+            builder.with_any_thread(true);
             builder.with_msg_hook(move |message| {
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     // Winit supplies a valid MSG pointer for this callback only.
@@ -3018,7 +3027,7 @@ pub(crate) fn run_window(
                         app.drain_tray(&state.ctx, true);
                         if !app.hidden { state.ctx.request_repaint_of(egui::ViewportId::ROOT); }
                         #[cfg(debug_assertions)]
-                        if app.tray_probe.as_ref().is_some_and(|probe| matches!(probe.stage, 2 | 3 | 7 | 11)) {
+                        if app.tray_probe.as_ref().is_some_and(|probe| matches!(probe.stage, 2 | 3 | 7 | 11 | 12)) {
                             app.probe_step(&state.ctx);
                         }
                     });

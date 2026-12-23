@@ -319,9 +319,24 @@ fn inspect_replay() -> Result<String, ()> {
 }
 
 fn main() {
+    #[cfg(windows)]
+    {
+        // Let the Windows event-loop thread finish its thread-local COM cleanup
+        // before the process exits.
+        std::thread::Builder::new().name("pressense-desktop".into())
+            .spawn(desktop_main).expect("start desktop thread")
+            .join().expect("desktop thread failed");
+    }
+    #[cfg(not(windows))]
+    desktop_main();
+}
+
+fn desktop_main() {
     #[cfg(all(windows, debug_assertions))]
-    if std::env::args_os().skip(1).eq([std::ffi::OsString::from("--tray-event-loop-self-test")]) {
-        if let Err(error) = app::Desktop::tray_probe() {
+    if std::env::args_os().skip(1).eq([std::ffi::OsString::from("--tray-event-loop-self-test")])
+        || std::env::args_os().skip(1).eq([std::ffi::OsString::from("--tray-visible-quit-self-test")]) {
+        let visible = std::env::args_os().nth(1).is_some_and(|arg| arg == "--tray-visible-quit-self-test");
+        if let Err(error) = app::Desktop::tray_probe(visible) {
             eprintln!("{error}");
             std::process::exit(1);
         }
