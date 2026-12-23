@@ -1855,7 +1855,9 @@ impl Desktop {
                     self.paths.agent.canonicalize().ok() == Some(expected));
                 let explicit = self.wizard.source(&self.prefs.port).concrete();
                 if !explicit { muted(ui, "Select a specific radar port in Devices to verify this draft."); }
-                let can_start = packaged && explicit && self.tuning.ready_to_freeze()
+                let budget_error = self.tuning.draft.as_ref().and_then(crate::validation::freeze_budget_error);
+                if let Some(error) = &budget_error { muted(ui, error); }
+                let can_start = packaged && explicit && budget_error.is_none() && self.tuning.ready_to_freeze()
                     && self.live.is_none() && !self.wizard.open && self.camera_task.is_none();
                 if !packaged { muted(ui, "Verification needs the native helper beside the desktop launcher."); }
                 if ui.add_enabled(can_start, egui::Button::new("Freeze draft & start seated")).clicked() && self.tuning.ready_to_freeze() {
@@ -1866,7 +1868,7 @@ impl Desktop {
                         }
                     }
                 }
-                if explicit && !can_start && self.tuning.validation.review.is_none() {
+                if explicit && budget_error.is_none() && !can_start && self.tuning.validation.review.is_none() {
                     muted(ui, "Reconnect preview or wait for a new radar report within the draft timeout.");
                 }
             }
