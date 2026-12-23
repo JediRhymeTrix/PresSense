@@ -178,7 +178,17 @@ fn simulation_smoke(agent: &Path) -> Result<(), String> {
     if !events.iter().any(|(_, event)| matches!(event, telemetry::Event::Lost)) {
         return Err("Local replay lost disconnect boundary.".into());
     }
-    println!("Synthetic practice locked, manual Apply/reload and local replay passed.");
+    let mut local = tuning::Tuning::default();
+    let origin = Instant::now();
+    let first = events.iter().find_map(|(ms, event)| match event {
+        telemetry::Event::Sample(frame) => Some((*ms, *frame)), _ => None,
+    }).ok_or("Missing replay fixture frame")?;
+    local.recorded_practice(origin, &events, Duration::from_millis(tuning_model::Draft::load(native::DEFAULT_PROFILE).stale));
+    local.recorded_practice(origin + Duration::from_millis(first.0), &events, Duration::from_millis(tuning_model::Draft::load(native::DEFAULT_PROFILE).stale));
+    if local.frame != Some(first.1) || local.ready_to_freeze() {
+        return Err("Local Tune replay failed signal or isolation checks.".into());
+    }
+    println!("Synthetic practice locked, manual Apply/reload and local Tune replay passed.");
     Ok(())
 }
 

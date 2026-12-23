@@ -5,7 +5,7 @@ use eframe::egui;
 
 use crate::{
     native::{self, Live, Paths, Preferences},
-    telemetry::{Frame, Link},
+    telemetry::{Event, Frame, Link},
     tuning_model::Draft,
 };
 
@@ -24,6 +24,8 @@ pub struct Tuning {
     pub comparison: crate::comparison::Comparison,
     last_sample: Option<Instant>,
     practice_start: Option<Instant>,
+    local_cursor: usize,
+    local_attached: bool,
     generation: Option<u64>,
     live: Option<(Live, tempfile::TempDir, Draft)>,
 }
@@ -94,6 +96,10 @@ impl Tuning {
             }
             return;
         };
+        self.practice_frame(now, frame);
+    }
+
+    fn practice_frame(&mut self, now: Instant, frame: Frame) {
         let Frame { motion, still, .. } = frame;
         self.last_sample = Some(now);
         self.frame = Some(frame);
@@ -106,6 +112,64 @@ impl Tuning {
             self.comparison.saved.update(saved, Some((now, frame)), now);
             self.comparison.draft.update(draft, Some((now, frame)), now);
         }
+    }
+
+    fn interrupt_local(&mut self, now: Instant) {
+        self.frame = None;
+        self.last_sample = None;
+        self.comparison = Default::default();
+        if self.setup.countdown(now).is_some() {
+            self.setup.cancel();
+            self.setup.warning = Some("Recording interrupted. Retry in a continuous interval.");
+        }
+    }
+
+    // Called only by the visible demo. Use arrival timestamps even when the UI
+    // processes a batch late. Never turn a gap into a zero-energy sample.
+    pub fn recorded_practice(&mut self, now: Instant, events: &[(u64, Event)], stale: Duration) -> Option<Duration> {
+        if self.live.is_some() { return None; }
+        let start = *self.practice_start.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(start);
+        let mut next = None;
+        while let Some(&(ms, event)) = events.get(self.local_cursor) {
+            let offset = Duration::from_millis(ms);
+            if offset > elapsed {
+                next = Some(offset - elapsed);
+                break;
+            }
+            let stamp = start + offset;
+            if self.last_sample.is_some_and(|at| stamp.saturating_duration_since(at) >= stale) {
+                self.interrupt_local(stamp);
+            }
+            match event {
+                Event::Attached | Event::Resumed => {
+                    if self.local_cursor != 0 { self.interrupt_local(stamp); }
+                    self.local_attached = true;
+                }
+                Event::Lost | Event::Held => {
+                    self.local_attached = false;
+                    self.interrupt_local(stamp);
+                }
+                Event::Sample(frame) if self.local_attached => self.practice_frame(stamp, frame),
+                _ => {}
+            }
+            self.local_cursor += 1;
+        }
+        let Some(wait) = next else {
+            self.interrupt_local(now);
+            self.stop();
+            return None;
+        };
+        if self.last_sample.is_some_and(|at| now.saturating_duration_since(at) >= stale) {
+            self.interrupt_local(now);
+        }
+        self.setup.finish(now);
+        if let (Some(saved), Some(draft)) = (&self.baseline, &self.draft) {
+            let reading = self.last_sample.zip(self.frame);
+            self.comparison.saved.update(saved, reading, now);
+            self.comparison.draft.update(draft, reading, now);
+        }
+        Some(wait.min(Duration::from_millis(200)))
     }
 
     pub fn fit_in_draft(&mut self) {
@@ -167,6 +231,8 @@ impl Tuning {
         self.frame = None;
         self.preview_link = None;
         self.practice_start = None;
+        self.local_cursor = 0;
+        self.local_attached = false;
         self.seen_frame = false;
         self.last_sample = None;
         self.generation = None;
@@ -276,4 +342,32 @@ mod practice_tests {
         tune.practice(start + Duration::from_secs(66));
         assert!(tune.frame.is_none() && !tune.ready_to_freeze());
     }
+}
+
+#[test]
+fn local_practice_preserves_reports_gaps_and_reconnect_without_approval() {
+    let mut tune = Tuning::default();
+    let now = Instant::now() + Duration::from_secs(4);
+    let sample = crate::practice::signal(Duration::ZERO).2.unwrap();
+    let events = [
+        (0, Event::Attached), (10, Event::Sample(sample)), (210, Event::Sample(sample)),
+        (410, Event::Sample(sample)), (1800, Event::Lost), (1900, Event::Sample(sample)),
+        (2000, Event::Attached), (2050, Event::Sample(sample)), (2200, Event::Lost),
+    ];
+    let at = |tune: &mut Tuning, ms| tune.recorded_practice(
+        now + Duration::from_millis(ms), &events, Duration::from_millis(500));
+    at(&mut tune, 0);
+    tune.setup.start(2, now - Duration::from_secs(4));
+    at(&mut tune, 450);
+    assert_eq!(tune.setup.count(2), 3);
+    assert_eq!(tune.report_age(now + Duration::from_millis(450)), Some(Duration::from_millis(40)));
+    assert_eq!(tune.frame, Some(sample));
+    at(&mut tune, 910);
+    assert!(tune.frame.is_none() && tune.setup.count(2) == 0);
+    at(&mut tune, 1900);
+    assert!(tune.frame.is_none());
+    at(&mut tune, 2050);
+    assert_eq!(tune.frame, Some(sample));
+    assert!(!tune.ready_to_freeze());
+    assert!(at(&mut tune, 2200).is_none() && tune.frame.is_none());
 }

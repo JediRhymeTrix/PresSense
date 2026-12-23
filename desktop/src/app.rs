@@ -1723,7 +1723,9 @@ impl Desktop {
     fn tuning_readout(&self, ui: &mut egui::Ui, now: Instant) {
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if self.sim_preview.is_some() { ui.strong(self.tuning.practice_label(now)); }
+                if self.sim_preview.is_some() && self.recording.is_some() {
+                    ui.strong(if self.tuning.frame.is_some() { "Local replay · practice only" } else { "Local replay · waiting for radar" });
+                } else if self.sim_preview.is_some() { ui.strong(self.tuning.practice_label(now)); }
                 else { ui.strong(self.tuning.preview_label()); }
                 if let Some(age) = self.tuning.report_age(now) {
                     muted(ui, &format!("Engineering sample · {} ms ago", age.as_millis()));
@@ -1893,7 +1895,11 @@ impl Desktop {
                 }
             });
             if self.input_demo {
-                muted(ui, "The synthetic room runs on its own clock. Match captures to the room signal and allow 10 seconds per capture. Practice cannot authorize Apply.");
+                muted(ui, if self.recording.is_some() {
+                    "Local replay plays once from the beginning. Match labels to your recording. Gaps interrupt capture. Practice cannot authorize Apply."
+                } else {
+                    "The synthetic room runs on its own clock. Match captures to the room signal and allow 10 seconds per capture. Practice cannot authorize Apply."
+                });
             }
             let blocker = if self.input_demo { None }
                 else if !platform::live_supported() { Some("Live radar preview is unavailable in this desktop session.") }
@@ -1907,7 +1913,7 @@ impl Desktop {
             if let Some(reason) = blocker { muted(ui, reason); }
             ui.horizontal_wrapped(|ui| {
                 if self.input_demo {
-                    if self.sim_preview.is_none() && ui.button("Connect preview").clicked() {
+                    if self.sim_preview.is_none() && ui.button(if self.recording.is_some() { "Play local recording" } else { "Connect preview" }).clicked() {
                         self.sim_preview = Some(Instant::now());
                         ctx.request_repaint();
                     }
@@ -3736,10 +3742,16 @@ impl eframe::App for Desktop {
         let now = Instant::now();
         if let Some(next) = self.sim_preview {
             if now >= next {
-                self.tuning.practice(now);
-                self.sim_preview = Some(now + Duration::from_millis(200));
+                if let Some(events) = self.recording.as_deref() {
+                    self.sim_preview = self.tuning.recorded_practice(now, events, replay_timeout(true))
+                        .map(|wait| now + wait);
+                    if self.sim_preview.is_none() { self.notice = "Local practice ended. Replay to try again.".into(); }
+                } else {
+                    self.tuning.practice(now);
+                    self.sim_preview = Some(now + Duration::from_millis(200));
+                }
             }
-            ctx.request_repaint_after(self.sim_preview.unwrap_or(now).saturating_duration_since(now));
+            if let Some(due) = self.sim_preview { ctx.request_repaint_after(due.saturating_duration_since(now)); }
         }
         if let Err(error) = self.tuning.poll(ctx, now) { self.notice = error.into(); }
         let observation = if view.active() {

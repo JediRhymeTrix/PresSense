@@ -221,6 +221,9 @@ pub fn replay(agent: &Path) -> Result<Vec<(u64, Event)>, String> {
 }
 
 pub fn read_recording(path: &Path) -> Result<Vec<u8>, String> {
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gates")) {
+        return Err("Choose a continuous replay. A posture fit export has no continuous timeline.".into());
+    }
     // Reject directories, device nodes, named pipes and symlinks before opening them.
     let metadata = std::fs::symlink_metadata(path).map_err(|_| "Recording unavailable.")?;
     if !metadata.file_type().is_file() || metadata.len() > 8_000_000 {
@@ -232,6 +235,9 @@ pub fn read_recording(path: &Path) -> Result<Vec<u8>, String> {
 #[test]
 fn recording_import_requires_a_bounded_regular_file() {
     let root = tempfile::tempdir().unwrap();
+    let fit = root.path().join("fit.GATES");
+    fs::write(&fit, b"0 tick").unwrap();
+    assert!(read_recording(&fit).is_err());
     let path = root.path().join("session.replay");
     assert!(read_recording(root.path()).is_err());
     fs::write(&path, b"0 tick").unwrap();
