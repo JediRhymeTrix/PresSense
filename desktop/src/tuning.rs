@@ -297,14 +297,14 @@ impl Tuning {
         let transport_stale = self.baseline.iter().chain(self.draft.iter())
             .map(|profile| Duration::from_millis(profile.stale)).max().unwrap_or(live.stale);
         let update = live.inbox.lock().ok().map(|box_| {
-            (box_.sensor.generation, box_.sensor.view(now, transport_stale))
+            (box_.sensor.generation, box_.sensor.last_link_receipt(), box_.sensor.view(now, transport_stale))
         });
-        let Some((generation, (link, frame, expiry))) = update else { return Ok(()); };
-        if self.generation.is_some_and(|previous| previous != generation) {
+        let Some((generation, link_receipt, (link, frame, expiry))) = update else { return Ok(()); };
+        if let Some(previous) = self.generation.filter(|previous| *previous != generation) {
             self.last_sample = None;
             self.posture_preview.interrupt();
             self.comparison = Default::default();
-            self.setup.interrupt_at(now, "The radar connection changed during this posture. Retry the capture.");
+            settle_link_change(&mut self.setup, previous, generation, link_receipt);
         }
         self.generation = Some(generation);
         self.preview_link = Some(link);
@@ -312,10 +312,12 @@ impl Tuning {
         self.frame = if link == Link::Tracking { frame } else { None };
         if link == Link::Stale {
             self.posture_preview.gap();
-            self.setup.interrupt_at(now, "Radar reports went stale during this posture. Retry with a continuous signal.");
+            self.setup.interrupt_stale("Radar reports went stale during this posture. Retry with a continuous signal.");
         } else if link != Link::Tracking {
             self.posture_preview.interrupt();
-            self.setup.interrupt_at(now, "The radar preview disconnected. Reconnect and retry this posture.");
+            // No new source event was observed by this poll. Do not treat
+            // an egui repaint as evidence of a terminal time.
+            self.setup.retry_interrupted_capture("The radar preview is not connected. Reconnect and retry this posture.");
         }
         if let Some(expires) = expiry {
             ctx.request_repaint_after(expires.saturating_duration_since(now));
@@ -348,6 +350,18 @@ impl Tuning {
             ctx.request_repaint_after(remaining.min(Duration::from_millis(250)));
         }
         Ok(())
+    }
+}
+
+fn settle_link_change(setup: &mut crate::calibration::Setup, previous: u64,
+                      received: u64, receipt: Option<Instant>) {
+    const RETRY: &str = "The radar connection changed before this posture completed. Retry the capture.";
+    if let Some(at) = receipt.filter(|_| received.wrapping_sub(previous) == 1) {
+        setup.interrupt_at(at, RETRY);
+    } else {
+        // More than one event means we no longer know the first interruption
+        // timestamp. Only a previously finalized capture can be retained.
+        setup.retry_interrupted_capture(RETRY);
     }
 }
 
@@ -440,6 +454,37 @@ mod ordered_preview_capture {
                 assert!(tune.setup.countdown(begin).is_none());
                 assert!(tune.setup.warning.unwrap().contains("stale"));
             }
+            assert!(!tune.ready_to_freeze() && !tune.validation.accepted);
+        }
+    }
+
+    #[test]
+    fn late_repaint_cannot_seal_a_live_capture_interrupted_before_cutoff() {
+        let early = Instant::now();
+        let tested = [(9600, false, false), (10_000, false, true),
+            (10_001, false, true), (10_001, true, false)];
+        for (terminal, missed_change, kept) in tested {
+            let mut tune = Tuning::default();
+            let mut draft = Draft::load("");
+            draft.stale = 600;
+            tune.draft = Some(draft);
+            let mut sensor = crate::telemetry::Sensor::default();
+            sensor.accept(early, Event::Attached);
+            let previous = sensor.generation;
+            tune.start_capture(0, early);
+            for ms in (4000..=9550).step_by(185) {
+                tune.practice_frame(early + Duration::from_millis(ms), frame(0));
+            }
+            if missed_change {
+                sensor.accept(early + Duration::from_millis(9600), Event::Lost);
+                sensor.accept(early + Duration::from_millis(terminal), Event::Attached);
+            } else {
+                sensor.accept(early + Duration::from_millis(terminal), Event::Lost);
+            }
+            // The first eligible egui repaint would be 10,020 ms, after the cutoff.
+            settle_link_change(&mut tune.setup, previous, sensor.generation, sensor.last_link_receipt());
+            tune.setup.finish_continuous(early + Duration::from_millis(10_020));
+            assert_eq!(tune.setup.count(0) > 0, kept, "terminal={terminal}, missed_change={missed_change}");
             assert!(!tune.ready_to_freeze() && !tune.validation.accepted);
         }
     }

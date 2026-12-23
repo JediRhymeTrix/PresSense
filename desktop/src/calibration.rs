@@ -161,7 +161,20 @@ impl Setup {
         else { self.retry_interrupted_capture(warning); }
     }
 
-    fn retry_interrupted_capture(&mut self, warning: &'static str) {
+    pub fn interrupt_stale(&mut self, warning: &'static str) {
+        let Some((stage, _, _)) = self.active else { return; };
+        // The UI might repaint after the cutoff. The recorded sample's actual
+        // expiry determines whether the prior half-open interval completed.
+        if let Some(at) = self.coverage[stage].and_then(|(_, last)|
+            self.capture_timeout.and_then(|timeout| last.checked_add(timeout))) {
+            self.interrupt_at(at, warning);
+        } else {
+            self.retry_interrupted_capture(warning);
+        }
+    }
+
+    pub fn retry_interrupted_capture(&mut self, warning: &'static str) {
+        if self.active.is_none() { return; }
         self.cancel();
         self.warning = Some(warning);
     }

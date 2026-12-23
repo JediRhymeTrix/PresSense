@@ -178,6 +178,7 @@ pub struct Sensor {
     pub camera: Option<CameraCheck>,
     pub detail: Option<(Instant, PresenceDetail)>,
     pub generation: u64,
+    last_link_receipt: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -206,8 +207,13 @@ impl Sensor {
         }
     }
 
+    pub fn last_link_receipt(&self) -> Option<Instant> {
+        self.last_link_receipt
+    }
+
     pub fn accept(&mut self, now: Instant, event: Event) {
-        if matches!(event, Event::Attached | Event::Resumed | Event::Held | Event::Lost) {
+        let changed_link = matches!(event, Event::Attached | Event::Resumed | Event::Held | Event::Lost);
+        if changed_link {
             self.generation = self.generation.wrapping_add(1);
         }
         match event {
@@ -235,6 +241,7 @@ impl Sensor {
             Event::Detail(value) if self.link == Link::Tracking => self.detail = Some((now, value)),
             Event::Sample(_) | Event::Camera(_) | Event::Detail(_) => {}
         }
+        if changed_link { self.last_link_receipt = Some(now); }
     }
 
     pub fn view(&self, now: Instant, stale: Duration) -> (Link, Option<Frame>, Option<Instant>) {
