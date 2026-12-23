@@ -2705,6 +2705,7 @@ impl Desktop {
 struct TrayProbe {
     stage: usize,
     entered: Option<usize>,
+    native_entered: Option<usize>,
     published_stage: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     camera: bool,
     paused: bool,
@@ -2740,6 +2741,7 @@ impl Desktop {
                 std::process::exit(1);
             }
         });
+        probe_trace("probe starting");
         let run = run_window("PresSense tray probe", eframe::NativeOptions::default(),
             move |cc| {
                 let paths = Paths::new(root.join("unused"), root, true);
@@ -2747,12 +2749,13 @@ impl Desktop {
                 app.bind_root(cc);
                 let _ = diagnostic_route.set(app.window_route.clone());
                 app.window_route.note("egui created scratch root", "startup");
+                probe_trace("opening scratch tray");
                 let tray = Tray::open().map_err(std::io::Error::other)?;
                 tray.status(false, false, "");
                 app.tray = Some(tray);
                 app.window_route.note("scratch tray ready", "startup");
                 app.tray_probe = Some(TrayProbe {
-                    stage: 0, entered: None, published_stage: stage, camera: false, paused: false, result,
+                    stage: 0, entered: None, native_entered: None, published_stage: stage, camera: false, paused: false, result,
                 });
                 Ok(app)
             });
@@ -2779,34 +2782,71 @@ impl Desktop {
         });
     }
 
+    fn fail_probe(&mut self, ctx: &egui::Context, reason: &'static str) {
+        probe_trace(reason);
+        if let Some(probe) = &mut self.tray_probe {
+            probe.stage = usize::MAX;
+            probe.result.store(false, Ordering::Release);
+        }
+        self.window_route.note("probe failed", reason);
+        self.closing = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if self.hidden { self.window_route.prepare_hidden_exit(); }
+    }
+
     fn probe_step(&mut self, ctx: &egui::Context) {
         let Some(probe) = &mut self.tray_probe else { return; };
+        if self.closing && probe.stage != 11 { return; }
         let previous = probe.stage;
         let events = self.window_route.events();
         match probe.stage {
             0 => {
                 probe.stage = 1;
-                self.window_route.probe_titlebar_close();
+                if !self.window_route.probe_titlebar_close() {
+                    self.fail_probe(ctx, "scratch titlebar close failed");
+                    return;
+                }
             }
             1 if self.hidden => { probe.stage = 2; self.probe_dispatch(ctx, Action::Restore); }
             2 if probe.paused => { probe.stage = 3; self.probe_dispatch(ctx, Action::Shortcut(1)); }
             3 if probe.camera => { probe.stage = 4; self.probe_dispatch(ctx, Action::Open); }
-            4 if !self.hidden => { assert!(self.window_route.visible(), "Tray probe expected the native root to be visible after restore"); probe.stage = 5; self.window_route.probe_titlebar_close(); }
+            4 if !self.hidden => { if !self.window_route.visible() {
+                    self.fail_probe(ctx, "root still hidden after restore");
+                    return;
+                } probe.stage = 5; if !self.window_route.probe_titlebar_close() {
+                    self.fail_probe(ctx, "scratch titlebar close failed");
+                    return;
+                } }
             5 if self.hidden => { probe.stage = 6; self.probe_dispatch(ctx, Action::CameraSettings); }
             6 if !self.hidden && self.page == Page::Settings => {
-                assert!(self.window_route.visible(), "Tray probe expected the native root to be visible after restore");
+                if !self.window_route.visible() {
+                    self.fail_probe(ctx, "root still hidden after restore");
+                    return;
+                }
                 probe.stage = 8;
-                self.window_route.probe_titlebar_close();
+                if !self.window_route.probe_titlebar_close() {
+                    self.fail_probe(ctx, "scratch titlebar close failed");
+                    return;
+                }
             }
             8 if self.hidden => { probe.stage = 7; self.probe_dispatch(ctx, Action::Quit); }
             7 if events.contains(&("maintenance guard", "quit")) => {
-                assert!(self.hidden && !self.window_route.visible(), "Guarded Quit must leave the scratch root hidden");
+                if !self.hidden || self.window_route.visible() {
+                    self.fail_probe(ctx, "guarded Quit changed root visibility");
+                    return;
+                }
                 probe.stage = 9;
                 self.probe_dispatch(ctx, Action::InputSettings);
             }
             9 if !self.hidden && self.page == Page::Monitors => {
-                assert!(self.window_route.visible(), "Tray probe expected the native root to be visible after restore");
-                probe.stage = 10; self.window_route.probe_titlebar_close();
+                if !self.window_route.visible() {
+                    self.fail_probe(ctx, "root still hidden after restore");
+                    return;
+                }
+                probe.stage = 10; if !self.window_route.probe_titlebar_close() {
+                    self.fail_probe(ctx, "scratch titlebar close failed");
+                    return;
+                }
             }
             10 if self.hidden => { probe.stage = 11; self.probe_dispatch(ctx, Action::Quit); }
             11 if self.closing => { probe.result.store(true, Ordering::Release); }
@@ -2816,9 +2856,16 @@ impl Desktop {
             if probe.stage != previous {
                 probe.published_stage.store(probe.stage, Ordering::Release);
                 self.window_route.note("probe entered stage", tray_probe_stage(probe.stage));
+                probe_trace(format_args!("advanced to {}", tray_probe_stage(probe.stage)));
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn probe_trace(message: impl std::fmt::Display) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr().lock(), "PresSense native: {message}");
 }
 
 #[cfg(all(windows, debug_assertions))]
@@ -2848,12 +2895,21 @@ impl Desktop {
             #[cfg(all(windows, debug_assertions))]
             if let Some(probe) = &mut self.tray_probe {
                 if matches!(event, Action::Restore | Action::Shortcut(1)) {
-                    assert!(self.hidden && !self.window_route.visible());
+                    if !self.hidden || self.window_route.visible() {
+                        self.fail_probe(ctx, "synthetic toggle changed root visibility");
+                        return;
+                    }
                     if matches!(event, Action::Restore) { probe.paused = !probe.paused; }
                     else { probe.camera = !probe.camera; }
-                    let tray = self.tray.as_ref().expect("scratch tray");
-                    tray.status(probe.paused, probe.camera, "");
-                    assert_eq!(tray.probe_status(), (!probe.paused, probe.camera));
+                    let expected = (!probe.paused, probe.camera);
+                    let matched = self.tray.as_ref().is_some_and(|tray| {
+                        tray.status(probe.paused, probe.camera, "");
+                        tray.probe_status() == expected
+                    });
+                    if !matched {
+                        self.fail_probe(ctx, "scratch tray status mismatch");
+                        return;
+                    }
                     continue;
                 }
             }
@@ -2897,44 +2953,98 @@ pub(crate) fn run_window(
 
     #[cfg(windows)]
     {
-        use std::{cell::RefCell, rc::Rc};
+        use std::{cell::{Cell, RefCell}, panic::{catch_unwind, AssertUnwindSafe}, rc::Rc};
         use windows_sys::Win32::UI::WindowsAndMessaging::MSG;
         use winit::platform::windows::EventLoopBuilderExtWindows;
 
-        struct WindowApp(Rc<RefCell<(Desktop, egui::Context)>>);
-        impl eframe::App for WindowApp {
-            fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-                eframe::App::update(&mut self.0.borrow_mut().0, ctx, frame);
+        struct WindowState {
+            desktop: RefCell<Option<Desktop>>,
+            ctx: egui::Context,
+            route: WindowRoute,
+            deferred: Cell<bool>,
+        }
+
+        impl WindowState {
+            fn run(&self, work: impl FnOnce(&mut Desktop)) {
+                // Take ownership and release the borrow before any app or native
+                // operation. Reentrant delivery records a wake for after this call.
+                let app = self.desktop.try_borrow_mut().ok().and_then(|mut slot| slot.take());
+                let Some(mut app) = app else {
+                    self.deferred.set(true);
+                    return;
+                };
+                if catch_unwind(AssertUnwindSafe(|| work(&mut app))).is_err() {
+                    probe_trace("application callback panicked");
+                    #[cfg(debug_assertions)]
+                    if app.tray_probe.is_some() {
+                        app.fail_probe(&self.ctx, "caught application callback panic");
+                    }
+                }
+                if let Ok(mut slot) = self.desktop.try_borrow_mut() { *slot = Some(app); }
+                if self.deferred.replace(false) { self.route.post_tray_wake("deferred queue"); }
             }
         }
 
-        // The message hook never owns a Desktop. WindowApp retains sole ownership
-        // and is dropped by eframe during normal close and renderer cleanup.
-        let slot = Rc::new(RefCell::new(std::rc::Weak::<RefCell<(Desktop, egui::Context)>>::new()));
+        struct WindowApp(Rc<WindowState>);
+        impl eframe::App for WindowApp {
+            fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    self.0.run(|app| eframe::App::update(app, ctx, frame));
+                }));
+                if result.is_err() { probe_trace("egui callback failed"); }
+            }
+        }
+
+        let slot = Rc::new(RefCell::new(std::rc::Weak::<WindowState>::new()));
         let hook_slot = slot.clone();
         let mut options = options;
         options.event_loop_builder = Some(Box::new(move |builder| {
             builder.with_msg_hook(move |message| {
-                // Winit supplies a pointer to an MSG for this callback only.
-                let message = unsafe { &*message.cast::<MSG>() };
-                if message.message != platform::TRAY_QUEUE_MESSAGE { return false; }
-                let Some(state) = hook_slot.borrow().upgrade() else { return false; };
-                let Ok(mut state) = state.try_borrow_mut() else { return false; };
-                let (app, ctx) = &mut *state;
-                if !app.window_route.owns_window(message.hwnd) { return false; }
-                app.window_route.note("native tray wake consumed", "queue");
-                app.drain_tray(ctx, true);
-                if !app.hidden { ctx.request_repaint_of(egui::ViewportId::ROOT); }
-                #[cfg(debug_assertions)]
-                if app.tray_probe.as_ref().is_some_and(|probe| matches!(probe.stage, 2 | 3 | 7 | 11)) {
-                    app.probe_step(ctx);
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    // Winit supplies a valid MSG pointer for this callback only.
+                    let Some(message) = (unsafe { message.cast::<MSG>().as_ref() }) else { return false; };
+                    if message.message != platform::TRAY_QUEUE_MESSAGE { return false; }
+                    let Some(state) = hook_slot.try_borrow().ok().and_then(|slot| slot.upgrade()) else { return false; };
+                    if !state.route.owns_window(message.hwnd) { return false; }
+                    state.route.note("native tray wake consumed", "queue");
+                    state.run(|app| {
+                        #[cfg(debug_assertions)]
+                        if let Some(probe) = &mut app.tray_probe {
+                            if probe.native_entered != Some(probe.stage) {
+                                probe.native_entered = Some(probe.stage);
+                                probe_trace(format_args!("dispatch enters {}", tray_probe_stage(probe.stage)));
+                            }
+                        }
+                        app.drain_tray(&state.ctx, true);
+                        if !app.hidden { state.ctx.request_repaint_of(egui::ViewportId::ROOT); }
+                        #[cfg(debug_assertions)]
+                        if app.tray_probe.as_ref().is_some_and(|probe| matches!(probe.stage, 2 | 3 | 7 | 11)) {
+                            app.probe_step(&state.ctx);
+                        }
+                    });
+                    true
+                }));
+                match result {
+                    Ok(handled) => handled,
+                    Err(_) => {
+                        probe_trace("native message callback failed");
+                        false
+                    }
                 }
-                true
             });
         }));
         eframe::run_native(title, options, Box::new(move |cc| {
-            let state = Rc::new(RefCell::new((make(cc)?, cc.egui_ctx.clone())));
-            *slot.borrow_mut() = Rc::downgrade(&state);
+            let desktop = catch_unwind(AssertUnwindSafe(|| make(cc)))
+                .map_err(|_| std::io::Error::other("PresSense startup callback failed"))??;
+            let route = desktop.window_route.clone();
+            let state = Rc::new(WindowState {
+                desktop: RefCell::new(Some(desktop)), ctx: cc.egui_ctx.clone(),
+                route, deferred: Cell::new(false),
+            });
+            let Ok(mut entry) = slot.try_borrow_mut() else {
+                return Err(std::io::Error::other("PresSense window state unavailable").into());
+            };
+            *entry = Rc::downgrade(&state);
             Ok(Box::new(WindowApp(state)))
         }))
     }
@@ -2952,6 +3062,7 @@ impl eframe::App for Desktop {
         if let Some(probe) = &mut self.tray_probe {
             if probe.entered != Some(probe.stage) {
                 probe.entered = Some(probe.stage);
+                probe_trace(format_args!("frame enters {}", tray_probe_stage(probe.stage)));
                 self.window_route.note("egui update entered", tray_probe_stage(probe.stage));
             }
         }

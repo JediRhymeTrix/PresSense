@@ -86,6 +86,21 @@ impl WindowRoute {
     }
 
     pub fn dispatch(&self, ctx: &egui::Context, send: &Sender<Action>, action: Action) {
+        #[cfg(windows)]
+        {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.enqueue(ctx, send, action);
+            }));
+            if result.is_err() {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr().lock(), "PresSense native: tray enqueue callback failed");
+            }
+        }
+        #[cfg(not(windows))]
+        self.enqueue(ctx, send, action);
+    }
+
+    fn enqueue(&self, ctx: &egui::Context, send: &Sender<Action>, action: Action) {
         self.note("dispatch received", action.trace_label());
         if send.send(action).is_ok() {
             self.note("queued", action.trace_label());
@@ -117,13 +132,13 @@ impl WindowRoute {
     }
 
     #[cfg(all(windows, debug_assertions))]
-    pub(crate) fn probe_titlebar_close(&self) {
+    pub(crate) fn probe_titlebar_close(&self) -> bool {
         use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
         let root = self.hwnd.load(std::sync::atomic::Ordering::Acquire) as windows_sys::Win32::Foundation::HWND;
-        assert!(!root.is_null(), "Scratch root unavailable");
+        if root.is_null() { return false; }
         let ok = unsafe { PostMessageW(root, WM_CLOSE, 0, 0) != 0 };
         self.note(if ok { "native close posted" } else { "native close failed" }, "scratch titlebar");
-        assert!(ok, "Could not post scratch titlebar close");
+        ok
     }
 
     #[cfg(windows)]
@@ -137,10 +152,19 @@ impl WindowRoute {
     }
 
     #[cfg(windows)]
+    pub(crate) fn post_tray_wake(&self, label: &'static str) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+        let root = self.hwnd.load(std::sync::atomic::Ordering::Acquire) as windows_sys::Win32::Foundation::HWND;
+        let ok = !root.is_null() && unsafe { PostMessageW(root, TRAY_QUEUE_MESSAGE, 0, 0) != 0 };
+        self.note(if ok { "native tray wake posted" } else { "native tray wake failed" }, label);
+        ok
+    }
+
+    #[cfg(windows)]
     pub(crate) fn wake(&self, action: Action) -> bool {
         use windows_sys::Win32::{
             Graphics::Gdi::InvalidateRect,
-            UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, PostMessageW, ShowWindowAsync, SW_RESTORE, SW_SHOW},
+            UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, ShowWindowAsync, SW_RESTORE, SW_SHOW},
         };
         let root = self.hwnd.load(std::sync::atomic::Ordering::Acquire) as windows_sys::Win32::Foundation::HWND;
         if root.is_null() { self.note("native root unavailable", action.trace_label()); return false; }
@@ -161,9 +185,7 @@ impl WindowRoute {
                     self.note(if ok { "native invalidation accepted" } else { "native invalidation failed" }, action.trace_label());
                 }
                 Action::Quit | Action::Restore | Action::Shortcut(_) | Action::Input(_, _) => {
-                    let ok = PostMessageW(root, TRAY_QUEUE_MESSAGE, 0, 0) != 0;
-                    self.note(if ok { "native tray wake posted" } else { "native tray wake failed" }, action.trace_label());
-                    return ok;
+                    return self.post_tray_wake(action.trace_label());
                 }
             }
         }
@@ -358,9 +380,11 @@ impl Tray {
     pub fn status(&self, paused: bool, camera: bool, configured: &str) {
         let mut lines = configured.lines();
         let single = lines.next().filter(|_| lines.next().is_none());
-        *self.configured_rate.borrow_mut() = single.and_then(|line| line.split_once(" | "))
-            .map(|(_, timing)| timing).filter(|timing| timing.len() <= 58)
-            .unwrap_or_default().to_string();
+        if let Ok(mut rate) = self.configured_rate.try_borrow_mut() {
+            *rate = single.and_then(|line| line.split_once(" | "))
+                .map(|(_, timing)| timing).filter(|timing| timing.len() <= 58)
+                .unwrap_or_default().to_string();
+        }
         self.pause.set_checked(paused);
         self.camera.set_checked(camera);
         let status = TrayStatus {
@@ -381,8 +405,8 @@ impl Tray {
     #[cfg(any(windows, target_os = "macos"))]
     fn update_tooltip(&self, status: TrayStatus) {
         let suffix = if self.feedback.get() { " · Setting changed" } else { "" };
-        let rate = self.configured_rate.borrow();
-        let rate = if rate.is_empty() { String::new() } else { format!(" · {rate}") };
+        let rate = self.configured_rate.try_borrow().ok()
+            .filter(|rate| !rate.is_empty()).map(|rate| format!(" · {rate}")).unwrap_or_default();
         let _ = self.native.set_tooltip(Some(format!("PresSense · {}{rate}{suffix}", status.description()).chars().take(127).collect::<String>()));
     }
 
