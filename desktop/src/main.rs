@@ -17,6 +17,8 @@ mod validation;
 mod calibration;
 mod calibrated_model;
 mod posture_preview;
+#[cfg(test)]
+mod posture_holdout;
 #[path = "../tuning/src/model.rs"]
 mod tuning_model;
 mod updates;
