@@ -14,6 +14,7 @@ pub struct PosturePreview {
     epoch: u64,
     sequence: u64,
     origin: Option<Instant>,
+    sealed_epoch: Option<u64>,
     history: VecDeque<ModelRow>,
     draft: Option<CalibratedModel>,
     evaluator: Option<Evaluator>,
@@ -27,7 +28,8 @@ pub struct PosturePreview {
 impl PosturePreview {
     pub fn connected(&self) -> bool { self.origin.is_some() }
     pub fn active(&self) -> bool { self.draft.is_some() }
-    pub fn epoch(&self) -> Option<u64> { self.connected().then_some(self.epoch) }
+    pub fn offline(&self) -> bool { self.sealed_epoch.is_some() }
+    pub fn epoch(&self) -> Option<u64> { self.connected().then_some(self.epoch).or(self.sealed_epoch) }
 
     pub fn clear_candidate(&mut self) {
         self.draft = None;
@@ -44,7 +46,9 @@ impl PosturePreview {
     }
 
     pub fn interrupt(&mut self) {
-        if self.origin.take().is_some() {
+        let bound = self.origin.take().is_some();
+        let sealed = self.sealed_epoch.take().is_some();
+        if bound || sealed {
             self.epoch = self.epoch.wrapping_add(1);
         }
         self.sequence = 0;
@@ -52,7 +56,16 @@ impl PosturePreview {
         self.clear_candidate();
     }
 
+    pub fn seal_offline(&mut self) {
+        if self.origin.take().is_some() { self.sealed_epoch = Some(self.epoch); }
+        self.history.clear();
+        self.observation = None;
+        self.evaluator = None;
+        self.timing = None;
+    }
+
     pub fn push(&mut self, received: Instant, energies: [u8; 18], draft: &Draft) -> Option<ModelRow> {
+        if self.offline() { self.interrupt(); }
         let origin = *self.origin.get_or_insert(received);
         let timestamp = u64::try_from(received.checked_duration_since(origin)?.as_millis()).ok()?;
         if energies.iter().any(|energy| *energy > 100) ||
@@ -81,7 +94,7 @@ impl PosturePreview {
     pub fn activate(&mut self, fit: Result<Fit, FitFailure>, profile: &Draft) {
         self.clear_candidate();
         match fit {
-            Ok(fit) if self.connected() => {
+            Ok(fit) if self.epoch().is_some() => {
                 self.draft = Some(fit.model);
                 self.tolerance = [5; 4];
                 self.separated_pairs = fit.separated_pairs;

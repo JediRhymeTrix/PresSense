@@ -11,6 +11,7 @@ pub struct Energy(pub [u8; 18]);
 pub struct Setup {
     windows: [Vec<(Duration, Energy)>; 4],
     calibrated_windows: [Vec<crate::calibrated_model::ModelRow>; 4],
+    capture_timeout: Option<Duration>,
     coverage: [Option<(Instant, Instant)>; 4],
     pub candidate_in_draft: bool,
     active: Option<(usize, Instant, Instant)>,
@@ -61,8 +62,18 @@ impl Setup {
     pub fn stage(&self) -> usize { self.next }
     pub fn count(&self, stage: usize) -> usize { self.windows[stage].len() }
 
+    #[cfg(test)]
     pub fn start(&mut self, stage: usize, now: Instant) {
+        self.start_capture(stage, now, None);
+    }
+
+    pub fn start_live(&mut self, stage: usize, now: Instant, timeout: Duration) {
+        self.start_capture(stage, now, Some(timeout.max(Duration::from_millis(1))));
+    }
+
+    fn start_capture(&mut self, stage: usize, now: Instant, timeout: Option<Duration>) {
         if stage >= 4 || self.active.is_some() { return; }
+        self.capture_timeout = timeout;
         self.windows[stage].clear();
         self.calibrated_windows[stage].clear();
         self.coverage[stage] = None;
@@ -95,7 +106,26 @@ impl Setup {
         }
     }
 
-    pub fn sample_calibrated(&mut self, received: Instant, row: crate::calibrated_model::ModelRow) {
+    pub fn receive(&mut self, received: Instant, energy: Energy,
+                   row: Option<crate::calibrated_model::ModelRow>) {
+        let Some((stage, begin, end)) = self.active else { return; };
+        if received >= end {
+            self.finish_continuous(received);
+            return;
+        }
+        if received < begin { return; }
+        if let Some(timeout) = self.capture_timeout {
+            let prior = self.coverage[stage].map_or(begin, |(_, last)| last);
+            if received < prior || received.saturating_duration_since(prior) >= timeout {
+                self.retry_interrupted_capture("Radar reports went stale during this posture. Retry with a continuous signal.");
+                return;
+            }
+        }
+        self.sample(received, energy);
+        if let Some(row) = row { self.sample_calibrated(received, row); }
+    }
+
+    fn sample_calibrated(&mut self, received: Instant, row: crate::calibrated_model::ModelRow) {
         if let Some((stage, begin, end)) = self.active {
             if (begin..end).contains(&received) && self.calibrated_windows[stage].len() < LIMIT {
                 self.calibrated_windows[stage].push(row);
@@ -109,6 +139,31 @@ impl Setup {
             return Err(FitFailure::SourceChanged);
         }
         CalibratedModel::fit(self.calibrated_windows.each_ref().map(|rows| rows.as_slice()))
+    }
+
+    pub fn finish_continuous(&mut self, now: Instant) {
+        let Some((stage, _, end)) = self.active else { return; };
+        if now < end { return; }
+        if let Some(timeout) = self.capture_timeout {
+            // Captures are half-open. A sample's expiry exactly at the
+            // cutoff is outside the window, not a hole inside it.
+            if !self.coverage[stage].is_some_and(|(_, last)| end.saturating_duration_since(last) <= timeout) {
+                self.retry_interrupted_capture("The last radar report expired before this posture finished. Retry this capture.");
+                return;
+            }
+        }
+        self.finish(now);
+    }
+
+    pub fn interrupt_at(&mut self, timestamp: Instant, warning: &'static str) {
+        let Some((_, _, end)) = self.active else { return; };
+        if timestamp >= end { self.finish_continuous(timestamp); }
+        else { self.retry_interrupted_capture(warning); }
+    }
+
+    fn retry_interrupted_capture(&mut self, warning: &'static str) {
+        self.cancel();
+        self.warning = Some(warning);
     }
 
     pub fn finish(&mut self, now: Instant) {

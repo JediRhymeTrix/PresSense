@@ -1775,8 +1775,12 @@ impl Desktop {
         card(ui, |ui| {
             ui.strong("Learned posture preview");
             muted(ui, "Read-only draft. This does not change the saved profile, authorize Apply, or control displays or camera.");
-            if ui.add_enabled(self.tuning.setup.fit.is_some() && preview.connected(),
-                egui::Button::new("Fit and compare posture bands")).clicked()
+            if preview.offline() {
+                muted(ui, "Recording finished · fit completed captures offline. Live comparison and Apply are unavailable.");
+            }
+            if ui.add_enabled(self.tuning.setup.fit.is_some() && preview.epoch().is_some(),
+                egui::Button::new(if preview.offline() { "Fit completed replay captures" }
+                    else { "Fit and compare posture bands" })).clicked()
             {
                 if let Some(epoch) = preview.epoch() {
                     preview.activate(self.tuning.setup.fit_calibrated(epoch), draft);
@@ -1822,7 +1826,8 @@ impl Desktop {
                         muted(ui, "Current report fits none of the learned bands.");
                     }
                 } else {
-                    ui.strong("Learned draft · no fresh report");
+                    ui.strong(if preview.offline() { "Learned draft · offline fit only" }
+                        else { "Learned draft · no fresh report" });
                 }
             });
             for pose in [Pose::Sit, Pose::Lean, Pose::Away, Pose::Return] {
@@ -2004,8 +2009,7 @@ impl Desktop {
                         if ui.button("Cancel capture").clicked() { self.tuning.setup.cancel(); }
                     } else if stage < 4 && ui.button("Start capture").clicked() {
                         self.tuning.validation.cancel();
-                        self.tuning.posture_preview.clear_candidate();
-                        self.tuning.setup.start(stage, Instant::now());
+                        self.tuning.start_capture(stage, Instant::now());
                     }
                     if ui.button("Disconnect preview").clicked() { self.sim_preview = None; self.tuning.stop(); }
                 }
@@ -2016,8 +2020,7 @@ impl Desktop {
                     if ui.add_enabled((self.tuning.has_live() || self.sim_preview.is_some()) && countdown.is_none() && self.tuning.setup.count(index) > 0,
                         egui::Button::new("Retry")).clicked() {
                         self.tuning.validation.cancel();
-                        self.tuning.posture_preview.clear_candidate();
-                        self.tuning.setup.start(index, Instant::now());
+                        self.tuning.start_capture(index, Instant::now());
                     }
                 });
             }
@@ -4218,17 +4221,16 @@ mod profile_tests {
         let anchor = Instant::now();
         for pose in 0..4 {
             let start = anchor + Duration::from_millis(11_000 * pose as u64);
-            app.tuning.setup.start(pose, start);
+            app.tuning.start_capture(pose, start);
             for frame in 0..16 {
                 let at = start + crate::calibration::PREPARE + Duration::from_millis(350 * frame);
                 let mut energy = [0; 18];
                 energy[1] = [31, 13, 3, 83][pose];
                 energy[12] = [69, 38, 3, 31][pose];
-                app.tuning.setup.sample(at, crate::calibration::Energy(energy));
                 let row = app.tuning.posture_preview.push(at, energy, &draft).unwrap();
-                app.tuning.setup.sample_calibrated(at, row);
+                app.tuning.setup.receive(at, crate::calibration::Energy(energy), Some(row));
             }
-            app.tuning.setup.finish(start + crate::calibration::PREPARE + crate::calibration::CAPTURE);
+            app.tuning.setup.finish_continuous(start + crate::calibration::PREPARE + crate::calibration::CAPTURE);
         }
         click_control(&ctx, "Fit and compare posture bands", |ui, _| app.posture_preview_card(ui));
         assert!(app.tuning.posture_preview.active());
