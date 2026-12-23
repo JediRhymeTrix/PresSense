@@ -6,13 +6,27 @@ Start each capture deliberately. Prepare for four seconds, then maintain the req
 
 Select **Save local engineering capture** only with consent. The app writes a unique session file under the local profile's `calibration-captures` directory. It contains stage labels, monotonic offsets and motion/still gate energies. Keep it on the capture host. The app records no images and saves no automatic capture.
 
-For a later attended bench, first collect one fitting session and then repeat all four poses in a new session without changing the draft. Vary the sitting position and include realistic brief motions. Keep display automation off during both. Run the desktop's `--calibration-check FIT.gates HOLDOUT.gates` locally to validate the file structure and compare the proposed thresholds against held-out data. Examine all four counts, especially Lean and Away. If evidence overlaps, retain the existing settings. Repeat independent sessions after meaningful placement or lighting changes. No display or camera is required to replay these files.
+## Practice without hardware
 
-Fitted candidates stay locked from Apply. Existing hand-edited settings retain their established Apply workflow. Synthetic tests verify timing, capture bounds, overlap and parsing. They supply no empirical calibration evidence. No genuine replayable recordings were available at implementation time.
+Launch [the demo](../README.md#quick-start) with the matching native helper beside the desktop app. In **Tune presence**, select **Connect preview**. The room runs independently of your clicks. Start a capture near the beginning of each matching signal. Sit starts at 0 seconds, Lean at 16, empty desk at 35 and Return at 51. Allow ten seconds per capture. Use **Compare as draft**, change a tolerance and compare Saved with Draft. **Review practice session** uses a separate synthetic trace. Practice never enables Apply.
 
-The native camera decision matrix covers absence and return, clear and borderline radar evidence, and unavailable verdicts. The runtime camera opt-ins use clear or borderline evidence from the active profile. An unavailable camera verdict follows clear radar or holds on borderline evidence. The fitted draft stays outside the active profile. Actual Brio readiness needs attended validation.
+Try two mistakes. Starting Away while the room still says Lean can capture movement. Review the Away hits and retry when the desk is empty. Starting Return too late can cross the signal gap at 66–68 seconds. Wait for the next matching interval and retry. The clock repeats every 68 seconds.
 
-## Continuous holdout
+## Verify a fitted draft on your radar
+
+1. Launch normally with the matching native helper. Choose a specific port in Devices. Complete the four captures and select **Compare as draft**. If overlap blocks comparison, allow more settling and retry. Inspect Saved and Draft on the same live readings. Adjust the draft before verifying.
+2. Keep Tune visible with fresh engineering data. Close setup, stop monitoring and finish any camera check. In **Independent verification** select **Freeze draft & start seated**. This hands the port from preview to a new continuous recorder. The captured fit is never the verification session.
+3. Stay seated until prompted. Lean back and mark Lean when in position. Start the six-second departure countdown and leave. Stay away until the Return cue, then sit within six seconds. Finish verification when enabled. Movement time is unscored. Gaps still invalidate the run.
+4. Review the expected and observed states, timing, wrong-state duration and unavailable evidence for both profiles. A gap, missing transition or failed score requires a new run. Cancel to keep the saved settings. Adjustments or a source change require fresh verification.
+5. For a passing draft, check **I reviewed the fresh evidence** and select **Apply radar draft** with monitoring and preview stopped. Wait for **Radar settings saved**. Reopen and compare the saved values. Approval itself expires on restart. Repeat setup and verification if swapping boards on the same port.
+
+The desktop runs native replay on the verification session with actions disabled. No terminal or file export is required. Manual settings retain their separate save path.
+
+The native camera decision matrix covers absence and return, clear and borderline radar evidence, and unavailable verdicts. The runtime camera opt-ins use clear or borderline evidence from the active profile. An unavailable camera verdict follows clear radar or holds on borderline evidence. The fitted draft stays outside the active profile until applied. Actual Brio readiness needs attended validation.
+
+## Optional command-line diagnostics
+
+The separate posture comparison and continuous scorer cannot grant desktop approval.
 
 Collect the fitting poses first. Freeze the candidate motion/still gates and timing in a separate local profile before collecting a different session. Keep automation and camera off and use the existing serial owner. For replay, prepare a continuous native `.replay` trace of host-arrival records, including the time between poses and actual tick/connect/disconnect events. The guided posture export cannot serve as this trace. Continuous collection is a separate capture step that the operator starts and stops.
 

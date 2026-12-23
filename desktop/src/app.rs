@@ -1,4 +1,4 @@
-use crate::wizard::Wizard;
+use crate::wizard::{port_label, Wizard};
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering, mpsc};
 use std::time::{Duration, Instant};
@@ -2238,22 +2238,30 @@ impl Desktop {
         });
     }
 
+    fn open_radar_setup(&mut self) {
+        self.restore();
+        self.refresh();
+        self.tuning.validation.cancel();
+        self.wizard.start(&self.ports);
+        if self.ports.contains(&self.prefs.port) {
+            self.wizard.port.clone_from(&self.prefs.port);
+        }
+    }
+
     fn devices(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         header(
             ui,
             Page::Devices,
             "Connect a bridge, validate the radar, then start monitoring.",
         );
+        let mut setup_heading = None;
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong("Radar setup");
+                setup_heading = Some(ui.strong("Radar setup"));
                 if !self.wizard.open && ui.add_enabled(self.input_task.is_none(),
                     egui::Button::new("Set up & validate radar")).clicked()
                 {
-                    self.restore();
-                    self.refresh();
-                    self.tuning.validation.cancel();
-                    self.wizard.start(&self.ports);
+                    self.open_radar_setup();
                 }
                 if self.wizard.open && ui.add_enabled(!self.wizard.busy(),
                     egui::Button::new("Close setup")).clicked()
@@ -2297,7 +2305,7 @@ impl Desktop {
                         .iter()
                         .position(|port| port == &self.prefs.port)
                         .map_or("Select a data port".into(), |index| {
-                            format!("Espressif USB {}", index + 1)
+                            port_label(&self.prefs.port, index)
                         })
                 };
                 egui::ComboBox::from_id_salt("sensor-port")
@@ -2307,7 +2315,7 @@ impl Desktop {
                             ui.selectable_value(
                                 &mut self.prefs.port,
                                 port.clone(),
-                                format!("Espressif Serial/JTAG · USB {}", index + 1),
+                                port_label(port, index),
                             );
                         }
                         if cfg!(any(target_os = "macos", target_os = "linux")) {
@@ -2336,6 +2344,15 @@ impl Desktop {
                     self.toggle_presence(ctx);
                 }
             });
+            if !self.wizard.open && ui.add_enabled(self.input_task.is_none(),
+                egui::Button::new("Open setup to validate")).clicked()
+            {
+                self.open_radar_setup();
+                if let Some(heading) = setup_heading {
+                    heading.scroll_to_me(Some(egui::Align::TOP));
+                }
+            }
+            muted(ui, "Setup stops monitoring. Choose Validate bridge & radar to check live reports without entering BOOT.");
             muted(
                 ui,
                 "Connect a USB data cable. With a shared sensor, route USB to the active KVM host.",
@@ -4140,6 +4157,12 @@ mod profile_tests {
         click_control(&ctx, "Set up & validate radar", |ui, ctx| app.devices(ui, ctx));
         assert!(app.wizard.open && app.wizard.simulated);
         assert_eq!(app.wizard.port, "simulation");
+        click_control(&ctx, "Close setup", |ui, ctx| app.devices(ui, ctx));
+        click_control(&ctx, "Open setup to validate", |ui, ctx| app.devices(ui, ctx));
+        assert!(app.wizard.open && !app.wizard.busy());
+        click_control(&ctx, "Validate bridge & radar", |ui, ctx| app.devices(ui, ctx));
+        app.wizard.advance();
+        assert!(app.wizard.last_check().contains("passed"));
         click_control(&ctx, "Close setup", |ui, ctx| app.devices(ui, ctx));
         click_control(&ctx, "Find cameras", |ui, ctx| app.camera_settings(ui, ctx));
         assert_eq!(app.cameras.len(), 1);

@@ -31,6 +31,20 @@ struct Task {
     started: Instant,
 }
 
+// Keep device paths and serial numbers out of reports. A Windows COM name
+// identifies a port in the picker, never the chip or firmware.
+pub fn port_label(port: &str, index: usize) -> String {
+    if port == "simulation" {
+        return "Simulated radar bridge".into();
+    }
+    if let Some(number) = port.strip_prefix("COM") {
+        if !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()) {
+            return format!("Espressif Serial/JTAG · {port}");
+        }
+    }
+    format!("Espressif USB {}", index + 1)
+}
+
 #[derive(Default)]
 pub struct Wizard {
     pub simulated: bool,
@@ -48,6 +62,7 @@ pub struct Wizard {
     confirmed: bool,
     recovery_confirmed: bool,
     health: Option<bool>,
+    heartbeat_only: bool,
     verified: Option<(String, String)>,
 }
 
@@ -62,6 +77,7 @@ impl Wizard {
     pub fn last_check(&self) -> &'static str {
         match self.health {
             Some(true) => "Last setup check passed. The bridge sent a heartbeat and fresh radar reports.",
+            Some(false) if self.heartbeat_only => "Radar check failed. Bridge heartbeat received, zero fresh radar reports. Check radar power, common ground, crossed UART and engineering mode.",
             Some(false) => "Last setup check failed. Check the bridge, wiring and radar mode before retrying.",
             None if self.busy() => "Setup is in progress. See the current step above.",
             None => "Choose Validate bridge & radar in setup to check the live connection.",
@@ -249,6 +265,7 @@ impl Wizard {
     }
 
     fn health_result(&mut self, observed: Observed) -> String {
+        self.heartbeat_only = false;
         let count = observed.reports.unwrap_or(0);
         let Some(target) = observed.target.as_deref().and_then(Board::from_target) else {
             self.health = Some(false);
@@ -263,6 +280,7 @@ impl Wizard {
             return format!("Unexpected bridge. Observed {} firmware {version}. Select the board just set up.", target.label());
         }
         let ready = observed.bridge == Some(true) && count >= 2;
+        self.heartbeat_only = count == 0;
         self.health = Some(ready);
         self.verified = ready.then(|| (target.target().to_owned(), version.clone()));
         if ready {
@@ -273,7 +291,7 @@ impl Wizard {
             } else {
                 "Radar reports are missing or stale. Check radar power, data wiring and shared ground."
             };
-            format!("Bridge {} firmware {version} is responding. Observed {count} fresh reports. {reason}", target.label())
+            format!("Bridge heartbeat received · {} firmware {version}. Observed {count} fresh radar reports. {reason}", target.label())
         }
     }
 
@@ -294,10 +312,10 @@ impl Wizard {
             let previous = self.port.clone();
             let selected = ports.iter().position(|port| *port == self.port);
             egui::ComboBox::from_id_salt("wizard-port")
-                .selected_text(selected.map_or("Select an Espressif board".into(), |index| format!("Espressif USB {}", index + 1)))
+                .selected_text(selected.map_or("Select an Espressif board".into(), |index| port_label(&self.port, index)))
                 .show_ui(ui, |ui| {
                     for (index, port) in ports.iter().enumerate() {
-                        ui.selectable_value(&mut self.port, port.clone(), format!("Espressif USB {}", index + 1));
+                        ui.selectable_value(&mut self.port, port.clone(), port_label(port, index));
                     }
                 });
             if selected.is_none() && ports.len() == 1 {
@@ -326,7 +344,7 @@ impl Wizard {
             }
         }
         if !busy && !ports.is_empty() {
-            ui.label("Identify and check board enters BOOT mode and pauses radar reports.");
+            ui.label("Identify and check board enters BOOT and pauses reports. Advanced firmware recovery appears only for a supported PresSense factory layout matching the bundled version. It requires separate confirmation. Missing radar data alone does not indicate a firmware fault.");
         }
         if self.manual_boot && !busy && self.known.is_none() {
             ui.label("If automatic BOOT entry did not work, hold BOOT, tap RESET, release BOOT, then refresh and retry.");
@@ -533,6 +551,14 @@ mod tests {
     }
 
     #[test]
+    fn port_labels_follow_com_names_across_reordering() {
+        assert_eq!(port_label("COM9", 0), port_label("COM9", 2));
+        assert_eq!(port_label("COM19", 0), "Espressif Serial/JTAG · COM19");
+        assert!(!port_label("/dev/serial/by-id/private", 0).contains("private"));
+        assert_eq!(port_label("simulation", 0), "Simulated radar bridge");
+    }
+
+    #[test]
     fn setup_reports_bridge_and_radar_as_separate_outcomes() {
         let mut wizard = Wizard {
             expected: Some((Board::S3, "0.2.0-alpha.7".into())),
@@ -546,6 +572,9 @@ mod tests {
         assert!(wizard.health_result(reading(true, 0, Some("esp32s3"))).contains("engineering mode"));
         assert_eq!(wizard.health, Some(false));
         assert!(wizard.last_check().contains("failed"));
+        assert!(wizard.last_check().contains("heartbeat received, zero fresh"));
+        wizard.health_result(reading(false, 0, None));
+        assert!(!wizard.last_check().contains("heartbeat received"));
         assert!(wizard.health_result(reading(true, 2, Some("esp32s3"))).contains("fresh radar reports"));
         assert_eq!(wizard.source("A").verified, Some(("esp32s3".into(), "0.2.0-alpha.7".into())));
         assert!(wizard.source("B").verified.is_none());
