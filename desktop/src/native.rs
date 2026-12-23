@@ -604,7 +604,7 @@ pub struct Live {
     pub inbox: Arc<Mutex<Inbox>>,
     pub finished: Arc<AtomicBool>,
     pub stale: Duration,
-    pub screen_sleep: bool,
+    pub display_policy: &'static str,
 }
 
 fn receive_telemetry(
@@ -673,7 +673,7 @@ impl Live {
         paths: &Paths,
         prefs: &Preferences,
         stale: Duration,
-        screen_sleep: bool,
+        display_policy: &'static str,
         ctx: &egui::Context,
     ) -> Result<Self, String> {
         if SIMULATION.load(Ordering::Acquire) {
@@ -727,7 +727,7 @@ impl Live {
             inbox,
             finished,
             stale,
-            screen_sleep,
+            display_policy,
         })
     }
 

@@ -257,6 +257,26 @@ impl Profile {
             && (!prefs.overlay.is_empty() || !prefs.groups.is_empty())
     }
 
+    // Snapshot the profile used to launch/reload the agent, never an unsaved edit.
+    fn display_policy(&self, prefs: &Preferences, windows: bool) -> &'static str {
+        let selected = !prefs.overlay.is_empty() || !prefs.groups.is_empty();
+        match self.value("away_action") {
+            "os_idle" => "OS idle",
+            "system_screensaver" if !windows => "OS idle · saver requires Windows",
+            "system_screensaver" if !selected => "OS idle · select all displays for saver",
+            "system_screensaver" => "System Screensaver configured",
+            "software_shade" if !windows => "OS idle · Custom requires Windows",
+            "software_shade" if !selected => "OS idle · select a display for Custom",
+            "software_shade" => "Custom configured",
+            "sleep" if !selected => "OS idle · select all displays",
+            "sleep" if self.screen_sleep(prefs) => "Sleep & wake configured",
+            "sleep" if cfg!(target_os = "linux") && self.value("linux_experimental_dpms") != "true" =>
+                "OS idle · KWin power disabled",
+            "sleep" => "OS idle · verify USB wake route",
+            _ => "Unknown policy · check Settings",
+        }
+    }
+
     fn set(&mut self, key: &str, value: impl ToString) {
         let setting = format!("{key}={}", value.to_string());
         let mut replaced = false;
@@ -1168,7 +1188,7 @@ impl Desktop {
         drop(_writer);
         if let Some(live) = &mut self.live {
             live.control('C')?;
-            live.screen_sleep = saved.screen_sleep(&self.prefs);
+            live.display_policy = saved.display_policy(&self.prefs, cfg!(windows));
         }
         if self.prefs.lock_grace_ms != grace_ms {
             self.prefs.lock_grace_ms = grace_ms;
@@ -1429,7 +1449,7 @@ impl Desktop {
                 &self.paths,
                 &self.prefs,
                 stale,
-                actual.screen_sleep(&self.prefs),
+                actual.display_policy(&self.prefs, cfg!(windows)),
                 ctx,
             )
         })();
@@ -1643,24 +1663,9 @@ impl Desktop {
             Link::Validating => "Validating",
             _ => "None",
         };
-        let display = match self.live.as_ref() {
-            Some(_) if self.profile.value("away_action") == "software_shade" => "Software shade configured",
-            Some(live) if live.screen_sleep && reading.is_some_and(|frame| frame.display_ok) => "Sleep and wake",
-            Some(_) => "OS idle",
-            None if demo => "Simulation",
-            None => "Inactive",
-        };
         let gate = reading.and_then(|f| f.gate).map_or("—".into(), |gate| format!("Gate {gate}"));
-        let metrics = [("Sensor owner", ownership), ("Strongest gate", &gate), ("Display policy", display)];
-        if ui.available_width() >= 550. {
-            ui.columns(3, |cols| {
-                for (col, (label, value)) in cols.iter_mut().zip(metrics) { metric(col, label, value); }
-            });
-        } else {
-            ui.horizontal_wrapped(|ui| {
-                for (label, value) in metrics { ui.label(format!("{label} · {value}")); }
-            });
-        }
+        overview_metrics(ui, ownership, &gate, self.live.as_ref().map(|live| live.display_policy),
+            demo, reading.is_some_and(|frame| !frame.display_ok));
         if view {
             if let Some(reading) = reading {
                 card(ui, |ui| {
@@ -2407,11 +2412,10 @@ impl Desktop {
                     ),
                     (
                         "Display",
-                        if self.profile.screen_sleep(&self.prefs) {
-                            "Display sleep is configured. The agent checks all active outputs before requesting sleep."
-                        } else {
-                            "OS idle fallback. See display selection and USB wake-route settings."
-                        },
+                        self.live.as_ref().map_or_else(
+                            || self.profile.display_policy(&self.prefs, cfg!(windows)),
+                            |live| live.display_policy,
+                        ),
                     ),
                     (
                         "Firmware",
@@ -3890,6 +3894,24 @@ fn radar_mark(ui: &mut egui::Ui, frame: Option<Reading>) {
     ui.painter().circle_filled(center, 3., col.muted);
 }
 
+fn overview_metrics(ui: &mut egui::Ui, ownership: &str, gate: &str, policy: Option<&str>,
+                    demo: bool, display_fault: bool) {
+    let display = policy.unwrap_or(if demo { "Simulation" } else { "Inactive" });
+    let metrics = [("Sensor owner", ownership), ("Strongest gate", gate), ("Display policy", display)];
+    if ui.available_width() >= 550. {
+        ui.columns(3, |cols| {
+            for (col, (label, value)) in cols.iter_mut().zip(metrics) { metric(col, label, value); }
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            for (label, value) in metrics { ui.label(format!("{label} · {value}")); }
+        });
+    }
+    if policy.is_some() && display_fault {
+        muted(ui, "Display action unavailable · check output selection and session access.");
+    }
+}
+
 fn metric(ui: &mut egui::Ui, label: &str, value: &str) {
     card(ui, |ui| {
         muted(ui, label);
@@ -4488,6 +4510,45 @@ mod profile_tests {
         assert_eq!(old.value("animation"), "crt");
         assert_eq!(old.number("auto_lock_ms"), 16000);
         assert_eq!(old.value("keep_awake_display"), "true");
+    }
+
+    #[test]
+    fn overview_policy_row_distinguishes_configuration_from_observation() {
+        let mut profile = Profile(DEFAULT_PROFILE.into());
+        profile.set("wake_route_port", "COM7");
+        profile.set("linux_experimental_dpms", true);
+        let prefs = Preferences { port: "COM7".into(), overlay: "desk".into(), ..Default::default() };
+        for (mode, windows, selected, expected) in [
+            ("system_screensaver", true, true, "System Screensaver configured"),
+            ("system_screensaver", false, true, "OS idle · saver requires Windows"),
+            ("system_screensaver", true, false, "OS idle · select all displays for saver"),
+            ("sleep", true, true, "Sleep & wake configured"),
+            ("software_shade", true, true, "Custom configured"),
+            ("os_idle", true, true, "OS idle"),
+        ] {
+            profile.set("away_action", mode);
+            let empty = Preferences::default();
+            let label = profile.display_policy(if selected { &prefs } else { &empty }, windows);
+            for width in [420., 960.] {
+                let ctx = egui::Context::default();
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 500.))),
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        overview_metrics(ui, "Local bridge", "Gate 2", Some(label), false, true);
+                    });
+                });
+                let text: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                }).collect();
+                assert!(text.iter().any(|s| s.contains("Display policy")));
+                assert!(text.iter().any(|s| s.ends_with(expected)), "{text:?}");
+                assert!(text.iter().any(|s| s.contains("Display action unavailable")));
+            }
+        }
     }
 
     #[test]

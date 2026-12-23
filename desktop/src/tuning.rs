@@ -254,7 +254,7 @@ impl Tuning {
         let scratch = Paths::new(paths.agent.clone(), folder.path().to_owned(), true);
         std::fs::write(&scratch.profile, draft.preview_profile()).map_err(|e| e.to_string())?;
         let prefs = Preferences { port: port.into(), ..Default::default() };
-        let mut live = Live::start(&scratch, &prefs, Duration::from_millis(draft.stale), false, ctx)?;
+        let mut live = Live::start(&scratch, &prefs, Duration::from_millis(draft.stale), "Preview only", ctx)?;
         live.view(true)?;
         self.live = Some((live, folder, draft));
         self.preview_link = Some(Link::Waiting);
