@@ -25,18 +25,22 @@ public:
     }
 
     void accepted_report(std::uint32_t now) {
-        if (!receiving_) return;
+        if (!listen_for_reports()) return;
         last_report_ = now;
-        ready_ = true;
+        receiving_ = ready_ = previously_ready_ = true;
     }
 
     bool expire(std::uint32_t now) {
         if (!receiving_ || elapsed(now, last_report_) < stale_ticks_) return false;
         receiving_ = ready_ = false;
+        // Give an already-engineering radar a chance to resume on its own
+        // before issuing any commands. After a failed retry we listen again.
+        last_attempt_ = now;
         return true;
     }
 
     bool receiving() const { return receiving_; }
+    bool listen_for_reports() const { return receiving_ || previously_ready_; }
     bool ready() const { return ready_; }
 
 private:
@@ -51,6 +55,7 @@ private:
     bool attempted_ = false;
     bool receiving_ = false;
     bool ready_ = false;
+    bool previously_ready_ = false;
 };
 
 } // namespace pressense

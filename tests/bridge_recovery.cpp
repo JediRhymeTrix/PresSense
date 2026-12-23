@@ -54,7 +54,9 @@ void startup_and_failed_handshake() {
     require(recovery.receiving() && !recovery.ready(), "an ACK is not a fresh report");
     require(!recovery.expire(4899), "allow time for first usable report");
     require(recovery.expire(4900), "expire ACK with no valid radar bytes");
-    require(recovery.should_attempt(4900), "reacquire after stale startup");
+    require(!recovery.listen_for_reports() && !recovery.should_attempt(6399),
+            "startup without a proven report must not bypass the retry delay");
+    require(recovery.should_attempt(6400), "reacquire after stale startup");
 }
 
 void recover_after_basic_reports() {
@@ -72,11 +74,13 @@ void recover_after_basic_reports() {
         require(!recovery.expire(now), "do not expire before timeout");
     }
     require(recovery.expire(2700) && !recovery.ready(), "basic reports must not postpone expiry");
-    require(recovery.should_attempt(2700), "reacquire after stale reports");
+    require(recovery.listen_for_reports() && !recovery.should_attempt(4199),
+            "listen for a previously proven stream during the retry delay");
+    require(recovery.should_attempt(4200), "reacquire after stale reports");
     parser.reset();
-    recovery.finished_attempt(2850, true);
+    recovery.finished_attempt(4350, true);
     require(!recovery.ready(), "recovery ACK is not a fresh report");
-    require(ingest(engineering, 2940, parser, recovery) == 1 && recovery.ready(),
+    require(ingest(engineering, 4440, parser, recovery) == 1 && recovery.ready(),
             "ready after fresh data, with no MCU or radar reset");
 }
 
@@ -100,13 +104,46 @@ void valid_radar_and_independent_usb_lifecycle() {
     require(recovery.expire(8800), "resume recovery after actual report loss");
 }
 
+void lost_ack_and_spontaneous_resume() {
+    BridgeRecovery recovery(2500, 1500);
+    RadarParser parser;
+    recovery.finished_attempt(0, true);
+    require(ingest(engineering, 100, parser, recovery) == 1, "establish a known good epoch");
+    require(recovery.expire(2600), "stop reporting ready on a stale epoch");
+    require(recovery.listen_for_reports() && !recovery.should_attempt(2700),
+            "listen before reconfiguration");
+    require(ingest(engineering, 2800, parser, recovery) == 1 && recovery.ready()
+            && !recovery.should_attempt(4100), "spontaneous valid recovery should not reconfigure");
+
+    require(recovery.expire(5300) && recovery.should_attempt(6800), "retry when no data resumes");
+    recovery.finished_attempt(7100, false); // The final ACK did not arrive.
+    require(recovery.listen_for_reports() && !recovery.ready() && !recovery.should_attempt(8599),
+            "failed ACK preserves a chance to listen, not readiness");
+    require(ingest(basic, 7150, parser, recovery) == 0 && !recovery.ready(),
+            "basic after missing ACK is still not live engineering data");
+    require(ingest(engineering, 7200, parser, recovery) == 1 && recovery.ready()
+            && !recovery.should_attempt(8600), "fresh engineering may prove the ACK was unnecessary");
+
+    require(recovery.expire(9700) && recovery.should_attempt(11200), "repeated loss");
+    recovery.finished_attempt(11500, false);
+    require(!recovery.should_attempt(12999) && recovery.should_attempt(13000),
+            "failed attempts cannot busy-loop");
+    recovery.finished_attempt(13300, false);
+    require(!recovery.should_attempt(14799) && recovery.should_attempt(14800),
+            "backoff survives a second failure");
+    recovery.finished_attempt(15100, true);
+    require(!recovery.ready() && recovery.listen_for_reports(), "later good ACK still needs data");
+    require(ingest(engineering, 15200, parser, recovery) == 1 && recovery.ready(),
+            "later good ACK plus valid report resumes");
+}
+
 void tick_wrap() {
     constexpr auto last = std::numeric_limits<std::uint32_t>::max() - 999;
     BridgeRecovery recovery(2500, 1500);
     recovery.finished_attempt(last, true);
     recovery.accepted_report(last);
     require(!recovery.expire(1499) && recovery.ready(), "freshness survives tick wrap");
-    require(recovery.expire(1500) && recovery.should_attempt(1500), "expiry survives tick wrap");
+    require(recovery.expire(1500) && !recovery.should_attempt(2999) && recovery.should_attempt(3000), "expiry survives tick wrap");
     recovery.finished_attempt(last, false);
     require(!recovery.should_attempt(499) && recovery.should_attempt(500), "backoff survives tick wrap");
 }
@@ -116,5 +153,6 @@ int main() {
     startup_and_failed_handshake();
     recover_after_basic_reports();
     valid_radar_and_independent_usb_lifecycle();
+    lost_ack_and_spontaneous_resume();
     tick_wrap();
 }

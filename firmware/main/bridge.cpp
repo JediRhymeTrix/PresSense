@@ -175,22 +175,25 @@ extern "C" void app_main() {
     pressense::BridgeRecovery recovery(stale, backoff);
     pressense::RadarParser parser;
     std::array<std::uint8_t, 128> input{};
+    const auto configure_engineering = [&] {
+        // Do not interpret delayed or partial packets from the previous
+        // receive epoch as evidence that the new handshake succeeded.
+        parser.reset();
+        auto configured = false;
+        if (uart_flush_input(radar_port) == ESP_OK && send(0xff, config_key)) {
+            const auto engineering = send(0x62);
+            const auto ended = send(0xfe);
+            configured = engineering && ended;
+        }
+        recovery.finished_attempt(xTaskGetTickCount(), configured);
+    };
     for (;;) {
-        if (!recovery.receiving()) {
-            if (!recovery.should_attempt(xTaskGetTickCount())) {
+        if (!recovery.listen_for_reports()) {
+            if (recovery.should_attempt(xTaskGetTickCount())) {
+                configure_engineering();
+            } else {
                 vTaskDelay(read_window);
-                continue;
             }
-            // Do not interpret delayed or partial packets from the previous
-            // receive epoch as evidence that the new handshake succeeded.
-            parser.reset();
-            auto configured = false;
-            if (uart_flush_input(radar_port) == ESP_OK && send(0xff, config_key)) {
-                const auto engineering = send(0x62);
-                const auto ended = send(0xfe);
-                configured = engineering && ended;
-            }
-            recovery.finished_attempt(xTaskGetTickCount(), configured);
             continue;
         }
         const auto first = uart_read_bytes(radar_port, input.data(), 1, read_window);
@@ -216,6 +219,9 @@ extern "C" void app_main() {
         if (recovery.expire(xTaskGetTickCount())) {
             radar_ready.store(false, std::memory_order_relaxed);
         }
+        // During recovery, let fresh reports cancel the retry. The radar can
+        // be sending engineering frames even when its final ACK was lost.
+        if (recovery.should_attempt(xTaskGetTickCount())) configure_engineering();
     }
 #endif
 }
