@@ -157,10 +157,12 @@ void setting(Config& config, std::string_view key, std::string_view value) {
 
 } // namespace
 
+static Config read_config_impl(const std::filesystem::path& path, Config config, bool global);
+
 Config read_config(const std::filesystem::path& path) {
     Config defaults;
     defaults.away_action = AwayAction::os_idle;
-    return read_config(path, defaults);
+    return read_config_impl(path, defaults, true);
 }
 
 Config bind_wake_route(Config config, std::string_view current_port) {
@@ -169,12 +171,18 @@ Config bind_wake_route(Config config, std::string_view current_port) {
 }
 
 Config read_config(const std::filesystem::path& path, Config config) {
+    return read_config_impl(path, std::move(config), false);
+}
+
+static Config read_config_impl(const std::filesystem::path& path, Config config, bool global) {
     if (!std::filesystem::is_regular_file(path)) throw std::runtime_error("config must be a regular file");
     std::ifstream file(path);
     if (!file) {
         throw std::runtime_error("cannot open config");
     }
     std::unordered_set<std::string> seen;
+    calibrated::ModelFieldValues model_values{};
+    calibrated::ApprovalFields approval{};
     std::array<char, 257> line{};
     int line_number = 0;
     while (file.getline(line.data(), line.size())) {
@@ -189,7 +197,19 @@ Config read_config(const std::filesystem::path& path, Config config) {
             if (equals == text.npos || !seen.emplace(key).second) {
                 throw std::runtime_error("expected a single assignment per setting");
             }
-            setting(config, key, text.substr(equals + 1));
+            if (calibrated::recognized_calibration_key(key)) {
+                if (!global) throw std::runtime_error("calibrated model settings belong to the global profile");
+                const auto value = trim(text.substr(equals + 1));
+                const auto model = std::ranges::find(calibrated::native_model_keys, key);
+                if (model != calibrated::native_model_keys.end())
+                    model_values[static_cast<std::size_t>(model - calibrated::native_model_keys.begin())] = value;
+                else {
+                    const auto field = std::ranges::find(calibrated::approval_keys, key);
+                    approval[static_cast<std::size_t>(field - calibrated::approval_keys.begin())] = value;
+                }
+            } else {
+                setting(config, key, text.substr(equals + 1));
+            }
         } catch (const std::runtime_error& error) {
             throw std::runtime_error("config line " + std::to_string(line_number) + ": " + error.what());
         }
@@ -209,6 +229,14 @@ Config read_config(const std::filesystem::path& path, Config config) {
     }
     if (config.target == Target::distance && config.distance_opacity > config.opacity) {
         throw std::runtime_error("distance_opacity must not exceed the away opacity");
+    }
+    if (global) {
+        config.calibration = calibrated::read_profile_approval(model_values, approval,
+            {config.absence_ms, config.return_ms, 250, config.stale_ms, 1500});
+        if (config.calibration.status == calibrated::ProfileStatus::incomplete)
+            throw std::runtime_error("incomplete or invalid learned calibration settings");
+    } else {
+        config.calibration = {};
     }
     return config;
 }

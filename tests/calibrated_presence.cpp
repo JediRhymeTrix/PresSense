@@ -1,5 +1,6 @@
 #include "calibrated_native.hpp"
 #include "calibrated_health.hpp"
+#include "calibrated_profile.hpp"
 
 #include <string>
 
@@ -378,7 +379,65 @@ static void native_health_and_radar_proof() {
     CHECK(auto_route.status() == HealthProof::unsupported_route);
 }
 
+static void native_approved_attach_gate() {
+    const auto model = fitted(examples()).model.value();
+    const auto bytes = encode(model).value();
+    const auto wire = std::span(bytes);
+    ModelFieldValues fields{};
+    ApprovalFields approval{};
+    const Timing timing{1000, 80, 250, 900, 1500};
+    const auto legacy = read_profile_approval(fields, approval, timing);
+    CHECK(legacy.status == ProfileStatus::absent);
+    fields[0] = native_hex(wire.first(model_header_bytes));
+    for (std::size_t i = 0; i < classes; ++i) {
+        fields[i + 1] = native_hex(wire.subspan(model_header_bytes + i * model_pose_bytes, model_pose_bytes));
+    }
+    CHECK(read_profile_approval(fields, approval, timing).status == ProfileStatus::incomplete);
+    approval = {"guided-holdout-v1", "COM9", "esp32s3", "1.2", "1000,80,900"};
+    const auto valid = read_profile_approval(fields, approval, timing);
+    CHECK(valid.candidate);
+    approval[4] = "1000,81,900";
+    CHECK(read_profile_approval(fields, approval, timing).status == ProfileStatus::timing_changed);
+    approval[1] = "auto";
+    CHECK(read_profile_approval(fields, approval, timing).status == ProfileStatus::incomplete);
+
+    unsigned nonce_count = 0;
+    unsigned requests = 0;
+    const auto nonce = [&] {
+        ++nonce_count;
+        return std::optional{NativeLearnedAttach::Nonce{'a', '1', 'b', '2', 'c', '3', 'd', '4'}};
+    };
+    const auto writer = [&](std::span<const char, 14> request) {
+        CHECK(std::string_view(request.data(), request.size()) == "PSH? a1b2c3d4\n");
+        ++requests;
+        return true;
+    };
+    NativeLearnedAttach attach;
+    CHECK(!attach.attach(legacy, "COM9", 1, 0, nonce, writer));
+    CHECK(!attach.attach(valid, "auto", 2, 0, nonce, writer));
+    CHECK(nonce_count == 0 && requests == 0);
+    CHECK(attach.attach(valid, "COM9", 3, 10, nonce, writer));
+    CHECK(!attach.attach(valid, "COM9", 3, 10, nonce, writer));
+    CHECK(!attach.attach(valid, "COM9", 1, 10, nonce, writer));
+    CHECK(nonce_count == 1 && requests == 1 && attach.deadline() == 1510);
+    const std::string_view waiting = "PSH1 a1b2c3d4 esp32s3 1.2 waiting\n";
+    const auto wire_waiting = std::span(reinterpret_cast<const std::uint8_t*>(waiting.data()), waiting.size());
+    attach.observe(2, 12, wire_waiting);
+    CHECK(attach.deadline() == 1510);
+    attach.observe(3, 12, wire_waiting);
+    CHECK(!attach.deadline() && attach.status().find("waiting for radar data") != std::string_view::npos);
+    attach.detach();
+    CHECK(!attach.attach(valid, "COM9", 3, 13, nonce, writer));
+    CHECK(requests == 1);
+    CHECK(!attach.attach(valid, "COM9", 4, 13, nonce, [](auto) { return false; }));
+    CHECK(!attach.deadline() && attach.status().find("could not be sent") != std::string_view::npos);
+    CHECK(attach.attach(valid, "COM9", 5, 100, nonce, writer));
+    attach.tick(1600);
+    CHECK(!attach.deadline() && attach.status().find("timed out") != std::string_view::npos);
+}
+
 int main() {
+    native_approved_attach_gate();
     native_health_and_radar_proof();
     native_profile_and_transport();
     fit_and_match();

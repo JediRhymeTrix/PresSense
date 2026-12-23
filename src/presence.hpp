@@ -1,6 +1,7 @@
 #pragma once
 
 #include "camera_presence.hpp"
+#include "calibrated_profile.hpp"
 #include "effects.hpp"
 #include "presence_source.hpp"
 
@@ -53,6 +54,7 @@ struct Config {
     bool shade_blank = false;
     std::string wake_route_port;
     CameraSettings camera;
+    calibrated::ProfileApprovalResult calibration;
 };
 
 enum class State { unknown, present, pending, away };

@@ -166,6 +166,8 @@ public:
             power_.tick(now);
             camera_.reap_canceled();
             agent_.tick(now);
+            learned_probe_.tick(now);
+            trace_learned();
             trace();
             wait();
         }
@@ -179,6 +181,8 @@ private:
     void disconnect(Reason reason) {
         if (serial_.value < 0) return;
         sensor_.disconnect(linux_now(), reason);
+        learned_probe_.detach();
+        learned_status_ = {};
         serial_.reset();
         serial_id_.clear();
         publish_link();
@@ -186,6 +190,10 @@ private:
 
     void flush_samples() {
         sensor_.flush();
+        if (!learned_probe_.status().empty() && defaults_.calibration.candidate)
+            std::cerr << "PresSense calibration: bridge check cleared; rechecks on the next USB attach.\n";
+        learned_probe_.detach();
+        learned_status_ = {};
         if (serial_.value >= 0 && tcflush(serial_.value, TCIFLUSH) != 0) disconnect(Reason::disconnected);
     }
 
@@ -223,6 +231,12 @@ private:
         serial_id_ = chosen->stable.empty() ? chosen->node : chosen->stable;
         device_number_ = chosen->device_number;
         generation_ = sensor_.connect(linux_now(), serial_id_);
+        learned_probe_.attach(defaults_.calibration, port_ == "auto" ? port_ : serial_id_,
+                              generation_, linux_now(), native_health_nonce,
+                              [this](std::span<const char, 14> request) {
+                                  return try_write_health_request(serial_.value, request);
+                              });
+        trace_learned();
         bridge_.event(linux_now(), Link::attached);
         reported_device_ = false;
     }
@@ -283,13 +297,23 @@ private:
             disconnect(Reason::disconnected);
             return;
         }
-        for (auto byte : std::span(buffer).first(reading.bytes)) {
+        const auto bytes = std::span(buffer).first(reading.bytes);
+        learned_probe_.observe(generation_, linux_now(), bytes);
+        for (auto byte : bytes) {
             if (const auto sample = sensor_.decode(generation_, byte)) {
                 const auto now = linux_now();
                 agent_.observe(now, *sample);
                 bridge_.frame(now, agent_, *sample);
             }
         }
+    }
+
+    void trace_learned() {
+        const auto status = learned_probe_.status();
+        if (status == learned_status_) return;
+        learned_status_ = status;
+        if (!status.empty())
+            std::cerr << "PresSense calibration: " << status << ". Legacy behavior is active.\n";
     }
 
     void trace() {
@@ -307,6 +331,7 @@ private:
         }};
         auto next = agent_.deadline();
         earlier(next, power_.deadline());
+        earlier(next, learned_probe_.deadline());
         const auto buses = session_.buses();
         for (std::size_t index = 0; index < buses.size(); ++index) {
             auto& fd = fds[6 + index];
@@ -357,6 +382,8 @@ private:
     LinuxCameraProbe camera_;
     DisplayFleet agent_;
     SensorSession<DisplayFleet> sensor_;
+    calibrated::NativeLearnedAttach learned_probe_;
+    std::string_view learned_status_;
     Descriptor serial_;
     Descriptor signal_;
     std::shared_ptr<Controls> controls_ = std::make_shared<Controls>();
