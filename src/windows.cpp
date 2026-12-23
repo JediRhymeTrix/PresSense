@@ -537,9 +537,7 @@ struct Control {
     bool reset = false;
     bool reload = false;
     bool feature_reload = false;
-    SessionDisplay display_state = SessionDisplay::unknown;
-    bool display_off_seen = false;
-    bool display_woke = false;
+    SessionPowerEvents display_events;
     bool status = false;
     bool calibrate = false;
 
@@ -591,13 +589,7 @@ LRESULT CALLBACK control_proc(HWND window, UINT message, WPARAM wparam, LPARAM l
             if (event->PowerSetting == session_display_status) {
                 DWORD state = 0xffffffffu;
                 if (event->DataLength == sizeof(state)) std::memcpy(&state, event->Data, sizeof(state));
-                controls->display_state = state == 0 ? SessionDisplay::off : state == 1 ? SessionDisplay::on :
-                                          state == 2 ? SessionDisplay::dim : SessionDisplay::unknown;
-                if (state == 0) controls->display_off_seen = true;
-                if ((state == 1 || state == 2) && controls->display_off_seen) {
-                    controls->display_off_seen = false;
-                    controls->display_woke = true;
-                }
+                controls->display_events.observe(state);
             }
         }
         if (wparam == PBT_APMSUSPEND || wparam == PBT_APMRESUMEAUTOMATIC ||
@@ -963,7 +955,8 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
     try {
         for (;;) {
             MSG message{};
-            for (int i = 0; i < 32 && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++i) {
+            int dispatched = 0;
+            for (; dispatched < 32 && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++dispatched) {
                 if (message.message == WM_QUIT) controls.quit = true;
                 DispatchMessageW(&message);
             }
@@ -974,10 +967,11 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 return 0;
             }
             if (controls.changed_display || controls.lock_changed || controls.inactive || controls.suspended) {
-                controls.display_state = SessionDisplay::unknown;
-                controls.display_off_seen = false;
+                controls.display_events = {};
             }
-            agent.session_display(controls.display_state);
+            // A capped message batch may have left a newer power observation queued.
+            if (dispatched == 32 && PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE)) continue;
+            agent.session_display(controls.display_events.latest());
             if (controls.dismiss_shade) {
                 controls.dismiss_shade = false;
                 if (controls.reset || controls.lock_changed || controls.changed_display || controls.removed ||
@@ -991,8 +985,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 controls.acquire = true;
                 trace_state();
             }
-            if (controls.display_woke) {
-                controls.display_woke = false;
+            if (controls.display_events.take_wake()) {
                 agent.display_woke();
             }
             if (controls.changed_display) {

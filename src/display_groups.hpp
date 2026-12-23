@@ -19,6 +19,25 @@ std::vector<DisplayBinding> read_display_groups(const std::filesystem::path& pat
 Config display_config(const DisplayBinding& binding, Config defaults, bool force_reduced_motion);
 
 enum class SessionDisplay { unknown, on, dim, off };
+// Collapse a batch to its final observation. Dim does not confirm a wake.
+class SessionPowerEvents {
+public:
+    void observe(unsigned value) {
+        latest_ = value == 0 ? SessionDisplay::off : value == 1 ? SessionDisplay::on :
+                  value == 2 ? SessionDisplay::dim : SessionDisplay::unknown;
+        if (latest_ == SessionDisplay::off) saw_off_ = true;
+    }
+    SessionDisplay latest() const { return latest_; }
+    bool take_wake() {
+        if (!saw_off_ || latest_ != SessionDisplay::on) return false;
+        saw_off_ = false;
+        return true;
+    }
+private:
+    SessionDisplay latest_ = SessionDisplay::unknown;
+    bool saw_off_ = false;
+};
+
 enum class WakeCause { none, return_confirmed, early_evidence, recovery, manual };
 enum class CustomWake { none, already_on, suppressed, requested, failed };
 

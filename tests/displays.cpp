@@ -436,6 +436,42 @@ Config custom_config(bool away = false, bool returning = false) {
     return c;
 }
 
+void independent_power_notifications() {
+    SessionPowerEvents batch;
+    batch.observe(0);
+    batch.observe(2);
+    check(batch.latest() == SessionDisplay::dim && !batch.take_wake());
+    batch.observe(1);
+    check(batch.latest() == SessionDisplay::on && batch.take_wake() && !batch.take_wake());
+    batch.observe(0);
+    batch.observe(99);
+    check(batch.latest() == SessionDisplay::unknown && !batch.take_wake());
+    ScreenPower power;
+    MockDisplay display;
+    DisplayFleet desk(camera_config(false, false), display, {}, {}, false, nullptr, &power, "desk");
+    departure(desk, 0);
+    desk.observe(1100, {});
+    check(power.sleeps == 1);
+    for (unsigned raw : {0u, 1u, 0u}) batch.observe(raw);
+    desk.session_display(batch.latest());
+    if (batch.take_wake()) desk.display_woke();
+    check(batch.latest() == SessionDisplay::off);
+    desk.observe(1200, occupied());
+    check(power.wakes == 1); // Intermediate On did not silently discard owned sleep.
+
+    CustomBench os;
+    DisplayFleet overlay(custom_config(), os, {}, {}, false, nullptr, &os, "desk");
+    departure(overlay, 0);
+    overlay.observe(1100, {});
+    overlay.session_display(SessionDisplay::off);
+    for (Millis now = 2100; now < 301100; now += 1000) overlay.observe(now, {});
+    overlay.observe(301099, {});
+    check(os.events == "+");
+    overlay.tick(301100);
+    overlay.observe(301101, occupied());
+    check(os.events == "+-");
+}
+
 void custom_return_matrix() {
     for (auto status : {SessionDisplay::on, SessionDisplay::dim, SessionDisplay::off, SessionDisplay::unknown})
     for (bool accepted : {false, true})
@@ -533,6 +569,7 @@ void custom_camera() {
         DisplayFleet desk(custom_config(), os, {}, {}, false, nullptr, &os, "desk");
         departure(desk, 0);
         desk.observe(1100, {});
+        desk.session_display(SessionDisplay::off);
         os.good = false;
         desk.tick(1150);
         check(os.events == "+-" && !desk.display_ok());
@@ -959,6 +996,7 @@ int main(int argc, char** argv) {
     transient_group_and_fail_open();
     lock_grace_keeps_return_cancellable();
     camera_veto_and_cancellation();
+    independent_power_notifications();
     custom_return_matrix();
     custom_camera();
     custom_sequences();
