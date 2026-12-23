@@ -242,6 +242,9 @@ impl Tuning {
     }
 
     pub fn apply(&mut self, paths: &Paths, current: &crate::validation::Source) -> Result<String, String> {
+        if self.saved_learned() {
+            return Err("Remove the saved learned model before applying a threshold draft.".into());
+        }
         let draft = self.draft.as_ref().ok_or("Open tuning first.")?;
         if self.setup.candidate_in_draft && !self.validation.approves(draft, current) {
             return Err("Complete and accept fresh verification on this bridge for this fitted draft before Apply.".into());
@@ -266,18 +269,55 @@ impl Tuning {
         Ok(result)
     }
 
-    // Future capability handshake: launchers lacking a native learned evaluator
-    // must not persist model keys or claim this draft controls the display.
-    // A plain, successful "validate" is not evidence of this capability.
+    pub fn check_learned_support(&mut self, paths: &Paths, current: &crate::validation::Source) -> Result<(), String> {
+        if self.has_live() || self.validation.active() || native::simulation_active() {
+            return Err("Stop the preview and finish live verification before checking learned support.".into());
+        }
+        let draft = self.draft.as_ref().ok_or("Open tuning first.")?;
+        let original = self.original.as_deref().unwrap_or(native::DEFAULT_PROFILE.as_bytes());
+        let original = std::str::from_utf8(original).map_err(|e| e.to_string())?;
+        self.validation.check_learned_support(&paths.agent, original, draft, self.baseline.as_ref(), current)
+    }
+
     pub fn apply_learned(&mut self, paths: &Paths, current: &crate::validation::Source) -> Result<String, String> {
-        self.apply_learned_with(paths, current, |file, port| {
-            let result = native::output(native::command(&paths.agent).arg("validate-learned").arg(file).arg(port))
-                .map_err(|_| "The native monitor cannot confirm this learned mode. Saved settings are unchanged.".to_string())?;
-            if result.stdout != b"PS-CALIBRATION-V1 ready\n" && result.stdout != b"PS-CALIBRATION-V1 ready\r\n" {
-                return Err("The native monitor did not confirm this learned profile. Saved settings are unchanged.".into());
+        if self.validation.learned_support() != Some(true) {
+            let _ = self.validation.consume_learned(self.draft.as_ref(), current);
+            return Err("The native monitor cannot confirm this learned mode. Saved settings are unchanged.".into());
+        }
+        let mut lost_support = false;
+        let result = self.apply_learned_with(paths, current, |file, port| {
+            let capability = native::learned_capability(&paths.agent, file, port);
+            lost_support = capability.is_err();
+            capability
+        });
+        if lost_support { self.validation.mark_learned_unsupported(); }
+        result
+    }
+
+    pub fn saved_learned(&self) -> bool {
+        self.original.as_ref().and_then(|profile| std::str::from_utf8(profile).ok())
+            .is_some_and(crate::posture_holdout::has_saved_fields)
+    }
+
+    pub fn revoke_learned(&mut self, paths: &Paths) -> Result<String, String> {
+        if self.has_live() || self.validation.active() || native::simulation_active() {
+            return Err("Pause radar use before removing the saved learned model.".into());
+        }
+        if !self.saved_learned() { return Err("No learned model is saved.".into()); }
+        let original = self.original.as_deref().unwrap_or(native::DEFAULT_PROFILE.as_bytes());
+        let original = std::str::from_utf8(original).map_err(|error| error.to_string())?;
+        let replacement = crate::posture_holdout::without_saved_fields(original);
+        native::with_profile(&replacement, |file| {
+            native::output(native::command(&paths.agent).arg("validate").arg(file))?;
+            let _writer = native::profile_writer(paths)?;
+            if native::read(&paths.profile, 8192)? != self.original {
+                return Err("Another settings screen saved changes. Cancel the draft to reload before removing the model.".into());
             }
-            Ok(())
-        })
+            native::save_file(&paths.profile, replacement.as_bytes())
+        })?;
+        self.original = Some(replacement.as_bytes().to_vec());
+        self.validation.cancel();
+        Ok(replacement)
     }
 
     pub(super) fn apply_learned_with(&mut self, paths: &Paths, current: &crate::validation::Source,
@@ -303,8 +343,9 @@ impl Tuning {
             native::save_file(&paths.profile, profile.as_bytes())
         })?;
         self.original = Some(profile.as_bytes().to_vec());
-        self.baseline = self.draft.clone();
-        self.setup.candidate_in_draft = false;
+        self.baseline = Some(Draft::load(&profile));
+        // Legacy-only edits were never approved by the learned holdout. Keep
+        // them as a separate unsaved draft; do not call them applied.
         self.validation.cancel();
         Ok(profile)
     }

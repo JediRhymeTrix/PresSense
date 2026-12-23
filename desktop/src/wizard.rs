@@ -502,6 +502,13 @@ mod tests {
     }
 
     impl Wizard {
+        pub(crate) fn fixture_verified_source(&mut self, port: &str, board: &str, version: &str) {
+            assert!(!self.busy());
+            self.port = port.into();
+            self.verified = Some((board.into(), version.into()));
+            self.health = Some(true);
+        }
+
         pub(crate) fn mock_rom(&mut self, board: Board) {
             assert!(self.simulated && !self.busy());
             self.recovery_probe = Some((board, 0));

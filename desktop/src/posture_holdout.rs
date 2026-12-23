@@ -4,6 +4,42 @@ use crate::calibrated_model::{decode_report, CalibratedModel, Evaluator, ModelRo
 
 const MAX_ROWS: usize = 50_000;
 const MAX_CAPTURE_BYTES: usize = 8_000_000;
+const PROFILE_KEYS: [&str; 10] = [
+    "calibration_v1_header", "calibration_v1_sit", "calibration_v1_lean",
+    "calibration_v1_away", "calibration_v1_return", "calibration_v1_approval",
+    "calibration_v1_port", "calibration_v1_board", "calibration_v1_firmware", "calibration_v1_timing",
+];
+
+fn managed_setting(line: &str) -> bool {
+    let assignment = line.split_once('#').map_or(line, |(assignment, _)| assignment);
+    assignment.split_once('=').is_some_and(|(key, _)| PROFILE_KEYS.contains(&key.trim()))
+}
+
+pub fn has_saved_fields(profile: &str) -> bool { profile.lines().any(managed_setting) }
+
+// Learned approval is not approval of the legacy threshold-bank draft.
+pub fn write_shared_timing(draft: &crate::tuning_model::Draft, profile: &str,
+                           baseline: Option<&crate::tuning_model::Draft>) -> String {
+    use crate::tuning_model::Draft;
+    let prior = baseline.cloned().unwrap_or_else(|| Draft::load(profile));
+    let shared = Draft { absence: draft.absence, return_delay: draft.return_delay,
+                         stale: draft.stale, ..prior.clone() };
+    shared.write_into(profile, Some(&prior))
+}
+
+pub fn without_saved_fields(profile: &str) -> String {
+    let mut result = String::with_capacity(profile.len());
+    for line in profile.split_inclusive('\n') {
+        if !managed_setting(line) {
+            result.push_str(line);
+        } else if let Some((_, comment)) = line.split_once('#') {
+            result.push('#');
+            result.push_str(comment);
+        }
+    }
+    result
+}
+
 const MARKS: [&str; 6] = ["sit", "lean", "depart", "away", "approach", "return"];
 const MAX_DURATION: u64 = 30 * 60 * 1000;
 const MIN_SCORABLE_MS: u64 = 1000;
@@ -56,20 +92,9 @@ impl FrozenPosture {
             ("calibration_v1_firmware", version.clone()),
             ("calibration_v1_timing", format!("{},{},{}", draft.absence, draft.return_delay, draft.stale)),
         ]);
-        let original = draft.write_into(profile, baseline);
+        let original = write_shared_timing(draft, profile, baseline);
         let newline = if original.contains("\r\n") { "\r\n" } else { "\n" };
-        let mut result = String::with_capacity(original.len() + 1024);
-        for line in original.split_inclusive('\n') {
-            let assignment = line.split_once('#').map_or(line, |(assignment, _)| assignment);
-            let owned = assignment.split_once('=').is_some_and(|(key, _)|
-                fields.iter().any(|(name, _)| key.trim() == *name));
-            if !owned {
-                result.push_str(line);
-            } else if let Some((_, comment)) = line.split_once('#') {
-                result.push('#');
-                result.push_str(comment);
-            }
-        }
+        let mut result = without_saved_fields(&original);
         if !result.is_empty() && !result.ends_with('\n') { result.push_str(newline); }
         for (key, value) in fields {
             result.push_str(key);

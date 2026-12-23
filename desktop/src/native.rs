@@ -224,6 +224,41 @@ pub fn with_profile<T>(
     task(file.path())
 }
 
+// A bounded, opt-in capability check. Generic validate is not enough, and
+// calling this leaves the candidate in a private temporary file only. The
+// proposed native command must not actuate or alter OS display/session state.
+pub fn learned_capability(agent: &Path, profile: &Path, port: &str) -> Result<(), String> {
+    let unsupported = || "The native monitor could not confirm learned mode on this bridge. Saved settings are unchanged.".to_string();
+    if simulation_active() { return Err(unsupported()); }
+    let mut response = tempfile::tempfile().map_err(|_| unsupported())?;
+    let output = response.try_clone().map_err(|_| unsupported())?;
+    let mut child = command(agent).arg("validate-learned").arg(profile).arg(port)
+        .stdin(Stdio::null()).stdout(Stdio::from(output)).stderr(Stdio::null())
+        .spawn().map_err(|_| unsupported())?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(exit)) if exit.success() => break,
+            Ok(Some(_)) => return Err(unsupported()),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(15)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(unsupported());
+            }
+        }
+    }
+    use std::io::Seek;
+    response.rewind().map_err(|_| unsupported())?;
+    let mut reply = Vec::with_capacity(32);
+    response.take(64).read_to_end(&mut reply).map_err(|_| unsupported())?;
+    if reply == b"PS-CALIBRATION-V1 ready\n" || reply == b"PS-CALIBRATION-V1 ready\r\n" {
+        Ok(())
+    } else {
+        Err(unsupported())
+    }
+}
+
 pub fn save_profile(paths: &Paths, text: &str) -> Result<(), String> {
     let writer = profile_writer(paths)?;
     if read(&paths.profile, 8192)?.is_some() {
@@ -836,3 +871,4 @@ fn process_exit_before_replace_keeps_original_profile() {
     let _guard = profile_writer(&paths).unwrap();
     assert_eq!(fs::read(&paths.profile).unwrap(), b"previous");
 }
+

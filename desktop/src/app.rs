@@ -1628,6 +1628,9 @@ impl Desktop {
                             muted(ui, if detail.verifying == "wake" { "Camera verifying return" } else { "Camera verifying absence" });
                         }
                     }
+                    if self.profile_source.as_deref().is_some_and(crate::posture_holdout::has_saved_fields) {
+                        muted(ui, "Learned model saved · this status does not verify native activation.");
+                    }
                     if self.tuning.dirty() { muted(ui, "Tune draft unapplied. Monitoring uses saved settings."); }
                 };
                 if compact {
@@ -1864,7 +1867,7 @@ impl Desktop {
                 muted(ui, &error);
             }
             start_holdout = ui.add_enabled(can_record && !preview.offline(),
-                egui::Button::new("Verify learned draft with fresh radar (read-only)")).clicked();
+                egui::Button::new("Verify learned draft with fresh radar")).clicked();
         });
         if start_holdout {
             if let Err(error) = self.tuning.start_learned_holdout(&self.paths, source) {
@@ -1883,9 +1886,9 @@ impl Desktop {
         let learned_mode = self.tuning.validation.learned_mode();
         if !self.tuning.setup.candidate_in_draft && !learned_mode { return; }
         card(ui, |ui| {
-            ui.strong(if learned_mode { "Independent learned holdout · read-only" } else { "Independent verification" });
+            ui.strong(if learned_mode { "Independent learned holdout" } else { "Independent verification" });
             if learned_mode {
-                muted(ui, "Follow the new Sit, Lean, Away and Return cues. The recorder cannot control your display or camera. This learned review does not change or authorize Apply.");
+                muted(ui, "Follow the new Sit, Lean, Away and Return cues. The recorder cannot control your display or camera. Reviewing the results does not change your saved settings.");
             } else if self.input_demo {
                 muted(ui, "Compare a second synthetic session. This exercise cannot approve real settings.");
                 if ui.button("Review practice session").clicked() {
@@ -1933,6 +1936,7 @@ impl Desktop {
             if !validation.message.is_empty() { muted(ui, &validation.message); }
             if let Some(review) = &validation.learned_review {
                 use crate::posture_holdout::ReturnBasis;
+                ui.strong(if review.continuous_match() { "Holdout passed" } else { "Holdout did not pass" });
                 for (pose, score) in [("Sit", review.sit), ("Lean", review.lean),
                     ("Away", review.away), ("Returned and settled", review.returned)] {
                     ui.strong(pose);
@@ -2016,6 +2020,98 @@ impl Desktop {
                 if explicit && budget_error.is_none() && !can_start && self.tuning.validation.review.is_none() {
                     muted(ui, "Reconnect preview or wait for a new radar report within the draft timeout.");
                 }
+            }
+        });
+    }
+
+    fn learned_profile_actions(&mut self, ui: &mut egui::Ui) {
+        if self.tuning.validation.learned_review.is_none() && !self.tuning.saved_learned() { return; }
+        let expected_agent = self.executable.with_file_name(format!("pressense{}", std::env::consts::EXE_SUFFIX));
+        let packaged = expected_agent.canonicalize().ok().is_some_and(|expected|
+            self.paths.agent.canonicalize().ok() == Some(expected));
+        let quiet = !self.input_demo && !native::simulation_active() && self.replay.is_none()
+            && self.sim_preview.is_none() && self.live.is_none() && !self.tuning.has_live()
+            && !self.wizard.open && self.camera_task.is_none() && !self.tuning.validation.active();
+        let source = self.wizard.source(&self.prefs.port);
+        let eligible = self.tuning.draft.as_ref().is_some_and(|draft|
+            self.tuning.validation.can_confirm_learned(draft, &source));
+        card(ui, |ui| {
+            ui.strong("Learned profile");
+            if self.tuning.saved_learned() {
+                muted(ui, "A learned model is saved. Saving it does not confirm what the native monitor is using.");
+                muted(ui, "Remove it to use the threshold detector again. Other saved settings stay unchanged.");
+                if !packaged { muted(ui, "Removal requires the bundled native monitor to check the remaining profile."); }
+                else if !quiet { muted(ui, "Pause monitoring, preview and camera testing, then close radar setup to remove the model."); }
+                if ui.add_enabled(quiet && packaged, egui::Button::new("Remove saved learned model")).clicked() {
+                    let tracks = self.tuning.based_on(self.profile_source.as_deref());
+                    self.notice = match self.tuning.revoke_learned(&self.paths) {
+                        Ok(profile) => {
+                            if tracks { self.profile_source = Some(profile); }
+                            self.profile.0 = crate::posture_holdout::without_saved_fields(&self.profile.0);
+                            "Learned model removed. Your other settings are unchanged.".into()
+                        }
+                        Err(error) => error,
+                    };
+                }
+            }
+            if self.tuning.validation.learned_review.is_none() { return; }
+            if self.input_demo || self.sim_preview.is_some() || native::simulation_active() {
+                muted(ui, "Practice only. A simulated or imported recording cannot authorize a learned profile.");
+            } else if !eligible {
+                muted(ui, "Not eligible to save. Complete a passing live holdout on this exact verified bridge and draft.");
+            } else if !packaged {
+                muted(ui, "Not eligible to save. Use the native monitor bundled beside this launcher.");
+            } else if !quiet {
+                muted(ui, "Pause monitoring, preview and camera testing, then close radar setup.");
+            } else {
+                muted(ui, match self.tuning.validation.learned_support() {
+                    None => "Hardware activation has not been checked for this draft.",
+                    Some(false) => "Native learned mode is unavailable for this bridge and draft. Your settings are unchanged.",
+                    Some(true) => "Native learned mode confirmed for this bridge and exact draft. Nothing has been saved yet.",
+                });
+            }
+            let eligible = eligible && quiet && packaged;
+            if ui.add_enabled(eligible, egui::Button::new("Check learned mode support")).clicked() {
+                self.notice = match self.tuning.check_learned_support(&self.paths, &source) {
+                    Ok(()) => "Native support confirmed for this exact draft. Review and confirm before applying.".into(),
+                    Err(error) => error,
+                };
+            }
+            let ready = eligible && self.tuning.validation.learned_support() == Some(true);
+            let mut confirmed = self.tuning.validation.learned_confirmed();
+            if ui.add_enabled(ready, egui::Checkbox::new(&mut confirmed, "I reviewed the holdout and want to use this learned draft.")).changed() {
+                if confirmed {
+                    if let Some(draft) = self.tuning.draft.as_ref() {
+                        self.tuning.validation.confirm_learned(draft, &source);
+                    }
+                } else {
+                    self.tuning.validation.clear_learned_confirmation();
+                }
+            }
+            if ui.add_enabled(ready && self.tuning.validation.learned_confirmed(),
+                egui::Button::new("Apply learned draft")).clicked()
+            {
+                let tracks = self.tuning.based_on(self.profile_source.as_deref());
+                let before = self.tuning.baseline.clone();
+                let applied = self.tuning.draft.clone();
+                self.notice = match self.tuning.apply_learned(&self.paths, &source) {
+                    Ok(profile) => {
+                        if tracks { self.profile_source = Some(profile.clone()); }
+                        if let Some(draft) = applied {
+                            // Merge the radar edit and calibration fields into the current
+                            // Settings draft instead of replacing unrelated unsaved edits.
+                            let clean = crate::posture_holdout::without_saved_fields(&self.profile.0);
+                            self.profile.0 = crate::posture_holdout::write_shared_timing(&draft, &clean, before.as_ref());
+                            if !self.profile.0.ends_with('\n') { self.profile.0.push('\n'); }
+                            for line in profile.lines().filter(|line| crate::posture_holdout::has_saved_fields(line)) {
+                                self.profile.0.push_str(line);
+                                self.profile.0.push('\n');
+                            }
+                        }
+                        "Learned draft saved. Monitoring remains paused.".into()
+                    }
+                    Err(error) => error,
+                };
             }
         });
     }
@@ -2156,6 +2252,7 @@ impl Desktop {
         });
         self.posture_preview_card(ui);
         self.tuning_validation(ui, ctx);
+        self.learned_profile_actions(ui);
         card(ui, |ui| {
             let Some(draft) = self.tuning.draft.as_mut() else { return; };
             ui.strong("Radar draft");
@@ -2182,7 +2279,9 @@ impl Desktop {
                 if self.input_demo { muted(ui, "Practice only · Apply requires fresh independent radar verification."); } else if self.tuning.setup.candidate_in_draft && !verified {
                     muted(ui, "Apply is locked until you accept fresh verification for this draft.");
                 }
-                if ui.add_enabled(self.tuning.dirty() && (!self.tuning.setup.candidate_in_draft || verified) && !self.input_demo && self.live.is_none() && !self.tuning.has_live() && !self.tuning.validation.active(),
+                let learned_saved = self.tuning.saved_learned();
+                if learned_saved { muted(ui, "Remove the saved learned model to apply a separate threshold draft."); }
+                if ui.add_enabled(self.tuning.dirty() && (!self.tuning.setup.candidate_in_draft || verified) && !learned_saved && !self.input_demo && self.live.is_none() && !self.tuning.has_live() && !self.tuning.validation.active(),
                     egui::Button::new("Apply radar draft")).clicked() {
                     let old = self.tuning.baseline.clone();
                     let edit = self.tuning.draft.clone();
@@ -4155,6 +4254,97 @@ mod profile_tests {
         }).unwrap_or_else(|| panic!("missing {label}"));
         draw(Some((point, true)));
         draw(Some((point, false)));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn learned_profile_clicks_require_origin_support_and_renewed_consent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("pressense");
+        std::fs::write(&helper, concat!(
+            "#!/bin/sh\n",
+            "here=${0%/*}\n",
+            "printf '%s\\n' \"$1\" >> \"$here/calls\"\n",
+            "case \"$1\" in\n",
+            "validate-learned) [ \"$3\" = COM9 ] || exit 2; cat \"$here/reply\";;\n",
+            "validate) exit 0;;\n",
+            "*) exit 2;;\n",
+            "esac\n",
+        )).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let paths = Paths::new(helper, dir.path().join("profile"), true);
+        std::fs::create_dir_all(&paths.root).unwrap();
+        let original = "# Keep this note.\naway_action=os_idle\ncamera_master=false\nfuture_native_setting=keep-verbatim\n";
+        std::fs::write(&paths.profile, original).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Desktop::new(&ctx, paths.clone(), dir.path().join("pressense-desktop"), false, false);
+        app.tuning.load(&paths).unwrap();
+        let install = |app: &mut Desktop, origin| {
+            let (model, score, mut draft) = crate::posture_holdout::tests::learned_profile_fixture();
+            draft.hysteresis = 19;
+            draft.motion = [1; 9];
+            app.prefs.port = "COM9".into();
+            app.wizard.fixture_verified_source("COM9", "esp32s3", "0.2.0-alpha.13");
+            let source = app.wizard.source(&app.prefs.port);
+            app.tuning.draft = Some(draft.clone());
+            app.tuning.validation = crate::validation::Validation::fixture_learned_review(model, score, draft, source, origin);
+        };
+        let click = |app: &mut Desktop, label| click_control(&ctx, label, |ui, _| app.learned_profile_actions(ui));
+        let call_count = || std::fs::read_to_string(dir.path().join("calls")).unwrap_or_default().lines().count();
+        let persisted = || std::fs::read_to_string(&paths.profile).unwrap();
+        install(&mut app, false); // copied/imported score cannot invoke even a capability check
+        click(&mut app, "Check learned mode support");
+        click(&mut app, "Apply learned draft");
+        assert_eq!(call_count(), 0);
+        assert_eq!(persisted(), original);
+
+        install(&mut app, true); // injected live-origin bit is only a fixture
+        std::fs::write(dir.path().join("reply"), "generic native success, not an attestation\n").unwrap();
+        click(&mut app, "Check learned mode support");
+        assert_eq!(app.tuning.validation.learned_support(), Some(false));
+        click(&mut app, "Apply learned draft");
+        assert_eq!(call_count(), 1);
+        assert_eq!(persisted(), original);
+
+        std::fs::write(dir.path().join("reply"), "PS-CALIBRATION-V1 ready\n").unwrap();
+        click(&mut app, "Check learned mode support");
+        click(&mut app, "Apply learned draft");
+        assert_eq!(call_count(), 2, "repaints and unconfirmed clicks do not call native again");
+        assert_eq!(persisted(), original);
+        click(&mut app, "I reviewed the holdout and want to use this learned draft.");
+        assert!(app.tuning.validation.learned_confirmed());
+
+        let concurrent = format!("{original}# changed on disk\n");
+        std::fs::write(&paths.profile, &concurrent).unwrap();
+        click(&mut app, "Apply learned draft");
+        assert!(app.notice.contains("Another settings screen"), "{}", app.notice);
+        assert_eq!(persisted(), concurrent);
+        assert!(!app.tuning.validation.learned_confirmed());
+        std::fs::write(&paths.profile, original).unwrap();
+        click(&mut app, "Apply learned draft");
+        assert_eq!(call_count(), 3);
+        assert_eq!(persisted(), original);
+
+        click(&mut app, "I reviewed the holdout and want to use this learned draft.");
+        click(&mut app, "Apply learned draft");
+        let saved = persisted();
+        assert_eq!(call_count(), 4);
+        assert!(saved.contains("calibration_v1_port=COM9\n"));
+        assert!(saved.starts_with(original));
+        assert!(!saved.contains("hysteresis=19") && !saved.contains("motion=1,1,1,1,1,1,1,1,1"));
+        assert!(app.tuning.dirty(), "legacy-only changes are still a separate draft");
+        assert!(app.tuning.apply(&paths, &app.wizard.source(&app.prefs.port)).unwrap_err().contains("Remove"));
+        assert!(app.live.is_none() && !app.tuning.has_live());
+
+        click(&mut app, "Remove saved learned model");
+        assert_eq!(call_count(), 5);
+        assert!(!app.tuning.saved_learned());
+        let removed = persisted();
+        assert!(!crate::posture_holdout::has_saved_fields(&removed));
+        assert!(removed.starts_with(original));
+        assert!(removed.contains("absence_ms=1000"), "successfully saved ordinary radar timings are retained");
+        assert!(app.live.is_none() && !app.tuning.has_live());
     }
 
     #[test]

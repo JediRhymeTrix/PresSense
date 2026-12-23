@@ -140,6 +140,7 @@ pub struct Validation {
     pub learned_review: Option<crate::posture_holdout::Score>,
     learned_live_pass: bool,
     learned_confirmed: bool,
+    learned_supported: Option<bool>,
     pub accepted: bool,
     practice: bool,
     pub message: String,
@@ -268,7 +269,7 @@ impl Validation {
                 }
                 Ok(ReviewOutcome::Learned(review)) => {
                     self.message = if review.continuous_match() {
-                        "This holdout matched the frozen learned draft. This review cannot authorize Apply."
+                        "This holdout matched the frozen learned draft. Check native support to see whether it can be applied."
                     } else {
                         "The learned draft did not pass this independent recording. Review the evidence and repeat."
                     }.into();
@@ -337,6 +338,40 @@ impl Validation {
             && self.frozen.as_ref() == Some(draft) && self.learned_live_pass
             && self.frozen_learned.is_some()
             && self.learned_review.as_ref().is_some_and(crate::posture_holdout::Score::continuous_match)
+    }
+
+    pub fn learned_support(&self) -> Option<bool> { self.learned_supported }
+    pub fn mark_learned_unsupported(&mut self) {
+        self.learned_supported = Some(false);
+        self.learned_confirmed = false;
+    }
+
+
+    pub fn clear_learned_confirmation(&mut self) { self.learned_confirmed = false; }
+
+    pub fn learned_confirmed(&self) -> bool { self.learned_confirmed }
+
+    pub fn check_learned_support(&mut self, agent: &Path, profile: &str, draft: &Draft,
+                                 baseline: Option<&Draft>, source: &Source) -> Result<(), String> {
+        self.learned_confirmed = false;
+        self.learned_supported = None;
+        if !self.can_confirm_learned(draft, source) {
+            return Err("A fresh passing learned holdout on this exact bridge is required before checking native support.".into());
+        }
+        let frozen = self.frozen_learned.as_ref().ok_or("Missing frozen learned draft.")?;
+        let profile = frozen.write_profile(profile, draft, baseline, source)?;
+        if profile.len() > 8192 { return Err("The edited profile exceeds its size limit.".into()); }
+        let outcome = native::with_profile(&profile, |file| native::learned_capability(agent, file, &source.port));
+        self.learned_supported = Some(outcome.is_ok());
+        outcome
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_learned_review(frozen: crate::posture_holdout::FrozenPosture,
+        review: crate::posture_holdout::Score, draft: Draft, source: Source, inject_origin: bool,
+    ) -> Self {
+        Self { frozen: Some(draft), frozen_learned: Some(std::sync::Arc::new(frozen)),
+               learned_review: Some(review), source: Some(source), learned_live_pass: inject_origin, ..Default::default() }
     }
 
     // Separate explicit consent; accepting legacy evidence must never authorize
