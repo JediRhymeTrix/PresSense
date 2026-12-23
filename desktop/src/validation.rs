@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Child, Stdio},
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -37,7 +37,7 @@ impl Review {
 
 struct Capture {
     child: Child,
-    directory: tempfile::TempDir,
+    recording: File,
     phase: usize,
     since: Instant,
     finishing: bool,
@@ -104,12 +104,13 @@ impl Validation {
     pub fn start(&mut self, agent: &Path, port: &str, draft: Draft) -> Result<(), String> {
         if native::simulation_active() { return Err("Live capture is unavailable in simulation.".into()); }
         self.cancel();
-        let directory = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let output = File::create(directory.path().join("holdout.replay")).map_err(|e| e.to_string())?;
+        // Keep the acquisition on an anonymous handle until the recorder finishes.
+        let recording = tempfile::tempfile().map_err(|e| e.to_string())?;
+        let output = recording.try_clone().map_err(|e| e.to_string())?;
         let child = native::command(agent).args(["record", port])
             .stdout(output).stdin(Stdio::piped()).stderr(Stdio::null())
             .spawn().map_err(|e| format!("Cannot start continuous radar capture. {e}"))?;
-        self.capture = Some(Capture { child, directory, phase: 0, since: Instant::now(), finishing: false });
+        self.capture = Some(Capture { child, recording, phase: 0, since: Instant::now(), finishing: false });
         self.frozen = Some(draft);
         self.message = "Recording a fresh session. Keep seated until the timer finishes.".into();
         Ok(())
@@ -170,7 +171,7 @@ impl Validation {
             }
             _ => return,
         };
-        let Some(capture) = self.capture.take() else { return; };
+        let Some(mut capture) = self.capture.take() else { return; };
         if !status.success() || !capture.finishing {
             self.message = "Capture ended early. Check USB data, release the port, and retry a fresh session.".into();
             return;
@@ -179,7 +180,7 @@ impl Validation {
         let agent = agent.to_owned();
         let (send, receiver) = mpsc::channel();
         match std::thread::Builder::new().name("pressense-validation".into()).spawn(move || {
-            let _ = send.send(review(&agent, capture.directory.path(), &saved, &draft));
+            let _ = send.send(review(&agent, &mut capture.recording, &saved, &draft));
         }) {
             Ok(_) => {
                 self.checking = Some(receiver);
@@ -225,6 +226,19 @@ fn bounds(capture: &str) -> Result<[u64; 5], String> {
     }
     let end = capture.lines().last().and_then(|line| line.strip_prefix("# end "))
         .ok_or("Verification recording did not finish.")?.parse::<u64>().map_err(|_| "Invalid end timestamp.")?;
+    let mut rows = capture.lines().rev();
+    rows.next();
+    if rows.next() != Some(format!("{end} tick").as_str()) {
+        return Err("Verification is missing its final timing sample.".into());
+    }
+    let mut links = capture.lines().filter_map(|line| {
+        let (_, event) = line.split_once(' ')?;
+        matches!(event, "connect" | "disconnect").then_some(event)
+    });
+    if capture.lines().nth(1) != Some("0 disconnect") ||
+        links.next() != Some("disconnect") || links.next() != Some("connect") || links.next().is_some() {
+        return Err("Verification needs one uninterrupted connection. Check the USB path and retry.".into());
+    }
     starts.push(end);
     let result: [u64; 5] = starts.try_into().map_err(|_| "Verification needs all four posture labels.")?;
     if result[0] != 0 || !result.windows(2).all(|pair| pair[0] < pair[1]) {
@@ -295,12 +309,24 @@ fn replay(agent: &Path, directory: &Path, trace: &Path, profile: &Draft) -> Resu
     bounded(&output_path, MAX_CAPTURE)
 }
 
-fn review(agent: &Path, directory: &Path, saved: &Draft, draft: &Draft) -> Result<Review, String> {
-    let trace = directory.join("holdout.replay");
-    let capture = bounded(&trace, MAX_CAPTURE)?;
+fn review(agent: &Path, recording: &mut File, saved: &Draft, draft: &Draft) -> Result<Review, String> {
+    recording.rewind().map_err(|e| e.to_string())?;
+    let mut capture = String::new();
+    recording.take(MAX_CAPTURE + 1).read_to_string(&mut capture).map_err(|e| e.to_string())?;
+    if capture.len() as u64 > MAX_CAPTURE { return Err("Recording exceeds the verification limit.".into()); }
     let times = bounds(&capture)?;
-    let draft_result = evaluate(draft, times, &replay(agent, directory, &trace, draft)?)?;
-    let saved_result = evaluate(saved, times, &replay(agent, directory, &trace, saved)?)?;
+    let directory = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let trace = directory.path().join("holdout.replay");
+    fs::write(&trace, &capture).map_err(|e| e.to_string())?;
+    let check = |profile: &Draft| {
+        let states = replay(agent, directory.path(), &trace, profile)?;
+        if bounded(&trace, MAX_CAPTURE)? != capture {
+            return Err("Recording changed during verification. Start a fresh session.".into());
+        }
+        evaluate(profile, times, &states)
+    };
+    let draft_result = check(draft)?;
+    let saved_result = check(saved)?;
     Ok(Review { draft: draft_result, saved: saved_result })
 }
 
@@ -340,8 +366,10 @@ mod tests {
 
     #[test]
     fn recorder_review_rejects_missing_or_reordered_phase_labels() {
-        let complete = "# PresSense continuous holdout 1\n# label 0 sit\n# label 2000 lean\n# label 4000 away\n# label 7000 return\n9000 tick\n# end 9000\n";
+        let complete = "# PresSense continuous holdout 1\n0 disconnect\n# label 0 sit\n10 connect\n# label 2000 lean\n# label 4000 away\n# label 7000 return\n9000 tick\n# end 9000\n";
         assert_eq!(bounds(complete).unwrap(), [0, 2000, 4000, 7000, 9000]);
+        assert!(bounds(&complete.replace("10 connect", "10 connect\n30 disconnect\n31 connect")).is_err());
+        assert!(bounds(&complete.replace("9000 tick", "8999 tick")).is_err());
         assert!(bounds(&complete.replace("7000 return", "7000 away")).is_err());
         assert!(bounds(&complete.replace("# end 9000", "")).is_err());
         assert!(bounds(&complete.replace("# label 0 sit", "# SYNTHETIC QA fixture\n# label 0 sit")).is_err());

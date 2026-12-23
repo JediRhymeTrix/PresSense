@@ -40,6 +40,10 @@ impl Tuning {
         Ok(())
     }
 
+    pub fn report_age(&self, now: Instant) -> Option<Duration> {
+        self.last_sample.map(|time| now.saturating_duration_since(time))
+    }
+
     pub fn preview_label(&self) -> &'static str {
         if self.fixture_view { return "Synthetic fixture"; }
         if self.validation.active() { return "Independent verification · preview paused"; }

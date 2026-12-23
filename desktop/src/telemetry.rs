@@ -180,7 +180,25 @@ pub struct Sensor {
     pub generation: u64,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct Observation {
+    pub link: Link,
+    pub frame: Option<Frame>,
+    pub expires: Option<Instant>,
+    pub age: Option<Duration>,
+    pub detail: Option<(Instant, PresenceDetail)>,
+}
+
 impl Sensor {
+    pub fn observation(&self, now: Instant, stale: Duration) -> Observation {
+        let (link, frame, expires) = self.view(now, stale);
+        Observation {
+            link, frame, expires,
+            age: self.latest.map(|(at, _)| now.saturating_duration_since(at)),
+            detail: self.detail.filter(|_| link == Link::Tracking),
+        }
+    }
+
     pub fn accept(&mut self, now: Instant, event: Event) {
         if matches!(event, Event::Attached | Event::Resumed | Event::Held | Event::Lost) {
             self.generation = self.generation.wrapping_add(1);
@@ -336,7 +354,9 @@ pub struct Inbox {
 
 impl Inbox {
     pub fn snapshot(&self, link: Link) -> serde_json::Value {
-        serde_json::json!({"link":format!("{link:?}"), "samples":self.trace.samples,
+        let age = self.sensor.latest.map(|(at, _)| at.elapsed().as_millis());
+        serde_json::json!({"link":format!("{link:?}"), "last_engineering_report_age_ms":age,
+            "trace_active":self.trace.recording(Instant::now()), "samples":self.trace.samples,
             "losses":self.trace.losses, "events":self.trace.events})
     }
 

@@ -119,6 +119,19 @@ mod cli_tests {
 fn simulation_smoke(agent: &Path) -> Result<(), String> {
     let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
     let paths = native::Paths::new(agent.to_owned(), scratch.path().to_owned(), true);
+    let absent = scratch.path().join("no-device-helper");
+    let mut timing = native::CameraTiming::default();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    if !native::simulation_active()
+        || !native::camera_permission(&absent).contains("disabled in simulation")
+        || !native::test_camera(&absent, "fixture", 50, 50, &mut timing).contains("disabled in simulation")
+        || !native::camera_devices(&absent).err().is_some_and(|e| e.contains("disabled in simulation"))
+        || !firmware::health(&absent, "fixture", &cancel, &mut |_| {}).err()
+            .is_some_and(|e| e.contains("disabled in simulation"))
+        || !native::output(native::command(&absent).arg("record")).err().is_some_and(|e| e.contains("unavailable in simulation"))
+    {
+        return Err("Simulator device isolation failed.".into());
+    }
     let mut tuning = tuning::Tuning::default();
     native::save_profile(&paths, &format!("{}\ncamera_device={}\n", native::DEFAULT_PROFILE.lines()
         .filter(|line| !line.starts_with("camera_device=")).collect::<Vec<_>>().join("\n"), "0".repeat(64)))?;
@@ -172,10 +185,11 @@ fn smoke(paths: &native::Paths, fixture: Option<&Path>) -> Result<(), String> {
     let mut sensor = Sensor::default();
     let start = Instant::now();
     let mut seen = [false; 4];
+    let timeout = Duration::from_millis(tuning_model::Draft::load(native::DEMO_PROFILE).stale);
     for (ms, event) in native::replay(&paths.agent)? {
         let now = start + Duration::from_millis(ms);
         sensor.accept(now, event);
-        let (link, reading, _) = sensor.view(now, Duration::from_millis(500));
+        let (link, reading, _) = sensor.view(now, timeout);
         seen[0] |= link == Link::Held;
         seen[1] |= link == Link::Waiting;
         seen[2] |= reading.is_some_and(|value| value.presence == Presence::Present);
@@ -193,7 +207,6 @@ fn smoke(paths: &native::Paths, fixture: Option<&Path>) -> Result<(), String> {
     if paths.portable && paths.root.exists() {
         return Err("Expected a fresh portable self-test directory".into());
     }
-    simulation_smoke(&paths.agent)?;
     inputs::smoke(&paths.agent)?;
     diagnostics::smoke()?;
     #[cfg(target_os = "macos")]
@@ -211,7 +224,10 @@ fn smoke(paths: &native::Paths, fixture: Option<&Path>) -> Result<(), String> {
     if let Some(fixture) = fixture {
         pipe_test(fixture)?;
     }
-    Ok(())
+    // The isolation latch lasts for this process. Finish in the same mode as --demo.
+    native::isolate_simulation();
+    simulation_smoke(&paths.agent)
+
 }
 
 fn pipe_test(path: &Path) -> Result<(), String> {
@@ -345,7 +361,7 @@ fn run(args: Args) -> Result<(), String> {
     #[cfg(debug_assertions)]
     let tuning_fixture = args.tuning_fixture.as_deref().map(calibration::fixture_frames).transpose()?;
     let recording = args.recording.as_deref().map(|file| {
-        let bytes = native::read(file, 8_000_000)?.ok_or("Recording unavailable.")?;
+        let bytes = native::read_recording(file)?;
         native::recorded_replay(&paths.agent, &bytes, native::DEFAULT_PROFILE)
     }).transpose()?;
     let title = format!("PresSense · {}", app::build_label());
@@ -390,6 +406,7 @@ fn inspect_replay() -> Result<String, ()> {
         .with_file_name(format!("pressense{}", std::env::consts::EXE_SUFFIX));
     let mut inbox = telemetry::Inbox::default();
     let epoch = inbox.set_view(true).ok_or(())?;
+    let timeout = Duration::from_millis(tuning_model::Draft::load(native::DEMO_PROFILE).stale);
     let start = Instant::now();
     inbox.trace.begin(start);
     let mut now = start;
@@ -399,7 +416,7 @@ fn inspect_replay() -> Result<String, ()> {
         inbox.accept(epoch, now, event);
     }
     if inbox.trace.rows.is_empty() { return Err(()); }
-    let link = inbox.sensor.view(now, Duration::from_millis(500)).0;
+    let link = inbox.sensor.view(now, timeout).0;
     Ok(inbox.report(link, true))
 }
 

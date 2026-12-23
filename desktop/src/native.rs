@@ -158,9 +158,36 @@ pub fn save_profile(paths: &Paths, text: &str) -> Result<(), String> {
     save_file(&paths.profile, text.as_bytes())
 }
 
+pub const DEMO_PROFILE: &str = include_str!("../../tests/fixtures/fast.conf");
+
 pub fn replay(agent: &Path) -> Result<Vec<(u64, Event)>, String> {
     recorded_replay(agent, include_bytes!("../../tests/fixtures/room.replay"),
-        include_str!("../../tests/fixtures/fast.conf"))
+        DEMO_PROFILE)
+}
+
+pub fn read_recording(path: &Path) -> Result<Vec<u8>, String> {
+    // Reject directories, device nodes, named pipes and symlinks before opening them.
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| "Recording unavailable.")?;
+    if !metadata.file_type().is_file() || metadata.len() > 8_000_000 {
+        return Err("Choose a regular replay file of at most 8 MB.".into());
+    }
+    read(path, 8_000_000)?.ok_or_else(|| "Recording unavailable.".into())
+}
+
+#[test]
+fn recording_import_requires_a_bounded_regular_file() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("session.replay");
+    assert!(read_recording(root.path()).is_err());
+    fs::write(&path, b"0 tick").unwrap();
+    assert_eq!(read_recording(&path).unwrap(), b"0 tick");
+    #[cfg(unix)] {
+        let link = root.path().join("indirect");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(read_recording(&link).is_err());
+    }
+    fs::File::create(&path).unwrap().set_len(8_000_001).unwrap();
+    assert!(read_recording(&path).is_err());
 }
 
 pub fn recorded_replay(agent: &Path, data: &[u8], config: &str) -> Result<Vec<(u64, Event)>, String> {
@@ -168,7 +195,9 @@ pub fn recorded_replay(agent: &Path, data: &[u8], config: &str) -> Result<Vec<(u
         return Err("Choose a nonempty local replay of at most 8 MB and 32,768 lines.".into());
     }
     let fixture = temporary(data)?;
-    let profile = temporary(config.as_bytes())?;
+    // Replay needs only thresholds and timing, even when callers supply a full profile.
+    let safe = crate::tuning_model::Draft::load(config).preview_profile();
+    let profile = temporary(safe.as_bytes())?;
     let out = output(
         command(agent)
             .arg("replay")
@@ -241,6 +270,7 @@ pub fn discover(agent: &Path) -> Result<Vec<String>, String> {
 
 #[cfg(not(target_os = "linux"))]
 pub fn discover(_: &Path) -> Result<Vec<String>, String> {
+    if simulation_active() { return Err("Device discovery is disabled in simulation.".into()); }
     let mut list: Vec<_> = serialport::available_ports()
         .map_err(|error| format!("USB discovery failed ({:?})", error.kind))?
         .into_iter()
@@ -260,6 +290,7 @@ pub fn discover(_: &Path) -> Result<Vec<String>, String> {
 }
 
 pub fn camera_devices(agent: &Path) -> Result<Vec<(String, String)>, String> {
+    if simulation_active() { return Err("Device discovery is disabled in simulation.".into()); }
     let out = command(agent)
         .arg("cameras")
         .output()
@@ -294,6 +325,7 @@ fn camera_denied() -> &'static str {
 }
 
 pub fn camera_permission(agent: &Path) -> String {
+    if simulation_active() { return "Camera access is disabled in simulation.".into(); }
     if cfg!(windows) {
         return match command(agent).arg("camera-permission").status() {
             Ok(status) if status.success() => {
@@ -400,6 +432,7 @@ fn timing_snapshot_filters_device_text_and_outcomes() {
 }
 
 pub fn test_camera(agent: &Path, device: &str, sleep: u64, wake: u64, _timing: &mut CameraTiming) -> String {
+    if simulation_active() { return "Camera access is disabled in simulation.".into(); }
     let start = Instant::now();
     #[cfg(not(windows))]
     let run = |level: u64| {

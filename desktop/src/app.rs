@@ -10,7 +10,7 @@ use crate::{
     native::{self, Live, Paths, Preferences, DEFAULT_PROFILE},
     platform::{self, Action, Tray, WindowRoute},
     shortcuts::{self, Shortcuts},
-    telemetry::{Event, Frame as Reading, Link, Presence, Sensor, View},
+    telemetry::{Event, Frame as Reading, Link, Observation, Presence, Sensor, View},
     tuning::Tuning,
     tuning_model::Draft,
     updates::{self, Candidate, Channel},
@@ -189,9 +189,15 @@ impl Page {
 
 struct Replay {
     timeline: Vec<(u64, Event)>,
+    stale: Duration,
     start: Instant,
     cursor: usize,
     sensor: Sensor,
+}
+
+fn replay_timeout(local: bool) -> Duration {
+    let profile = if local { DEFAULT_PROFILE } else { native::DEMO_PROFILE };
+    Duration::from_millis(Draft::load(profile).stale)
 }
 
 impl Replay {
@@ -1342,6 +1348,7 @@ impl Desktop {
             Ok(timeline) => {
                 self.replay = Some(Replay {
                     timeline,
+                    stale: replay_timeout(self.recording.is_some()),
                     start: Instant::now(),
                     cursor: 0,
                     sensor: Sensor::default(),
@@ -1478,16 +1485,16 @@ impl Desktop {
         view
     }
 
-    fn status(&self, now: Instant) -> (Link, Option<Reading>, Option<Instant>) {
+    fn status(&self, now: Instant) -> Observation {
         if let Some(live) = &self.live {
             if let Ok(inbox) = live.inbox.lock() {
-                return inbox.sensor.view(now, live.stale);
+                return inbox.sensor.observation(now, live.stale);
             }
         }
         if let Some(replay) = &self.replay {
-            return replay.sensor.view(now, Duration::from_millis(500));
+            return replay.sensor.observation(now, replay.stale);
         }
-        (Link::Waiting, None, None)
+        Observation::default()
     }
 
     fn overview(
@@ -1495,14 +1502,12 @@ impl Desktop {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         view: bool,
-        link: Link,
-        reading: Option<Reading>,
+        observation: Observation,
     ) {
+        let Observation { link, frame: reading, age, detail, .. } = observation;
         ui.heading(RichText::new("Presence overview").size(30.));
         let demo = self.replay.is_some();
-        let detail = if view && link == Link::Tracking && !self.prefs.paused {
-            self.live.as_ref().and_then(|live| live.inbox.lock().ok()?.sensor.detail).or_else(|| self.replay.as_ref()?.sensor.detail)
-        } else { None };
+        let detail = detail.filter(|_| view && (demo || !self.prefs.paused));
         let (title, reason, next) = match (link, reading.map(|r| r.presence)) {
             _ if self.prefs.paused && self.live.is_some() =>
                 ("Paused", "Presence actions are suspended.", "Resume when you’re ready."),
@@ -1535,6 +1540,18 @@ impl Desktop {
                     ui.label(RichText::new(title).size(if compact { 31. } else { 40. }).strong());
                     muted(ui, reason);
                     ui.label(RichText::new(next).strong());
+                    if view && (demo || self.live.is_some() && !self.prefs.paused) {
+                        if let Some(age) = age {
+                            let age_label = if link == Link::Stale {
+                                format!("stale · at least {} ms ago", age.as_millis())
+                            } else {
+                                format!("fresh · {} ms ago", age.as_millis())
+                            };
+                            muted(ui, &format!("Engineering report · {age_label}"));
+                        } else if link != Link::Held {
+                            muted(ui, "Waiting for engineering reports");
+                        }
+                    }
                     if let Some((received, detail)) = detail {
                         muted(ui, match detail.reason {
                             "motion" => "Evidence: motion gate",
@@ -1673,6 +1690,9 @@ impl Desktop {
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(if self.sim_preview.is_some() { "Synthetic practice" } else { self.tuning.preview_label() });
+                if let Some(age) = self.tuning.report_age(now) {
+                    muted(ui, &format!("Engineering sample · {} ms ago", age.as_millis()));
+                }
                 if self.tuning.setup.candidate_in_draft {
                     let accepted = self.tuning.draft.as_ref().is_some_and(|draft| self.tuning.validation.approves(draft));
                     muted(ui, if accepted { "Fitted draft · verification accepted" } else { "Fitted draft loaded · Apply locked" });
@@ -3652,18 +3672,25 @@ impl eframe::App for Desktop {
             ctx.request_repaint_after(self.sim_preview.unwrap_or(now).saturating_duration_since(now));
         }
         if let Err(error) = self.tuning.poll(ctx, now) { self.notice = error.into(); }
-        let (link, reading, expires) = if view.active() {
+        let observation = if view.active() {
             if let Some(replay) = &mut self.replay {
                 ctx.request_repaint_after(replay.tick(now));
             }
             self.status(now)
         } else {
-            (Link::Waiting, None, None)
+            Observation::default()
         };
-        if let Some(expires) = expires.filter(|deadline| *deadline > now) {
+        if let Some(expires) = observation.expires.filter(|deadline| *deadline > now) {
             ctx.request_repaint_after(expires - now);
         }
 
+        self.draw_workspace(ctx, now, view.active(), observation);
+        self.sync_view(ctx);
+    }
+}
+
+impl Desktop {
+    fn draw_workspace(&mut self, ctx: &egui::Context, now: Instant, active: bool, observation: Observation) {
         if self.input_demo {
             egui::TopBottomPanel::top("simulation").show(ctx, |ui| {
                 ui.strong(if self.recording.is_some() { "SIMULATION · Local replay · Temporary profile" }
@@ -3690,7 +3717,7 @@ impl eframe::App for Desktop {
                 egui::ScrollArea::vertical()
                     .id_salt(self.page.label())
                     .show(ui, |ui| match self.page {
-                        Page::Live => self.overview(ui, ctx, view.active(), link, reading),
+                        Page::Live => self.overview(ui, ctx, active, observation),
                         Page::Tune => self.tune(ui, ctx),
                         Page::Effects => self.effects(ui, ctx),
                         Page::Devices => self.devices(ui, ctx),
@@ -3698,7 +3725,6 @@ impl eframe::App for Desktop {
                         Page::Settings => self.settings(ui, ctx),
                     });
             });
-        self.sync_view(ctx);
     }
 }
 
@@ -4033,6 +4059,91 @@ mod profile_tests {
     }
 
     #[test]
+    fn replay_expires_on_the_native_profile_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path().join("absent"), temp.path().join("empty"), true);
+        let ctx = egui::Context::default();
+        let mut app = Desktop::new(&ctx, paths, PathBuf::new(), true, false);
+        let start = Instant::now();
+        let sample = Event::Sample(Reading { presence: Presence::Present, gate: Some(2),
+            display_ok: false, motion: [33; 9], still: [10; 9] });
+        let timeline = vec![(0, Event::Attached), (0, sample), (1000, Event::Lost)];
+        let mut sensor = Sensor::default();
+        sensor.accept(start, Event::Attached);
+        sensor.accept(start, sample);
+        app.replay = Some(Replay { timeline: timeline.clone(), start, cursor: 2, sensor, stale: replay_timeout(false) });
+        for (local, profile) in [(false, include_str!("../../tests/fixtures/fast.conf")), (true, DEFAULT_PROFILE)] {
+            app.recording = local.then(|| timeline.clone());
+            app.replay.as_mut().unwrap().stale = replay_timeout(local);
+            let limit = Duration::from_millis(Draft::load(profile).stale);
+            assert_eq!(app.status(start + limit - Duration::from_millis(1)).link, Link::Tracking);
+            let stale = app.status(start + limit);
+            assert_eq!(stale.link, Link::Stale);
+            assert_eq!(stale.age, Some(limit));
+            assert!(stale.frame.is_none() && stale.detail.is_none());
+        }
+    }
+
+    #[test]
+    fn offscreen_workspace_uses_real_navigation_and_expiring_engineering_evidence() {
+        use egui::{Event as Input, Modifiers, PointerButton, Pos2};
+        let temp = tempfile::tempdir().unwrap();
+        for width in [482., 1060.] {
+            let ctx = egui::Context::default();
+            let paths = Paths::new(temp.path().join("absent"), temp.path().join("empty"), true);
+            let mut app = Desktop::new(&ctx, paths, PathBuf::new(), true, false);
+            let start = Instant::now();
+            let mut sensor = Sensor::default();
+            for line in ["PS2 1 0 attached", "PS2 1 0 frame present 2 1 0 4 90 0 0 0 0 0 0 0 0 70 0 0 0 0 0 0",
+                "PS2 1 0 detail motion none 0 none"] {
+                sensor.accept(start, crate::telemetry::parse(line.as_bytes()).unwrap().2);
+            }
+            app.replay = Some(Replay { timeline: vec![], start, cursor: 0, sensor, stale: replay_timeout(false) });
+            let draw = |app: &mut Desktop, ms, pointer: Option<(Pos2, bool)>| {
+                let now = start + Duration::from_millis(ms);
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 720.))),
+                    ..Default::default()
+                };
+                if let Some((pos, pressed)) = pointer {
+                    input.events.push(Input::PointerMoved(pos));
+                    input.events.push(Input::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE });
+                }
+                let observation = app.status(now);
+                let output = ctx.run(input, |ctx| app.draw_workspace(ctx, now, true, observation));
+                let mut visible = Vec::new();
+                for shape in &output.shapes {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                        if shape.clip_rect.contains(rect.center()) {
+                            visible.push((text.galley.text().to_owned(), rect.center()));
+                        }
+                    }
+                }
+                assert!(!ctx.tessellate(output.shapes, output.pixels_per_point).is_empty());
+                visible
+            };
+            draw(&mut app, 0, None);
+            let fresh = draw(&mut app, 100, None);
+            assert!(fresh.iter().any(|(s, _)| s.contains("fresh · 100 ms ago")), "{fresh:?}");
+            assert!(fresh.iter().any(|(s, _)| s.contains("Evidence: motion gate")));
+            let stale = draw(&mut app, 400, None);
+            assert!(stale.iter().any(|(s, _)| s == "Signal lost"));
+            assert!(!stale.iter().any(|(s, _)| s.contains("Evidence: motion gate")));
+            let (_, pos) = stale.iter().find(|(label, _)| label == "Tune").unwrap();
+            draw(&mut app, 410, Some((*pos, true)));
+            draw(&mut app, 420, Some((*pos, false)));
+            assert!(app.page == Page::Tune);
+            let tune = draw(&mut app, 430, None);
+            for name in ["Saved ·", "Draft ·", "SIMULATION"] {
+                assert!(tune.iter().any(|(s, _)| s.starts_with(name)), "{tune:?}");
+            }
+            assert!(app.live.is_none() && app.camera_task.is_none() && app.input_task.is_none());
+            assert!(!app.paths.root.exists());
+        }
+    }
+
+    #[test]
     fn first_run_page_matrix() {
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths::new(temp.path().join("no-agent"), temp.path().join("empty"), true);
@@ -4048,7 +4159,7 @@ mod profile_tests {
                 let output = ctx.run(input, |ctx| {
                     app.navigation(ctx, width < 760.);
                     egui::CentralPanel::default().show(ctx, |ui| match page {
-                        Page::Live => app.overview(ui, ctx, true, Link::Waiting, None),
+                        Page::Live => app.overview(ui, ctx, true, Observation::default()),
                         Page::Settings => app.settings(ui, ctx),
                         Page::Devices => app.devices(ui, ctx),
                         Page::Monitors => app.monitors(ui, ctx),

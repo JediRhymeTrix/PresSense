@@ -162,6 +162,7 @@ fn request(
     cancel: &AtomicBool,
     mut report: Option<&mut dyn FnMut(&str)>,
 ) -> Result<Observed, String> {
+    if crate::native::simulation_active() { return Err("Firmware access is disabled in simulation.".into()); }
     let mut helper = tempfile::Builder::new().suffix(".py").tempfile()
         .map_err(|_| "Could not stage the firmware helper.")?;
     helper.write_all(include_bytes!("../../tools/firmware/pressense_flash.py"))
