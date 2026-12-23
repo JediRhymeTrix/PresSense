@@ -22,7 +22,7 @@ For Plasma, **Find cameras** reads udev's USB capture metadata without opening a
 | --- | --- | --- |
 | Person | Veto this sleep. With continuing fresh radar absence, try once more after 15 seconds. A second person result hands timing to OS idle. | Wake immediately on the confirmed radar return. |
 | No person | Proceed with configured display sleep. | Veto radar wake until a fresh confirmed absence and return. Ordinary input can wake immediately. |
-| Dark, uncertain, denied, busy, missing, timeout, unavailable or rate limited | Leave display timing to OS idle. | Fall back to confirmed radar return. |
+| Dark, uncertain, denied, busy, missing, timeout, unavailable or rate limited | Leave display timing to the qualified radar policy. | Fall back to confirmed radar return. |
 
 OS idle uses your configured display timeout. PresSense does not hold a camera-based idle assertion after a veto. A failed or unusable check applies a 20-second camera backoff. Checks are ordinarily separated by at least three seconds. A changed radar decision, an obsolete session, USB handoff, pause and external display wake cancel pending work. Continued radar presence and momentary gaps never clear a no-person wake veto. The display keep-awake request is deferred while PresSense owns a sleeping display, so it cannot bypass verification. Ordinary keyboard and mouse wake continue to work. Auto-lock and sign-in remain independent.
 
@@ -72,3 +72,7 @@ cmake --build build --parallel
 ```
 
 The synthetic self-test exercises padded YUYV frames through real inference and verifies dark-frame rejection, exact device selection, and distinct errors without opening a camera. The process test checks cancellation, a fresh run after cancellation and absence of a resident child descriptor at idle. The physical camera indicator, busy access, exposure behavior and cold-start latency still require on-device testing.
+
+## Verification availability
+
+An unavailable, inconclusive, denied, busy, timed-out or unusable camera check yields to the existing qualified radar action. Display-route, session and output safeguards still apply. A valid person can defer sleep. A valid clear result can veto a radar-triggered wake. A manual camera test only diagnoses. Windows manual diagnostics can report redacted counts in the order reports received, dark reports, usable dim reports and accepted stable reports. Images and device names are excluded. A finding of persistently dark video can indicate a closed shutter or a dark scene.

@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod brand;
 mod diagnostics;
 mod inputs;
 mod native;
@@ -9,6 +10,9 @@ mod shortcuts;
 mod setup_runtime;
 mod wizard;
 mod telemetry;
+mod tuning;
+#[path = "../tuning/src/model.rs"]
+mod tuning_model;
 mod updates;
 mod firmware;
 
@@ -259,34 +263,37 @@ fn run(args: Args) -> Result<(), String> {
             .to_path_buf(),
     };
     let paths = native::Paths::new(agent, root, portable);
-    if args.tune {
-        return native::open_tuning(&paths, &executable);
-    }
     if args.test {
         return smoke(&paths, args.fixture.as_deref());
     }
     if args.setup_test {
         return wizard::packaged_smoke(&executable, &paths.root);
     }
+    let title = format!("PresSense · {}", app::build_label());
+    let icon = egui::IconData { rgba: brand::render(32, [151, 239, 193], false, true), width: 32, height: 32 };
     let window = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([980., 700.])
+            .with_icon(icon)
+            .with_inner_size([1060., 760.])
             .with_min_inner_size([480., 450.]),
         renderer: eframe::Renderer::Glow,
         centered: true,
         ..Default::default()
     };
     eframe::run_native(
-        "PresSense",
+        &title,
         window,
         Box::new(move |cc| {
-            Ok(Box::new(app::Desktop::new(
+            let mut app = app::Desktop::new(
                 &cc.egui_ctx,
                 paths,
                 executable,
                 args.demo,
                 args.background,
-            )))
+            );
+            app.bind_root(cc);
+            if args.tune { app.open_tuning(); }
+            Ok(Box::new(app))
         }),
     )
     .map_err(|error| error.to_string())

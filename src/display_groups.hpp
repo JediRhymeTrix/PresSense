@@ -25,6 +25,7 @@ public:
     virtual bool supports_sleep(std::span<const std::string> selected) const = 0;
     virtual bool sleep_displays() = 0;
     virtual bool wake_displays() = 0;
+    virtual bool supports_software_shade() const { return false; }
 };
 
 // The platform adapters reject ambiguous identities before calling this helper.
@@ -55,6 +56,8 @@ public:
     void controls(Millis now, const Config& config);
     std::optional<Millis> deadline() const;
     bool display_ok() const;
+    bool software_shading() const { return shade_until_.has_value(); }
+    void dismiss_software_shade(Millis now);
     bool paused() const { return primary_.paused(); }
     const Presence& presence() const { return primary_.presence(); }
 
@@ -88,6 +91,7 @@ private:
     bool wake_vetoed_ = false;
     bool fallback_ = false;
     bool backend_failed_ = false;
+    std::optional<Millis> shade_until_;
 };
 
 } // namespace pressense

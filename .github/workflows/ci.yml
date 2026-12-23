@@ -86,6 +86,8 @@ jobs:
         run: cargo test --locked
       - name: Build Rust desktop
         working-directory: desktop
+        env:
+          PRESSENSE_BUILD_ID: ${{ github.sha }}
         run: cargo build --locked --release
       - name: Test the Windows bench harness offline
         if: runner.os == 'Windows'
@@ -100,23 +102,10 @@ jobs:
             Get-ChildItem build/bench-regression -Filter '*.txt' | Get-Content
             exit $status
           }
-      - name: Build and test the GPUI tuning companion
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/ui/') && runner.os != 'Linux'
-        shell: pwsh
-        env:
-          CARGO_PROFILE_DEV_DEBUG: "0"
-          CARGO_INCREMENTAL: "0"
-        run: |
-          rustup toolchain install 1.100.1 --profile minimal
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +1.100.1 test --locked --manifest-path desktop/tuning/Cargo.toml
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +1.100.1 build --locked --release --manifest-path desktop/tuning/Cargo.toml
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Package and smoke-test extracted desktop
         shell: pwsh
         env:
-          INCLUDE_TUNING: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/ui/') && runner.os != 'Linux' }}
+          UI_PREVIEW: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/ui/') }}
         run: |
           $nativeDir = if ($IsWindows) { "build/Release" } else { "build" }
           $ext = if ($IsWindows) { ".exe" } else { "" }
@@ -128,12 +117,6 @@ jobs:
           Copy-Item "$nativeDir/pressense$ext", "desktop/target/release/pressense-desktop$ext", "config.example.conf", "docs/START-HERE.md", "docs/compatibility.md", "docs/FIRMWARE-START-HERE.md" $package
           Copy-Item "build/desktop-setup" -Destination "$package/setup" -Recurse
           if ($env:INCLUDE_TUNING -eq 'true') {
-            if ($IsWindows) {
-              New-Item -ItemType Directory "$package/support" | Out-Null
-              Copy-Item "desktop/tuning/target/release/pressense-tune.exe" "$package/support/"
-            } else {
-              Copy-Item "desktop/tuning/target/release/pressense-tune" "$package/"
-            }
             New-Item -ItemType Directory "$package/qa" | Out-Null
             Copy-Item "docs/desktop-tuning.md" "$package/"
             Copy-Item "docs/qa/ui-combined-acceptance.md" "$package/qa/"
@@ -218,24 +201,7 @@ jobs:
             }
             $digest = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
             "$digest  $archive" | Set-Content -Encoding ascii "UI-PREVIEW-SHA256SUMS.txt"
-            if ($IsWindows) {
-              $tune = Join-Path $extracted "PresSense-portable/support/pressense-tune.exe"
-              $native = $packagedAgent
-            } else {
-              $app = Join-Path $extracted "PresSense-portable/PresSense.app"
-              codesign --verify --deep --strict $app
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-              $tune = Join-Path $app "Contents/MacOS/pressense-tune"
-              $native = Join-Path $app "Contents/MacOS/pressense"
-            }
-            $report = Join-Path $PWD "build/tuning-smoke.log"
-            $errors = Join-Path $PWD "build/tuning-smoke.err"
-            $test = Start-Process -FilePath $tune -ArgumentList "--native `"$native`" --self-test" -Wait -PassThru -RedirectStandardOutput $report -RedirectStandardError $errors
-            Get-Content $report, $errors
-            if ($test.ExitCode -ne 0) { exit $test.ExitCode }
-            if (-not (Select-String -Path $report -SimpleMatch "guided stages and portable profile apply passed")) {
-              throw "The tuning companion did not confirm its public-entry-point smoke test"
-            }
+
           }
       - name: Retain verified portable build
         if: github.event_name != 'pull_request'

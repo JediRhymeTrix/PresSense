@@ -1,5 +1,7 @@
 # PresSense
 
+![PresSense radar sweep](docs/media/pressense-mark.svg)
+
 **Step away and your displays can sleep. Come back and they wake.** PresSense uses a USB desk radar to run display and idle actions locally on Windows, macOS, and KDE Plasma Wayland. Display sleep requires every active output to be selected and a verified USB wake route.
 
 [**Download v0.2.0-alpha.12**](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.12) · [Quick start](#quick-start) · [Board and platform compatibility](docs/compatibility.md) · [Build status](https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml) · [Changelog](CHANGELOG.md)
@@ -27,7 +29,7 @@ Start a new sensor build with the **ESP32-S3 Super Mini** and an **LD2410C**. Us
    ./pressense-desktop --demo
    ```
 
-3. In **Live telemetry**, try the built-in replay. To set up hardware, launch the app normally and select **Devices & updates → Set up & validate radar**. The wizard identifies your board, prepares its own flashing tools, offers matching firmware and checks the bridge and radar separately. [Setup guide](docs/FIRMWARE-START-HERE.md) · [Board wiring](docs/compatibility.md#wire-and-power-the-radar)
+3. In **Presence overview**, try the built-in replay. Open **Tune presence** to rehearse sit, lean, away and return in the same window. To set up hardware, launch the app normally and select **Devices & updates → Set up & validate radar**. The wizard identifies your board, prepares its own flashing tools, offers matching firmware and checks the bridge and radar separately. [Setup guide](docs/FIRMWARE-START-HERE.md) · [Board wiring](docs/compatibility.md#wire-and-power-the-radar)
 
 Use `--portable ./profile` if you want settings beside the extracted app. Portable mode disables login-launch changes. Packages are unsigned and distributed only inside this private repository.
 
@@ -61,7 +63,7 @@ Linux setup, runtime dependencies and camera scope are documented in the [Plasma
 
 Radar processing stays local. Live telemetry uses one volatile sample, with no reading history or external transmission. A USB interruption, stale data, loss of ownership, or pause clears a transition and requests wake if PresSense put the displays to sleep. Each host uses an independent local profile. The [hardware guide](docs/hardware.md) covers radar Bluetooth commissioning and KVM handoff.
 
-- [Private UI preview and guided tuning](docs/desktop-tuning.md) · [Combined acceptance matrix](docs/qa/ui-combined-acceptance.md)
+- [Desktop workspace and guided tuning](docs/desktop-tuning.md) · [Combined acceptance matrix](docs/qa/ui-combined-acceptance.md)
 - [Start here and troubleshoot](docs/START-HERE.md) · [Desktop controls](docs/desktop.md) · [Multiple displays](docs/display-groups.md)
 - [Build from source and verify](docs/getting-started.md#build-and-test-the-desktop) · [Architecture](docs/architecture.md) · [Validation and hardware checklist](docs/validation.md)
 - [Release process](docs/releases.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Private security reports](SECURITY.md)

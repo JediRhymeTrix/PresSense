@@ -17,7 +17,7 @@ namespace pressense {
 using Thresholds = std::array<int, gate_count>;
 
 enum class Target { fixed, distance };
-enum class AwayAction { sleep, os_idle };
+enum class AwayAction { sleep, os_idle, software_shade };
 
 struct PowerPolicy {
     bool display = false;
@@ -49,6 +49,8 @@ struct Config {
     PowerPolicy power;
     bool linux_experimental_dpms = false;
     AwayAction away_action = AwayAction::sleep;
+    bool shade_dismiss_input = true;
+    bool shade_blank = false;
     std::string wake_route_port;
     CameraSettings camera;
 };

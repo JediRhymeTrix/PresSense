@@ -8,23 +8,56 @@ use eframe::egui::{self, Color32, Frame, RichText, Sense, Stroke, Vec2};
 use crate::{
     inputs::{self, Targets},
     native::{self, Live, Paths, Preferences, DEFAULT_PROFILE},
-    platform::{self, Action, Tray},
+    platform::{self, Action, Tray, WindowRoute},
     shortcuts::{self, Shortcuts},
     telemetry::{Event, Frame as Reading, Link, Presence, Sensor, View},
+    tuning::Tuning,
+    tuning_model::{Draft, Step},
     updates::{self, Candidate, Channel},
 };
 
-const BACK: Color32 = Color32::from_rgb(16, 20, 27);
-const PANEL: Color32 = Color32::from_rgb(24, 30, 40);
-const BORDER: Color32 = Color32::from_rgb(43, 53, 67);
-const TEXT: Color32 = Color32::from_rgb(235, 240, 245);
-const MUTED: Color32 = Color32::from_rgb(165, 182, 200);
-const MINT: Color32 = Color32::from_rgb(123, 228, 198);
-const AMBER: Color32 = Color32::from_rgb(249, 196, 122);
+struct Palette {
+    back: Color32,
+    panel: Color32,
+    border: Color32,
+    text: Color32,
+    muted: Color32,
+    mint: Color32,
+    amber: Color32,
+    hero: Color32,
+}
+
+fn palette(dark: bool) -> Palette {
+    let rgb = Color32::from_rgb;
+    if dark {
+        Palette {
+            back: rgb(15, 22, 23), panel: rgb(23, 33, 34), border: rgb(49, 68, 68),
+            text: rgb(244, 249, 244), muted: rgb(165, 187, 182), mint: rgb(139, 228, 183),
+            amber: rgb(255, 200, 116), hero: rgb(25, 57, 51),
+        }
+    } else {
+        Palette {
+            back: rgb(238, 244, 239), panel: rgb(251, 253, 249), border: rgb(188, 205, 194),
+            text: rgb(23, 43, 35), muted: rgb(73, 97, 86), mint: rgb(19, 94, 64),
+            amber: rgb(113, 64, 8), hero: rgb(215, 240, 225),
+        }
+    }
+}
+
+fn colors(ui: &egui::Ui) -> Palette {
+    palette(ui.visuals().dark_mode)
+}
+
+pub fn build_label() -> String {
+    let identity = option_env!("PRESSENSE_BUILD_ID").unwrap_or("local");
+    let short: String = identity.chars().take(12).collect();
+    format!("{} · Workspace {short}", env!("CARGO_PKG_VERSION"))
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Page {
     Live,
+    Tune,
     Effects,
     Devices,
     Monitors,
@@ -32,11 +65,12 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Self; 5] = [Self::Live, Self::Effects, Self::Devices, Self::Monitors, Self::Settings];
+    const ALL: [Self; 6] = [Self::Live, Self::Tune, Self::Devices, Self::Monitors, Self::Effects, Self::Settings];
 
     fn navigation_label(self) -> &'static str {
         match self {
-            Self::Live => "Live",
+            Self::Live => "Overview",
+            Self::Tune => "Tune",
             Self::Devices => "Devices",
             Self::Monitors => "Monitors",
             other => other.label(),
@@ -45,7 +79,8 @@ impl Page {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Live => "Live telemetry",
+            Self::Live => "Presence overview",
+            Self::Tune => "Tune presence",
             Self::Effects => "Effects",
             Self::Devices => "Devices & updates",
             Self::Monitors => "Monitor tools",
@@ -179,7 +214,8 @@ enum CameraSetupResult {
 pub struct Desktop {
     paths: Paths,
     executable: PathBuf,
-    tuning_available: bool,
+    tuning: Tuning,
+    theme_light: bool,
     prefs: Preferences,
     shortcut_draft: std::collections::BTreeMap<String, String>,
     profile: Profile,
@@ -191,6 +227,7 @@ pub struct Desktop {
     displays: String,
     tray: Option<Tray>,
     tray_rx: mpsc::Receiver<Action>,
+    window_route: WindowRoute,
     action_tx: mpsc::Sender<Action>,
     registered_keys: Option<Shortcuts>,
     active_keys: std::collections::BTreeMap<String, String>,
@@ -206,19 +243,21 @@ pub struct Desktop {
     input_demo: bool,
     discovery: inputs::Discovery,
     input_report: String,
+    monitor_timing: String,
     cameras: Vec<(String, String)>,
     camera_timing: Option<native::CameraTiming>,
     sharing: Option<crate::diagnostics::Share>,
     camera_task: Option<mpsc::Receiver<CameraSetupResult>>,
     jump_to_camera: bool,
-    feedback_until: Option<Instant>,
     hidden: bool,
+    feedback_until: Option<Instant>,
     closing: bool,
     login: bool,
     notice: String,
     preview: Vec<Vec<Vec<u8>>>,
     preview_index: usize,
     playing: Option<Instant>,
+    shade_demo: bool,
     doctor: bool,
     platform_report: String,
     feed: String,
@@ -229,7 +268,8 @@ pub struct Desktop {
     wizard: Wizard,
 }
 
-fn theme(ctx: &egui::Context) {
+fn theme(ctx: &egui::Context, light: bool) {
+    let colors = palette(!light);
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(10., 9.);
     style.spacing.button_padding = Vec2::new(12., 8.);
@@ -237,22 +277,20 @@ fn theme(ctx: &egui::Context) {
     for role in [egui::TextStyle::Body, egui::TextStyle::Button] {
         style.text_styles.insert(role, egui::FontId::proportional(14.));
     }
-    style.visuals = egui::Visuals::dark();
-    style.visuals.panel_fill = BACK;
-    style.visuals.window_fill = PANEL;
-    style.visuals.extreme_bg_color = BACK;
-    style.visuals.override_text_color = Some(TEXT);
-    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(34, 43, 56);
-    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(34, 43, 56);
-    style.visuals.selection.bg_fill = Color32::from_rgb(34, 71, 69);
+    style.visuals = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
+    style.visuals.panel_fill = colors.back;
+    style.visuals.window_fill = colors.panel;
+    style.visuals.extreme_bg_color = colors.back;
+    style.visuals.override_text_color = Some(colors.text);
+    style.visuals.selection.bg_fill = colors.hero;
     ctx.set_style(style);
 }
 
 fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
     Frame::new()
-        .fill(PANEL)
+        .fill(colors(ui).panel)
         .corner_radius(12)
-        .stroke(Stroke::new(1., BORDER))
+        .stroke(Stroke::new(1_f32, colors(ui).border))
         .inner_margin(16)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -366,17 +404,17 @@ fn choose(ui: &mut egui::Ui, id: &str, value: &mut String, rows: &[(String, Stri
 }
 
 fn muted(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).color(MUTED));
+    ui.label(RichText::new(text).color(colors(ui).muted));
 }
 
 fn action(ui: &mut egui::Ui, text: &str) -> bool {
     ui.add(
         egui::Button::new(
             RichText::new(text)
-                .color(Color32::from_rgb(10, 29, 24))
+                .color(colors(ui).back)
                 .strong(),
         )
-        .fill(MINT)
+        .fill(colors(ui).mint)
         .stroke(Stroke::NONE),
     )
     .clicked()
@@ -468,6 +506,14 @@ fn camera_test_requires_an_idle_agent_and_selection() {
 }
 
 impl Desktop {
+    pub fn bind_root(&self, cc: &eframe::CreationContext<'_>) {
+        self.window_route.bind_root(cc);
+    }
+
+    pub fn open_tuning(&mut self) {
+        self.navigate(Page::Tune);
+    }
+
     pub fn new(
         ctx: &egui::Context,
         paths: Paths,
@@ -475,7 +521,6 @@ impl Desktop {
         demo: bool,
         background: bool,
     ) -> Self {
-        theme(ctx);
         let mut notice = String::new();
         let prefs = local_preferences(&paths.prefs).unwrap_or_else(|error| {
             notice = error;
@@ -495,19 +540,24 @@ impl Desktop {
             DEFAULT_PROFILE.into()
         }));
         let (send, tray_rx) = mpsc::channel();
-        if !cfg!(test) { Tray::bind(ctx, send.clone()); }
-        let login = !paths.portable && platform::login_enabled();
-        let tuning_available = native::tuning_launcher(&executable).is_file();
+        let window_route = WindowRoute::default();
+        if !cfg!(test) { Tray::bind(ctx, send.clone(), window_route.clone()); }
+        let login = !demo && !paths.portable && platform::login_enabled();
+        let theme_light = native::read(&paths.root.join("appearance"), 16)
+            .ok().flatten().is_some_and(|value| value == b"light\n");
+        theme(ctx, theme_light);
         let mut app = Self {
             paths,
             executable,
-            tuning_available,
+            tuning: Tuning::default(),
+            theme_light,
             shortcut_draft: prefs.shortcuts.clone(),
             prefs,
             profile,
             login,
             notice,
             tray_rx,
+            window_route,
             action_tx: send,
             registered_keys: None,
             active_keys: Default::default(),
@@ -523,17 +573,18 @@ impl Desktop {
             input_demo: demo,
             discovery: Default::default(),
             input_report: String::new(),
+            monitor_timing: String::new(),
             cameras: Vec::new(),
             camera_timing: None,
             sharing: None,
             camera_task: None,
             jump_to_camera: false,
-            feedback_until: None,
             page: Page::Live,
             live: None,
             replay: None,
             tray: None,
             hidden: false,
+            feedback_until: None,
             closing: false,
             ports: Vec::new(),
             display_choices: Vec::new(),
@@ -541,6 +592,7 @@ impl Desktop {
             preview: Vec::new(),
             preview_index: 0,
             playing: None,
+            shade_demo: false,
             doctor: false,
             platform_report: String::new(),
             feed: String::new(),
@@ -551,13 +603,15 @@ impl Desktop {
             check: None,
         };
         if cfg!(test) { return app; }
-        app.apply_tray();
-        app.apply_shortcuts(ctx);
-        app.refresh_tray();
+        if !demo {
+            app.apply_tray();
+            app.apply_shortcuts(ctx);
+            app.refresh_tray();
+        }
         if demo {
             app.demo();
         } else {
-            app.refresh();
+            if platform::live_supported() { app.refresh(); }
             if background && app.prefs.start_at_login {
                 app.start(ctx);
             }
@@ -581,6 +635,7 @@ impl Desktop {
     }
 
     fn apply_tray(&mut self) {
+        if self.input_demo { return; }
         if self.prefs.tray && platform::SUPPORTED {
             if self.tray.is_none() {
                 match Tray::open() {
@@ -589,6 +644,7 @@ impl Desktop {
                             self.notice = error;
                         }
                         self.tray = Some(tray);
+                        self.refresh_tray();
                     }
                     Err(error) => self.notice = error,
                 }
@@ -722,8 +778,9 @@ impl Desktop {
                 local_profile(&self.paths.profile).unwrap_or_else(|_| DEFAULT_PROFILE.into()),
             );
             tray.status(
-                self.prefs.paused || self.live.is_none(),
+                self.prefs.paused || !self.live.as_ref().is_some_and(|agent| !agent.finished.load(Ordering::Acquire)),
                 profile.value("camera_master") == "true",
+                &self.monitor_timing,
             );
         }
     }
@@ -752,6 +809,7 @@ impl Desktop {
         let pause = !self.prefs.paused;
         if let Some(live) = &mut self.live {
             if let Err(error) = live.control(if pause { 'P' } else { 'R' }) {
+                self.live = None;
                 self.notice = error;
                 self.refresh_tray();
                 return;
@@ -838,7 +896,7 @@ impl Desktop {
         let blocked = camera_test_blocker(self.camera_task.is_some(),
             self.live.is_some() && !self.prefs.paused, !self.profile.value("camera_device").is_empty());
         if let Some(reason) = blocked {
-            ui.label(RichText::new(reason).color(AMBER));
+            ui.label(RichText::new(reason).color(colors(ui).amber));
         }
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -940,6 +998,10 @@ impl Desktop {
     }
 
     fn begin_camera_task(&mut self, ctx: &egui::Context, request: CameraSetup) {
+        if self.input_demo {
+            self.notice = "Camera controls are dormant in the hardware-free demo.".into();
+            return;
+        }
         let agent = self.paths.agent.clone();
         let selected = self.profile.value("camera_device").to_owned();
         let level = self
@@ -988,11 +1050,13 @@ impl Desktop {
 
     fn hide(&mut self, ctx: &egui::Context) {
         self.hidden = true;
+        self.tuning.stop();
         self.playing = None;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
     fn restore(&mut self) {
+        self.tuning.stop();
         self.live = None;
         self.replay = None;
         self.playing = None;
@@ -1023,6 +1087,11 @@ impl Desktop {
     }
 
     fn start(&mut self, ctx: &egui::Context) {
+        if self.input_demo {
+            self.notice = "Exit demo mode before connecting a physical radar.".into();
+            return;
+        }
+        self.tuning.stop();
         if self.live.is_some() || self.wizard.open {
             return;
         }
@@ -1145,196 +1214,286 @@ impl Desktop {
         link: Link,
         reading: Option<Reading>,
     ) {
-        header(ui, Page::Live, "Presence, radar signal and display status.");
-        let running = self.live.is_some() || self.replay.is_some();
+        ui.heading(RichText::new("Presence overview").size(30.));
         let demo = self.replay.is_some();
-        let (headline, description) = match (link, reading.map(|frame| frame.presence)) {
-            _ if running && !view => (
-                "Telemetry paused",
-                "Focus this window to see current radar gates.",
-            ),
-            (Link::Held, _) => (
-                "Session held",
-                "Dimming stays suspended until the local session returns.",
-            ),
-            (Link::Stale, _) => (
-                "Signal stale",
-                "Radar reports stopped. The native agent restores the display.",
-            ),
-            (_, Some(Presence::Present)) => ("Present", "Fresh, valid radar reports are arriving."),
-            (_, Some(Presence::Pending)) => (
-                "Absence pending",
-                "The configured absence timer is running.",
-            ),
-            (_, Some(Presence::Away)) => ("Away", "The absence delay has elapsed."),
-            (Link::Validating | Link::Tracking, _) => (
-                "Waiting for presence",
-                "A fresh validated sample establishes local ownership.",
-            ),
-            _ if demo => (
-                "Simulated disconnect",
-                "The replay will reconnect automatically. No sensor is needed.",
-            ),
-            _ if running => (
-                "Waiting for sensor",
-                "Connect the bridge or check USB routing and accessory approval.",
-            ),
-            _ => (
-                "Monitoring paused",
-                "Connect a sensor or try a synthetic radar recording.",
-            ),
+        let (title, reason, next) = match (link, reading.map(|r| r.presence)) {
+            _ if self.prefs.paused && self.live.is_some() =>
+                ("Paused", "Presence actions are suspended.", "Resume when you’re ready."),
+            _ if !view && (self.live.is_some() || demo) =>
+                ("Telemetry hidden", "The dashboard only receives reports while focused.", "Focus this window for a fresh report."),
+            (Link::Held, _) =>
+                ("Session held", "The desktop session is inactive or paused.", "Return to the local session to resume."),
+            (Link::Stale, _) =>
+                ("Signal lost", "Radar reports stopped.", "Check the bridge, USB cable and KVM routing."),
+            (_, Some(Presence::Present)) =>
+                ("Present", "The radar has fresh evidence of presence.", "Continue monitoring."),
+            (_, Some(Presence::Pending)) =>
+                ("Checking absence", "The configured delay is running.", "A fresh presence report cancels the delay."),
+            (_, Some(Presence::Away)) =>
+                ("Away", "The absence delay elapsed.", "Watch for a fresh return."),
+            _ if demo =>
+                ("Waiting for replay", "Example reports are playing.", "Watch the next state transition."),
+            _ if self.live.is_some() =>
+                ("Waiting for radar", "Monitoring has started.", "Wait for a fresh, validated report."),
+            _ =>
+                ("Monitoring off", "PresSense is ready to set up or start.", "Choose a radar bridge, or try the demo."),
         };
-        card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(headline).strong().size(27.));
-                if demo {
-                    ui.label(RichText::new("Replay").color(AMBER));
-                }
-            });
-            muted(ui, description);
-            if view {
-                let camera = self
-                    .live
-                    .as_ref()
-                    .and_then(|live| live.inbox.lock().ok()?.sensor.camera);
-                if let Some(check) = camera {
-                    muted(
-                        ui,
-                        &format!(
-                            "Camera before {} · {} · {} ms",
-                            check.phase, check.result, check.elapsed
-                        ),
-                    );
-                }
-            }
-            ui.horizontal_wrapped(|ui| {
-                if self.live.is_some() {
-                    let label = if self.prefs.paused {
-                        "Resume presence"
-                    } else {
-                        "Pause presence"
-                    };
-                    if action(ui, label) {
-                        self.toggle_presence(ctx);
-                    }
-                } else if demo {
-                    if action(ui, "Stop demo") {
-                        self.restore();
-                    }
+        let color = colors(ui);
+        Frame::new().fill(color.hero).corner_radius(18).inner_margin(22)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let compact = ui.available_width() < 535.;
+                let body = |ui: &mut egui::Ui| {
+                    ui.label(RichText::new(if demo { "SIMULATED RADAR" } else { "PRESENCE STATE" }).size(11.).strong().color(color.mint));
+                    ui.label(RichText::new(title).size(if compact { 31. } else { 40. }).strong());
+                    muted(ui, reason);
+                    ui.label(RichText::new(next).strong());
+                };
+                if compact {
+                    body(ui);
                 } else {
-                    if action(ui, "Play demo") {
-                        self.demo();
-                    }
-                    if ui
-                        .add_enabled(
-                            platform::live_supported(),
-                            egui::Button::new("Start monitoring"),
-                        )
-                        .clicked()
-                    {
+                    ui.columns(2, |columns| {
+                        body(&mut columns[0]);
+                        radar_mark(&mut columns[1], reading);
+                    });
+                }
+                ui.add_space(8.);
+                ui.horizontal_wrapped(|ui| {
+                    if self.live.is_some() {
+                        let label = if self.prefs.paused { "Resume monitoring" } else { "Pause monitoring" };
+                        if action(ui, label) { self.toggle_presence(ctx); }
+                    } else if demo {
+                        if ui.button("Stop demo").clicked() { self.restore(); }
+                    } else if self.prefs.port.is_empty() {
+                        if action(ui, "Set up radar") { self.navigate(Page::Devices); }
+                    } else if !self.input_demo && platform::live_supported() && action(ui, "Start monitoring") {
                         self.toggle_presence(ctx);
                     }
-                }
-                if ui.button("Device setup").clicked() {
-                    self.page = Page::Devices;
-                }
-                if self.tuning_available {
-                    let can_tune = self.live.is_none() && !self.wizard.open && self.camera_task.is_none();
-                    if ui.add_enabled(can_tune, egui::Button::new("Tune presence"))
-                        .on_disabled_hover_text("Close Setup, or quit the monitoring instance to free its USB port.")
-                        .clicked()
-                    {
-                        self.notice = native::open_tuning(&self.paths, &self.executable).err().unwrap_or_default();
-                    }
-                }
+                    if self.live.is_none() && !demo && ui.button("Try safe demo").clicked() { self.demo(); }
+                    if action(ui, "Tune presence") { self.navigate(Page::Tune); }
+                });
             });
-        });
-        ui.add_space(7.);
-        let owner = match link {
-            Link::Tracking if demo => "Replay source",
-            Link::Tracking => "Local sensor",
+        ui.add_space(12.);
+        let ownership = match link {
+            Link::Tracking if demo => "Synthetic replay",
+            Link::Tracking => "Local bridge",
             Link::Held => "Suspended",
             Link::Validating => "Validating",
             _ => "None",
         };
-        let gate = reading
-            .and_then(|value| value.gate)
-            .map_or("—".into(), |gate| format!("Gate {gate}"));
         let display = match self.live.as_ref() {
-            Some(live)
-                if live.screen_sleep && !reading.is_some_and(|frame| !frame.display_ok) =>
-            {
-                if link == Link::Tracking {
-                    "Sleep / wake"
-                } else {
-                    "Waiting for sensor"
-                }
-            }
-            Some(_) => "OS idle fallback",
-            None if demo => "Simulated",
+            Some(_) if self.profile.value("away_action") == "software_shade" => "Software shade configured",
+            Some(live) if live.screen_sleep && reading.is_some_and(|frame| frame.display_ok) => "Sleep and wake",
+            Some(_) => "OS idle",
+            None if demo => "Simulation",
             None => "Inactive",
         };
-        let metrics = [("Sensor ownership", owner), ("Strongest return", gate.as_str()), ("Display", display)];
-        if ui.available_width() >= 530. {
-            ui.columns(metrics.len(), |columns| {
-                for (column, (label, value)) in columns.iter_mut().zip(metrics) {
-                    metric(column, label, value);
-                }
+        let gate = reading.and_then(|f| f.gate).map_or("—".into(), |gate| format!("Gate {gate}"));
+        let metrics = [("Sensor owner", ownership), ("Strongest gate", &gate), ("Display policy", display)];
+        if ui.available_width() >= 550. {
+            ui.columns(3, |cols| {
+                for (col, (label, value)) in cols.iter_mut().zip(metrics) { metric(col, label, value); }
             });
         } else {
-            for (label, value) in metrics {
-                metric(ui, label, value);
-            }
-        }
-        ui.add_space(7.);
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong("Gate energy");
-                ui.label(RichText::new("Motion").color(MINT));
-                ui.label(RichText::new("Still").color(AMBER));
-            });
-            graph(ui, reading);
-        });
-        if self.sharing.is_none() {
-            muted(ui, "Share a local snapshot for 60 seconds. Includes Windows test timings and optional radar event counts and times. No images or device names.");
-            if ui.button("Share redacted diagnostics").clicked() {
-                let transport = self.live.as_ref().and_then(|live| live.inbox.lock().ok().map(|i| i.snapshot(link)));
-                match crate::diagnostics::Share::begin(&self.camera_timing, transport) {
-                    Ok(share) => { self.sharing = Some(share); ctx.request_repaint(); }
-                    Err(_) => self.notice = "Could not create a temporary local report.".into(),
-                }
-            }
-        }
-        if let Some(live) = self.live.as_ref().filter(|_| view) {
-            let now = Instant::now();
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Trace radar for 15 seconds").clicked() {
-                    if let Ok(mut inbox) = live.inbox.lock() { inbox.trace.begin(now); }
-                }
-                if ui.button("Inspect transport").clicked() {
-                    if let Ok(mut inbox) = live.inbox.lock() {
-                        inbox.trace.snapshot = Some(inbox.report(link, false));
+                for (label, value) in metrics { ui.label(format!("{label} · {value}")); }
+            });
+        }
+        if view {
+            if let Some(reading) = reading {
+                card(ui, |ui| {
+                    ui.strong("Motion and still energy by gate");
+                    graph(ui, Some(reading));
+                });
+            }
+            if let Some(check) = self.live.as_ref().and_then(|live| live.inbox.lock().ok()?.sensor.camera) {
+                muted(ui, &format!("Camera before {} · {} · {} ms", check.phase, check.result, check.elapsed));
+            }
+        }
+        egui::CollapsingHeader::new("Local diagnostics").show(ui, |ui| {
+            egui::CollapsingHeader::new("Tray and window events").show(ui, |ui| {
+                for (stage, event) in self.window_route.events() { ui.label(format!("{stage} · {event}")); }
+            });
+            if self.sharing.is_none() {
+                muted(ui, "Share a local snapshot for 60 seconds. Includes Windows test timings and optional radar event counts and times. No images or device names.");
+                if ui.button("Share redacted diagnostics").clicked() {
+                    let transport = self.live.as_ref().and_then(|live| live.inbox.lock().ok().map(|i| i.snapshot(link)));
+                    match crate::diagnostics::Share::begin(&self.camera_timing, transport) {
+                        Ok(share) => { self.sharing = Some(share); ctx.request_repaint(); }
+                        Err(_) => self.notice = "Could not create a temporary local report.".into(),
                     }
                 }
-                if ui.button("Stop and clear trace").clicked() {
-                    if let Ok(mut inbox) = live.inbox.lock() { inbox.trace.clear(); }
-                }
-            });
-            if let Ok(trace) = live.inbox.lock().map(|inbox| inbox.trace.clone()) {
-                if let Some(snapshot) = &trace.snapshot {
-                    ui.monospace(snapshot);
-                }
-                if trace.recording(now) {
-                    ctx.request_repaint_after(Duration::from_secs(1));
-                    muted(ui, "Observing decoded reports. Leaving this view clears the trace.");
-                }
-                if !trace.rows.is_empty() {
-                    let text = trace.rows.join("\n");
-                    let mut report = text.as_str();
-                    ui.add(egui::TextEdit::multiline(&mut report).desired_rows(6).font(egui::TextStyle::Monospace));
+            }
+            if let Some(live) = self.live.as_ref().filter(|_| view) {
+                let now = Instant::now();
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Trace radar for 15 seconds").clicked() {
+                        if let Ok(mut inbox) = live.inbox.lock() { inbox.trace.begin(now); }
+                    }
+                    if ui.button("Inspect transport").clicked() {
+                        if let Ok(mut inbox) = live.inbox.lock() {
+                            inbox.trace.snapshot = Some(inbox.report(link, false));
+                        }
+                    }
+                    if ui.button("Stop and clear trace").clicked() {
+                        if let Ok(mut inbox) = live.inbox.lock() { inbox.trace.clear(); }
+                    }
+                });
+                if let Ok(trace) = live.inbox.lock().map(|inbox| inbox.trace.clone()) {
+                    if let Some(snapshot) = &trace.snapshot {
+                        ui.monospace(snapshot);
+                    }
+                    if trace.recording(now) {
+                        ctx.request_repaint_after(Duration::from_secs(1));
+                        muted(ui, "Observing decoded reports. Leaving this view clears the trace.");
+                    }
+                    if !trace.rows.is_empty() {
+                        let text = trace.rows.join("\n");
+                        let mut report = text.as_str();
+                        ui.add(egui::TextEdit::multiline(&mut report).desired_rows(6).font(egui::TextStyle::Monospace));
+                    }
                 }
             }
+    
+        });
+    }
+
+    fn tune(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        header(ui, Page::Tune, "Check your usual range before applying radar settings.");
+        if self.tuning.draft.is_none() {
+            if let Err(error) = self.tuning.load(&self.paths) {
+                self.notice = error;
+                return;
+            }
         }
+        card(ui, |ui| {
+            let step = self.tuning.guide.step;
+            let color = colors(ui);
+            Frame::new().fill(color.hero).corner_radius(11).inner_margin(14).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new(if self.tuning.demo { "GUIDED DEMO" } else { "RADAR CALIBRATION" }).size(11.).strong().color(color.mint));
+                ui.heading(RichText::new(step.title()).size(25.));
+                muted(ui, step.instruction());
+            });
+            ui.horizontal_wrapped(|ui| {
+                for (station, label) in [(Step::Sit, "Sit"), (Step::Lean, "Lean"), (Step::Away, "Away"), (Step::Return, "Return")] {
+                    let recorded = self.tuning.trace.iter().any(|(done, _)| *done == station);
+                    let label = if recorded { format!("{label} · Done") } else { label.into() };
+                    Frame::new().fill(if station == step { color.hero } else { color.back })
+                        .corner_radius(7).inner_margin(8).show(ui, |ui| {
+                            ui.label(RichText::new(label).strong().color(if station == step || recorded { color.mint } else { color.muted }));
+                        });
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let can_start = !self.input_demo && platform::live_supported() && !self.prefs.port.is_empty()
+                    && self.live.is_none() && !self.wizard.open && self.camera_task.is_none()
+                    && ctx.input(|i| i.viewport().focused.unwrap_or(i.focused));
+                if ui.add_enabled(can_start && !self.tuning.is_current(), egui::Button::new(
+                    if self.tuning.has_live() { "Test changed draft" } else { "Start live preview" }
+                )).on_disabled_hover_text("Choose a radar in Device setup and stop normal monitoring first.").clicked() {
+                    self.replay = None;
+                    self.notice = self.tuning.start(&self.paths, &self.prefs.port, ctx).err().unwrap_or_default();
+                }
+                if ui.button("Start guided demo").clicked() { self.tuning.start_demo(); }
+                if self.tuning.demo {
+                    if ui.add_enabled(step != Step::Complete, egui::Button::new("Simulate this step")).clicked() {
+                        self.tuning.demo_sample();
+                    }
+                } else if ui.add_enabled(self.tuning.ready(), egui::Button::new("Record step")).clicked() {
+                    self.tuning.record();
+                }
+                if (self.tuning.has_live() || self.tuning.demo) && ui.button("Stop preview").clicked() {
+                    self.tuning.stop();
+                }
+                if ui.link("Device setup").clicked() { self.navigate(Page::Devices); }
+            });
+            if let Some(frame) = self.tuning.frame {
+                ui.label(format!("{} · {}", presence_title(frame.presence),
+                    frame.gate.map_or("No gate".into(), |gate| format!("Gate {gate}"))));
+                graph(ui, Some(frame));
+            } else {
+                muted(ui, "Start a preview to see current motion and still energy.");
+            }
+            if self.tuning.has_live() && !self.tuning.is_current() {
+                muted(ui, "The live preview is using the previous draft. Test the changed draft to continue.");
+            }
+            if self.live.is_some() {
+                muted(ui, "Stop monitoring before opening a separate radar preview.");
+            }
+        });
+        card(ui, |ui| {
+            let Some(draft) = self.tuning.draft.as_mut() else { return; };
+            ui.strong("Radar settings draft");
+            ui.add(egui::Slider::new(&mut draft.absence, 1000..=3_600_000).logarithmic(true).text("Away delay (ms)"));
+            ui.add(egui::Slider::new(&mut draft.stale, 200..=10_000).text("Report timeout (ms)"));
+            let max_return = (draft.stale - 1).min(2000);
+            draft.return_delay = draft.return_delay.min(max_return);
+            ui.add(egui::Slider::new(&mut draft.return_delay, 0..=max_return).text("Return debounce (ms)"));
+            ui.add(egui::Slider::new(&mut draft.hysteresis, 0..=30).text("Gate hysteresis"));
+            ui.checkbox(&mut draft.reduced_motion, "Reduce motion");
+            egui::CollapsingHeader::new("Advanced gate thresholds").show(ui, |ui| {
+                for (bank, label) in [(&mut draft.motion, "Motion"), (&mut draft.still, "Still")] {
+                    ui.strong(label);
+                    ui.horizontal_wrapped(|ui| {
+                        for (gate, value) in bank.iter_mut().enumerate() {
+                            ui.label(format!("{gate}"));
+                            ui.add(egui::DragValue::new(value).range(0..=100).suffix("%"))
+                                .on_hover_text(format!("{label}, gate {gate}"));
+                        }
+                    });
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(self.tuning.dirty() && !self.input_demo && self.live.is_none() && !self.tuning.has_live(),
+                    egui::Button::new("Apply radar draft")).clicked() {
+                    let old = self.tuning.baseline.clone();
+                    let edit = self.tuning.draft.clone();
+                    self.notice = match self.tuning.apply(&self.paths) {
+                        Ok(_) => {
+                            if let Some(edit) = edit {
+                                self.profile.0 = edit.write_into(&self.profile.0, old.as_ref());
+                            }
+                            "Radar settings saved.".into()
+                        }
+                        Err(error) => error,
+                    };
+                }
+                if ui.button("Reset draft to defaults").clicked() {
+                    self.tuning.draft = Some(Draft::load(DEFAULT_PROFILE));
+                }
+                if ui.button("Cancel draft").clicked() {
+                    self.tuning = Tuning::default();
+                    if let Err(error) = self.tuning.load(&self.paths) { self.notice = error; }
+                }
+            });
+        });
+        card(ui, |ui| {
+            ui.strong("Display preview");
+            muted(ui, "Preview the configured animation in this window.");
+            if ui.button("Render preview").clicked() {
+                match native::preview(&self.paths.agent, &self.profile.0) {
+                    Ok(frames) => {
+                        self.preview = frames;
+                        self.preview_index = if self.tuning.draft.as_ref().is_some_and(|draft| draft.reduced_motion) { 20 } else { 10 };
+                    }
+                    Err(error) => self.notice = error,
+                }
+            }
+            if let Some(frame) = self.preview.get(self.preview_index) {
+                draw_display_preview(ui, frame);
+                ui.add(egui::Slider::new(&mut self.preview_index, 0..=20)
+                    .text("Transition position")
+                    .custom_formatter(|index, _| format!("{}%", index as usize * 5)));
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui.link("Camera and presence actions").clicked() {
+                self.jump_to_camera = true;
+                self.navigate(Page::Settings);
+            }
+            if ui.link("Monitor animation preview").clicked() { self.navigate(Page::Effects); }
+        });
     }
 
     fn effects(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1471,19 +1630,7 @@ impl Desktop {
                 }
             }
             if let Some(frame) = self.preview.get(self.preview_index) {
-                let (rect, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 155.), Sense::hover());
-                let cell = Vec2::new(rect.width() / 32., rect.height() / 9.);
-                for (y, row) in frame.iter().enumerate() {
-                    for (x, shade) in row.iter().enumerate() {
-                        let origin = rect.min + Vec2::new(x as f32 * cell.x, y as f32 * cell.y);
-                        ui.painter().rect_filled(
-                            egui::Rect::from_min_size(origin, cell + Vec2::splat(0.2)),
-                            0.,
-                            Color32::from_gray(shade * 28),
-                        );
-                    }
-                }
+                draw_display_preview(ui, frame);
                 if ui
                     .add(
                         egui::Slider::new(&mut self.preview_index, 0..=20)
@@ -1502,7 +1649,7 @@ impl Desktop {
         header(
             ui,
             Page::Devices,
-            "Set up a radar bridge, run local checks, or manage signed updates.",
+            "Connect a bridge, validate the radar, then start monitoring.",
         );
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1930,7 +2077,7 @@ impl Desktop {
             muted(ui, "Input edits apply after saving. Discard restores all slots to their saved values.");
             let keys = inputs::bindings(&self.active_keys, &self.input_draft);
             if let Err(error) = inputs::validate_targets(&self.input_draft).and_then(|_| shortcuts::validate(&keys)) {
-                ui.label(RichText::new(error).color(AMBER));
+                ui.label(RichText::new(error).color(colors(ui).amber));
             }
         }
         if scan {
@@ -2010,18 +2157,40 @@ impl Desktop {
         });
         card(ui, |ui| {
             ui.strong("Display");
-            let mut away = self.profile.value("away_action") == "sleep";
+            let mut policy = self.profile.value("away_action").to_owned();
             ui.horizontal_wrapped(|ui| {
-                let sleep_selected = ui
-                    .selectable_value(&mut away, true, "Sleep & wake")
-                    .changed();
-                let idle_selected = ui.selectable_value(&mut away, false, "OS idle").changed();
-                if sleep_selected || idle_selected {
-                    self.profile
-                        .set("away_action", if away { "sleep" } else { "os_idle" });
-                }
+                ui.selectable_value(&mut policy, "sleep".into(), "Sleep & wake");
+                ui.selectable_value(&mut policy, "os_idle".into(), "OS idle");
+                ui.add_enabled_ui(cfg!(windows), |ui| {
+                    ui.selectable_value(&mut policy, "software_shade".into(), "Software dim / blank");
+                });
             });
-            muted(ui, "Sleep & wake uses the OS display session. Select every active display explicitly. Any unselected or ambiguous output leaves display power to the OS.");
+            if policy != self.profile.value("away_action") { self.profile.set("away_action", &policy); }
+            let away = policy == "sleep";
+            if policy == "software_shade" {
+                muted(ui, "Shades selected, supported SDR displays over ordinary desktop apps. Windows still handles its idle and lock policies.");
+                let mut blank = self.profile.value("shade_blank") == "true";
+                if ui.checkbox(&mut blank, "Blank instead of dimming").changed() { self.profile.set("shade_blank", blank); }
+                let mut dismiss = self.profile.value("shade_dismiss_input") != "false";
+                if ui.checkbox(&mut dismiss, "Dismiss on keyboard or mouse activity").changed() { self.profile.set("shade_dismiss_input", dismiss); }
+                muted(ui, "Emergency restore · Ctrl+Alt+Shift+F12. Shading is disabled if Windows cannot reserve the shortcut.");
+                muted(ui, "Dismissing waits for a fresh presence and absence cycle. Maximum continuous shade is five minutes.");
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Simulate software shade").clicked() { self.shade_demo = true; }
+                    if self.shade_demo && ui.button("Dismiss simulation").clicked() { self.shade_demo = false; }
+                });
+                if self.shade_demo {
+                    if ctx.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::Key { pressed: true, .. }))) {
+                        self.shade_demo = false;
+                    } else {
+                        let shade = if blank { 0 } else { 255 - (self.profile.number("opacity").min(95) * 255 / 100) as u8 };
+                        draw_display_preview(ui, &vec![vec![shade / 28; 32]; 9]);
+                        muted(ui, "Local simulation · press a key to dismiss.");
+                    }
+                }
+            } else if away {
+                muted(ui, "Select every active display for OS sleep and wake. An unselected or ambiguous output uses OS idle.");
+            }
             let explicit_port = !self.prefs.port.is_empty() && self.prefs.port != "auto";
             let mut verified =
                 explicit_port && self.profile.value("wake_route_port") == self.prefs.port;
@@ -2251,6 +2420,26 @@ impl Desktop {
 
     fn monitors(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         header(ui, Page::Monitors, "Choose and save manual input targets independently of presence monitoring.");
+        card(ui, |ui| {
+            ui.strong("Display timing");
+            muted(ui, "Configured refresh describes the OS display mode. Live panel refresh is unavailable.");
+            if cfg!(windows) {
+                if ui.button("Read configured refresh").clicked() {
+                    match native::output(native::command(&self.paths.agent).arg("monitor-timings")) {
+                        Ok(out) => {
+                            self.monitor_timing = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                            if self.monitor_timing.is_empty() { self.monitor_timing = "No active timing available.".into(); }
+                        }
+                        Err(err) => { self.monitor_timing.clear(); self.notice = err; }
+                    }
+                    self.refresh_tray();
+                }
+            } else {
+                muted(ui, "Read configured refresh in your system display settings.");
+            }
+            if !self.monitor_timing.is_empty() { ui.label(&self.monitor_timing); }
+            muted(ui, "The tray uses the radar mark while measured live refresh is unavailable.");
+        });
         card(ui, |ui| self.input_settings(ui, ctx));
         if ui.link("Configure presence-driven display sleep and display groups").clicked() {
             self.navigate(Page::Settings);
@@ -2259,6 +2448,9 @@ impl Desktop {
 
     fn navigate(&mut self, page: Page) {
         if self.page != page {
+            self.shade_demo = false;
+            self.tuning.stop();
+            self.preview.clear();
             self.recorder.cancel();
             self.playing = None;
             self.page = page;
@@ -2268,47 +2460,62 @@ impl Desktop {
     fn navigation(&mut self, ctx: &egui::Context, compact: bool) {
         if compact {
             egui::TopBottomPanel::top("compact-navigation")
-                .frame(Frame::new().fill(PANEL).inner_margin(10))
+                .frame(Frame::new().fill(palette(ctx.style().visuals.dark_mode).panel).inner_margin(10))
                 .show(ctx, |ui| {
-                    ui.horizontal_wrapped(|ui| self.navigation_pages(ui, true));
-                    ui.horizontal_wrapped(|ui| self.navigation_actions(ui, ctx));
+                    for row in Page::ALL.chunks(3) {
+                        ui.columns(3, |columns| {
+                            for (column, &page) in columns.iter_mut().zip(row) {
+                                self.navigation_button(column, page, true);
+                            }
+                        });
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        self.navigation_actions(ui, ctx);
+                        muted(ui, &build_label());
+                    });
                 });
         } else {
             egui::SidePanel::left("navigation")
                 .resizable(false)
                 .exact_width(180.)
-                .frame(Frame::new().fill(PANEL).inner_margin(16))
+                .frame(Frame::new().fill(palette(ctx.style().visuals.dark_mode).panel).inner_margin(16))
                 .show(ctx, |ui| {
-                    ui.heading("PresSense");
+                    ui.label(RichText::new("PresSense").size(27.).strong());
+                    muted(ui, "Presence workspace");
                     ui.add_space(18.);
-                    self.navigation_pages(ui, false);
+                    for page in Page::ALL { self.navigation_button(ui, page, false); }
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                        muted(ui, concat!("v", env!("CARGO_PKG_VERSION")));
+                        muted(ui, &build_label());
                         self.navigation_actions(ui, ctx);
                     });
                 });
         }
     }
 
-    fn navigation_pages(&mut self, ui: &mut egui::Ui, compact: bool) {
-        for page in Page::ALL {
-            let width = if compact { 58. } else { ui.available_width() };
-            let label = if compact { page.navigation_label() } else { page.label() };
-            let button = egui::Button::new(label)
-                .selected(self.page == page)
-                .min_size(Vec2::new(width, 32.));
-            if ui.add(button).clicked() {
-                self.navigate(page);
-            }
-        }
+    fn navigation_button(&mut self, ui: &mut egui::Ui, page: Page, compact: bool) {
+        let label = if compact { page.navigation_label() } else { page.label() };
+        let button = egui::Button::new(label)
+            .selected(self.page == page)
+            .min_size(Vec2::new(ui.available_width(), 30.));
+        if ui.add(button).clicked() { self.navigate(page); }
     }
 
     fn navigation_actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if ui.button(if self.theme_light { "Dark theme" } else { "Light theme" }).clicked() {
+            self.theme_light = !self.theme_light;
+            theme(ctx, self.theme_light);
+            if !self.input_demo {
+                let value: &[u8] = if self.theme_light { b"light\n" } else { b"dark\n" };
+                if let Err(error) = native::save_file(&self.paths.root.join("appearance"), value) {
+                    self.notice = error;
+                }
+            }
+        }
         if self.page == Page::Settings && action(ui, "Save settings") {
             self.save(ctx);
         }
         if self.paths.portable {
-            ui.label(RichText::new("Portable profile").color(MINT));
+            ui.label(RichText::new("Portable profile").color(colors(ui).mint));
         }
         let label = if self.prefs.paused { "Resume presence" } else { "Pause presence" };
         if self.page != Page::Live && self.live.is_some() && ui.button(label).clicked() {
@@ -2317,8 +2524,14 @@ impl Desktop {
     }
 }
 
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        self.window_route.clear_root();
+    }
+}
+
 impl eframe::App for Desktop {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let Some(deadline) = self.feedback_until {
             let wait = deadline.saturating_duration_since(Instant::now());
             if wait.is_zero() {
@@ -2330,7 +2543,9 @@ impl eframe::App for Desktop {
                 ctx.request_repaint_after(wait);
             }
         }
+        let mut reopen = false;
         while let Ok(event) = self.tray_rx.try_recv() {
+            self.window_route.note(if self.hidden { "dispatched while hidden" } else { "dispatched" }, event.trace_label());
             match event {
                 Action::Open | Action::CameraSettings | Action::InputSettings => {
                     if matches!(event, Action::CameraSettings) {
@@ -2339,18 +2554,17 @@ impl eframe::App for Desktop {
                     } else if matches!(event, Action::InputSettings) {
                         self.navigate(Page::Monitors);
                     }
-                    self.hidden = false;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    reopen = true;
                 }
                 Action::Restore => self.toggle_presence(ctx),
                 Action::Shortcut(index) => self.toggle_feature(index, ctx),
                 Action::Input(epoch, slot) => self.switch_input(epoch, slot, ctx),
                 Action::Quit if self.wizard.busy() => {
+                    self.window_route.note("maintenance guard", "quit");
                     self.notice = "Wait for the setup operation to finish before quitting.".into();
                 }
                 Action::Quit => {
+                    self.window_route.note("orderly close", "quit");
                     self.closing = true;
                     self.restore();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2386,7 +2600,6 @@ impl eframe::App for Desktop {
             };
             self.notice.clone_from(&self.input_report);
             self.refresh_tray();
-            self.shortcut_feedback(ctx);
         }
         if let Some(task) = &self.camera_task {
             let result = match task.try_recv() {
@@ -2423,7 +2636,18 @@ impl eframe::App for Desktop {
             }
         }
         self.wizard.advance();
-        if ctx.input(|input| input.viewport().close_requested()) {
+        let close = ctx.input(|input| input.viewport().close_requested());
+        if reopen && !self.closing {
+            self.hidden = false;
+            self.window_route.note("root restored", self.page.label());
+            if close { ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose); }
+            platform::reopen(frame);
+            let root = egui::ViewportId::ROOT;
+            for cmd in [egui::ViewportCommand::Visible(true), egui::ViewportCommand::Minimized(false), egui::ViewportCommand::Focus] {
+                ctx.send_viewport_cmd_to(root, cmd);
+            }
+            ctx.request_repaint_of(root);
+        } else if close {
             if self.wizard.busy() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.notice = "Wait for firmware maintenance to finish before closing.".into();
@@ -2480,10 +2704,14 @@ impl eframe::App for Desktop {
             self.recorder.cancel();
         }
         let view = self.sync_view(ctx);
+        if self.page != Page::Tune || !view.focused || view.hidden || view.minimized || view.closing {
+            if self.tuning.has_live() { self.tuning.stop(); }
+        }
         if view.hidden || view.minimized {
             return;
         }
         let now = Instant::now();
+        if let Err(error) = self.tuning.poll(ctx, now) { self.notice = error.into(); }
         let (link, reading, expires) = if view.active() {
             if let Some(replay) = &mut self.replay {
                 ctx.request_repaint_after(replay.tick(now));
@@ -2499,7 +2727,7 @@ impl eframe::App for Desktop {
         self.navigation(ctx, ctx.input(|input| input.screen_rect().width() < 760.));
         if !self.notice.is_empty() {
             egui::TopBottomPanel::bottom("notice")
-                .frame(Frame::new().fill(PANEL).inner_margin(10))
+                .frame(Frame::new().fill(palette(ctx.style().visuals.dark_mode).panel).inner_margin(10))
                 .show(ctx, |ui| {
                     ui.horizontal_top(|ui| {
                         if ui.button("Dismiss").clicked() {
@@ -2510,12 +2738,13 @@ impl eframe::App for Desktop {
                 });
         }
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BACK).inner_margin(22))
+            .frame(Frame::new().fill(palette(ctx.style().visuals.dark_mode).back).inner_margin(22))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt(self.page.label())
                     .show(ui, |ui| match self.page {
                         Page::Live => self.overview(ui, ctx, view.active(), link, reading),
+                        Page::Tune => self.tune(ui, ctx),
                         Page::Effects => self.effects(ui, ctx),
                         Page::Devices => self.devices(ui, ctx),
                         Page::Monitors => self.monitors(ui, ctx),
@@ -2524,6 +2753,51 @@ impl eframe::App for Desktop {
             });
         self.sync_view(ctx);
     }
+}
+
+fn draw_display_preview(ui: &mut egui::Ui, data: &[Vec<u8>]) {
+    let width = ui.available_width().min(475.);
+    let height = width * 0.36;
+    let (shell, _) = ui.allocate_exact_size(Vec2::new(width, height + 12.), Sense::hover());
+    let screen = egui::Rect::from_min_size(shell.min + Vec2::splat(6.), Vec2::new(width - 12., height - 12.));
+    let case = egui::Rect::from_min_size(shell.min, Vec2::new(width, height));
+    ui.painter().rect_filled(case, 7., colors(ui).border);
+    ui.painter().line_segment([shell.center_bottom() - Vec2::new(24., 2.), shell.center_bottom() + Vec2::new(24., -2.)],
+        Stroke::new(3_f32, colors(ui).border));
+    let cell = Vec2::new(screen.width() / 32., screen.height() / 9.);
+    for (y, row) in data.iter().enumerate() {
+        for (x, shade) in row.iter().enumerate() {
+            let origin = screen.min + Vec2::new(x as f32 * cell.x, y as f32 * cell.y);
+            ui.painter().rect_filled(egui::Rect::from_min_size(origin, cell + Vec2::splat(0.2)), 0.,
+                Color32::from_gray(shade * 28));
+        }
+    }
+}
+
+fn presence_title(value: Presence) -> &'static str {
+    match value {
+        Presence::Unknown => "Unknown",
+        Presence::Present => "Present",
+        Presence::Pending => "Checking absence",
+        Presence::Away => "Away",
+    }
+}
+
+fn radar_mark(ui: &mut egui::Ui, frame: Option<Reading>) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 146.), Sense::hover());
+    let center = rect.center();
+    let col = colors(ui);
+    for radius in [18., 36., 54., 68.] {
+        ui.painter().circle_stroke(center, radius, Stroke::new(1_f32, col.border));
+    }
+    for vector in [Vec2::new(69., 0.), Vec2::new(0., 69.)] {
+        ui.painter().line_segment([center - vector, center + vector], Stroke::new(1_f32, col.border));
+    }
+    if let Some(gate) = frame.and_then(|reading| reading.gate) {
+        let distance = 10. + f32::from(gate) * 6.2;
+        ui.painter().circle_filled(center + Vec2::new(distance * 0.58, -distance * 0.81), 6., col.mint);
+    }
+    ui.painter().circle_filled(center, 3., col.muted);
 }
 
 fn metric(ui: &mut egui::Ui, label: &str, value: &str) {
@@ -2544,7 +2818,7 @@ fn graph(ui: &mut egui::Ui, reading: Option<Reading>) {
         let y = egui::lerp(bottom..=top, fraction);
         painter.line_segment(
             [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-            Stroke::new(1., BORDER),
+            Stroke::new(1., colors(ui).border),
         );
     }
     for gate in 0..9 {
@@ -2559,8 +2833,8 @@ fn graph(ui: &mut egui::Ui, reading: Option<Reading>) {
         }
         if let Some(reading) = reading {
             for (offset, energy, color) in [
-                (-0.11, reading.motion[gate], MINT),
-                (0.11, reading.still[gate], AMBER),
+                (-0.11, reading.motion[gate], colors(ui).mint),
+                (0.11, reading.still[gate], colors(ui).amber),
             ] {
                 let x = center + offset * width;
                 let y = bottom - (bottom - top) * f32::from(energy) / 100.;
@@ -2579,7 +2853,7 @@ fn graph(ui: &mut egui::Ui, reading: Option<Reading>) {
             egui::Align2::CENTER_CENTER,
             gate,
             egui::FontId::monospace(12.),
-            if highlighted { MINT } else { MUTED },
+            if highlighted { colors(ui).mint } else { colors(ui).muted },
         );
     }
     if let Some(reading) = reading {
@@ -2800,6 +3074,7 @@ mod profile_tests {
                         Page::Settings => app.settings(ui, ctx),
                         Page::Devices => app.devices(ui, ctx),
                         Page::Monitors => app.monitors(ui, ctx),
+                        Page::Tune => app.tune(ui, ctx),
                         Page::Effects => app.effects(ui, ctx),
                     });
                 });

@@ -30,35 +30,103 @@ pub enum Action {
     Quit,
 }
 
+impl Action {
+    pub fn trace_label(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Restore => "monitoring toggle",
+            Self::CameraSettings => "camera settings",
+            Self::InputSettings => "input settings",
+            Self::Shortcut(_) => "shortcut",
+            Self::Input(_, _) => "input switch",
+            Self::Quit => "quit",
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct WindowRoute {
+    trace: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(&'static str, &'static str)>>>,
+    #[cfg(windows)]
+    hwnd: std::sync::Arc<std::sync::atomic::AtomicIsize>,
+}
+
+impl WindowRoute {
+    pub fn note(&self, stage: &'static str, event: &'static str) {
+        if let Ok(mut trace) = self.trace.lock() {
+            if trace.len() == 24 { trace.pop_front(); }
+            trace.push_back((stage, event));
+        }
+    }
+
+    pub fn events(&self) -> Vec<(&'static str, &'static str)> {
+        self.trace.lock().map(|trace| trace.iter().copied().collect()).unwrap_or_default()
+    }
+
+    pub fn bind_root(&self, cc: &eframe::CreationContext<'_>) {
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = cc.window_handle() {
+                if let RawWindowHandle::Win32(win) = handle.as_raw() {
+                    self.hwnd.store(win.hwnd.get(), std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = cc;
+    }
+
+    pub fn clear_root(&self) {
+        #[cfg(windows)]
+        self.hwnd.store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(windows)]
+    fn wake(&self, action: Action) {
+        use windows_sys::Win32::{
+            Graphics::Gdi::InvalidateRect,
+            UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, PostMessageW, ShowWindowAsync, SW_RESTORE, SW_SHOW, WM_CLOSE},
+        };
+        let root = self.hwnd.load(std::sync::atomic::Ordering::Acquire) as windows_sys::Win32::Foundation::HWND;
+        if root.is_null() { self.note("native root unavailable", action.trace_label()); return; }
+        // Only target the root HWND captured from eframe. WM_CLOSE still goes through the app's close guard.
+        unsafe {
+            match action {
+                Action::Open | Action::CameraSettings | Action::InputSettings => {
+                    if IsIconic(root) != 0 {
+                        ShowWindowAsync(root, SW_RESTORE);
+                    } else if IsWindowVisible(root) == 0 {
+                        ShowWindowAsync(root, SW_SHOW);
+                    }
+                    InvalidateRect(root, std::ptr::null(), 0);
+                    self.note("native show requested", action.trace_label());
+                }
+                Action::Quit => {
+                    if PostMessageW(root, WM_CLOSE, 0, 0) != 0 {
+                        self.note("native close posted", action.trace_label());
+                    } else {
+                        self.note("native close failed", action.trace_label());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 #[cfg(any(windows, target_os = "macos", test))]
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 struct TrayStatus {
     monitoring: bool,
     camera_enabled: bool,
-    feedback: bool,
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
 impl TrayStatus {
     fn pixels(self) -> Vec<u8> {
         let ring = if self.monitoring { [91, 223, 163] } else { [255, 194, 96] };
-        let center = if self.camera_enabled { [255, 95, 110] } else { ring };
-        let center_size = if self.feedback { 19 } else { 5 };
-        let mut pixels = Vec::with_capacity(16 * 16 * 4);
-        for y in -8i32..8 {
-            for x in -8i32..8 {
-                let distance = x * x + y * y;
-                let pixel = if distance < center_size {
-                    [center[0], center[1], center[2], 255]
-                } else if (20..=48).contains(&distance) {
-                    [ring[0], ring[1], ring[2], 255]
-                } else {
-                    [0; 4]
-                };
-                pixels.extend_from_slice(&pixel);
-            }
-        }
-        pixels
+        crate::brand::render(16, ring, self.camera_enabled, false)
     }
 
     fn description(self) -> &'static str {
@@ -78,14 +146,33 @@ pub struct Tray {
     pause: tray_icon::menu::CheckMenuItem,
     camera: tray_icon::menu::CheckMenuItem,
     inputs: tray_icon::menu::Submenu,
+    feedback: std::cell::Cell<bool>,
+    configured_rate: std::cell::RefCell<String>,
 }
 #[cfg(not(any(windows, target_os = "macos")))]
 pub struct Tray;
 
 impl Tray {
     #[cfg(any(windows, target_os = "macos"))]
-    pub fn bind(ctx: &egui::Context, send: Sender<Action>) {
+    pub fn bind(ctx: &egui::Context, send: Sender<Action>, route: WindowRoute) {
         let repaint = ctx.clone();
+        #[cfg(windows)]
+        {
+            use tray_icon::{MouseButton, TrayIconEvent};
+            let dispatch = send.clone();
+            let root = route.clone();
+            let context = repaint.clone();
+            TrayIconEvent::set_event_handler(Some(move |event| {
+                if matches!(event, TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }) {
+                    root.note("double-click received", "open");
+                    if dispatch.send(Action::Open).is_ok() {
+                        root.note("queued", "open");
+                        root.wake(Action::Open);
+                        context.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                }
+            }));
+        }
         tray_icon::menu::MenuEvent::set_event_handler(Some(
             move |event: tray_icon::menu::MenuEvent| {
                 let action = match event.id.0.as_str() {
@@ -100,14 +187,19 @@ impl Tray {
                         None => return,
                     },
                 };
-                let _ = send.send(action);
-                repaint.request_repaint();
+                route.note("menu received", action.trace_label());
+                if send.send(action).is_ok() {
+                    route.note("queued", action.trace_label());
+                    #[cfg(windows)]
+                    route.wake(action);
+                    repaint.request_repaint_of(egui::ViewportId::ROOT);
+                }
             },
         ));
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
-    pub fn bind(_: &egui::Context, _: Sender<Action>) {}
+    pub fn bind(_: &egui::Context, _: Sender<Action>, _: WindowRoute) {}
 
     #[cfg(any(windows, target_os = "macos"))]
     pub fn open() -> Result<Self, String> {
@@ -144,8 +236,9 @@ impl Tray {
         let icon = Self::icon(status)?;
         TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(!cfg!(windows))
             .with_icon(icon)
-            .with_tooltip("PresSense")
+            .with_tooltip("PresSense · Monitoring inactive")
             .with_icon_as_template(false)
             .build()
             .map(|native| Self {
@@ -154,6 +247,8 @@ impl Tray {
                 pause,
                 camera,
                 inputs,
+                feedback: std::cell::Cell::new(false),
+                configured_rate: std::cell::RefCell::new(String::new()),
             })
             .map_err(|error| error.to_string())
     }
@@ -206,27 +301,40 @@ impl Tray {
 
     #[cfg(any(windows, target_os = "macos"))]
     pub fn feedback(&self, active: bool) {
-        self.set_status_icon(TrayStatus { feedback: active, ..self.status.get() });
+        self.feedback.set(active);
+        self.update_tooltip(self.status.get());
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
     pub fn feedback(&self, _: bool) {}
 
     #[cfg(any(windows, target_os = "macos"))]
-    pub fn status(&self, paused: bool, camera: bool) {
+    pub fn status(&self, paused: bool, camera: bool, configured: &str) {
+        let mut lines = configured.lines();
+        let single = lines.next().filter(|line| line.ends_with(" Hz") && lines.next().is_none());
+        *self.configured_rate.borrow_mut() = single.and_then(|line| line.split(" | ").last())
+            .filter(|label| label.len() <= 14).unwrap_or_default().to_string();
         self.pause.set_checked(paused);
         self.camera.set_checked(camera);
         let status = TrayStatus {
             monitoring: !paused,
             camera_enabled: camera,
-            ..self.status.get()
         };
         self.set_status_icon(status);
-        let _ = self.native.set_tooltip(Some(status.description()));
+        self.pause.set_text(if paused { "Start / resume monitoring" } else { "Pause monitoring" });
+        self.update_tooltip(status);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn update_tooltip(&self, status: TrayStatus) {
+        let suffix = if self.feedback.get() { " · Setting changed" } else { "" };
+        let rate = self.configured_rate.borrow();
+        let rate = if rate.is_empty() { String::new() } else { format!(" · {rate} configured") };
+        let _ = self.native.set_tooltip(Some(format!("PresSense · {}{rate}{suffix}", status.description())));
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
-    pub fn status(&self, _: bool, _: bool) {}
+    pub fn status(&self, _: bool, _: bool, _: &str) {}
 
     #[cfg(not(any(windows, target_os = "macos")))]
     pub fn open() -> Result<Self, String> {
@@ -314,32 +422,49 @@ pub fn login(_: bool, _: &Path) -> Result<(), String> {
     Err("Per-user login integration is available on Windows and macOS.".into())
 }
 
+#[cfg(windows)]
+pub fn reopen(frame: &eframe::Frame) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    let Ok(handle) = frame.window_handle() else { return; };
+    let RawWindowHandle::Win32(win) = handle.as_raw() else { return; };
+    let window = win.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    // The handle is borrowed from the existing root viewport on its event thread.
+    unsafe {
+        if IsIconic(window) != 0 {
+            ShowWindow(window, SW_RESTORE);
+        } else if IsWindowVisible(window) == 0 {
+            ShowWindow(window, SW_SHOW);
+        }
+        SetForegroundWindow(window);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn reopen(_: &eframe::Frame) {}
+
 #[cfg(test)]
 mod tray_tests {
     use super::TrayStatus;
 
     #[test]
-    fn icon_preserves_camera_center_through_pause_and_shortcut_feedback() {
-        for (monitoring, expected) in [(false, [255, 194, 96, 255]), (true, [91, 223, 163, 255])] {
-            let mut status = TrayStatus { monitoring, ..TrayStatus::default() };
-            let pixels = status.pixels();
-            let pixel = |x: usize, y: usize| (y * 16 + x) * 4;
-            let center = pixel(8, 8);
-            let ring = pixel(13, 8);
-            let gap = pixel(11, 8);
-            assert_eq!(&pixels[center..center + 4], &expected);
-            assert_eq!(&pixels[ring..ring + 4], &expected);
-            assert_eq!(&pixels[gap..gap + 4], &[0; 4]);
-            assert!(status.description().contains("checks off"));
-            status.camera_enabled = true;
-            for feedback in [false, true] {
-                status.feedback = feedback;
+    fn glyph_is_a_status_ring_and_independent_camera_dot() {
+        for (monitoring, ring) in [(false, [255, 194, 96, 255]), (true, [91, 223, 163, 255])] {
+            for camera_enabled in [false, true] {
+                let status = TrayStatus { monitoring, camera_enabled };
                 let pixels = status.pixels();
-                assert_eq!(&pixels[center..center + 4], &[255, 95, 110, 255]);
-                assert_eq!(&pixels[ring..ring + 4], &expected);
-                assert_eq!(pixels[gap + 3] == 255, feedback);
-                assert!(status.description().contains(if monitoring { "checks enabled" } else { "checks configured" }));
+                let pixel = |x: usize, y: usize| &pixels[(y * 16 + x) * 4..(y * 16 + x) * 4 + 4];
+                assert_eq!(pixel(8, 3), &ring);
+                assert_eq!(pixel(8, 8), if camera_enabled { &[255, 32, 46, 255] } else { &[0; 4] });
+                assert_eq!(pixel(12, 9), &[0; 4]);
+                assert_eq!(pixel(14, 7), &ring);
+                assert_eq!(pixel(0, 0), &[0; 4]);
+                assert!(status.description().contains(if monitoring { "Monitoring on" } else { "Monitoring inactive" }));
             }
         }
+        assert_eq!(TrayStatus::default().pixels(), TrayStatus { monitoring: false, camera_enabled: false }.pixels());
     }
 }

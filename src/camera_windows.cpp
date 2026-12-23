@@ -150,7 +150,7 @@ CameraResult camera_test(std::string_view device, unsigned sensitivity, unsigned
     };
     if (auto result = phase(ready.handle, 1200)) return *result;
     if (auto result = phase(sampled.handle, 2500)) return *result;
-    return camera_result_from_exit(child.wait(1500));
+    return camera_result_from_exit(child.wait(2200));
 }
 
 } // namespace pressense

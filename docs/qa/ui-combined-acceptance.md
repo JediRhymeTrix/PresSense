@@ -1,6 +1,6 @@
 # PresSense combined UI and maintenance acceptance
 
-The private `ui/presence-tuning` branch starts at maintenance commit `dd40208fe522d9aacdb47c03203c6a507dba1a09`. Run the combined package once on NightHawk after exact-commit Windows and macOS CI. Use the candidate's CI artifact and check its inner archive against `UI-PREVIEW-SHA256SUMS.txt` from that artifact. Read `BUILD-INFO.txt` after extraction and record its commit, plus OS and profile mode. Keep a backup of the active profile and package. No earlier attended pass is required.
+The primary-window redesign on the private `ui/presence-tuning` branch starts at maintenance commit `dd40208fe522d9aacdb47c03203c6a507dba1a09`. Run the combined package once on NightHawk after exact-commit Windows and macOS CI. Use the candidate's CI artifact and check its inner archive against `UI-PREVIEW-SHA256SUMS.txt` from that artifact. Read `BUILD-INFO.txt` after extraction and record its commit, plus OS and profile mode. Keep a backup of the active profile and package. No earlier attended pass is required.
 
 ## Automated evidence
 
@@ -12,7 +12,22 @@ The private `ui/presence-tuning` branch starts at maintenance commit `dd40208fe5
 | View-only telemetry | Desktop pipe fixture exercises subscribe, hide/blur/close, fresh resume and disconnect. The tuning companion uses its own explicit, visible preview. |
 | Replay and tuning | Extracted native helper exercises presence/ownership and terminal disconnect. Extracted tuning companion replays sit/lean/away/return and validates a temporary candidate profile. |
 | Existing helpers and setup | Extracted desktop self-test covers effects, diagnostics and input validation. Setup self-test exercises first preparation and reuse with no system Python or ESP-IDF on PATH. |
-| Package compatibility | Windows x64 and macOS arm64 each archive the desktop, native helper and tuning companion. The Mac script verifies ad-hoc signatures. Linux desktop and both firmware targets use their established CI checks. |
+| Package compatibility | Windows x64 and macOS arm64 each archive the desktop and native helper. Tuning runs in the desktop. The Mac script verifies ad-hoc signatures. Linux desktop and both firmware targets use their established CI checks. |
+
+## Requirements and evidence
+
+| Requirement | Gate |
+| --- | --- |
+| Canonical launcher and integrated Tuning | Capture the real launcher on the overview and after opening Tuning at wide and compact sizes. Confirm no secondary process is needed. Check dark and light, keyboard reachability, build identity and guided demo. |
+| Tray dispatch | On Windows use a real notification-area icon. From titlebar X, repeat right-click Open, Camera settings, and Manage input targets. Verify the root window and destination after each action. Test minimize, close and reopen again. |
+| Native gestures | Single left click is inert. Double left click restores the same root. Right click opens the menu only. Check repeated opens preserve one window. |
+| Hidden Quit | Use Quit after X. Confirm graceful process exit, worker cleanup and icon removal. Verify an active firmware task blocks Quit. The Local diagnostics tray log records receipt, queueing, native request and dispatch, without device data. |
+| Tray glyph | Check green and amber with a transparent center, both with and without the separate red dot. Toggle while hidden and check shortcut feedback never fills the center. Actual Windows 16 px, scaled rendering and macOS rendering require a bench. |
+| Refresh rate | Windows can request a configured mode snapshot. The live refresh glyph remains gated on a verified panel measurement. |
+| Logitech Brio | Try an initial dark burst followed by usable dim light, a closed shutter, and a genuinely empty well-lit scene. Check the new messages and redacted exposure counts. Confirm automatic unavailability leaves the existing radar action eligible. |
+| Software shade | Verify local simulation, then test an attended SDR target. Confirm no standby or global lock is issued by the shade mode. Escape by input and the reserved shortcut, then verify stale absence cannot immediately blank it again. Check unplug, pause, output removal and watchdog. |
+| Footprint | Record desktop memory and CPU at idle and while viewing. Verify no extra tuner process and no preview capture when hidden. Report exact sampling conditions. |
+| Branding | Review native window icon, real tray glyph and private docs mark. Verify installer and macOS bundle artwork before calling presentation complete. |
 
 ## Attended bench
 

@@ -123,6 +123,11 @@ DisplayFleet::DisplayFleet(Config defaults, Display& primary, std::vector<Displa
     : primary_(system_motion(defaults, force_reduced_motion), primary, power != nullptr),
       actions_(actions), power_(power), defaults_(defaults), camera_(camera, std::move(camera_report)) {
     if (primary_id) selected_.emplace_back(primary_id);
+    if (actions_ && defaults.away_action == AwayAction::software_shade) {
+        auto policy = defaults.power;
+        policy.lock_ms = 0;
+        actions_->configure(policy);
+    }
     outputs_.reserve(bindings.size());
     for (auto& binding : bindings) {
         selected_.push_back(binding.id);
@@ -156,7 +161,11 @@ void DisplayFleet::controls(Millis now, const Config& config) {
         camera_.cancel();
         wake_vetoed_ = false;
     }
-    if (defaults_.power != config.power && actions_) actions_->configure(config.power);
+    if (actions_ && (defaults_.power != config.power || defaults_.away_action != config.away_action)) {
+        auto policy = config.power;
+        if (config.away_action == AwayAction::software_shade) policy.lock_ms = 0;
+        actions_->configure(policy);
+    }
     if (defaults_.away_action != config.away_action) {
         camera_.cancel();
         stop_effect(now);
@@ -176,7 +185,11 @@ void DisplayFleet::reconfigure(Millis now, Config defaults, bool force_reduced_m
     reset(now, Reason::reloaded);
     defaults_ = defaults;
     fallback_ = backend_failed_;
-    if (actions_) actions_->configure(defaults.power);
+    if (actions_) {
+        auto policy = defaults.power;
+        if (defaults.away_action == AwayAction::software_shade) policy.lock_ms = 0;
+        actions_->configure(policy);
+    }
     primary_.reconfigure(now, system_motion(defaults, force_reduced_motion));
     for (std::size_t index = 0; index < outputs_.size(); ++index) {
         outputs_[index].engine.reconfigure(now, profiles[index]);
@@ -239,6 +252,7 @@ bool DisplayFleet::has_return_evidence() const {
 }
 
 void DisplayFleet::stop_effect(Millis now) {
+    shade_until_.reset();
     if (!pre_sleep_) return;
     pre_sleep_ = false;
     primary_.pre_sleep(now, false);
@@ -271,6 +285,35 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
         return output.engine.presence().state() == State::away;
     });
     const bool return_evidence = has_return_evidence();
+    if (defaults_.away_action == AwayAction::software_shade) {
+        if (!primary_.display_ok() || std::any_of(outputs_.begin(), outputs_.end(), [](const auto& output) { return !output.engine.display_ok(); })) {
+            dismiss_software_shade(now);
+            fallback_ = true;
+            return;
+        }
+        if (backend_failed_ || locked_ || !all_away || return_evidence) {
+            stop_effect(now);
+            if (!locked_ && state == State::present) {
+                armed_ = true;
+                attempted_ = false;
+            } else if (locked_ || state == State::unknown) {
+                armed_ = false;
+            }
+        } else if (shade_until_ && now >= *shade_until_) {
+            dismiss_software_shade(now);
+        } else if (armed_ && !attempted_ && !selected_.empty() && power_->supports_software_shade()) {
+            attempted_ = true;
+            pre_sleep_ = true;
+            shade_until_ = now + 300000;
+            if (outputs_.empty()) primary_.pre_sleep(now, true);
+            for (auto& output : outputs_) output.engine.pre_sleep(now, true);
+            if (!primary_.display_ok() || std::any_of(outputs_.begin(), outputs_.end(), [](const auto& output) { return !output.engine.display_ok(); })) {
+                dismiss_software_shade(now);
+                fallback_ = true;
+            }
+        }
+        return;
+    }
     if (sleeping_ && defaults_.camera.master && defaults_.camera.before_wake && state != State::unknown) {
         const bool confirmed = state == State::present || std::any_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
             return output.engine.presence().state() == State::present;
@@ -337,8 +380,16 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
     }
 }
 
+void DisplayFleet::dismiss_software_shade(Millis now) {
+    if (!software_shading()) return;
+    stop_effect(now);
+    armed_ = false;
+    attempted_ = true;
+}
+
 std::optional<Millis> DisplayFleet::deadline() const {
     auto result = primary_.deadline();
+    if (shade_until_ && (!result || *shade_until_ < *result)) result = shade_until_;
     if (const auto next = camera_.deadline(); next && (!result || *next < *result)) result = next;
     if (actions_) {
         const auto next = actions_->deadline();

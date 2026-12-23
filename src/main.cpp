@@ -20,6 +20,7 @@
 #if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
 int live(const char* port, const char* config, const char* monitor, const char* groups, pressense::DesktopBridge& bridge);
 int monitors();
+int monitor_timings();
 #endif
 #ifdef _WIN32
 int probe_monitor(const char* monitor);
@@ -199,6 +200,7 @@ void usage() {
         "  pressense display-plan CONFIG GROUPS\n"
 #ifdef _WIN32
         "  pressense monitors\n"
+        "  pressense monitor-timings (read-only configured target refresh)\n"
         "  pressense probe MONITOR_PATH\n"
         "  pressense monitor-inputs MONITOR_PATH\n"
         "  pressense monitor-input MONITOR_PATH HEX_CODE\n"
@@ -323,6 +325,9 @@ int main(int argc, char** argv) {
         if (argc == 2 && argv[1] == "serial-ports"sv) return pressense::linux_ports();
 #endif
 #if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
+#ifdef _WIN32
+        if (argc == 2 && argv[1] == "monitor-timings"sv) return monitor_timings();
+#endif
         if (argc == 2 && argv[1] == "monitors"sv) return monitors();
         if (argc >= 4 && argv[1] == "live"sv) {
             const bool desktop = argv[argc - 1] == "--telemetry"sv;

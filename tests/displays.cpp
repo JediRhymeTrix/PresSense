@@ -394,6 +394,71 @@ void camera_veto_and_cancellation() {
     check(!probe.open && !fleet.deadline() && !power.sleeps);
 }
 
+class ShadePower : public DisplayPower {
+public:
+    bool supports_sleep(std::span<const std::string>) const override { return false; }
+    bool sleep_displays() override { std::abort(); }
+    bool wake_displays() override { std::abort(); }
+    bool supports_software_shade() const override { return true; }
+};
+
+void software_shade_dismiss_and_rearm() {
+    auto config = camera_config(false, false);
+    config.away_action = AwayAction::software_shade;
+    config.shade_blank = true;
+    MockDisplay display;
+    ShadePower power;
+    DisplayFleet agent(config, display, {}, {}, false, nullptr, &power, "desk");
+    departure(agent, 0);
+    agent.observe(1100, {});
+    check(agent.software_shading());
+    agent.dismiss_software_shade(1110);
+    check(!agent.software_shading());
+    agent.observe(1190, {});
+    check(!agent.software_shading());
+    agent.reset(1200, Reason::stale);
+    agent.observe(1300, {});
+    check(!agent.software_shading());
+    departure(agent, 2100);
+    agent.observe(3200, {});
+    check(agent.software_shading());
+    agent.reset(3210, Reason::disconnected);
+    check(!agent.software_shading());
+    departure(agent, 4000);
+    agent.observe(5100, {});
+    check(agent.software_shading());
+    for (Millis now = 5600; now <= 305100; now += 500) agent.observe(now, {});
+    check(!agent.software_shading());
+    agent.observe(305200, {});
+    check(!agent.software_shading());
+}
+
+void camera_failure_follows_radar_and_stale_cancel() {
+    auto config = camera_config(true, true);
+    FakeCamera probe;
+    MockDisplay desk;
+    ScreenPower power;
+    DisplayFleet fleet(config, desk, {}, {}, false, nullptr, &power, "desk", &probe);
+    departure(fleet, 0);
+    fleet.observe(1100, {});
+    check(probe.open && power.sleeps == 0);
+    probe.result = CameraResult::dark;
+    fleet.tick(1130);
+    check(!probe.open && power.sleeps == 1);
+    // A previous failure puts the camera in backoff. Qualified return still wakes.
+    fleet.observe(1200, occupied());
+    fleet.observe(1280, occupied());
+    check(!probe.open && power.wakes == 1);
+
+    departure(fleet, 25000);
+    fleet.observe(26100, {});
+    check(probe.open && power.sleeps == 1);
+    fleet.reset(26120, Reason::disconnected);
+    check(!probe.open && power.sleeps == 1);
+    fleet.tick(27000);
+    check(power.sleeps == 1);
+}
+
 void camera_wake_cannot_trap() {
     auto config = camera_config(false, true);
     FakeCamera probe;
@@ -540,7 +605,7 @@ void camera_failures_and_independent_switches() {
     std::vector<CameraResult> reports;
     CameraGate gate(&probe, [&](Millis, CameraPhase, CameraResult result, Millis) { reports.push_back(result); });
     check(gate.check(0, CameraPhase::sleep, settings) == CameraDecision::waiting);
-    check(gate.check(1800, CameraPhase::sleep, settings) == CameraDecision::os_idle);
+    check(gate.check(1800, CameraPhase::sleep, settings) == CameraDecision::proceed);
     check(reports.back() == CameraResult::timeout && !probe.open);
     check(gate.check(2000, CameraPhase::wake, settings) == CameraDecision::proceed);
     check(reports.back() == CameraResult::limited && probe.starts == 1);
@@ -548,7 +613,7 @@ void camera_failures_and_independent_switches() {
         const auto now = 22000 * (reports.size() + 1);
         check(gate.check(now, CameraPhase::sleep, settings) == CameraDecision::waiting);
         probe.result = result;
-        check(gate.check(now + 20, CameraPhase::sleep, settings) == CameraDecision::os_idle);
+        check(gate.check(now + 20, CameraPhase::sleep, settings) == CameraDecision::proceed);
         check(reports.back() == result && !probe.open);
     }
     settings.master = false;
@@ -570,6 +635,8 @@ int main(int argc, char** argv) {
     transient_group_and_fail_open();
     lock_grace_keeps_return_cancellable();
     camera_veto_and_cancellation();
+    software_shade_dismiss_and_rearm();
+    camera_failure_follows_radar_and_stale_cancel();
     camera_wake_cannot_trap();
     camera_clear_vetoes_repeated_source_presence();
     camera_failures_and_independent_switches();

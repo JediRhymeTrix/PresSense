@@ -109,7 +109,12 @@ void setting(Config& config, std::string_view key, std::string_view value) {
         value = trim(value);
         if (value == "sleep") config.away_action = AwayAction::sleep;
         else if (value == "os_idle") config.away_action = AwayAction::os_idle;
-        else throw std::runtime_error("away_action must be sleep or os_idle");
+        else if (value == "software_shade") config.away_action = AwayAction::software_shade;
+        else throw std::runtime_error("away_action must be sleep, os_idle or software_shade");
+    } else if (key == "shade_dismiss_input" || key == "shade_blank") {
+        value = trim(value);
+        if (value != "true" && value != "false") throw std::runtime_error("shade setting must be true or false");
+        (key == "shade_blank" ? config.shade_blank : config.shade_dismiss_input) = value == "true";
     } else if (key == "camera_device") {
         value = trim(value);
         if (!value.empty() && (value.size() != 64 || std::any_of(value.begin(), value.end(), [](char c) {
@@ -397,7 +402,10 @@ void Agent::render(Millis now) {
     if (transition_only_) {
         const bool play = pre_sleep_ && state == State::away && !presence_.has_return_evidence() &&
                           !config_.reduced_motion && config_.animation != Animation::instant && config_.fade_ms;
-        target = play ? (config_.target == Target::distance && distance_target_ > 0 ? distance_target_ : config_.opacity) : 0;
+        const bool shade = config_.away_action == AwayAction::software_shade;
+        const bool away = pre_sleep_ && state == State::away && !presence_.has_return_evidence();
+        const int intensity = config_.target == Target::distance && distance_target_ > 0 ? distance_target_ : config_.opacity;
+        target = shade ? (away ? (config_.shade_blank ? 100 : intensity) : 0) : (play ? intensity : 0);
     }
     if (target == 0 || !display_ok_) {
         requested_ = 0;
@@ -430,7 +438,7 @@ void Agent::render(Millis now) {
     const auto elapsed = now - fade_start_;
     if (elapsed >= duration_) {
         next_step_.reset();
-        apply({transition_only_ ? 0 : target});
+        apply({transition_only_ && config_.away_action != AwayAction::software_shade ? 0 : target});
         return;
     }
     const Millis interval = has_pattern(effect_) && config_.effect_intensity > 0 ? 16 : 50;

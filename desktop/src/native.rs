@@ -51,28 +51,6 @@ impl Paths {
     }
 }
 
-pub fn tuning_launcher(executable: &Path) -> PathBuf {
-    let name = format!("pressense-tune{}", std::env::consts::EXE_SUFFIX);
-    #[cfg(windows)]
-    {
-        let bundled = executable.with_file_name("support").join(&name);
-        if bundled.is_file() {
-            return bundled;
-        }
-    }
-    executable.with_file_name(name)
-}
-
-pub fn open_tuning(paths: &Paths, executable: &Path) -> Result<(), String> {
-    let companion = tuning_launcher(executable);
-    if !companion.is_file() {
-        return Err("PresSense Tuning is missing. Extract the full desktop preview archive again.".into());
-    }
-    command(&companion).arg("--portable").arg(&paths.root)
-        .arg("--native").arg(&paths.agent).spawn()
-        .map(|_| ()).map_err(|error| format!("Could not launch PresSense Tuning. {error}"))
-}
-
 pub fn command(exe: &Path) -> Command {
     let mut command = Command::new(exe);
     #[cfg(windows)]
@@ -327,11 +305,25 @@ fn camera_progress_only_reports_known_phases() {
     assert_eq!(camera_progress("stage finished 1000\nsleep 41\nwake 40"), ("worker cleanup", 1000, Some(40)));
 }
 
+#[cfg(any(windows, test))]
+fn exposure_counts(output: &str) -> Option<[u8; 4]> {
+    let mut items = output.lines().take(20).find_map(|line| line.strip_prefix("exposure "))?.split_whitespace();
+    let mut counts = [0; 4];
+    for count in &mut counts { *count = items.next()?.parse().ok()?; }
+    let [seen, dark, dim, accepted] = counts;
+    if items.next().is_some() || seen > 24 || dark > seen || dim > seen - dark || accepted > 3 || accepted > seen - dark {
+        return None;
+    }
+    Some(counts)
+}
+
 #[derive(Default, serde::Serialize)]
 pub struct CameraTiming {
     elapsed_ms: u64,
     status: &'static str,
     stages: Vec<(&'static str, u64)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exposure: Option<[u8; 4]>,
 }
 
 #[cfg(any(windows, test))]
@@ -351,11 +343,14 @@ fn timings(output: &str, elapsed_ms: u64, code: Option<i32>) -> CameraTiming {
             stages.push((stage, time));
         }
     }
-    CameraTiming { elapsed_ms, status, stages }
+    CameraTiming { elapsed_ms, status, stages, exposure: exposure_counts(output) }
 }
 
 #[test]
 fn timing_snapshot_filters_device_text_and_outcomes() {
+    assert_eq!(exposure_counts("exposure 6 3 2 3"), Some([6, 3, 2, 3]));
+    assert_eq!(exposure_counts("exposure 6 3 2 4"), None);
+    assert_eq!(exposure_counts("exposure private 2 3 4"), None);
     let timing = timings("stage enumeration 220\nstage sampling 1719\nstage private 12\nwake 40\ndevice private", 2063, Some(47));
     let data = serde_json::to_value(timing).unwrap();
     assert_eq!(data, serde_json::json!({"elapsed_ms":2063,"status":"timeout",
@@ -405,10 +400,23 @@ pub fn test_camera(agent: &Path, device: &str, sleep: u64, wake: u64, _timing: &
             };
             return format!("Camera timeout after {elapsed} ms during {phase} (worker stage at {ms} ms). {hint} No automatic retry.");
         }
-        if sleep != wake && matches!(status, Some(40..=43)) {
-            return format!("One camera test ({elapsed} ms). Sleep - {}. Wake - {}.", describe(status), describe(second));
+        let mut detail = "";
+        if let Some([seen, dark, dim, stable]) = _timing.exposure {
+            if seen == 0 {
+                return format!("No video frames reached PresSense ({elapsed} ms). Check the selected device and USB connection.");
+            }
+            if status == Some(42) && seen == dark {
+                return format!("Camera feed stayed too dark to use ({elapsed} ms). Open the shutter, check the camera angle and add light.");
+            }
+            if status == Some(43) && stable < 2 {
+                return format!("Camera frames did not stabilize during startup ({elapsed} ms). Let the camera settle, then try again.");
+            }
+            if dim > 0 && stable >= 2 { detail = " Low light was usable."; }
         }
-        format!("Camera test ({elapsed} ms) - {}.", describe(status))
+        if sleep != wake && matches!(status, Some(40..=43)) {
+            return format!("One camera test ({elapsed} ms). Sleep · {}. Wake · {}.{detail}", describe(status), describe(second));
+        }
+        format!("Camera test ({elapsed} ms) · {}.{detail}", describe(status))
     }
     #[cfg(not(windows))]
     {
@@ -556,22 +564,3 @@ impl Drop for Live {
     }
 }
 
-#[cfg(test)]
-mod tuning_launcher_tests {
-    use super::*;
-
-    #[test]
-    fn resolves_companion_from_the_desktop_package() {
-        let archive = tempfile::tempdir().unwrap();
-        let desktop = archive.path().join(format!("pressense-desktop{}", std::env::consts::EXE_SUFFIX));
-        let name = format!("pressense-tune{}", std::env::consts::EXE_SUFFIX);
-        assert_eq!(tuning_launcher(&desktop), archive.path().join(&name));
-        #[cfg(windows)]
-        {
-            let support = archive.path().join("support");
-            std::fs::create_dir(&support).unwrap();
-            std::fs::write(support.join(&name), []).unwrap();
-            assert_eq!(tuning_launcher(&desktop), support.join(&name));
-        }
-    }
-}

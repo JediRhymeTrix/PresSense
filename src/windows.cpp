@@ -31,6 +31,7 @@ constexpr int pause_key = 1;
 constexpr int reload_key = 2;
 constexpr int status_key = 3;
 constexpr int calibration_key = 4;
+constexpr int escape_shade_key = 5;
 
 [[noreturn]] void system_error(const char* action) {
     throw std::runtime_error(std::string(action) + " (Win32 " + std::to_string(GetLastError()) + ")");
@@ -76,6 +77,7 @@ struct Output {
     std::wstring path;
     bool known_sdr;
     bool cloned;
+    DISPLAYCONFIG_RATIONAL configured_rate;
 };
 
 std::vector<Output> active_outputs() {
@@ -116,7 +118,8 @@ std::vector<Output> active_outputs() {
             };
             const bool cloned = std::count_if(paths.begin(), paths.end(), same_source) > 1;
             outputs.push_back({source.viewGdiDeviceName, target.monitorFriendlyDeviceName,
-                               target.monitorDevicePath, sdr, cloned});
+                               target.monitorDevicePath, sdr, cloned,
+                               path.targetInfo.targetAvailable ? path.targetInfo.refreshRate : DISPLAYCONFIG_RATIONAL{}});
         }
         return outputs;
     }
@@ -218,6 +221,24 @@ public:
     bool set(IdleRequest kind, bool enabled) override {
         return (kind == IdleRequest::display ? display_ : system_).set(enabled);
     }
+    ~NativePresenceActions() override { allow_software_shade(false); }
+
+    void allow_software_shade(bool enabled) {
+        if (enabled == shade_hotkey_) return;
+        if (enabled) {
+            shade_hotkey_ = RegisterHotKey(window_, escape_shade_key,
+                MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F12) != FALSE;
+        } else {
+            UnregisterHotKey(window_, escape_shade_key);
+            shade_hotkey_ = false;
+        }
+    }
+    bool supports_software_shade() const override {
+        DWORD session = 0;
+        return shade_hotkey_ && !GetSystemMetrics(SM_REMOTESESSION) &&
+               ProcessIdToSessionId(GetCurrentProcessId(), &session) && session == WTSGetActiveConsoleSessionId();
+    }
+
     bool supports_lock() const override { return true; }
     bool lock_session() override { return LockWorkStation() != FALSE; }
 
@@ -254,6 +275,7 @@ public:
 
 private:
     HWND window_;
+    bool shade_hotkey_ = false;
     NativeRequest display_{PowerRequestDisplayRequired};
     NativeRequest system_{PowerRequestSystemRequired};
 };
@@ -487,6 +509,7 @@ private:
 };
 
 struct Control {
+    bool dismiss_shade = false;
     bool quit = false;
     bool changed_display = false;
     bool removed = false;
@@ -575,6 +598,7 @@ LRESULT CALLBACK control_proc(HWND window, UINT message, WPARAM wparam, LPARAM l
         }
         return 0;
     case WM_HOTKEY:
+        if (wparam == escape_shade_key) controls->dismiss_shade = true;
         if (wparam == pause_key) { controls->manual = !controls->manual; controls->reset = true; }
         if (wparam == reload_key) controls->reload = true;
         if (wparam == status_key) controls->status = true;
@@ -641,6 +665,16 @@ int monitors() {
         std::wcout << output.label << L"  " << output.source
                    << (output.known_sdr ? L"  SDR  " : L"  advanced color or unknown  ")
                    << (output.cloned ? L"cloned  " : L"") << output.path << L'\n';
+    }
+    return 0;
+}
+
+int monitor_timings() {
+    for (const auto& out : active_outputs()) {
+        const auto rate = out.configured_rate;
+        if (!rate.Numerator || !rate.Denominator) continue;
+        std::wcout << out.source << L" | "
+                   << static_cast<double>(rate.Numerator) / rate.Denominator << L" Hz\n";
     }
     return 0;
 }
@@ -813,6 +847,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
 
     NativeDisplay display(monitor_path, !bridge.enabled());
     NativePresenceActions power(control.value);
+    power.allow_software_shade(config.away_action == AwayAction::software_shade);
     PresenceActions actions(config.power, power);
     WindowsCameraProbe camera;
     DisplayFleet agent(config, display, group_path ? read_display_groups(group_path) : std::vector<DisplayBinding>{},
@@ -855,6 +890,20 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
         if (!bridge.enabled()) std::cout << "Sensor attached\n";
     };
     std::optional<Calibration> calibration;
+    std::optional<DWORD> shade_input;
+    const auto dismiss_on_activity = [&] {
+        if (!agent.software_shading() || !config.shade_dismiss_input) {
+            shade_input.reset();
+            return;
+        }
+        LASTINPUTINFO input{sizeof(LASTINPUTINFO), 0};
+        if (!GetLastInputInfo(&input) || (shade_input && *shade_input != input.dwTime)) {
+            agent.dismiss_software_shade(GetTickCount64());
+            shade_input.reset();
+        } else {
+            shade_input = input.dwTime;
+        }
+    };
     State previous = State::unknown;
     const auto trace_state = [&] {
         if (bridge.enabled()) return;
@@ -870,7 +919,9 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 const auto now = GetTickCount64();
                 if (calibration) calibration->observe(now, *sample);
                 else {
+                    dismiss_on_activity();
                     agent.observe(now, *sample);
+                    dismiss_on_activity();
                     bridge.frame(now, agent, *sample);
                 }
                 trace_state();
@@ -893,6 +944,10 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 bridge.on_stop({});
                 release();
                 return 0;
+            }
+            if (controls.dismiss_shade) {
+                controls.dismiss_shade = false;
+                agent.dismiss_software_shade(GetTickCount64());
             }
             if (controls.removed) {
                 release();
@@ -950,6 +1005,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 controls.reload = false;
                 try {
                     auto candidate = bind_wake_route(read_config(config_path), port);
+                    power.allow_software_shade(candidate.away_action == AwayAction::software_shade);
                     agent.reconfigure(GetTickCount64(), candidate, system_reduced_motion());
                     config = candidate;
                     calibration.reset();
@@ -999,7 +1055,9 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                           << agent.presence().margin() << (agent.paused() ? " paused" : "")
                           << (calibration ? " calibrating" : "") << '\n';
             }
+            dismiss_on_activity();
             agent.tick(GetTickCount64());
+            dismiss_on_activity();
             trace_state();
 
             try {
@@ -1014,7 +1072,9 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 DWORD count = 0;
                 if (serial_pending) events[count++] = serial->signal();
                 if (const auto pending = camera.signal()) events[count++] = pending;
-                const auto result = MsgWaitForMultipleObjectsEx(count, events.data(), timeout(agent, calibration),
+                const auto wait = timeout(agent, calibration);
+                const auto result = MsgWaitForMultipleObjectsEx(count, events.data(),
+                    agent.software_shading() && config.shade_dismiss_input ? std::min<DWORD>(wait, 80) : wait,
                                                                 QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 if (result == WAIT_FAILED) system_error("waiting for USB or Windows events");
                 // Dispatch queued system transitions before processing a completed read.

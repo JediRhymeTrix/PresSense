@@ -58,8 +58,10 @@ CameraDecision CameraGate::finish(Millis now, CameraResult result) {
     }
     cancel();
     if (phase == CameraPhase::wake && result == CameraResult::clear) return CameraDecision::veto_wake;
-    if (phase == CameraPhase::wake || result == CameraResult::clear) return CameraDecision::proceed;
-    return CameraDecision::os_idle;
+    if (phase == CameraPhase::sleep && result == CameraResult::person) return CameraDecision::os_idle;
+    // Unavailable or inconclusive verification leaves the already-qualified radar
+    // decision to the caller, which still owns freshness, output and session gates.
+    return CameraDecision::proceed;
 }
 
 CameraDecision CameraGate::check(Millis now, CameraPhase phase, const CameraSettings& settings) {

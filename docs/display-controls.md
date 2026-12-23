@@ -25,3 +25,11 @@ Windows uses [`SC_MONITORPOWER`](https://learn.microsoft.com/en-us/windows/win32
 Select an [animation](animation-presets.md) to briefly shade eligible SDR outputs. A fixed or last stable distance target can set the effect intensity. The overlay clears before sleep, and cancels on return, pause, topology change, stale data or handoff. Its opacity and black point apply to the effect. Permanent display calibration remains independent.
 
 The current power requests cover the desktop session. DDC/CI is read-only on Windows via `pressense probe MONITOR_PATH`. A future per-monitor sleep backend needs documented control, an independently validated wake path and proof that another output stays lit. Keep OLED maintenance under the monitor’s built-in schedule. KVM and AW3926QW behavior are [bench checks](validation.md#display-sleep-bench-sequence).
+
+## Software dim or blank on Windows
+
+Choose **Settings → Display → Software dim / blank**, select one display or a group, and save. The overlay covers ordinary desktop apps on verified SDR outputs while Windows retains its idle and lock policies. The software shade never issues a display power or DDC command. It cannot cover the Windows secure desktop or guarantee coverage of protected or exclusive surfaces.
+
+Choose whether any keyboard or mouse activity dismisses the shade. The emergency **Ctrl+Alt+Shift+F12** shortcut is always required to enable shading. If Windows cannot reserve it, PresSense leaves displays clear. Manual dismissal, stale data, disconnect, pause, session lock, output change and the five-minute watchdog clear the shade. After dismissal PresSense waits for a fresh present-to-away cycle. **Simulate software shade** exercises dismissal inside the settings window.
+
+The new mode is opt-in. Other modes preserve their saved sleep, lock and presence policies.
