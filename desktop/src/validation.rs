@@ -112,8 +112,10 @@ impl Source {
     pub fn concrete(&self) -> bool { !self.port.is_empty() && self.port != "auto" }
 }
 
+enum ReviewOutcome { Legacy(Review), Learned(crate::posture_holdout::Score) }
+
 struct ReviewWorker {
-    results: Receiver<Result<Review, String>>,
+    results: Receiver<Result<ReviewOutcome, String>>,
     stop: mpsc::Sender<()>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -134,6 +136,8 @@ pub struct Validation {
     checking: Option<ReviewWorker>,
     pub frozen: Option<Draft>,
     pub review: Option<Review>,
+    frozen_learned: Option<std::sync::Arc<crate::posture_holdout::FrozenPosture>>,
+    pub learned_review: Option<crate::posture_holdout::Score>,
     pub accepted: bool,
     practice: bool,
     pub message: String,
@@ -141,6 +145,7 @@ pub struct Validation {
 
 impl Validation {
     pub fn active(&self) -> bool { self.capture.is_some() || self.checking.is_some() }
+    pub fn learned_mode(&self) -> bool { self.frozen_learned.is_some() }
 
     pub fn cancel(&mut self) {
         *self = Self::default();
@@ -178,6 +183,19 @@ impl Validation {
     }
 
     pub fn start(&mut self, agent: &Path, source: Source, draft: Draft) -> Result<(), String> {
+        self.start_capture(agent, source, draft, None)
+    }
+
+    pub fn start_learned(&mut self, agent: &Path, source: Source, draft: Draft,
+                         learned: crate::posture_holdout::FrozenPosture) -> Result<(), String> {
+        if source.verified.is_none() {
+            return Err("Validate the bridge and choose Use this bridge before a learned holdout.".into());
+        }
+        self.start_capture(agent, source, draft, Some(std::sync::Arc::new(learned)))
+    }
+
+    fn start_capture(&mut self, agent: &Path, source: Source, draft: Draft,
+                     learned: Option<std::sync::Arc<crate::posture_holdout::FrozenPosture>>) -> Result<(), String> {
         if native::simulation_active() { return Err("Live capture is unavailable in simulation.".into()); }
         self.cancel();
         if !source.concrete() { return Err("Select a specific bridge in Devices before verification.".into()); }
@@ -191,6 +209,7 @@ impl Validation {
         self.capture = Some(Capture { child, recording, phase: 0, since: Instant::now(), finishing: false });
         self.source = Some(source);
         self.frozen = Some(draft);
+        self.frozen_learned = learned;
         self.message = "Recording a fresh session. Keep seated until the timer finishes.".into();
         Ok(())
     }
@@ -237,13 +256,21 @@ impl Validation {
             };
             self.checking = None;
             match result {
-                Ok(review) => {
+                Ok(ReviewOutcome::Legacy(review)) => {
                     self.message = if review.passed() {
                         "Verification passed. Review the evidence and explicitly accept this draft.".into()
                     } else {
                         "Verification did not pass. Check the phase results below, adjust the draft or repeat with fresh data.".into()
                     };
                     self.review = Some(review);
+                }
+                Ok(ReviewOutcome::Learned(review)) => {
+                    self.message = if review.continuous_match() {
+                        "This holdout matched the frozen learned draft. This review cannot authorize Apply."
+                    } else {
+                        "The learned draft did not pass this independent recording. Review the evidence and repeat."
+                    }.into();
+                    self.learned_review = Some(review);
                 }
                 Err(error) => self.message = error,
             }
@@ -264,15 +291,25 @@ impl Validation {
             return;
         }
         let (Some(draft), Some(saved)) = (self.frozen.clone(), saved.cloned()) else { return; };
+        let learned = self.frozen_learned.clone();
         let agent = agent.to_owned();
         let (send, receiver) = mpsc::channel();
         let (stop, cancelled) = mpsc::channel();
         match std::thread::Builder::new().name("pressense-validation".into()).spawn(move || {
-            let _ = send.send(review(&agent, &mut capture.recording, &saved, &draft, Some(&cancelled)));
+            let result = if let Some(learned) = learned {
+                review_learned(&mut capture.recording, &learned, &cancelled).map(ReviewOutcome::Learned)
+            } else {
+                review(&agent, &mut capture.recording, &saved, &draft, Some(&cancelled)).map(ReviewOutcome::Legacy)
+            };
+            let _ = send.send(result);
         }) {
             Ok(thread) => {
                 self.checking = Some(ReviewWorker { results: receiver, stop, thread: Some(thread) });
-                self.message = "Checking saved and draft profiles against the same recording.".into();
+                self.message = if self.learned_mode() {
+                    "Checking each posture and timing against the new recording."
+                } else {
+                    "Checking saved and draft profiles against the same recording."
+                }.into();
             }
             Err(error) => self.message = format!("Cannot start replay review. {error}"),
         }
@@ -286,7 +323,7 @@ impl Validation {
     }
 
     pub fn approves(&self, draft: &Draft, current: &Source) -> bool {
-        current.concrete() && self.source.as_ref() == Some(current) && !self.practice && self.accepted && self.frozen.as_ref() == Some(draft)
+        !self.learned_mode() && current.concrete() && self.source.as_ref() == Some(current) && !self.practice && self.accepted && self.frozen.as_ref() == Some(draft)
             && self.review.as_ref().is_some_and(Review::passed)
     }
 }
@@ -497,6 +534,21 @@ fn replay(agent: &Path, directory: &Path, trace: &Path, profile: &Draft, stop: O
     bounded(&output_path, MAX_CAPTURE)
 }
 
+fn review_learned(recording: &mut File, learned: &crate::posture_holdout::FrozenPosture,
+                  stop: &Receiver<()>) -> Result<crate::posture_holdout::Score, String> {
+    if !matches!(stop.try_recv(), Err(TryRecvError::Empty)) { return Err("Verification cancelled.".into()); }
+    recording.rewind().map_err(|e| e.to_string())?;
+    let mut capture = String::new();
+    recording.take(MAX_CAPTURE + 1).read_to_string(&mut capture).map_err(|e| e.to_string())?;
+    if capture.len() as u64 > MAX_CAPTURE { return Err("Recording exceeds the verification limit.".into()); }
+    bounds(&capture)?; // Same production movement, startup and terminal checks as legacy.
+    // Work stays within the owned review worker and bounded raw memory. This
+    // learned route writes no trace/profile files and starts no replay child.
+    let result = learned.review(&capture).map_err(|error| error.description().to_string());
+    if !matches!(stop.try_recv(), Err(TryRecvError::Empty)) { return Err("Verification cancelled.".into()); }
+    result
+}
+
 fn review(agent: &Path, recording: &mut File, saved: &Draft, draft: &Draft, stop: Option<&Receiver<()>>) -> Result<Review, String> {
     recording.rewind().map_err(|e| e.to_string())?;
     let mut capture = String::new();
@@ -521,6 +573,35 @@ fn review(agent: &Path, recording: &mut File, saved: &Draft, draft: &Draft, stop
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_learned_review_cannot_authorize_legacy_apply_even_with_a_passing_score() {
+        use crate::calibrated_model::{CalibratedModel, ModelRow, Timing};
+        let rows: [Vec<ModelRow>; 4] = std::array::from_fn(|pose|
+            (0..16).map(|n| {
+                let mut energies = [0; 18];
+                energies[1] = [10, 30, 1, 70][pose];
+                energies[12] = [68, 38, 2, 80][pose];
+                ModelRow { timestamp: 8000 * pose as u64 + 400 * n,
+                    sequence: 16 * pose as u64 + n, epoch: 42, energies }
+            }).collect());
+        let stages = rows.each_ref().map(Vec::as_slice);
+        let model = CalibratedModel::fit(stages).unwrap().model;
+        let timing = Timing { away_ms: 500, return_ms: 80, posture_ms: 250,
+            stale_ms: 900, return_indication_ms: 1500 };
+        let learned = crate::posture_holdout::FrozenPosture::new(model, timing, 42, stages).unwrap();
+        let draft = Draft::load("");
+        let source = Source { port: "verified-port".into(), verified: Some(("esp32s3".into(), "1".into())) };
+        let passing = || std::array::from_fn(|_| PhaseScore { passed: true, ..Default::default() });
+        let mut review = Validation { source: Some(source.clone()), frozen: Some(draft.clone()), accepted: true,
+            review: Some(Review { saved: passing(), draft: passing() }),
+            frozen_learned: Some(std::sync::Arc::new(learned)), ..Default::default() };
+        assert!(!review.approves(&draft, &source));
+        review.check_source(&Source { port: "changed".into(), ..source.clone() });
+        assert!(!review.learned_mode() && !review.approves(&draft, &source));
+    }
+
+
 
     #[test]
     fn guided_freeze_checks_the_full_timing_budget_before_opening_recorder() {

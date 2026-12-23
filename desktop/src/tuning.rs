@@ -22,6 +22,7 @@ pub struct Tuning {
     seen_frame: bool,
     pub fixture_view: bool,
     pub comparison: crate::comparison::Comparison,
+    pub posture_preview: crate::posture_preview::PosturePreview,
     last_sample: Option<Instant>,
     practice_start: Option<Instant>,
     local_cursor: usize,
@@ -36,6 +37,7 @@ impl Tuning {
         let source = original.as_deref().unwrap_or(native::DEFAULT_PROFILE.as_bytes());
         let draft = Draft::load(std::str::from_utf8(source).map_err(|e| e.to_string())?);
         self.validation.cancel();
+        self.posture_preview.interrupt();
         self.setup.candidate_in_draft = false;
         self.original = original;
         self.baseline = Some(draft.clone());
@@ -90,10 +92,8 @@ impl Tuning {
             self.frame = None;
             self.last_sample = None;
             self.comparison = Default::default();
-            if self.setup.countdown(now).is_some() {
-                self.setup.cancel();
-                self.setup.warning = Some("Practice signal interrupted. Retry during the next cycle.");
-            }
+            self.posture_preview.gap();
+            self.setup.interrupt_at(now, "Practice signal interrupted. Retry during the next cycle.");
             return;
         };
         self.practice_frame(now, frame);
@@ -106,22 +106,26 @@ impl Tuning {
         let mut energy = [0; 18];
         energy[..9].copy_from_slice(&motion);
         energy[9..].copy_from_slice(&still);
-        self.setup.sample(now, crate::calibration::Energy(energy));
-        self.setup.finish(now);
+        self.sample_fit(now, energy);
+        self.setup.finish_continuous(now);
         if let (Some(saved), Some(draft)) = (&self.baseline, &self.draft) {
             self.comparison.saved.update(saved, Some((now, frame)), now);
             self.comparison.draft.update(draft, Some((now, frame)), now);
         }
     }
 
+    fn sample_fit(&mut self, received: Instant, energy: [u8; 18]) {
+        let row = self.draft.as_ref()
+            .and_then(|draft| self.posture_preview.push(received, energy, draft));
+        self.setup.receive(received, crate::calibration::Energy(energy), row);
+    }
+
     fn interrupt_local(&mut self, now: Instant) {
         self.frame = None;
+        self.posture_preview.interrupt();
         self.last_sample = None;
         self.comparison = Default::default();
-        if self.setup.countdown(now).is_some() {
-            self.setup.cancel();
-            self.setup.warning = Some("Recording interrupted. Retry in a continuous interval.");
-        }
+        self.setup.interrupt_at(now, "Recording interrupted before this posture finished. Retry in a continuous interval.");
     }
 
     // Called only by the visible demo. Use arrival timestamps even when the UI
@@ -138,6 +142,10 @@ impl Tuning {
                 break;
             }
             let stamp = start + offset;
+            if self.local_cursor + 1 == events.len() && event == Event::Lost {
+                self.seal_recorded_preview(stamp);
+                return None;
+            }
             if self.last_sample.is_some_and(|at| stamp.saturating_duration_since(at) >= stale) {
                 self.interrupt_local(stamp);
             }
@@ -156,20 +164,37 @@ impl Tuning {
             self.local_cursor += 1;
         }
         let Some(wait) = next else {
-            self.interrupt_local(now);
-            self.stop();
+            let terminal = events.last().map_or(start, |event| start + Duration::from_millis(event.0));
+            self.seal_recorded_preview(terminal);
             return None;
         };
         if self.last_sample.is_some_and(|at| now.saturating_duration_since(at) >= stale) {
             self.interrupt_local(now);
         }
-        self.setup.finish(now);
+        self.setup.finish_continuous(now);
         if let (Some(saved), Some(draft)) = (&self.baseline, &self.draft) {
             let reading = self.last_sample.zip(self.frame);
             self.comparison.saved.update(saved, reading, now);
             self.comparison.draft.update(draft, reading, now);
         }
         Some(wait.min(Duration::from_millis(200)))
+    }
+
+    fn seal_recorded_preview(&mut self, terminal: Instant) {
+        self.setup.interrupt_at(terminal, "Replay ended before this posture finished. Replay it again and restart the capture earlier.");
+        self.posture_preview.seal_offline();
+        self.last_sample = None;
+        self.frame = None;
+        self.comparison = Default::default();
+        self.practice_start = None;
+        self.local_cursor = 0;
+        self.local_attached = false;
+    }
+
+    pub fn start_capture(&mut self, stage: usize, now: Instant) {
+        self.posture_preview.clear_candidate();
+        let timeout = self.draft.as_ref().map_or(900, |draft| draft.stale);
+        self.setup.start_live(stage, now, Duration::from_millis(timeout));
     }
 
     pub fn fit_in_draft(&mut self) {
@@ -236,6 +261,7 @@ impl Tuning {
         self.seen_frame = false;
         self.last_sample = None;
         self.generation = None;
+        self.posture_preview.interrupt();
         self.comparison = Default::default();
     }
 
@@ -267,33 +293,42 @@ impl Tuning {
             self.stop();
             return Err("Radar preview ended. Check the data port or close other readers.");
         }
+        let live_stale = live.stale;
         let transport_stale = self.baseline.iter().chain(self.draft.iter())
             .map(|profile| Duration::from_millis(profile.stale)).max().unwrap_or(live.stale);
         let update = live.inbox.lock().ok().map(|box_| {
-            (box_.sensor.generation, box_.sensor.view(now, transport_stale))
+            (box_.sensor.generation, box_.sensor.last_link_receipt(), box_.sensor.view(now, transport_stale))
         });
-        let Some((generation, (link, frame, expiry))) = update else { return Ok(()); };
-        if self.generation.is_some_and(|previous| previous != generation) {
+        let Some((generation, link_receipt, (link, frame, expiry))) = update else { return Ok(()); };
+        if let Some(previous) = self.generation.filter(|previous| *previous != generation) {
             self.last_sample = None;
+            self.posture_preview.interrupt();
             self.comparison = Default::default();
-            if self.setup.countdown(now).is_some() {
-                self.setup.cancel();
-            }
+            settle_link_change(&mut self.setup, previous, generation, link_receipt);
         }
         self.generation = Some(generation);
         self.preview_link = Some(link);
         self.seen_frame |= link == Link::Tracking;
         self.frame = if link == Link::Tracking { frame } else { None };
+        if link == Link::Stale {
+            self.posture_preview.gap();
+            self.setup.interrupt_stale("Radar reports went stale during this posture. Retry with a continuous signal.");
+        } else if link != Link::Tracking {
+            self.posture_preview.interrupt();
+            // No new source event was observed by this poll. Do not treat
+            // an egui repaint as evidence of a terminal time.
+            self.setup.retry_interrupted_capture("The radar preview is not connected. Reconnect and retry this posture.");
+        }
         if let Some(expires) = expiry {
             ctx.request_repaint_after(expires.saturating_duration_since(now));
             let stamp = expires - transport_stale;
             if self.last_sample != Some(stamp) {
                 self.last_sample = Some(stamp);
-                if let Some(frame) = self.frame.filter(|_| now.saturating_duration_since(stamp) < live.stale) {
+                if let Some(frame) = self.frame.filter(|_| now.saturating_duration_since(stamp) < live_stale) {
                     let mut energy = [0; 18];
                     energy[..9].copy_from_slice(&frame.motion);
                     energy[9..].copy_from_slice(&frame.still);
-                    self.setup.sample(stamp, crate::calibration::Energy(energy));
+                    self.sample_fit(stamp, energy);
                 }
             }
         }
@@ -310,11 +345,23 @@ impl Tuning {
                 }
             }
         }
-        self.setup.finish(now);
+        self.setup.finish_continuous(now);
         if let Some((_, remaining)) = self.setup.countdown(now) {
             ctx.request_repaint_after(remaining.min(Duration::from_millis(250)));
         }
         Ok(())
+    }
+}
+
+fn settle_link_change(setup: &mut crate::calibration::Setup, previous: u64,
+                      received: u64, receipt: Option<Instant>) {
+    const RETRY: &str = "The radar connection changed before this posture completed. Retry the capture.";
+    if let Some(at) = receipt.filter(|_| received.wrapping_sub(previous) == 1) {
+        setup.interrupt_at(at, RETRY);
+    } else {
+        // More than one event means we no longer know the first interruption
+        // timestamp. Only a previously finalized capture can be retained.
+        setup.retry_interrupted_capture(RETRY);
     }
 }
 
@@ -370,4 +417,116 @@ fn local_practice_preserves_reports_gaps_and_reconnect_without_approval() {
     assert_eq!(tune.frame, Some(sample));
     assert!(!tune.ready_to_freeze());
     assert!(at(&mut tune, 2200).is_none() && tune.frame.is_none());
+}
+
+#[cfg(test)]
+mod ordered_preview_capture {
+    use super::*;
+
+    fn frame(stage: usize) -> Frame {
+        let mut motion = [0; 9];
+        let mut still = [0; 9];
+        motion[1] = [31, 13, 3, 83][stage];
+        still[3] = [69, 38, 3, 31][stage];
+        Frame { presence: crate::telemetry::Presence::Unknown, gate: None,
+            display_ok: false, motion, still }
+    }
+
+    #[test]
+    fn capture_timeout_is_inclusive_even_without_a_repaint_observing_staleness() {
+        let now = Instant::now();
+        for gap in [899, 900, 1000] {
+            let mut tune = Tuning::default();
+            let mut draft = Draft::load("");
+            draft.stale = 900;
+            tune.draft = Some(draft);
+            tune.start_capture(0, now);
+            let begin = now + crate::calibration::PREPARE;
+            tune.practice_frame(begin, frame(0));
+            assert_eq!(tune.setup.count(0), 1);
+            // A subsequent edit cannot widen an already running capture.
+            tune.draft.as_mut().unwrap().stale = 1500;
+            tune.practice_frame(begin + Duration::from_millis(gap), frame(0));
+            if gap == 899 {
+                assert_eq!(tune.setup.count(0), 2);
+            } else {
+                assert_eq!(tune.setup.count(0), 0);
+                assert!(tune.setup.countdown(begin).is_none());
+                assert!(tune.setup.warning.unwrap().contains("stale"));
+            }
+            assert!(!tune.ready_to_freeze() && !tune.validation.accepted);
+        }
+    }
+
+    #[test]
+    fn late_repaint_cannot_seal_a_live_capture_interrupted_before_cutoff() {
+        let early = Instant::now();
+        let tested = [(9600, false, false), (10_000, false, true),
+            (10_001, false, true), (10_001, true, false)];
+        for (terminal, missed_change, kept) in tested {
+            let mut tune = Tuning::default();
+            let mut draft = Draft::load("");
+            draft.stale = 600;
+            tune.draft = Some(draft);
+            let mut sensor = crate::telemetry::Sensor::default();
+            sensor.accept(early, Event::Attached);
+            let previous = sensor.generation;
+            tune.start_capture(0, early);
+            for ms in (4000..=9550).step_by(185) {
+                tune.practice_frame(early + Duration::from_millis(ms), frame(0));
+            }
+            if missed_change {
+                sensor.accept(early + Duration::from_millis(9600), Event::Lost);
+                sensor.accept(early + Duration::from_millis(terminal), Event::Attached);
+            } else {
+                sensor.accept(early + Duration::from_millis(terminal), Event::Lost);
+            }
+            // The first eligible egui repaint would be 10,020 ms, after the cutoff.
+            settle_link_change(&mut tune.setup, previous, sensor.generation, sensor.last_link_receipt());
+            tune.setup.finish_continuous(early + Duration::from_millis(10_020));
+            assert_eq!(tune.setup.count(0) > 0, kept, "terminal={terminal}, missed_change={missed_change}");
+            assert!(!tune.ready_to_freeze() && !tune.validation.accepted);
+        }
+    }
+
+    #[test]
+    fn replay_eof_seals_only_complete_half_open_capture_and_can_fit_offline() {
+        let now = Instant::now();
+        for cutoff in [39_999, 40_000, 40_001] {
+            let mut tune = Tuning::default();
+            let mut draft = Draft::load("");
+            draft.stale = 500;
+            tune.baseline = Some(draft.clone());
+            tune.draft = Some(draft.clone());
+            let mut events = vec![(0, Event::Attached)];
+            events.extend((0..cutoff).step_by(200).map(|at| {
+                (at, Event::Sample(frame((at / 10_000).min(3) as usize)))
+            }));
+            events.push((cutoff, Event::Lost));
+            tune.recorded_practice(now, &events, Duration::from_millis(500));
+            for stage in 0..4 {
+                let begins = now + Duration::from_millis(10_000 * stage as u64);
+                tune.start_capture(stage, begins);
+                let until = (10_000 * (stage as u64 + 1)).min(cutoff);
+                tune.recorded_practice(now + Duration::from_millis(until), &events, Duration::from_millis(500));
+            }
+            // If EOF is a millisecond after the cutoff, let the final input
+            // event reach the view instead of projecting the wall clock.
+            if cutoff == 40_001 {
+                tune.recorded_practice(now + Duration::from_millis(cutoff), &events, Duration::from_millis(500));
+            }
+            assert!(tune.posture_preview.offline() && tune.frame.is_none());
+            assert!(tune.posture_preview.view(now + Duration::from_secs(60), &draft).is_none());
+            let result = tune.setup.fit_calibrated(tune.posture_preview.epoch().unwrap());
+            if cutoff < 40_000 {
+                assert_eq!(tune.setup.count(3), 0);
+                assert!(result.is_err());
+            } else {
+                assert!(tune.setup.count(3) >= 12);
+                tune.posture_preview.activate(result, &draft);
+                assert!(tune.posture_preview.active());
+            }
+            assert!(!tune.dirty() && !tune.ready_to_freeze() && !tune.validation.accepted);
+        }
+    }
 }

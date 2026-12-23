@@ -10,6 +10,8 @@ pub struct Energy(pub [u8; 18]);
 #[derive(Default)]
 pub struct Setup {
     windows: [Vec<(Duration, Energy)>; 4],
+    calibrated_windows: [Vec<crate::calibrated_model::ModelRow>; 4],
+    capture_timeout: Option<Duration>,
     coverage: [Option<(Instant, Instant)>; 4],
     pub candidate_in_draft: bool,
     active: Option<(usize, Instant, Instant)>,
@@ -60,9 +62,20 @@ impl Setup {
     pub fn stage(&self) -> usize { self.next }
     pub fn count(&self, stage: usize) -> usize { self.windows[stage].len() }
 
+    #[cfg(test)]
     pub fn start(&mut self, stage: usize, now: Instant) {
+        self.start_capture(stage, now, None);
+    }
+
+    pub fn start_live(&mut self, stage: usize, now: Instant, timeout: Duration) {
+        self.start_capture(stage, now, Some(timeout.max(Duration::from_millis(1))));
+    }
+
+    fn start_capture(&mut self, stage: usize, now: Instant, timeout: Option<Duration>) {
         if stage >= 4 || self.active.is_some() { return; }
+        self.capture_timeout = timeout;
         self.windows[stage].clear();
+        self.calibrated_windows[stage].clear();
         self.coverage[stage] = None;
         self.next = stage;
         self.fit = None;
@@ -73,6 +86,7 @@ impl Setup {
     pub fn cancel(&mut self) {
         if let Some((stage, _, _)) = self.active.take() {
             self.windows[stage].clear();
+            self.calibrated_windows[stage].clear();
             self.coverage[stage] = None;
         }
     }
@@ -92,6 +106,83 @@ impl Setup {
         }
     }
 
+    pub fn receive(&mut self, received: Instant, energy: Energy,
+                   row: Option<crate::calibrated_model::ModelRow>) {
+        let Some((stage, begin, end)) = self.active else { return; };
+        if received >= end {
+            self.finish_continuous(received);
+            return;
+        }
+        if received < begin { return; }
+        if let Some(timeout) = self.capture_timeout {
+            let prior = self.coverage[stage].map_or(begin, |(_, last)| last);
+            if received < prior || received.saturating_duration_since(prior) >= timeout {
+                self.retry_interrupted_capture("Radar reports went stale during this posture. Retry with a continuous signal.");
+                return;
+            }
+        }
+        self.sample(received, energy);
+        if let Some(row) = row { self.sample_calibrated(received, row); }
+    }
+
+    fn sample_calibrated(&mut self, received: Instant, row: crate::calibrated_model::ModelRow) {
+        if let Some((stage, begin, end)) = self.active {
+            if (begin..end).contains(&received) && self.calibrated_windows[stage].len() < LIMIT {
+                self.calibrated_windows[stage].push(row);
+            }
+        }
+    }
+
+    pub fn model_windows(&self) -> [&[crate::calibrated_model::ModelRow]; 4] {
+        self.calibrated_windows.each_ref().map(Vec::as_slice)
+    }
+
+    pub fn fit_calibrated(&self, epoch: u64) -> Result<crate::calibrated_model::Fit, crate::calibrated_model::FitFailure> {
+        use crate::calibrated_model::{CalibratedModel, FitFailure};
+        if self.calibrated_windows.iter().flatten().any(|frame| frame.epoch != epoch) {
+            return Err(FitFailure::SourceChanged);
+        }
+        CalibratedModel::fit(self.calibrated_windows.each_ref().map(|rows| rows.as_slice()))
+    }
+
+    pub fn finish_continuous(&mut self, now: Instant) {
+        let Some((stage, _, end)) = self.active else { return; };
+        if now < end { return; }
+        if let Some(timeout) = self.capture_timeout {
+            // Captures are half-open. A sample's expiry exactly at the
+            // cutoff is outside the window, not a hole inside it.
+            if !self.coverage[stage].is_some_and(|(_, last)| end.saturating_duration_since(last) <= timeout) {
+                self.retry_interrupted_capture("The last radar report expired before this posture finished. Retry this capture.");
+                return;
+            }
+        }
+        self.finish(now);
+    }
+
+    pub fn interrupt_at(&mut self, timestamp: Instant, warning: &'static str) {
+        let Some((_, _, end)) = self.active else { return; };
+        if timestamp >= end { self.finish_continuous(timestamp); }
+        else { self.retry_interrupted_capture(warning); }
+    }
+
+    pub fn interrupt_stale(&mut self, warning: &'static str) {
+        let Some((stage, _, _)) = self.active else { return; };
+        // The UI might repaint after the cutoff. The recorded sample's actual
+        // expiry determines whether the prior half-open interval completed.
+        if let Some(at) = self.coverage[stage].and_then(|(_, last)|
+            self.capture_timeout.and_then(|timeout| last.checked_add(timeout))) {
+            self.interrupt_at(at, warning);
+        } else {
+            self.retry_interrupted_capture(warning);
+        }
+    }
+
+    pub fn retry_interrupted_capture(&mut self, warning: &'static str) {
+        if self.active.is_none() { return; }
+        self.cancel();
+        self.warning = Some(warning);
+    }
+
     pub fn finish(&mut self, now: Instant) {
         let Some((stage, _, end)) = self.active else { return; };
         if now < end { return; }
@@ -99,6 +190,7 @@ impl Setup {
         if self.windows[stage].len() < 12 || !self.coverage[stage].is_some_and(|(first, last)|
             last.saturating_duration_since(first) >= Duration::from_secs(4)) {
             self.windows[stage].clear();
+            self.calibrated_windows[stage].clear();
             self.warning = Some("Too few fresh reports across this window. Check USB and retry the capture.");
             return;
         }

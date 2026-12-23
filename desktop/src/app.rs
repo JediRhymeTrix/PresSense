@@ -1769,6 +1769,116 @@ impl Desktop {
         });
     }
 
+    fn posture_preview_card(&mut self, ui: &mut egui::Ui) {
+        use crate::calibrated_model::{Phase, Pose};
+        let label = |pose| match pose {
+            Pose::Sit => "Sit", Pose::Lean => "Lean", Pose::Away => "Away", Pose::Return => "Return",
+        };
+        let Some(draft) = self.tuning.draft.as_ref() else { return; };
+        let source = self.wizard.source(&self.prefs.port);
+        let expected_agent = self.executable.with_file_name(format!("pressense{}", std::env::consts::EXE_SUFFIX));
+        let packaged = !self.input_demo && expected_agent.canonicalize().ok().is_some_and(|expected|
+            self.paths.agent.canonicalize().ok() == Some(expected));
+        let can_record = packaged && source.concrete() && source.verified.is_some()
+            && self.tuning.ready_to_freeze() && self.live.is_none() && !self.wizard.open
+            && self.camera_task.is_none() && !self.tuning.validation.active()
+            && crate::validation::freeze_budget_error(draft).is_none();
+        let mut start_holdout = false;
+        let preview = &mut self.tuning.posture_preview;
+        if self.tuning.setup.fit.is_none() && !preview.active() && preview.note.is_none() { return; }
+        card(ui, |ui| {
+            ui.strong("Learned posture preview");
+            muted(ui, "Read-only draft. This does not change the saved profile, authorize Apply, or control displays or camera.");
+            if preview.offline() {
+                muted(ui, "Recording finished · fit completed captures offline. Live comparison and Apply are unavailable.");
+            }
+            if ui.add_enabled(self.tuning.setup.fit.is_some() && preview.epoch().is_some(),
+                egui::Button::new(if preview.offline() { "Fit completed replay captures" }
+                    else { "Fit and compare posture bands" })).clicked()
+            {
+                if let Some(epoch) = preview.epoch() {
+                    preview.activate(self.tuning.setup.fit_calibrated(epoch), draft);
+                }
+            }
+            if let Some(note) = preview.note { muted(ui, note); }
+            if !preview.active() {
+                if !preview.connected() { muted(ui, "Connect radar preview and collect all four postures in the same session."); }
+                return;
+            }
+            if preview.separated_pairs != 0b11_1111 {
+                muted(ui, "Some captured postures overlap. The draft may hold its previous state rather than guessing.");
+            }
+            preview.refresh_timing(draft);
+            let observation = preview.view(Instant::now(), draft);
+            ui.columns(2, |columns| {
+                columns[0].strong(format!("Saved · {}", presence_title(self.tuning.comparison.saved.state)));
+                muted(&mut columns[0], self.tuning.comparison.saved.reason);
+                let ui = &mut columns[1];
+                if let Some(view) = observation {
+                    let state = view.stable.map_or_else(|| match view.phase {
+                        Phase::Unobserved => "Waiting for evidence",
+                        Phase::Occupied => "Occupied · posture unclear",
+                        Phase::Away => "Away",
+                        Phase::ReturnConfirmed => "Return confirmed",
+                    }, label);
+                    ui.strong(format!("Learned draft · {state}"));
+                    if let Some(pose) = view.pending {
+                        if view.remaining_ms == 0 {
+                            muted(ui, &format!("Possible {} · waiting for another fresh report", label(pose)));
+                        } else {
+                            muted(ui, &format!("Possible {} · {:.1}s remaining",
+                                label(pose), view.remaining_ms as f32 / 1000.));
+                        }
+                    }
+                    if view.overlap {
+                        let alternatives = view.ranked.iter().flatten().filter(|rank| rank.within_band)
+                            .take(2).map(|rank| label(rank.pose)).collect::<Vec<_>>().join(" / ");
+                        muted(ui, &format!("Unclear match · {alternatives}. Holding state."));
+                    } else if let Some(pose) = view.matched {
+                        muted(ui, &format!("Current report matches {}.", label(pose)));
+                    } else {
+                        muted(ui, "Current report fits none of the learned bands.");
+                    }
+                } else {
+                    ui.strong(if preview.offline() { "Learned draft · offline fit only" }
+                        else { "Learned draft · no fresh report" });
+                }
+            });
+            for pose in [Pose::Sit, Pose::Lean, Pose::Away, Pose::Return] {
+                let mut tolerance = preview.tolerance[pose.index()];
+                if ui.add(egui::Slider::new(&mut tolerance, 1..=25)
+                    .text(format!("{} tolerance", label(pose))))
+                    .on_hover_text("Higher values widen this posture's learned energy band. This only changes the preview draft.").changed()
+                {
+                    preview.adjust(pose, tolerance, draft);
+                    ui.ctx().request_repaint();
+                }
+            }
+            if self.input_demo || preview.offline() {
+                muted(ui, "Practice only. A fresh, verified real radar session is needed for a learned holdout.");
+            } else if source.verified.is_none() {
+                muted(ui, "In Devices, validate the current bridge and select Use this bridge before a new learned holdout.");
+            } else if !packaged {
+                muted(ui, "A learned holdout needs the bundled native recorder beside PresSense.");
+            } else if let Some(error) = crate::validation::freeze_budget_error(draft) {
+                muted(ui, &error);
+            }
+            start_holdout = ui.add_enabled(can_record && !preview.offline(),
+                egui::Button::new("Verify learned draft with fresh radar (read-only)")).clicked();
+        });
+        if start_holdout {
+            let Some(frozen) = self.tuning.posture_preview.freeze(&self.tuning.setup, draft) else {
+                self.notice = "Could not freeze this learned draft on the connected capture set.".into();
+                return;
+            };
+            let draft = draft.clone();
+            self.tuning.stop();
+            if let Err(error) = self.tuning.validation.start_learned(&self.paths.agent, source, draft, frozen) {
+                self.tuning.validation.message = error;
+            }
+        }
+    }
+
     fn tuning_validation(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let now = Instant::now();
         self.tuning.validation.poll(&self.paths.agent, self.tuning.baseline.as_ref());
@@ -1776,10 +1886,13 @@ impl Desktop {
             self.tuning.validation.cancel();
             self.tuning.validation.message = "Draft changed. Collect a new verification session.".into();
         }
-        if !self.tuning.setup.candidate_in_draft { return; }
+        let learned_mode = self.tuning.validation.learned_mode();
+        if !self.tuning.setup.candidate_in_draft && !learned_mode { return; }
         card(ui, |ui| {
-            ui.strong("Independent verification");
-            if self.input_demo {
+            ui.strong(if learned_mode { "Independent learned holdout · read-only" } else { "Independent verification" });
+            if learned_mode {
+                muted(ui, "Follow the new Sit, Lean, Away and Return cues. The recorder cannot control your display or camera. This learned review does not change or authorize Apply.");
+            } else if self.input_demo {
                 muted(ui, "Compare a second synthetic session. This exercise cannot approve real settings.");
                 if ui.button("Review practice session").clicked() {
                     if let (Some(saved), Some(draft)) = (&self.tuning.baseline, &self.tuning.draft) {
@@ -1824,6 +1937,39 @@ impl Desktop {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
             if !validation.message.is_empty() { muted(ui, &validation.message); }
+            if let Some(review) = &validation.learned_review {
+                use crate::posture_holdout::ReturnBasis;
+                for (pose, score) in [("Sit", review.sit), ("Lean", review.lean),
+                    ("Away", review.away), ("Returned and settled", review.returned)] {
+                    ui.strong(pose);
+                    muted(ui, &format!("{:.1}s matching · {:.1}s different · {:.1}s uncertain or unavailable",
+                        score.matching_ms as f32 / 1000., score.different_ms as f32 / 1000.,
+                        (score.uncertain_ms + score.unavailable_ms) as f32 / 1000.));
+                    muted(ui, &format!("{:.1}s final continuous match · {} distinct final-second reports",
+                        score.final_matching_ms as f32 / 1000., score.tail_matching_reports));
+                }
+                if let Some(delay) = review.away_delay_ms {
+                    muted(ui, &format!("Confirmed Away at +{delay} ms relative to the Away cue{}",
+                        if review.late_away { " · outside configured timing" } else { "" }));
+                }
+                if let Some(delay) = review.return_delay_ms {
+                    let basis = match review.return_basis {
+                        Some(ReturnBasis::LearnedBand) => "sustained Return band",
+                        Some(ReturnBasis::OccupiedFallback) => "occupied fallback, not verified Return band",
+                        None => "unavailable evidence",
+                    };
+                    muted(ui, &format!("Confirmed Return at +{delay} ms from approach cue · {basis}{}",
+                        if review.late_return { " · outside configured timing" } else { "" }));
+                }
+                if review.expired_gaps != 0 || review.unexpected_transitions != 0 {
+                    muted(ui, &format!("{} radar gaps · {} unexpected transitions",
+                        review.expired_gaps, review.unexpected_transitions));
+                }
+            }
+            if learned_mode && !validation.active() {
+                if ui.button("Clear learned review").clicked() { validation.cancel(); }
+                return;
+            }
             if let Some(review) = &validation.review {
                 muted(ui, "You label each posture. Detection checks presence or absence, not posture identity.");
                 let phases = ["Sit", "Lean", "Away", "Return"];
@@ -1854,7 +2000,7 @@ impl Desktop {
                     muted(ui, "Each phase needs fresh matching evidence after its delay. Away and Return must both transition. Retry if evidence is missing or the state remains opposite.");
                 }
             }
-            if !self.input_demo && !validation.active() {
+            if !learned_mode && !self.input_demo && !validation.active() {
                 let expected_agent = self.executable.with_file_name(format!("pressense{}", std::env::consts::EXE_SUFFIX));
                 let packaged = expected_agent.canonicalize().ok().is_some_and(|expected|
                     self.paths.agent.canonicalize().ok() == Some(expected));
@@ -1937,7 +2083,7 @@ impl Desktop {
                         if ui.button("Cancel capture").clicked() { self.tuning.setup.cancel(); }
                     } else if stage < 4 && ui.button("Start capture").clicked() {
                         self.tuning.validation.cancel();
-                        self.tuning.setup.start(stage, Instant::now());
+                        self.tuning.start_capture(stage, Instant::now());
                     }
                     if ui.button("Disconnect preview").clicked() { self.sim_preview = None; self.tuning.stop(); }
                 }
@@ -1948,7 +2094,7 @@ impl Desktop {
                     if ui.add_enabled((self.tuning.has_live() || self.sim_preview.is_some()) && countdown.is_none() && self.tuning.setup.count(index) > 0,
                         egui::Button::new("Retry")).clicked() {
                         self.tuning.validation.cancel();
-                        self.tuning.setup.start(index, Instant::now());
+                        self.tuning.start_capture(index, Instant::now());
                     }
                 });
             }
@@ -2014,6 +2160,7 @@ impl Desktop {
                     .on_hover_text("Higher values let an existing presence survive weaker signals. They do not make a new arrival easier to detect.");
             }
         });
+        self.posture_preview_card(ui);
         self.tuning_validation(ui, ctx);
         card(ui, |ui| {
             let Some(draft) = self.tuning.draft.as_mut() else { return; };
@@ -4170,6 +4317,42 @@ mod profile_tests {
         assert_eq!(saved[0].monitor, path);
         assert_eq!(saved[0].destination, "11");
         assert!(app.registered_keys.is_none() && app.input_task.is_none());
+    }
+
+    #[test]
+    fn posture_preview_button_uses_captures_without_writing_a_draft_or_starting_workers() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path().join("absent"), temp.path().join("empty"), true);
+        let ctx = egui::Context::default();
+        let mut app = Desktop::new(&ctx, paths, PathBuf::new(), true, false);
+        app.tuning.load(&app.paths).unwrap();
+        let draft = app.tuning.draft.clone().unwrap();
+        let anchor = Instant::now();
+        for pose in 0..4 {
+            let start = anchor + Duration::from_millis(11_000 * pose as u64);
+            app.tuning.start_capture(pose, start);
+            for frame in 0..16 {
+                let at = start + crate::calibration::PREPARE + Duration::from_millis(350 * frame);
+                let mut energy = [0; 18];
+                energy[1] = [31, 13, 3, 83][pose];
+                energy[12] = [69, 38, 3, 31][pose];
+                let row = app.tuning.posture_preview.push(at, energy, &draft).unwrap();
+                app.tuning.setup.receive(at, crate::calibration::Energy(energy), Some(row));
+            }
+            app.tuning.setup.finish_continuous(start + crate::calibration::PREPARE + crate::calibration::CAPTURE);
+        }
+        click_control(&ctx, "Fit and compare posture bands", |ui, _| app.posture_preview_card(ui));
+        assert!(app.tuning.posture_preview.active());
+        assert_eq!(app.tuning.posture_preview.separated_pairs, 63);
+        assert!(!app.tuning.dirty() && !app.tuning.setup.candidate_in_draft);
+        assert!(app.tuning.validation.frozen.is_none() && !app.tuning.validation.accepted);
+        assert!(app.live.is_none() && app.camera_task.is_none() && !app.paths.profile.exists());
+        app.tuning.posture_preview.interrupt();
+        app.tuning.posture_preview.push(anchor + Duration::from_secs(60), [0; 18], &draft).unwrap();
+        click_control(&ctx, "Fit and compare posture bands", |ui, _| app.posture_preview_card(ui));
+        assert!(!app.tuning.posture_preview.active());
+        assert!(app.tuning.posture_preview.note.unwrap().contains("stream changed"));
+        assert!(!app.tuning.dirty() && !app.paths.profile.exists());
     }
 
     #[test]
