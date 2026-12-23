@@ -1,4 +1,6 @@
-#include "calibrated_presence.hpp"
+#include "calibrated_native.hpp"
+
+#include <string>
 
 #include <cstdlib>
 #include <iostream>
@@ -221,7 +223,80 @@ static void training_windows_and_bounded_return() {
     CHECK(model.observe({31, 7, 42, incoming}).transition == Transition::none);
 }
 
+static std::string native_hex(std::span<const std::uint8_t> bytes) {
+    constexpr std::string_view digits = "0123456789abcdef";
+    std::string text;
+    for (const auto byte : bytes) {
+        text += digits[byte >> 4];
+        text += digits[byte & 15];
+    }
+    return text;
+}
+
+static void native_profile_and_transport() {
+    const auto model = fitted(examples()).model.value();
+    const auto bytes = encode(model).value();
+    const auto wire = std::span(bytes);
+    std::array<std::string, classes + 1> text;
+    text[0] = native_hex(wire.first(model_header_bytes));
+    NativeModelFields fields{};
+    CHECK(parse_native_model(fields).status == NativeModelStatus::absent);
+    fields[0] = text[0];
+    CHECK(parse_native_model(fields).status == NativeModelStatus::invalid);
+    for (std::size_t i = 0; i < classes; ++i) {
+        text[i + 1] = native_hex(wire.subspan(model_header_bytes + i * model_pose_bytes, model_pose_bytes));
+        fields[i + 1] = text[i + 1];
+    }
+    const auto candidate = parse_native_model(fields);
+    CHECK(candidate.status == NativeModelStatus::decoded && encode(candidate.model.value()) == bytes);
+    auto corrupt = fields;
+    corrupt[0] = "0200dc00";
+    CHECK(parse_native_model(corrupt).status == NativeModelStatus::invalid);
+    corrupt[0] = "0100DC00";
+    CHECK(parse_native_model(corrupt).status == NativeModelStatus::invalid);
+    corrupt = fields;
+    corrupt[4] = fields[4]->substr(1);
+    CHECK(!parse_native_model(corrupt).model);
+
+    const Timing timing{100, 60, 25, 250, 125};
+    CHECK(!NativeRadarEvaluation::for_verified_transport(model, timing, 0));
+    auto adapted = NativeRadarEvaluation::for_verified_transport(model, timing, 42).value();
+    auto direct = Evaluator(model, 42, timing);
+    const auto both = [&](Time time, std::uint64_t sequence, std::uint64_t epoch, Energies energy) {
+        pressense::Sample sample;
+        std::copy_n(energy.begin(), pressense::gate_count, sample.motion.begin());
+        std::copy_n(energy.begin() + pressense::gate_count, pressense::gate_count, sample.still.begin());
+        const auto a = adapted.observe({time, sequence, epoch}, sample);
+        const auto d = direct.observe({time, sequence, epoch, energy});
+        CHECK(a.phase == d.phase && a.transition == d.transition && a.stable == d.stable &&
+              a.match.pose == d.match.pose && a.pending == d.pending && a.remaining_ms == d.remaining_ms);
+        return a;
+    };
+    const auto sit = features(31, 69);
+    const auto away = features(3, 3);
+    CHECK(both(10, 1, 42, sit).pending == Pose::sit);
+    CHECK(both(10, 2, 42, sit).transition == Transition::none);
+    CHECK(both(35, 3, 42, sit).phase == Phase::occupied);
+    CHECK(both(50, 4, 42, away).pending == Pose::away);
+    CHECK(!both(130, 4, 42, away).pending); // duplicate cannot sustain hold
+    CHECK(!both(135, 5, 41, away).pending); // prior epoch cannot arm hold
+    CHECK(both(140, 5, 42, away).pending == Pose::away);
+    CHECK(adapted.tick(239).transition == Transition::none);
+    direct.tick(239);
+    CHECK(both(240, 6, 42, away).transition == Transition::enter_away);
+    CHECK(adapted.tick(490).phase == Phase::unobserved); // exactly stale
+
+    adapted.unbind_transport();
+    CHECK(!adapted.rebind_verified_transport(42));
+    CHECK(adapted.observe({500, 7, 42}, {}).phase == Phase::unobserved);
+    CHECK(adapted.rebind_verified_transport(43));
+    direct.reset(43);
+    CHECK(!both(500, 7, 42, sit).pending);
+    CHECK(both(500, 1, 43, sit).pending == Pose::sit);
+}
+
 int main() {
+    native_profile_and_transport();
     fit_and_match();
     ambiguity_and_tuning();
     transition_order_and_freshness();
