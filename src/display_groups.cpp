@@ -242,7 +242,7 @@ void DisplayFleet::session_locked(Millis now, bool value) {
         reset(now, Reason::resumed);
         return;
     }
-    if (!sleeping_) camera_.cancel();
+    camera_.cancel();
     cancel_dark_candidate();
     stop_effect(now);
     armed_ = false;
@@ -560,6 +560,25 @@ bool DisplayFleet::camera_allows_return(Millis now, bool confirmed, bool quiet) 
     const bool strong = clear(presence()) || std::any_of(outputs_.begin(), outputs_.end(), [&](const auto& output) {
         return clear(output.engine.presence());
     });
+    if (defaults_.camera.master && defaults_.camera.before_wake) {
+        // Recheck before starting or consuming a verifier, not just at power dispatch.
+        if (!power_->supports_wake(selected_)) {
+            camera_.cancel();
+            cancel_dark_candidate();
+            relinquish_sleep();
+            if (software_shading()) {
+                dismiss_software_shade(now);
+                custom_wake_ = CustomWake::suppressed;
+            }
+            wake_blocked_ = true;
+            if (session_display_ == SessionDisplay::off) wake_sent_ = true;
+            return false;
+        }
+        if (locked_ || !power_->camera_session_unlocked()) {
+            camera_.cancel();
+            return strong; // No verdict. Clear radar can wake to OS sign-in.
+        }
+    }
     const auto result = camera_.check(now, CameraPhase::wake, defaults_.camera, strong);
     if (result == CameraDecision::veto_wake) wake_vetoed_ = true;
     return result == CameraDecision::proceed;

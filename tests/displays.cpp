@@ -429,6 +429,8 @@ public:
     bool saver = false;
     mutable unsigned scope_checks = 0;
     bool healthy() const override { return good; }
+    bool camera_session_unlocked() const override { return unlocked; }
+    bool unlocked = true;
     bool local = true, enumerated = true;
     bool sleep_displays() override { events += 'S'; return true; }
     bool wake_displays() override {
@@ -533,6 +535,44 @@ void custom_cancel_reopen() {
     desk.tick(6300);
     check(os.events == "+-+" && !camera.current);
     desk.dismiss_software_shade(6310);
+}
+
+void camera_requires_authorized_return() {
+    for (int scenario = 0; scenario < 7; ++scenario) {
+        CustomBench os;
+        FakeCamera camera;
+        auto config = camera_config(false, true);
+        if (scenario == 5) config.away_action = AwayAction::software_shade;
+        DisplayFleet desk(config, os, {}, {}, false, nullptr, &os, "desk", &camera);
+        const bool owned = scenario >= 3;
+        if (owned) {
+            departure(desk, 0);
+            desk.observe(1100, {});
+        }
+        desk.session_display(SessionDisplay::off);
+        if (scenario == 6) os.unlocked = false; // Native state changes before queued lock notification.
+        if (scenario == 0 || scenario == 5) os.active.push_back("unselected");
+        if (scenario == 1 || scenario == 3) os.clone = true;
+        if (scenario == 2 || scenario == 4) desk.session_locked(1110, true);
+        desk.observe(1200, occupied());
+        desk.observe(1280, occupied());
+        check(!camera.open && camera.starts == 0);
+        check(os.events == (scenario == 2 ? "W" : scenario == 3 ? "S" :
+                            scenario == 4 || scenario == 6 ? "SW" : scenario == 5 ? "+-" : ""));
+    }
+    CustomBench os;
+    FakeCamera camera;
+    DisplayFleet desk(camera_config(false, true), os, {}, {}, false, nullptr, &os, "desk", &camera);
+    departure(desk, 0);
+    desk.observe(1100, {});
+    desk.session_display(SessionDisplay::off);
+    desk.observe(1200, occupied());
+    desk.observe(1280, occupied());
+    check(camera.open);
+    desk.session_locked(1290, true);
+    check(!camera.open && camera.closes == 1);
+    desk.observe(1300, occupied());
+    check(camera.starts == 1 && os.events == "SW");
 }
 
 void independent_dark_episode() {
@@ -1017,7 +1057,8 @@ void custom_sequences() {
             const unsigned result = draw() % 3;
             const unsigned offset = draw() % 3;
             os.accepted = draw() % 2 != 0;
-            os.clone = draw() % 5 == 0;
+            const bool clone_after_start = draw() % 5 == 0;
+            os.clone = false;
             os.events.clear();
             desk.pause(t, false);
             desk.session_display(SessionDisplay::on);
@@ -1032,6 +1073,7 @@ void custom_sequences() {
             }
             check(camera.open && os.events == "+");
             const auto previous = camera.starts;
+            os.clone = clone_after_start; // Exercise loss of scope during a pending check.
             const auto when = t + 1300;
             switch (interrupt) {
             case 0: desk.pause(when, true); break;
@@ -1385,6 +1427,7 @@ int main(int argc, char** argv) {
     camera_veto_and_cancellation();
     custom_cancel_reopen();
     scoped_sleep_restore();
+    camera_requires_authorized_return();
     independent_dark_episode();
     topology_event_order();
     batched_dark_episodes();

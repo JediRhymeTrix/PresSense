@@ -254,6 +254,7 @@ public:
                ProcessIdToSessionId(GetCurrentProcessId(), &session) && session == WTSGetActiveConsoleSessionId();
     }
 
+    bool camera_session_unlocked() const override { return session_unlocked(); }
     bool supports_lock() const override { return true; }
     bool lock_session() override { return LockWorkStation() != FALSE; }
 

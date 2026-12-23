@@ -66,6 +66,7 @@ public:
     virtual bool supports_wake(std::span<const std::string>) const { return true; }
     virtual bool wake_displays() = 0;
     virtual bool supports_software_shade() const { return false; }
+    virtual bool camera_session_unlocked() const { return true; }
     virtual bool saver_running() const { return false; }
     virtual void start_system_saver(std::span<const std::string>) {}
     virtual void close_system_saver(std::span<const std::string>) {}

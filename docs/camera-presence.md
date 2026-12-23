@@ -1,5 +1,7 @@
 # Camera presence checks
 
+**Return checks and privacy.** The Windows agent checks the active console and complete display selection before a wake camera check. A clone, ambiguous route or missing output blocks the check and session-wide wake. A local Custom shade can still clear. Locking cancels pending capture. While locked, clear radar evidence alone can request an authorized wake to Windows sign-in. Borderline radar without a verdict holds. Presence never authenticates a session.
+
 Camera checks are opt-in on **Windows 11 x64**, **macOS**, and **KDE Plasma Wayland x64**. Each check starts an isolated worker. The camera stays closed between checks. The worker discards the startup sample and uses up to three low-resolution frames. Automated checks have a 1.8 second deadline including launch. On Windows, a manual Test camera allows up to 1.2 seconds for worker and detector startup, then up to 2.5 seconds for device setup and the first discarded sample, then 1.5 seconds for remaining samples, shutdown and inference. These are parent wait limits. Stage timestamps start in the worker. A timeout ends the worker without retrying. Windows uses Media Foundation and the OpenCV Zoo MediaPipe Person Detector on CPU. macOS uses AVFoundation and Apple Vision. Plasma uses V4L2 USB capture and the same CPU detector as Windows. PresSense retains no frames after the check and collects no recordings, faces, identities, or audio.
 
 ## Setup
