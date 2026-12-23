@@ -77,6 +77,9 @@ class Rom:
         data = self.existing if offset == fw.APP_OFFSET else self.table
         return data.ljust(length, b"\xff")[:length]
 
+    def flash_md5sum(self, offset, length):
+        return hashlib.md5(self.read_flash(offset, length), usedforsecurity=False).hexdigest()
+
     def read_mac(self):
         return self.mac
 
@@ -99,8 +102,8 @@ class Stub:
     def flash_defl_begin(self, size, *args):
         pass
 
-    def flash_md5sum(self, *args):
-        pass
+    def flash_md5sum(self, offset, length):
+        return self.rom.flash_md5sum(offset, length)
 
     def read_flash(self, offset, length):
         return self.rom.read_flash(offset, length)
@@ -114,6 +117,7 @@ class Tool:
         self.modes = []
         self.writes = 0
         self.bad_readback = False
+        self.before_erase = None
         self.offsets = []
 
     def detect_chip(self, opened, **settings):
@@ -128,6 +132,8 @@ class Tool:
         stub = esp.run_stub()
         if stub.WRITE_FLASH_ATTEMPTS != 1:
             raise AssertionError("The vendor must not reconnect after a write")
+        if self.before_erase:
+            self.before_erase(self.rom)
         stub.flash_defl_begin(256, 12, fw.APP_OFFSET)
         self.writes += 1
         self.offsets = [arg for arg in args if arg.startswith("0x")]
@@ -212,9 +218,16 @@ class Safety(unittest.TestCase):
                     if variant == "changed port":
                         raise fw.Refused("USB changed")
                 tool = Tool(rom)
-                with self.assertRaises(fw.Refused):
+                salt = "0" * 32
+                state, version, observed = fw.factory_observation(rom, "esp32s3", salt)
+                token = fw.device_key(rom, salt) + "." + observed
+                expected_reason = {"different chip": "selected ESP32C3", "geometry": "4 MiB",
+                                   "octal": "Octal", "security": "protection", "wrong USB": "native USB",
+                                   "downgrade": "same version or newer", "changed port": "USB changed"}
+                with self.assertRaisesRegex(fw.Refused, expected_reason[variant]):
                     fw.maintenance(tool, tool, verify_port, "update", target,
-                                   "0.2.0-alpha.5", {fw.APP_OFFSET: app(target)})
+                                   "0.2.0-alpha.5", {fw.APP_OFFSET: app(target)}, confirm_write=True,
+                                   expected_device=token, expected_state=[state, version])
                 self.assertEqual(tool.writes, 0)
 
     def test_first_install_is_explicit_and_bad_readback_is_detected(self):
@@ -344,7 +357,7 @@ class Safety(unittest.TestCase):
     def test_cli_all_write_commands_refuse_missing_chip_or_usb_token_before_open(self):
         target = "esp32s3"
         for operation in fw.WRITE_OPERATIONS:
-            for fields in ([], ["--expected-device", "1" * 32 + "." + "2" * 64,
+            for fields in ([], ["--expected-device", "1" * 32 + "." + "2" * 64 + "." + "3" * 64,
                               "--expected-state", "pressense", "--expected-version", "0.2.0-alpha.5"]):
                 with self.subTest(operation=operation, missing="usb" if fields else "chip"):
                     argv = ["pressense_flash.py", operation, "--target", target, "--confirm-write", "--port", "COM42"]
@@ -354,8 +367,56 @@ class Safety(unittest.TestCase):
                     ), contextlib.redirect_stdout(output):
                         self.assertEqual(fw.main(), 1)
                     result = json.loads(output.getvalue())
-                    self.assertIn("Identify", result["error"])
+                    self.assertIn("USB interface" if fields else "physical chip", result["error"])
                     self.assertEqual(result["diagnostic"]["write_state"], "not_started")
+
+    def test_factory_binding_rejects_changed_payload_even_when_header_and_version_match(self):
+        target, version = "esp32s3", "0.2.0-alpha.5"
+        for state in ("pressense", "foreign"):
+            for late in (False, True):
+                with self.subTest(state=state, late=late):
+                    project = fw.PROJECT if state == "pressense" else "different-project"
+                    header = app(target, version, project)
+                    tool = Tool(Rom(target, existing=header + b"original payload"))
+                    inspected = fw.maintenance(tool, tool, lambda: None, "inspect")
+                    def replace_payload(rom):
+                        rom.existing = header + b"modified payload"
+                    if late:
+                        tool.before_erase = replace_payload
+                    else:
+                        replace_payload(tool.rom)
+                    images = {0: b"fixture", fw.PARTITION_OFFSET: partition(),
+                              fw.APP_OFFSET: app(target, version) + b"bundled candidate"}
+                    diagnostic = fw.Diagnostic()
+                    with self.assertRaisesRegex(fw.Refused, "changed after inspection"):
+                        fw.maintenance(tool, tool, lambda: None,
+                                       "recover" if state == "pressense" else "install",
+                                       target, version, images, initial=state == "foreign",
+                                       expected_device=inspected["device"],
+                                       expected_state=[inspected["state"], inspected["version"]],
+                                       diagnostic=diagnostic, confirm_write=True)
+                    self.assertEqual(tool.rom.stub_starts, int(late))
+                    self.assertEqual(tool.writes, 0)
+                    self.assertEqual(diagnostic.write_state, "not_started")
+                    self.assertEqual(diagnostic.phase, "factory_recheck" if late else "factory_read")
+
+    def test_factory_binding_preserves_blank_flow_and_rejects_debris_or_old_inspection(self):
+        target, version = "esp32s3", "0.2.0-alpha.5"
+        tool = Tool(Rom(target, existing=b"\xff" * 256))
+        known = fw.maintenance(tool, tool, lambda: None, "inspect")
+        self.assertEqual(known["state"], "blank")
+        # Do not re-sign an old two-field identity token as current consent.
+        old_proof = known["device"].rsplit(".", 1)[0]
+        images = {0: b"fixture", fw.PARTITION_OFFSET: partition(), fw.APP_OFFSET: app(target, version)}
+        with self.assertRaisesRegex(fw.Refused, "Identify the physical chip"):
+            fw.maintenance(tool, tool, lambda: None, "install", target, version, images, True,
+                           expected_device=old_proof, expected_state=["blank", None], confirm_write=True)
+        self.assertEqual(tool.rom.stub_starts, 0)
+        self.assertEqual(tool.writes, 0)
+        tool.rom.existing += b"unidentified debris"
+        with self.assertRaisesRegex(fw.Refused, "app slot is not blank"):
+            fw.maintenance(tool, tool, lambda: None, "inspect")
+        self.assertEqual(tool.writes, 0)
 
     def test_full_package_install_on_existing_bridge_is_always_app_only(self):
         for target in fw.TARGETS:

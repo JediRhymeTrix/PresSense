@@ -103,6 +103,7 @@ fn phase_title(phase: &str) -> &'static str {
         "rom_manual" => "Synchronize with ROM in manual BOOT mode",
         "chip_flash" => "Check chip, security and flash geometry",
         "physical_identity" => "Recheck physical chip identity",
+        "factory_recheck" => "Recheck the inspected factory image before writing",
         "factory_read" => "Read factory firmware and partitions",
         "ram_loader" => "Start the RAM loader",
         "flash_preflight" => "Validate the pending flash command",

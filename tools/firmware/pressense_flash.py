@@ -30,6 +30,7 @@ APP_DESCRIPTOR = 24 + 8  # Image header plus first segment header.
 FILES = {0: "bootloader/bootloader.bin", PARTITION_OFFSET: "partition_table/partition-table.bin",
          APP_OFFSET: "pressense_bridge.bin"}
 PROJECT = "pressense_bridge"
+ERASED_SLOT_ROM_CHECKSUM = "2fdd6851b32ae931637d4845c037b550"
 WRITE_OPERATIONS = ("install", "provision", "update", "recover")
 
 
@@ -216,29 +217,41 @@ def chip(esp):
     return target
 
 
-def installed_state(esp, target):
-    header = esp.read_flash(APP_OFFSET, 256)
+def factory_observation(loader, target, salt):
+    header = loader.read_flash(APP_OFFSET, 256)
     if len(header) != 256:
         raise Refused("Could not read the current factory firmware.")
-    table = esp.read_flash(PARTITION_OFFSET, PARTITION_BYTES)
+    table = loader.read_flash(PARTITION_OFFSET, PARTITION_BYTES)
     if len(table) != PARTITION_BYTES:
         raise Refused("Could not read the existing partition map.")
+    # The pinned ROM command reads the complete slot on-device. Its MD5 is
+    # an accidental byte-drift check, not image authenticity. ROM serial
+    # read_flash is 64 bytes per command and is unsuitable for measuring a
+    # whole slot within the interactive Identify timeout.
+    slot_checksum = loader.flash_md5sum(APP_OFFSET, APP_LIMIT)
+    if not isinstance(slot_checksum, str) or not re.fullmatch(r"[a-fA-F0-9]{32}", slot_checksum):
+        raise Refused("Could not measure the current factory app slot.")
+    slot_checksum = slot_checksum.lower()
+    binding = hashlib.sha256(b"PresSense factory observation v1\0" + bytes.fromhex(salt)
+                             + header + table + bytes.fromhex(slot_checksum)).hexdigest()
     if header == b"\xff" * 256:
+        if slot_checksum != ERASED_SLOT_ROM_CHECKSUM:
+            raise Refused("Factory header is erased but the app slot is not blank. No flash was written.")
         if table != b"\xff" * PARTITION_BYTES:
             check_partitions(table)
-        return "blank", None
+        return "blank", None, binding
     got_chip, project, installed = image_identity(header)
     if got_chip != TARGETS[target][0]:
         raise Refused("The installed image chip disagrees with the connected ROM.")
     check_partitions(table)
     if project != PROJECT:
-        return "foreign", None
+        return "foreign", None, binding
     version_key(installed)
-    return "pressense", installed
+    return "pressense", installed, binding
 
 
 def require_inspection(expected_device, expected_state):
-    if not expected_device or not re.fullmatch(r"[a-f0-9]{32}\.[a-f0-9]{64}", expected_device):
+    if not expected_device or not re.fullmatch(r"[a-f0-9]{32}\.[a-f0-9]{64}\.[a-f0-9]{64}", expected_device):
         raise Refused("Identify the physical chip in Setup before confirming a firmware write.")
     if (not isinstance(expected_state, list) or len(expected_state) != 2
             or expected_state[0] not in ("blank", "foreign", "pressense")
@@ -248,8 +261,7 @@ def require_inspection(expected_device, expected_state):
         version_key(expected_state[1])
 
 
-def update_policy(esp, target, offered, initial, full_install, expected=None, recovery=False):
-    state, installed = installed_state(esp, target)
+def update_policy(state, installed, offered, initial, full_install, expected, recovery=False):
     if [state, installed] != expected:
         raise Refused("The installed firmware changed after inspection. Identify the board again.")
     if recovery:
@@ -280,7 +292,7 @@ def usb_key(identity, salt):
     return hashlib.sha256(bytes.fromhex(salt) + json.dumps(identity, ensure_ascii=True).encode()).hexdigest()
 
 
-def invoke_write(esptool, esp, opened, port_check, args, diagnostic):
+def invoke_write(esptool, esp, opened, port_check, check_factory, args, diagnostic):
     # esptool 4.9.0 main(esp=...) expects the connected ROM and loads the stub
     # itself, even if passed an existing stub. Capture its single RAM loader
     # without replacing the vendor flash, compatibility, or verify logic.
@@ -303,6 +315,10 @@ def invoke_write(esptool, esp, opened, port_check, args, diagnostic):
                     if diagnostic.write_state == "not_started":
                         diagnostic.mark("usb_recheck")
                         port_check()
+                        diagnostic.mark("factory_recheck")
+                        check_factory(stub)
+                        diagnostic.mark("usb_recheck")
+                        port_check()
                     diagnostic.write_state = "may_have_started"
                     diagnostic.mark("flash_write")
                 return method(size, *arguments, **keywords)
@@ -311,7 +327,9 @@ def invoke_write(esptool, esp, opened, port_check, args, diagnostic):
         flash_md5sum = stub.flash_md5sum
 
         def verify(*arguments, **keywords):
-            diagnostic.mark("flash_verify")
+            # Pre-erase factory observation also uses this read-only command.
+            if diagnostic.write_state != "not_started":
+                diagnostic.mark("flash_verify")
             return flash_md5sum(*arguments, **keywords)
 
         stub.flash_begin = track_write(stub.flash_begin)
@@ -364,18 +382,28 @@ def maintenance(esptool, opened, port_check, operation, target=None, version=Non
         return {"target": detected, "flash_mib": 4}
     if operation == "inspect":
         diagnostic.mark("factory_read")
-        state, installed = installed_state(esp, detected)
+        salt = secrets.token_hex(16)
+        state, installed, binding = factory_observation(esp, detected, salt)
         port_check()
         return {"target": detected, "flash_mib": 4, "version": installed,
-                "state": state, "device": device_key(esp, secrets.token_hex(16))}
+                "state": state, "device": device_key(esp, salt) + "." + binding}
     if target != detected:
         raise Refused(f"ROM identified {detected.upper()}. The selected {target.upper()} image was refused.")
     diagnostic.mark("physical_identity")
-    if device_key(esp, expected_device.split(".")[0]) != expected_device:
+    salt, chip_binding, factory_binding = expected_device.split(".")
+    if device_key(esp, salt) != salt + "." + chip_binding:
         raise Refused("A different physical chip answered after inspection. No flash was written.")
+
+    def check_factory(loader):
+        state, installed, observed = factory_observation(loader, target, salt)
+        if observed != factory_binding or [state, installed] != expected_state:
+            raise Refused("The current factory image or partition map changed after inspection. No flash was written; identify and confirm again.")
+        return state, installed
+
     diagnostic.mark("factory_read")
+    state, installed = check_factory(esp)
     recovery = operation == "recover"
-    state = update_policy(esp, target, version, initial, complete, expected_state, recovery)
+    state = update_policy(state, installed, version, initial, complete, expected_state, recovery)
     # No operation can overwrite the bootloader/table of an existing PresSense install.
     if state == "pressense":
         images = {APP_OFFSET: images[APP_OFFSET]}
@@ -389,7 +417,7 @@ def maintenance(esptool, opened, port_check, operation, target=None, version=Non
             path = Path(temporary) / f"image-{offset:x}.bin"
             path.write_bytes(image)
             args += [hex(offset), str(path)]
-        stub = invoke_write(esptool, esp, opened, port_check, args, diagnostic)
+        stub = invoke_write(esptool, esp, opened, port_check, check_factory, args, diagnostic)
         diagnostic.mark("app_readback")
         readback = stub.read_flash(APP_OFFSET, 256)
         if image_identity(readback) != (TARGETS[target][0], PROJECT, version):
@@ -468,7 +496,7 @@ def main():
     parser.add_argument("--package", type=Path)
     parser.add_argument("--image", type=Path)
     parser.add_argument("--version")
-    parser.add_argument("--sha256")
+    parser.add_argument("--sha256", help="Expected app image SHA-256 for byte integrity, not publisher authenticity.")
     parser.add_argument("--initial-install", action="store_true")
     parser.add_argument("--confirm-write", action="store_true")
     parser.add_argument("--auto-boot", action="store_true")
@@ -497,7 +525,7 @@ def main():
                 version = args.version
                 image = file_bytes(args.image, min(args.image.stat().st_size, APP_LIMIT))
                 if hashlib.sha256(image).hexdigest() != args.sha256:
-                    raise Refused("The staged signed app image failed its SHA-256 check.")
+                    raise Refused("The staged app image failed its supplied SHA-256 integrity check.")
                 check_app(image, args.target, version)
                 images = {APP_OFFSET: image}
             else:

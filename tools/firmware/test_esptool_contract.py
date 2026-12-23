@@ -86,6 +86,9 @@ class Rom:
         value = self.flash.get(offset, self.factory if offset == fw.APP_OFFSET else b"")
         return value.ljust(length, b"\xff")[:length]
 
+    def flash_md5sum(self, address, size):
+        return hashlib.md5(self.read_flash(address, size), usedforsecurity=False).hexdigest()
+
     def run_stub(self):
         self.load_count += 1
         assert self.load_count == 1
@@ -122,7 +125,7 @@ class Stub:
         self.rom.flash[self.address] += self.decode.decompress(data)
 
     def flash_md5sum(self, address, size):
-        return hashlib.md5(self.rom.flash[address][:size]).hexdigest()
+        return self.rom.flash_md5sum(address, size)
 
     def read_reg(self, address, timeout):
         return 0
