@@ -1,3 +1,4 @@
+#include "bridge_recovery.hpp"
 #include "radar.hpp"
 #include "sdkconfig.h"
 
@@ -97,7 +98,7 @@ void configure_uart() {
 }
 
 #ifndef CONFIG_PRESSENSE_DISABLE_RADAR_BLUETOOTH
-std::atomic<bool> radar_configured = false;
+std::atomic<bool> radar_ready = false;
 SemaphoreHandle_t usb_tx = nullptr;
 
 void write_usb(const void* data, std::size_t length) {
@@ -127,7 +128,7 @@ void health_replies(void*) {
             std::array<char, 96> line{};
             const auto count = std::snprintf(line.data(), line.size(), "PSH1 %.8s %s %.31s %s\n",
                 request.data() + 5, CONFIG_IDF_TARGET, esp_app_get_description()->version,
-                radar_configured ? "ready" : "waiting");
+                radar_ready.load(std::memory_order_relaxed) ? "ready" : "waiting");
             if (count > 0 && static_cast<std::size_t>(count) < line.size()) {
                 write_usb(line.data(), static_cast<std::size_t>(count));
             }
@@ -166,34 +167,54 @@ extern "C" void app_main() {
     ESP_ERROR_CHECK(xTaskCreate(health_replies, "bridge-health", 3072, nullptr, 3, nullptr) ==
                     pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 
-    // A bridge can answer health requests before the radar is wired or powered.
-    // Reconfigure only while waiting. Steady radar operation blocks on UART input.
-    for (;;) {
-        if (send(0xff, config_key)) {
-            const auto engineering = send(0x62);
-            const auto ended = send(0xfe);
-            if (engineering && ended) break;
-        }
-        vTaskDelay(pdMS_TO_TICKS(1500));
-    }
-    radar_configured = true;
+    // Keep USB health independent of the UART. The radar can lose its
+    // volatile engineering mode without resetting the USB bridge.
+    constexpr auto stale = pdMS_TO_TICKS(2500);
+    constexpr auto backoff = pdMS_TO_TICKS(1500);
+    constexpr auto read_window = pdMS_TO_TICKS(250);
+    pressense::BridgeRecovery recovery(stale, backoff);
     pressense::RadarParser parser;
     std::array<std::uint8_t, 128> input{};
     for (;;) {
-        if (uart_read_bytes(radar_port, input.data(), 1, portMAX_DELAY) != 1) {
+        if (!recovery.receiving()) {
+            if (!recovery.should_attempt(xTaskGetTickCount())) {
+                vTaskDelay(read_window);
+                continue;
+            }
+            // Do not interpret delayed or partial packets from the previous
+            // receive epoch as evidence that the new handshake succeeded.
             parser.reset();
+            auto configured = false;
+            if (uart_flush_input(radar_port) == ESP_OK && send(0xff, config_key)) {
+                const auto engineering = send(0x62);
+                const auto ended = send(0xfe);
+                configured = engineering && ended;
+            }
+            recovery.finished_attempt(xTaskGetTickCount(), configured);
             continue;
         }
-        std::size_t queued = 0;
-        int extra = 0;
-        if (uart_get_buffered_data_len(radar_port, &queued) == ESP_OK && queued != 0) {
-            extra = uart_read_bytes(radar_port, input.data() + 1, std::min(queued, input.size() - 1), 0);
-        }
-        const auto bytes = Bytes(input.data(), 1 + std::max(extra, 0));
-        for (const auto byte : bytes) {
-            if (const auto report = parser.push(byte)) {
-                write_usb(report->wire.data(), report->wire.size());
+        const auto first = uart_read_bytes(radar_port, input.data(), 1, read_window);
+        if (first == 1) {
+            std::size_t queued = 0;
+            int extra = 0;
+            if (uart_get_buffered_data_len(radar_port, &queued) == ESP_OK && queued != 0) {
+                extra = uart_read_bytes(radar_port, input.data() + 1,
+                                        std::min(queued, input.size() - 1), 0);
             }
+            const auto bytes = Bytes(input.data(), 1 + std::max(extra, 0));
+            for (const auto byte : bytes) {
+                if (const auto report = parser.push(byte)) {
+                    const auto was_ready = recovery.ready();
+                    recovery.accepted_report(xTaskGetTickCount());
+                    if (!was_ready) radar_ready.store(true, std::memory_order_relaxed);
+                    write_usb(report->wire.data(), report->wire.size());
+                }
+            }
+        } else if (first < 0) {
+            parser.reset();
+        }
+        if (recovery.expire(xTaskGetTickCount())) {
+            radar_ready.store(false, std::memory_order_relaxed);
         }
     }
 #endif
