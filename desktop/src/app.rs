@@ -1729,7 +1729,7 @@ impl Desktop {
                     muted(ui, &format!("Engineering sample · {} ms ago", age.as_millis()));
                 }
                 if self.tuning.setup.candidate_in_draft {
-                    let accepted = self.tuning.draft.as_ref().is_some_and(|draft| self.tuning.validation.approves(draft));
+                    let accepted = self.tuning.draft.as_ref().is_some_and(|draft| self.tuning.validation.approves(draft, &self.wizard.source(&self.prefs.port)));
                     muted(ui, if accepted { "Fitted draft · verification accepted" } else { "Fitted draft loaded · Apply locked" });
                 }
             });
@@ -1851,18 +1851,20 @@ impl Desktop {
                 let expected_agent = self.executable.with_file_name(format!("pressense{}", std::env::consts::EXE_SUFFIX));
                 let packaged = expected_agent.canonicalize().ok().is_some_and(|expected|
                     self.paths.agent.canonicalize().ok() == Some(expected));
-                let can_start = packaged && self.tuning.ready_to_freeze()
+                let explicit = self.wizard.source(&self.prefs.port).concrete();
+                if !explicit { muted(ui, "Select a specific radar port in Devices to verify this draft."); }
+                let can_start = packaged && explicit && self.tuning.ready_to_freeze()
                     && self.live.is_none() && !self.wizard.open && self.camera_task.is_none();
                 if !packaged { muted(ui, "Verification needs the native helper beside the desktop launcher."); }
                 if ui.add_enabled(can_start, egui::Button::new("Freeze draft & start seated")).clicked() && self.tuning.ready_to_freeze() {
                     if let Some(draft) = self.tuning.draft.clone() {
                         self.tuning.stop();
-                        if let Err(error) = self.tuning.validation.start(&self.paths.agent, &self.prefs.port, draft) {
+                        if let Err(error) = self.tuning.validation.start(&self.paths.agent, self.wizard.source(&self.prefs.port), draft) {
                             self.tuning.validation.message = error;
                         }
                     }
                 }
-                if !can_start && self.tuning.validation.review.is_none() {
+                if explicit && !can_start && self.tuning.validation.review.is_none() {
                     muted(ui, "Reconnect preview or wait for a new radar report within the draft timeout.");
                 }
             }
@@ -2022,7 +2024,7 @@ impl Desktop {
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                let verified = self.tuning.draft.as_ref().is_some_and(|draft| self.tuning.validation.approves(draft));
+                let verified = self.tuning.draft.as_ref().is_some_and(|draft| self.tuning.validation.approves(draft, &self.wizard.source(&self.prefs.port)));
                 if self.input_demo { muted(ui, "Practice only · Apply requires fresh independent radar verification."); } else if self.tuning.setup.candidate_in_draft && !verified {
                     muted(ui, "Apply is locked until you accept fresh verification for this draft.");
                 }
@@ -2031,7 +2033,7 @@ impl Desktop {
                     let old = self.tuning.baseline.clone();
                     let edit = self.tuning.draft.clone();
                     let current = self.tuning.based_on(self.profile_source.as_deref());
-                    self.notice = match self.tuning.apply(&self.paths) {
+                    self.notice = match self.tuning.apply(&self.paths, &self.wizard.source(&self.prefs.port)) {
                         Ok(committed) => {
                             if current { self.profile_source = Some(committed); }
                             if let Some(edit) = edit {
@@ -2244,6 +2246,7 @@ impl Desktop {
                 {
                     self.restore();
                     self.refresh();
+                    self.tuning.validation.cancel();
                     self.wizard.start(&self.ports);
                 }
                 if self.wizard.open && ui.add_enabled(!self.wizard.busy(),
@@ -3649,6 +3652,9 @@ impl eframe::App for Desktop {
             }
         }
         self.wizard.advance();
+        if !self.input_demo && self.tuning.validation.frozen.is_some() {
+            self.tuning.validation.check_source(&self.wizard.source(&self.prefs.port));
+        }
         let close = ctx.input(|input| input.viewport().close_requested());
         #[cfg(all(windows, debug_assertions))]
         if close && self.tray_probe.is_some() { self.window_route.note("egui observed close", "close"); }
@@ -4360,7 +4366,7 @@ mod profile_tests {
         let mut tuning = Tuning::default();
         tuning.load(&paths).unwrap();
         tuning.draft.as_mut().unwrap().hysteresis = 9;
-        let committed = tuning.apply(&paths).unwrap();
+        let committed = tuning.apply(&paths, &crate::validation::Source::default()).unwrap();
         assert!(committed.contains("hysteresis=9"));
         let busy = native::profile_writer(&paths).unwrap();
         assert!(stale.persist_feature("camera_master").unwrap_err().contains("busy"));

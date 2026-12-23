@@ -162,14 +162,14 @@ fn simulation_smoke(agent: &Path) -> Result<(), String> {
         return Err("Synthetic review missed the expected transition.".into());
     }
     tuning.validation.accepted = true;
-    if !tuning.setup.candidate_in_draft || tuning.apply(&paths).is_ok() || std::fs::read(&paths.profile).ok() != Some(before) {
+    if !tuning.setup.candidate_in_draft || tuning.apply(&paths, &validation::Source::default()).is_ok() || std::fs::read(&paths.profile).ok() != Some(before) {
         return Err("Practice must never approve a fitted profile.".into());
     }
     // A separate manual edit exercises normal persistence with an isolated profile.
     tuning.load(&paths)?;
     let edit = tuning.draft.as_mut().ok_or("Missing simulation draft")?;
     edit.absence = if edit.absence == 4321 { 4322 } else { 4321 };
-    tuning.apply(&paths)?;
+    tuning.apply(&paths, &validation::Source::default())?;
     let mut reopened = tuning::Tuning::default();
     reopened.load(&paths)?;
     if reopened.baseline != tuning.draft { return Err("Manual edit failed reload.".into()); }

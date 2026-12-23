@@ -48,9 +48,17 @@ pub struct Wizard {
     confirmed: bool,
     recovery_confirmed: bool,
     health: Option<bool>,
+    verified: Option<(String, String)>,
 }
 
 impl Wizard {
+    pub fn source(&self, port: &str) -> crate::validation::Source {
+        let verified = if self.health == Some(true) && self.port == port && !self.simulated {
+            self.verified.clone()
+        } else { None };
+        crate::validation::Source { port: port.into(), verified }
+    }
+
     pub fn last_check(&self) -> &'static str {
         match self.health {
             Some(true) => "Last setup check passed. The bridge sent a heartbeat and fresh radar reports.",
@@ -256,6 +264,7 @@ impl Wizard {
         }
         let ready = observed.bridge == Some(true) && count >= 2;
         self.health = Some(ready);
+        self.verified = ready.then(|| (target.target().to_owned(), version.clone()));
         if ready {
             format!("Verified {} firmware {version} and {count} fresh radar reports. Display settings were not exercised.", target.label())
         } else {
@@ -529,6 +538,7 @@ mod tests {
             expected: Some((Board::S3, "0.2.0-alpha.7".into())),
             ..Wizard::default()
         };
+        wizard.port = "A".into();
         assert!(wizard.health_result(reading(false, 3, None)).contains("No bridge heartbeat"));
         assert_eq!(wizard.health, Some(false));
         assert!(wizard.health_result(reading(true, 3, Some("esp32c3"))).contains("Unexpected bridge"));
@@ -537,7 +547,11 @@ mod tests {
         assert_eq!(wizard.health, Some(false));
         assert!(wizard.last_check().contains("failed"));
         assert!(wizard.health_result(reading(true, 2, Some("esp32s3"))).contains("fresh radar reports"));
+        assert_eq!(wizard.source("A").verified, Some(("esp32s3".into(), "0.2.0-alpha.7".into())));
+        assert!(wizard.source("B").verified.is_none());
         assert_eq!(wizard.health, Some(true));
         assert!(wizard.last_check().contains("passed"));
+        wizard.start(&["A".into()]);
+        assert!(wizard.source("A").verified.is_none());
     }
 }

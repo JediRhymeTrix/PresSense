@@ -131,10 +131,10 @@ impl Tuning {
         self.original.as_deref() == source.map(str::as_bytes)
     }
 
-    pub fn apply(&mut self, paths: &Paths) -> Result<String, String> {
+    pub fn apply(&mut self, paths: &Paths, current: &crate::validation::Source) -> Result<String, String> {
         let draft = self.draft.as_ref().ok_or("Open tuning first.")?;
-        if self.setup.candidate_in_draft && !self.validation.approves(draft) {
-            return Err("Complete and accept fresh verification for this exact fitted draft before Apply.".into());
+        if self.setup.candidate_in_draft && !self.validation.approves(draft, current) {
+            return Err("Complete and accept fresh verification on this bridge for this fitted draft before Apply.".into());
         }
         let source = self.original.as_deref().unwrap_or(native::DEFAULT_PROFILE.as_bytes());
         let result = draft.write_into(std::str::from_utf8(source).map_err(|e| e.to_string())?, self.baseline.as_ref());

@@ -61,8 +61,20 @@ impl Drop for Capture {
     }
 }
 
+// In-memory only. PS2 reports do not attest a physical device serial.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Source {
+    pub port: String,
+    pub verified: Option<(String, String)>,
+}
+
+impl Source {
+    pub fn concrete(&self) -> bool { !self.port.is_empty() && self.port != "auto" }
+}
+
 #[derive(Default)]
 pub struct Validation {
+    source: Option<Source>,
     capture: Option<Capture>,
     checking: Option<Receiver<Result<Review, String>>>,
     pub frozen: Option<Draft>,
@@ -110,16 +122,18 @@ impl Validation {
         Ok(())
     }
 
-    pub fn start(&mut self, agent: &Path, port: &str, draft: Draft) -> Result<(), String> {
+    pub fn start(&mut self, agent: &Path, source: Source, draft: Draft) -> Result<(), String> {
         if native::simulation_active() { return Err("Live capture is unavailable in simulation.".into()); }
         self.cancel();
+        if !source.concrete() { return Err("Select a specific bridge in Devices before verification.".into()); }
         // Keep the acquisition on an anonymous handle until the recorder finishes.
         let recording = tempfile::tempfile().map_err(|e| e.to_string())?;
         let output = recording.try_clone().map_err(|e| e.to_string())?;
-        let child = native::command(agent).args(["record", port])
+        let child = native::command(agent).args(["record", source.port.as_str()])
             .stdout(output).stdin(Stdio::piped()).stderr(Stdio::null())
             .spawn().map_err(|e| format!("Cannot start continuous radar capture. {e}"))?;
         self.capture = Some(Capture { child, recording, phase: 0, since: Instant::now(), finishing: false });
+        self.source = Some(source);
         self.frozen = Some(draft);
         self.message = "Recording a fresh session. Keep seated until the timer finishes.".into();
         Ok(())
@@ -207,8 +221,15 @@ impl Validation {
         }
     }
 
-    pub fn approves(&self, draft: &Draft) -> bool {
-        !self.practice && self.accepted && self.frozen.as_ref() == Some(draft)
+    pub fn check_source(&mut self, current: &Source) {
+        if self.source.as_ref().is_some_and(|previous| previous != current) {
+            self.cancel();
+            self.message = "Bridge or firmware changed. Verify the draft again on the selected bridge.".into();
+        }
+    }
+
+    pub fn approves(&self, draft: &Draft, current: &Source) -> bool {
+        current.concrete() && self.source.as_ref() == Some(current) && !self.practice && self.accepted && self.frozen.as_ref() == Some(draft)
             && self.review.as_ref().is_some_and(Review::passed)
     }
 }
@@ -431,11 +452,12 @@ mod tests {
         assert!(!dropout[2].passed);
         assert_eq!(dropout[2].unavailable, 1000);
 
-        let validation = Validation { frozen: Some(draft.clone()), accepted: true,
+        let source = Source { port: "A".into(), verified: None };
+        let validation = Validation { source: Some(source.clone()), frozen: Some(draft.clone()), accepted: true,
             review: Some(Review { draft: scores, saved: stuck }), ..Validation::default() };
-        assert!(validation.approves(&draft));
+        assert!(validation.approves(&draft, &source));
         draft.hysteresis += 1;
-        assert!(!validation.approves(&draft));
+        assert!(!validation.approves(&draft, &source));
     }
 
     #[test]
@@ -508,32 +530,46 @@ mod tests {
         tune.setup.candidate_in_draft = true;
         // Inject only a test reviewer result. No synthetic recording can grant this in the UI.
         let passing = || std::array::from_fn(|_| PhaseScore { passed: true, ..Default::default() });
-        tune.validation = Validation { frozen: Some(draft.clone()), accepted: true,
+        let bridge = Source { port: "A".into(), verified: Some(("esp32s3".into(), "1.0.0".into())) };
+        let other = Source { port: "B".into(), ..bridge.clone() };
+        let reviewed = |identity: Source| Validation { source: Some(identity), frozen: Some(draft.clone()), accepted: true,
             review: Some(Review { saved: passing(), draft: passing() }), ..Default::default() };
-        assert!(tune.apply(&paths).is_err());
+        tune.validation = reviewed(bridge.clone());
+        assert!(tune.apply(&paths, &bridge).is_err());
         tune.draft = Some(draft.clone());
+        for changed in [other.clone(),
+            Source { verified: Some(("esp32c3".into(), "1.0.0".into())), ..bridge.clone() },
+            Source { verified: Some(("esp32s3".into(), "1.0.1".into())), ..bridge.clone() },
+            Source { verified: None, ..bridge.clone() }] {
+            tune.validation = reviewed(bridge.clone());
+            assert!(tune.apply(&paths, &changed).is_err());
+            assert_eq!(fs::read_to_string(&paths.profile).unwrap(), source);
+            tune.validation.check_source(&changed);
+            assert!(!tune.validation.approves(&draft, &bridge));
+        }
+        tune.validation = reviewed(other.clone());
         tune.validation.practice = true;
-        assert!(tune.apply(&paths).is_err());
+        assert!(tune.apply(&paths, &other).is_err());
         tune.validation.practice = false;
         let competing = native::profile_writer(&paths).unwrap();
         assert!(native::save_profile(&paths, &source).unwrap_err().contains("busy"));
-        assert!(tune.apply(&paths).unwrap_err().contains("busy"));
+        assert!(tune.apply(&paths, &other).unwrap_err().contains("busy"));
         fs::write(&paths.profile, "# concurrent settings").unwrap();
         drop(competing);
-        assert!(tune.apply(&paths).unwrap_err().contains("Another settings"));
+        assert!(tune.apply(&paths, &other).unwrap_err().contains("Another settings"));
         assert_eq!(fs::read_to_string(&paths.profile).unwrap(), "# concurrent settings");
         fs::write(&paths.profile, &source).unwrap();
         let original = paths.profile.clone();
         paths.profile = dir.path().join("missing").join("profile");
-        assert!(tune.apply(&paths).is_err());
+        assert!(tune.apply(&paths, &other).is_err());
         assert!(!paths.profile.exists());
         paths.profile = original;
         assert_eq!(fs::read_to_string(&paths.profile).unwrap(), source);
-        assert!(tune.apply(&paths).unwrap().contains("opacity=61"));
+        assert!(tune.apply(&paths, &other).unwrap().contains("opacity=61"));
         let mut restarted = Tuning::default();
         restarted.load(&paths).unwrap();
         assert!(restarted.baseline.as_ref() == Some(&draft));
-        assert!(!restarted.validation.approves(&draft));
+        assert!(!restarted.validation.approves(&draft, &other));
         assert_eq!(fs::read(&paths.prefs).unwrap(), b"{}");
     }
 
@@ -618,6 +654,6 @@ mod tests {
         assert!(result.passed(), "{:?}", result.draft);
         assert_eq!(result.draft[1].pending, 0);
         assert!(result.draft[2].during_move && result.draft[3].during_move);
-        assert!(!Validation { review: Some(result), ..Default::default() }.approves(&draft));
+        assert!(!Validation { review: Some(result), ..Default::default() }.approves(&draft, &Source::default()));
     }
 }
