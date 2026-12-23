@@ -604,6 +604,7 @@ pub struct Live {
     pub inbox: Arc<Mutex<Inbox>>,
     pub finished: Arc<AtomicBool>,
     pub stale: Duration,
+    launch_route: Preferences,
     pub display_policy: &'static str,
 }
 
@@ -669,6 +670,35 @@ fn buffered_detail_shares_a_wake_without_waiting_or_losing_events() {
 }
 
 impl Live {
+    // A profile reload cannot replace the serial port or display arguments of this child.
+    fn snapshot_route(prefs: &Preferences) -> Preferences {
+        Preferences {
+            port: prefs.port.clone(),
+            overlay: prefs.overlay.clone(),
+            groups: prefs.groups.clone(),
+            ..Default::default()
+        }
+    }
+
+    pub fn launch_route(&self) -> &Preferences {
+        &self.launch_route
+    }
+
+    #[cfg(all(test, unix))]
+    pub fn control_fixture(prefs: &Preferences, display_policy: &'static str, log: &Path) -> Self {
+        // An inert pipe sink records control bytes without running a device backend.
+        let child = Command::new("/bin/cat").stdin(Stdio::piped())
+            .stdout(fs::File::create(log).unwrap()).spawn().unwrap();
+        Self {
+            child,
+            inbox: Arc::new(Mutex::new(Inbox::default())),
+            finished: Arc::new(AtomicBool::new(false)),
+            stale: Duration::from_secs(1),
+            launch_route: Self::snapshot_route(prefs),
+            display_policy,
+        }
+    }
+
     pub fn start(
         paths: &Paths,
         prefs: &Preferences,
@@ -685,6 +715,8 @@ impl Live {
         if prefs.port.is_empty() {
             return Err("Select a serial data port in Devices.".into());
         }
+        let launch_route = Self::snapshot_route(prefs);
+        let prefs = &launch_route;
         let mut agent = command(&paths.agent);
         agent.arg("live").arg(&prefs.port).arg(&paths.profile);
         if !prefs.overlay.is_empty() && !prefs.groups.is_empty() {
@@ -727,6 +759,7 @@ impl Live {
             inbox,
             finished,
             stale,
+            launch_route,
             display_policy,
         })
     }

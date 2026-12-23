@@ -1188,7 +1188,7 @@ impl Desktop {
         drop(_writer);
         if let Some(live) = &mut self.live {
             live.control('C')?;
-            live.display_policy = saved.display_policy(&self.prefs, cfg!(windows));
+            live.display_policy = saved.display_policy(live.launch_route(), cfg!(windows));
         }
         if self.prefs.lock_grace_ms != grace_ms {
             self.prefs.lock_grace_ms = grace_ms;
@@ -2255,6 +2255,13 @@ impl Desktop {
         }
     }
 
+    fn doctor_display(&self) -> (&'static str, &'static str) {
+        match &self.live {
+            Some(live) => ("Display · agent configuration", live.display_policy),
+            None => ("Display · editor draft", self.profile.display_policy(&self.prefs, cfg!(windows))),
+        }
+    }
+
     fn devices(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         header(
             ui,
@@ -2410,13 +2417,7 @@ impl Desktop {
                             self.wizard.last_check()
                         },
                     ),
-                    (
-                        "Display",
-                        self.live.as_ref().map_or_else(
-                            || self.profile.display_policy(&self.prefs, cfg!(windows)),
-                            |live| live.display_policy,
-                        ),
-                    ),
+                    self.doctor_display(),
                     (
                         "Firmware",
                         "In Radar setup, select Validate bridge & radar to check live firmware and reports without entering BOOT.",
@@ -4421,6 +4422,51 @@ mod profile_tests {
         // A snapshot taken while absent must not overwrite a newly created file either.
         assert!(save_settings(&paths, "new", None, &Preferences::default(),
             |_, _| Ok(()), |_| panic!("no registration")).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires PRESSENSE_TEST_AGENT pointing to the matching native executable"]
+    #[cfg(unix)]
+    fn feature_reload_keeps_the_launched_display_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = std::env::var_os("PRESSENSE_TEST_AGENT").unwrap();
+        let paths = Paths::new(agent.into(), dir.path().into(), true);
+        let log = dir.path().join("control.log");
+        let ctx = egui::Context::default();
+        let mut initial = Profile(DEFAULT_PROFILE.into());
+        initial.set("camera_device", "0".repeat(64));
+        initial.set("wake_route_port", "COM7");
+        initial.set("linux_experimental_dpms", true);
+        native::save_profile(&paths, &initial.0).unwrap();
+        let mut app = Desktop::new(&ctx, paths, PathBuf::new(), false, false);
+        for (port, overlay, groups, expected) in [
+            ("COM7", "", "", "OS idle · select all displays"),
+            ("COM7", "desk", "", "Sleep & wake configured"),
+            ("COM7", "", "displays.groups", "Sleep & wake configured"),
+            ("COM8", "desk", "", "OS idle · verify USB wake route"),
+        ] {
+            app.prefs = Preferences { port: port.into(), overlay: overlay.into(), groups: groups.into(), ..Default::default() };
+            let policy = initial.display_policy(&app.prefs, cfg!(windows));
+            assert_eq!(policy, expected);
+            app.live = Some(Live::control_fixture(&app.prefs, policy, &log));
+            app.prefs = Preferences { port: "COM7".into(), overlay: "other".into(), ..Default::default() };
+            if overlay == "desk" && port == "COM7" { app.prefs.overlay.clear(); }
+            if !groups.is_empty() { app.prefs.port = "COM8".into(); }
+            let draft = initial.display_policy(&app.prefs, cfg!(windows));
+            assert_ne!(draft, policy);
+            app.persist_feature("camera_master").unwrap();
+            assert_eq!(app.live.as_ref().unwrap().display_policy, expected);
+            assert!(!app.persist_feature("away_action").unwrap());
+            assert_eq!(app.live.as_ref().unwrap().display_policy, "OS idle");
+            assert!(app.persist_feature("away_action").unwrap());
+            assert_eq!(app.live.as_ref().unwrap().display_policy, expected);
+            assert_eq!(app.doctor_display(), ("Display · agent configuration", expected));
+            let route = app.live.as_ref().unwrap().launch_route();
+            assert_eq!((route.port.as_str(), route.overlay.as_str(), route.groups.as_str()), (port, overlay, groups));
+            drop(app.live.take());
+            assert_eq!(app.doctor_display(), ("Display · editor draft", draft));
+            assert_eq!(std::fs::read(&log).unwrap(), b"C\nC\nC\n");
+        }
     }
 
     #[test]
