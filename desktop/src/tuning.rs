@@ -283,13 +283,14 @@ impl Tuning {
     pub(super) fn apply_learned_with(&mut self, paths: &Paths, current: &crate::validation::Source,
         validate: impl FnOnce(&std::path::Path, &str) -> Result<(), String>,
     ) -> Result<String, String> {
+        let authorized = self.validation.consume_learned(self.draft.as_ref(), current)?;
         if self.has_live() || self.validation.active() || native::simulation_active() {
             return Err("Stop preview and finish live verification before applying learned settings.".into());
         }
         let draft = self.draft.as_ref().ok_or("Open tuning first.")?;
         let original = self.original.as_deref().unwrap_or(native::DEFAULT_PROFILE.as_bytes());
         let original = std::str::from_utf8(original).map_err(|e| e.to_string())?;
-        let profile = self.validation.learned_profile(original, draft, self.baseline.as_ref(), current)?;
+        let profile = authorized.write_profile(original, draft, self.baseline.as_ref(), current)?;
         if profile.len() > 8192 {
             return Err("The edited profile exceeds its size limit.".into());
         }

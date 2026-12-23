@@ -346,13 +346,22 @@ impl Validation {
         self.learned_confirmed
     }
 
-    pub fn learned_profile(&self, profile: &str, draft: &Draft, baseline: Option<&Draft>,
-                           current: &Source) -> Result<String, String> {
-        if !self.learned_confirmed || !self.can_confirm_learned(draft, current) {
+    pub fn consume_learned(&mut self, draft: Option<&Draft>, current: &Source)
+        -> Result<std::sync::Arc<crate::posture_holdout::FrozenPosture>, String>
+    {
+        // An attempt spends consent even when preflight, validation, or save
+        // fails. Never silently reuse consent after a route change or failed I/O.
+        let confirmed = std::mem::take(&mut self.learned_confirmed);
+        if self.source.as_ref().is_some_and(|source| source != current)
+            || self.frozen.as_ref().is_some_and(|frozen| Some(frozen) != draft)
+        {
+            self.cancel();
+            return Err("The bridge or draft changed. Verify the learned draft again.".into());
+        }
+        if !confirmed || !draft.is_some_and(|draft| self.can_confirm_learned(draft, current)) {
             return Err("Complete and explicitly accept fresh verification of this exact learned draft and bridge.".into());
         }
-        let frozen = self.frozen_learned.as_ref().ok_or("Missing frozen learned draft.")?;
-        frozen.write_profile(profile, draft, baseline, current)
+        self.frozen_learned.clone().ok_or("Missing frozen learned draft.".into())
     }
 
     pub fn approves(&self, draft: &Draft, current: &Source) -> bool {
@@ -667,13 +676,45 @@ mod tests {
         assert!(!tune.validation.approves(&draft, &source));
         assert!(tune.validation.confirm_learned(&draft, &source));
         assert!(tune.apply_learned_with(&paths, &other, |_, _| panic!("would validate a wrong port")).is_err());
-        assert!(tune.apply_learned(&paths, &source).is_err(), "an absent capability returns no authorization");
+        assert!(!tune.validation.confirm_learned(&draft, &source), "a changed route requires a new capture");
         assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), original);
+
+        let (next, next_score, _) = crate::posture_holdout::tests::learned_profile_fixture();
+        tune.validation = Validation {
+            source: Some(source.clone()), frozen: Some(draft.clone()), learned_live_pass: true,
+            frozen_learned: Some(std::sync::Arc::new(next)), learned_review: Some(next_score), ..Default::default()
+        };
+        let no_retry = |tune: &mut crate::tuning::Tuning, expected: &str| {
+            assert!(tune.apply_learned_with(&paths, &source, |_, _| panic!("retry must not validate without renewed consent")).is_err());
+            assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), expected);
+        };
+        assert!(tune.validation.confirm_learned(&draft, &source));
+        assert!(tune.apply_learned(&paths, &source).is_err(), "an absent capability returns no authorization");
+        no_retry(&mut tune, original);
+
         let concurrent = format!("{original}# another settings screen\r\n");
         std::fs::write(&paths.profile, &concurrent).unwrap();
+        assert!(tune.validation.confirm_learned(&draft, &source));
         assert!(tune.apply_learned_with(&paths, &source, |_, _| Ok(())).unwrap_err().contains("Another settings screen"));
-        assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), concurrent);
+        no_retry(&mut tune, &concurrent);
         std::fs::write(&paths.profile, original).unwrap();
+
+        let held = native::profile_writer(&paths).unwrap();
+        assert!(tune.validation.confirm_learned(&draft, &source));
+        assert!(tune.apply_learned_with(&paths, &source, |_, _| Ok(())).is_err());
+        drop(held);
+        no_retry(&mut tune, original);
+
+        std::fs::remove_file(&paths.profile).unwrap();
+        std::fs::create_dir(&paths.profile).unwrap();
+        assert!(tune.validation.confirm_learned(&draft, &source));
+        assert!(tune.apply_learned_with(&paths, &source, |_, _| Ok(())).is_err());
+        assert!(paths.profile.is_dir());
+        std::fs::remove_dir(&paths.profile).unwrap();
+        std::fs::write(&paths.profile, original).unwrap();
+        no_retry(&mut tune, original);
+
+        assert!(tune.validation.confirm_learned(&draft, &source));
         let committed = tune.apply_learned_with(&paths, &source, |staged, port| {
             assert_eq!(port, source.port);
             let written = std::fs::read_to_string(staged).unwrap();
@@ -691,6 +732,22 @@ mod tests {
         }).unwrap();
         assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), committed);
         assert!(tune.apply_learned_with(&paths, &source, |_, _| panic!("consent must be consumed")).is_err());
+
+        // A populated but valid input profile can leave too little headroom
+        // for the learned fields. Even this preflight refusal consumes consent.
+        let almost_full = format!("{original}# {}\r\n", "x".repeat(7600));
+        std::fs::write(&paths.profile, &almost_full).unwrap();
+        tune.load(&paths).unwrap();
+        tune.draft = Some(draft.clone());
+        let (frozen, score, _) = crate::posture_holdout::tests::learned_profile_fixture();
+        tune.validation = Validation {
+            source: Some(source.clone()), frozen: Some(draft.clone()), learned_live_pass: true,
+            frozen_learned: Some(std::sync::Arc::new(frozen)), learned_review: Some(score), ..Default::default()
+        };
+        assert!(tune.validation.confirm_learned(&draft, &source));
+        let error = tune.apply_learned_with(&paths, &source, |_, _| panic!("over-budget serialization was passed to native")).unwrap_err();
+        assert!(error.contains("size limit"));
+        no_retry(&mut tune, &almost_full);
     }
 
     #[test]
