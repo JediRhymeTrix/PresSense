@@ -44,8 +44,68 @@ fn palette(dark: bool) -> Palette {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Appearance { System, Light, Dark, Oled }
+
+impl Appearance {
+    const ALL: [Self; 4] = [Self::System, Self::Light, Self::Dark, Self::Oled];
+
+    fn from_bytes(value: &[u8]) -> Self {
+        match value {
+            b"system\n" => Self::System,
+            b"light\n" => Self::Light,
+            b"oled\n" => Self::Oled,
+            _ => Self::Dark,
+        }
+    }
+
+    fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::System => b"system\n",
+            Self::Light => b"light\n",
+            Self::Dark => b"dark\n",
+            Self::Oled => b"oled\n",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+            Self::Oled => "OLED",
+        }
+    }
+
+    fn resolve(self, system: Option<egui::Theme>) -> Self {
+        match (self, system) {
+            (Self::System, Some(egui::Theme::Light)) => Self::Light,
+            (Self::System, _) => Self::Dark,
+            _ => self,
+        }
+    }
+
+    fn palette(self) -> Palette {
+        let mut colors = palette(self != Self::Light);
+        if self == Self::Oled {
+            colors.back = Color32::BLACK;
+            colors.panel = Color32::BLACK;
+            colors.border = Color32::from_gray(66);
+            colors.hero = Color32::from_rgb(13, 30, 25);
+        }
+        colors
+    }
+}
+
+fn visual_palette(visuals: &egui::Visuals) -> Palette {
+    let mode = if !visuals.dark_mode { Appearance::Light }
+        else if visuals.panel_fill == Color32::BLACK { Appearance::Oled }
+        else { Appearance::Dark };
+    mode.palette()
+}
+
 fn colors(ui: &egui::Ui) -> Palette {
-    palette(ui.visuals().dark_mode)
+    visual_palette(ui.visuals())
 }
 
 pub fn build_label() -> String {
@@ -74,6 +134,40 @@ impl Page {
             Self::Devices => "Devices",
             Self::Monitors => "Monitors",
             other => other.label(),
+        }
+    }
+
+    fn paint_glyph(self, ui: &egui::Ui, origin: egui::Pos2, color: Color32) {
+        let stroke = Stroke::new(1.4_f32, color);
+        let painter = ui.painter();
+        let path = |points: &[(f32, f32)]| {
+            painter.add(egui::Shape::line(points.iter().map(|&(x, y)| origin + Vec2::new(x, y)).collect(), stroke));
+        };
+        match self {
+            Self::Live => path(&[(-7., 0.), (0., -6.), (7., 0.), (5., 0.), (5., 6.), (-5., 6.), (-5., 0.), (-7., 0.)]),
+            Self::Tune => {
+                for (y, x) in [(-4., -2.), (0., 3.), (4., -3.)] {
+                    path(&[(-7., y), (7., y)]);
+                    path(&[(x, y - 2.), (x, y + 2.)]);
+                }
+            }
+            Self::Devices => {
+                path(&[(-5., -4.), (5., -4.), (5., 6.), (-5., 6.), (-5., -4.)]);
+                path(&[(-2., -4.), (-2., -7.), (2., -7.), (2., -4.)]);
+            }
+            Self::Monitors => {
+                path(&[(-7., -5.), (7., -5.), (7., 3.), (-7., 3.), (-7., -5.)]);
+                path(&[(0., 3.), (0., 6.)]);
+                path(&[(-4., 6.), (4., 6.)]);
+            }
+            Self::Effects => path(&[(0., -7.), (2., -2.), (7., 0.), (2., 2.), (0., 7.), (-2., 2.), (-7., 0.), (-2., -2.), (0., -7.)]),
+            Self::Settings => {
+                painter.circle_stroke(origin, 5., stroke);
+                for (x, y) in [(1., 0.), (-1., 0.), (0., 1.), (0., -1.)] {
+                    path(&[(5. * x, 5. * y), (7. * x, 7. * y)]);
+                }
+                painter.circle_stroke(origin, 1.5, stroke);
+            }
         }
     }
 
@@ -215,7 +309,8 @@ pub struct Desktop {
     paths: Paths,
     executable: PathBuf,
     tuning: Tuning,
-    theme_light: bool,
+    appearance: Appearance,
+    applied_appearance: Appearance,
     prefs: Preferences,
     shortcut_draft: std::collections::BTreeMap<String, String>,
     profile: Profile,
@@ -271,8 +366,10 @@ pub struct Desktop {
     wizard: Wizard,
 }
 
-fn theme(ctx: &egui::Context, light: bool) {
-    let colors = palette(!light);
+fn theme(ctx: &egui::Context, appearance: Appearance) {
+    let light = appearance == Appearance::Light;
+    let colors = appearance.palette();
+    ctx.set_theme(if light { egui::Theme::Light } else { egui::Theme::Dark });
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(10., 9.);
     style.spacing.button_padding = Vec2::new(12., 8.);
@@ -408,6 +505,32 @@ fn choose(ui: &mut egui::Ui, id: &str, value: &mut String, rows: &[(String, Stri
 
 fn muted(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).color(colors(ui).muted));
+}
+
+#[derive(Clone, Copy)]
+enum QuickIcon { Refresh, Dismiss }
+
+fn quick_icon(ui: &mut egui::Ui, icon: QuickIcon, label: &str) -> egui::Response {
+    let response = ui.add(egui::Button::new("").min_size(Vec2::splat(30.)));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let origin = response.rect.center();
+    let stroke = Stroke::new(1.4_f32, colors(ui).text);
+    let line = |points: &[(f32, f32)]| {
+        ui.painter().add(egui::Shape::line(
+            points.iter().map(|&(x, y)| origin + Vec2::new(x, y)).collect(), stroke,
+        ));
+    };
+    match icon {
+        QuickIcon::Refresh => {
+            line(&[(5., -2.), (2., -5.), (-2., -5.), (-5., -2.), (-5., 2.), (-2., 5.), (2., 5.), (5., 2.)]);
+            line(&[(5., -6.), (5., -2.), (1., -2.)]);
+        }
+        QuickIcon::Dismiss => {
+            line(&[(-4., -4.), (4., 4.)]);
+            line(&[(-4., 4.), (4., -4.)]);
+        }
+    }
+    response.on_hover_text(label)
 }
 
 fn action(ui: &mut egui::Ui, text: &str) -> bool {
@@ -553,14 +676,16 @@ impl Desktop {
         let window_route = WindowRoute::default();
         if !cfg!(test) { Tray::bind(ctx, send.clone(), window_route.clone()); }
         let login = !demo && !paths.portable && platform::login_enabled();
-        let theme_light = native::read(&paths.root.join("appearance"), 16)
-            .ok().flatten().is_some_and(|value| value == b"light\n");
-        theme(ctx, theme_light);
+        let appearance = native::read(&paths.root.join("appearance"), 16)
+            .ok().flatten().as_deref().map_or(Appearance::Dark, Appearance::from_bytes);
+        let applied_appearance = appearance.resolve(ctx.system_theme());
+        theme(ctx, applied_appearance);
         let mut app = Self {
             paths,
             executable,
             tuning: Tuning::default(),
-            theme_light,
+            appearance,
+            applied_appearance,
             shortcut_draft: prefs.shortcuts.clone(),
             prefs,
             profile,
@@ -1737,7 +1862,7 @@ impl Desktop {
                             );
                         }
                     });
-                if ui.button("Refresh devices").clicked() {
+                if quick_icon(ui, QuickIcon::Refresh, "Refresh radar devices").clicked() {
                     self.refresh();
                 }
                 if self.live.is_some() {
@@ -2473,7 +2598,7 @@ impl Desktop {
     fn navigation(&mut self, ctx: &egui::Context, compact: bool) {
         if compact {
             egui::TopBottomPanel::top("compact-navigation")
-                .frame(Frame::new().fill(palette(ctx.style().visuals.dark_mode).panel).inner_margin(10))
+                .frame(Frame::new().fill(visual_palette(&ctx.style().visuals).panel).inner_margin(10))
                 .show(ctx, |ui| {
                     for row in Page::ALL.chunks(3) {
                         ui.columns(3, |columns| {
@@ -2491,7 +2616,7 @@ impl Desktop {
             egui::SidePanel::left("navigation")
                 .resizable(false)
                 .exact_width(180.)
-                .frame(Frame::new().fill(palette(ctx.style().visuals.dark_mode).panel).inner_margin(16))
+                .frame(Frame::new().fill(visual_palette(&ctx.style().visuals).panel).inner_margin(16))
                 .show(ctx, |ui| {
                     ui.label(RichText::new("PresSense").size(27.).strong());
                     muted(ui, "Presence workspace");
@@ -2506,20 +2631,51 @@ impl Desktop {
     }
 
     fn navigation_button(&mut self, ui: &mut egui::Ui, page: Page, compact: bool) {
-        let label = if compact { page.navigation_label() } else { page.label() };
-        let button = egui::Button::new(label)
-            .selected(self.page == page)
-            .min_size(Vec2::new(ui.available_width(), 30.));
-        if ui.add(button).clicked() { self.navigate(page); }
+        let selected = self.page == page;
+        let label = page.navigation_label();
+        let response = ui.add(egui::Button::new("").selected(selected)
+            .min_size(Vec2::new(ui.available_width(), if compact { 43. } else { 32. })));
+        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, page.label()));
+        let color = if selected { colors(ui).mint } else { colors(ui).text };
+        let origin = if compact { response.rect.center_top() + Vec2::new(0., 12.) }
+            else { response.rect.left_center() + Vec2::new(15., 0.) };
+        page.paint_glyph(ui, origin, color);
+        let (point, align) = if compact {
+            (response.rect.center_bottom() - Vec2::new(0., 5.), egui::Align2::CENTER_BOTTOM)
+        } else {
+            (response.rect.left_center() + Vec2::new(31., 0.), egui::Align2::LEFT_CENTER)
+        };
+        ui.painter().text(point, align, label, egui::FontId::proportional(13.), color);
+        if response.on_hover_text(page.label()).clicked() { self.navigate(page); }
     }
 
     fn navigation_actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if ui.button(if self.theme_light { "Dark theme" } else { "Light theme" }).clicked() {
-            self.theme_light = !self.theme_light;
-            theme(ctx, self.theme_light);
+        let mut selected = self.appearance;
+        egui::ComboBox::from_id_salt("appearance-picker")
+            .selected_text(format!("Theme · {}", selected.label()))
+            .width(122.)
+            .show_ui(ui, |ui| {
+                for option in Appearance::ALL {
+                    let response = ui.add(egui::Button::new(format!("     {}", option.label()))
+                        .selected(selected == option).min_size(Vec2::new(104., 25.)));
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected == option, option.label()));
+                    let swatches = option.resolve(ctx.system_theme()).palette();
+                    let center = response.rect.left_center() + Vec2::new(12., 0.);
+                    ui.painter().circle_filled(center, 6., swatches.back);
+                    ui.painter().circle_stroke(center, 6., Stroke::new(1_f32, swatches.border));
+                    ui.painter().circle_filled(center + Vec2::new(2., -1.), 2., swatches.mint);
+                    if response.clicked() {
+                        selected = option;
+                        ui.close_menu();
+                    }
+                }
+            });
+        if selected != self.appearance {
+            self.appearance = selected;
+            self.applied_appearance = selected.resolve(ctx.system_theme());
+            theme(ctx, self.applied_appearance);
             if !self.input_demo {
-                let value: &[u8] = if self.theme_light { b"light\n" } else { b"dark\n" };
-                if let Err(error) = native::save_file(&self.paths.root.join("appearance"), value) {
+                if let Err(error) = native::save_file(&self.paths.root.join("appearance"), selected.bytes()) {
                     self.notice = error;
                 }
             }
@@ -2810,6 +2966,11 @@ impl eframe::App for Desktop {
                 ctx.request_repaint_after(wait);
             }
         }
+        let appearance = self.appearance.resolve(ctx.system_theme());
+        if appearance != self.applied_appearance {
+            self.applied_appearance = appearance;
+            theme(ctx, appearance);
+        }
         self.drain_tray(ctx, false);
         if self.closing { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
         let reopen = std::mem::take(&mut self.pending_tray_reopen);
@@ -2973,10 +3134,10 @@ impl eframe::App for Desktop {
         self.navigation(ctx, ctx.input(|input| input.screen_rect().width() < 760.));
         if !self.notice.is_empty() {
             egui::TopBottomPanel::bottom("notice")
-                .frame(Frame::new().fill(palette(ctx.style().visuals.dark_mode).panel).inner_margin(10))
+                .frame(Frame::new().fill(visual_palette(&ctx.style().visuals).panel).inner_margin(10))
                 .show(ctx, |ui| {
                     ui.horizontal_top(|ui| {
-                        if ui.button("Dismiss").clicked() {
+                        if quick_icon(ui, QuickIcon::Dismiss, "Dismiss notice").clicked() {
                             self.notice.clear();
                         }
                         ui.add(egui::Label::new(&self.notice).wrap());
@@ -2984,7 +3145,7 @@ impl eframe::App for Desktop {
                 });
         }
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(palette(ctx.style().visuals.dark_mode).back).inner_margin(22))
+            .frame(Frame::new().fill(visual_palette(&ctx.style().visuals).back).inner_margin(22))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt(self.page.label())
@@ -3064,7 +3225,7 @@ fn graph(ui: &mut egui::Ui, reading: Option<Reading>) {
         let y = egui::lerp(bottom..=top, fraction);
         painter.line_segment(
             [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-            Stroke::new(1., colors(ui).border),
+            Stroke::new(1_f32, colors(ui).border),
         );
     }
     for gate in 0..9 {
@@ -3426,4 +3587,20 @@ mod profile_tests {
         prefs.port = "COM8".into();
         assert!(!profile.screen_sleep(&prefs));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn appearance_round_trips_and_keeps_legacy_dark_default() {
+    for appearance in Appearance::ALL {
+        assert_eq!(Appearance::from_bytes(appearance.bytes()), appearance);
+    }
+    assert_eq!(Appearance::from_bytes(b"unknown"), Appearance::Dark);
+    assert_eq!(Appearance::System.resolve(Some(egui::Theme::Light)), Appearance::Light);
+    let ctx = egui::Context::default();
+    theme(&ctx, Appearance::Oled);
+    let visuals = &ctx.style().visuals;
+    assert_eq!(visuals.panel_fill, Color32::BLACK);
+    assert_eq!(visuals.window_fill, Color32::BLACK);
+    assert_eq!(visuals.extreme_bg_color, Color32::BLACK);
 }
