@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <string>
 
 namespace pressense {
 
@@ -151,20 +152,53 @@ private:
 
     void write(std::ostream& out, const Record& record) const {
         if (record.epoch != epoch_.load(std::memory_order_acquire)) return;
-        out << "PS2 " << record.epoch << ' ' << record.timestamp << ' ';
+        // Format one mailbox record at a time. Keep frame and detail in the
+        // same flush without paying formatted stream overhead for each gate.
+        std::string line;
+        line.reserve(192);
+        auto number = [&](auto value) {
+            char digits[32]; // All wire integers fit in 20 decimal characters.
+            auto result = std::to_chars(digits, digits + sizeof digits, value);
+            line.append(digits, result.ptr);
+        };
+        auto prefix = [&] {
+            line += "PS2 ";
+            number(record.epoch);
+            line += ' ';
+            number(record.timestamp);
+            line += ' ';
+        };
+        prefix();
         if (const auto& value = record.reading) {
-            out << "frame " << name(value->state) << ' ' << value->gate << ' ' << value->display_ok;
-            for (auto energy : value->sample.motion) out << ' ' << int(energy);
-            for (auto energy : value->sample.still) out << ' ' << int(energy);
-            out << '\n' << "PS2 " << record.epoch << ' ' << record.timestamp << " detail "
-                << value->reason << ' ' << value->transition << ' ' << value->remaining << ' '
-                << (value->verifying ? name(*value->verifying) : "none");
+            line += "frame ";
+            line += name(value->state);
+            line += ' ';
+            number(value->gate);
+            line += value->display_ok ? " 1" : " 0";
+            for (auto energy : value->sample.motion) { line += ' '; number(int(energy)); }
+            for (auto energy : value->sample.still) { line += ' '; number(int(energy)); }
+            line += '\n';
+            prefix();
+            line += "detail ";
+            line += value->reason;
+            line += ' ';
+            line += value->transition;
+            line += ' ';
+            number(value->remaining);
+            line += ' ';
+            line += value->verifying ? name(*value->verifying) : "none";
         } else if (const auto& camera = record.camera) {
-            out << "camera " << name(camera->phase) << ' ' << name(camera->verdict) << ' ' << camera->elapsed;
+            line += "camera ";
+            line += name(camera->phase);
+            line += ' ';
+            line += name(camera->verdict);
+            line += ' ';
+            number(camera->elapsed);
         } else {
-            out << link_labels[static_cast<std::size_t>(record.link)];
+            line += link_labels[static_cast<std::size_t>(record.link)];
         }
-        out << std::endl;
+        line += '\n';
+        out << line << std::flush;
     }
 
     const bool enabled_;
