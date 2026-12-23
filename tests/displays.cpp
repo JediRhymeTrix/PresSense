@@ -416,6 +416,7 @@ public:
     }
     bool supports_software_shade() const override { return true; }
     bool supports_sleep(std::span<const std::string> selected) const override {
+        ++scope_checks;
         return local && enumerated && !clone && all_outputs_selected(active, selected);
     }
     bool saver_running() const override { return saver; }
@@ -426,6 +427,7 @@ public:
         if (supports_wake(selected) && saver) { events += 'C'; saver = false; }
     }
     bool saver = false;
+    mutable unsigned scope_checks = 0;
     bool healthy() const override { return good; }
     bool local = true, enumerated = true;
     bool sleep_displays() override { events += 'S'; return true; }
@@ -921,6 +923,18 @@ void custom_camera() {
 void system_saver_transitions() {
     auto cfg = custom_config();
     cfg.away_action = AwayAction::system_screensaver;
+    {
+        CustomBench os;
+        DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
+        desk.session_display(SessionDisplay::on);
+        for (Millis now = 0; now < 3000; now += 100) desk.observe(now, occupied());
+        check(os.scope_checks == 0 && os.events.empty());
+        os.saver = true;
+        desk.observe(3000, occupied());
+        check(os.scope_checks == 0 && os.events.empty());
+        desk.observe(3200, occupied());
+        check(os.scope_checks != 0 && os.events == "C");
+    }
     for (const bool external : {false, true}) {
         CustomBench os;
 

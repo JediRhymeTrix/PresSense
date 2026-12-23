@@ -405,13 +405,16 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
             }
         } else if (confirmed || return_evidence) {
             if (confirmed) saver_start_attempted_ = false;
-            if (!dark && !saver_return_attempted_ && power_->supports_wake(selected_) &&
-                saver_running) {
+            if (!dark && saver_running && !saver_return_attempted_) {
                 if (report && !saver_positive_) saver_positive_ = now;
                 if (confirmed && saver_positive_ && now - *saver_positive_ >= defaults_.return_ms &&
-                    (report || camera_.active()) && camera_allows_return(now, true, false)) {
-                    close_saver();
-                    cancel_saver_candidate();
+                    (report || camera_.active())) {
+                    if (!power_->supports_wake(selected_)) {
+                        cancel_saver_candidate();
+                    } else if (camera_allows_return(now, true, false)) {
+                        close_saver();
+                        cancel_saver_candidate();
+                    }
                 }
             } else {
                 cancel_saver_candidate();
