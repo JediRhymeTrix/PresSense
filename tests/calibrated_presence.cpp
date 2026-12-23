@@ -1,6 +1,7 @@
 #include "calibrated_native.hpp"
 #include "calibrated_health.hpp"
 #include "calibrated_profile.hpp"
+#include "calibrated_dispatch.hpp"
 
 #include <string>
 
@@ -436,7 +437,83 @@ static void native_approved_attach_gate() {
     CHECK(!attach.deadline() && attach.status().find("timed out") != std::string_view::npos);
 }
 
+static Observation pose_result(Phase phase, Pose label, Transition transition = Transition::none) {
+    Observation result;
+    result.phase = phase;
+    result.stable = label;
+    result.match.pose = label;
+    result.transition = transition;
+    return result;
+}
+
+static Observation tied(Phase phase, Pose a, Pose b) {
+    Observation result;
+    result.phase = phase;
+    result.match.overlap = true;
+    result.match.ranked_count = 2;
+    result.match.ranked[0] = {a, 0, true};
+    result.match.ranked[1] = {b, 1, true};
+    return result;
+}
+
+static void learned_dispatch_handoff() {
+    const Timing timing{30, 20, 5, 100, 125};
+    LearnedHandoff gate(timing);
+    const auto sit = pose_result(Phase::occupied, Pose::sit);
+    const auto lean = pose_result(Phase::occupied, Pose::lean);
+    const auto away = pose_result(Phase::away, Pose::away, Transition::enter_away);
+    const auto returning = pose_result(Phase::return_confirmed, Pose::returning, Transition::confirm_return);
+    CHECK(!gate.observe({0, 1, 7}, away, true, true, true).request); // no source proof
+    CHECK(gate.bind_verified_epoch(7));
+    CHECK(!gate.observe({1, 1, 7}, sit, false, true, true).synchronized); // legacy might own dark
+    const auto sync = gate.observe({5, 2, 7}, lean, true, true, true);
+    CHECK(sync.synchronized && sync.evidence.stable == Pose::lean && !sync.request);
+    CHECK(!gate.observe({6, 3, 7}, tied(Phase::occupied, Pose::sit, Pose::lean), true, true, true).request);
+    CHECK(!gate.observe({37, 4, 7}, tied(Phase::occupied, Pose::sit, Pose::lean), true, true, true).request);
+    const auto leave = gate.observe({38, 5, 7}, away, true, true, true).request;
+    CHECK(leave && leave->certainty == LearnedCertainty::settled_radar);
+    CHECK(!gate.complete(*leave, LearnedVerdict::contradicts, 39)); // completed camera veto
+    CHECK(!gate.observe({40, 6, 7}, away, true, true, true).request); // don't spam same episode
+    CHECK(!gate.observe({41, 7, 7}, sit, true, true, true).request);
+    const auto fresh_leave = gate.observe({45, 8, 7}, away, true, true, true).request;
+    CHECK(fresh_leave && !gate.complete(*leave, LearnedVerdict::confirms, 45)); // stale ticket
+    CHECK(gate.complete(*fresh_leave, LearnedVerdict::unavailable_or_inconclusive, 46) == LearnedDirection::away);
+    const auto ambiguous_return = tied(Phase::away, Pose::returning, Pose::away);
+    CHECK(!gate.observe({50, 9, 7}, ambiguous_return, false, true, false).request); // camera off
+    CHECK(!gate.observe({71, 10, 7}, ambiguous_return, false, true, false).request);
+    CHECK(!gate.observe({72, 11, 7}, ambiguous_return, false, true, true).request);
+    const auto boundary = gate.observe({92, 12, 7}, ambiguous_return, false, true, true).request;
+    CHECK(boundary && boundary->certainty == LearnedCertainty::camera_boundary);
+    CHECK(!gate.complete(*boundary, LearnedVerdict::unavailable_or_inconclusive, 93)); // hold Away
+    CHECK(!gate.observe({94, 13, 7}, away, false, true, true).request); // end the disputed return episode
+    const auto confirmed = gate.observe({95, 14, 7}, returning, false, true, true).request;
+    CHECK(confirmed && confirmed->certainty == LearnedCertainty::settled_radar);
+    CHECK(!gate.observe({95, 14, 7}, returning, false, true, true).request); // duplicate clears
+    CHECK(!gate.complete(*confirmed, LearnedVerdict::confirms, 95));
+    CHECK(!gate.observe({95, 15, 6}, returning, false, true, true).request); // wrong owner
+    gate.freeze();
+    CHECK(!gate.bind_verified_epoch(7));
+    CHECK(gate.bind_verified_epoch(8));
+    CHECK(!gate.observe({96, 1, 8}, returning, false, true, true).request); // reattach while dark never wakes
+    CHECK(gate.observe({97, 2, 8}, sit, true, true, true).synchronized);
+    const auto stale = gate.observe({197, 3, 8}, away, true, true, true);
+    CHECK(stale.frozen && !stale.request);
+
+    LearnedHandoff boundary_gate(timing);
+    CHECK(boundary_gate.bind_verified_epoch(1));
+    CHECK(boundary_gate.observe({0, 1, 1}, sit, true, true, false).synchronized);
+    const auto ambiguity = tied(Phase::occupied, Pose::lean, Pose::away);
+    CHECK(!boundary_gate.observe({1, 2, 1}, ambiguity, true, true, false).request);
+    const auto boundary_away = boundary_gate.observe({31, 3, 1}, ambiguity, true, true, false).request;
+    CHECK(boundary_away && boundary_away->certainty == LearnedCertainty::camera_boundary);
+    CHECK(boundary_gate.complete(*boundary_away, LearnedVerdict::confirms, 32) == LearnedDirection::away);
+    CHECK(!boundary_gate.observe({33, 4, 1}, sit, false, true, false).request);
+    const auto restored = boundary_gate.observe({53, 5, 1}, sit, false, true, false).request;
+    CHECK(restored && boundary_gate.complete(*restored, LearnedVerdict::confirms, 53) == LearnedDirection::returning);
+}
+
 int main() {
+    learned_dispatch_handoff();
     native_approved_attach_gate();
     native_health_and_radar_proof();
     native_profile_and_transport();
