@@ -3,6 +3,7 @@
 #include "session.hpp"
 
 #include <cstdlib>
+#include <initializer_list>
 #include <iostream>
 #include <source_location>
 
@@ -625,6 +626,107 @@ void independent_dark_episode() {
     check(os.events == "WW");
 }
 
+void batched_dark_episodes() {
+    {
+        CustomBench os;
+        DisplayFleet desk(custom_config(), os, {}, {}, false, nullptr, &os, "desk");
+        SessionPowerEvents batch;
+        batch.observe(0);
+        desk.session_power_events(batch, true);
+        desk.observe(0, occupied());
+        batch.observe(1);
+        batch.observe(0);
+        desk.session_power_events(batch, true);
+        desk.observe(80, occupied());
+        check(os.events.empty()); // A positive from the old episode cannot qualify.
+        desk.observe(160, occupied());
+        check(os.events == "W");
+    }
+    {
+        CustomBench os;
+        DisplayFleet desk(camera_config(false, false), os, {}, {}, false, nullptr, &os, "desk");
+        departure(desk, 0);
+        desk.observe(1100, {});
+        SessionPowerEvents batch;
+        for (unsigned raw : {0u, 1u, 0u}) batch.observe(raw);
+        desk.session_power_events(batch, true);
+        if (batch.take_wake()) desk.display_woke();
+        check(os.events == "S");
+        desk.reset(1200, Reason::disconnected);
+        check(os.events == "SW" && desk.last_wake_cause() == WakeCause::recovery);
+    }
+    for (bool accepted : {true, false}) {
+        CustomBench os;
+        os.accepted = accepted;
+        DisplayFleet desk(custom_config(), os, {}, {}, false, nullptr, &os, "desk");
+        SessionPowerEvents batch;
+        auto drain = [&](std::initializer_list<unsigned> values) {
+            for (auto value : values) batch.observe(value);
+            desk.session_power_events(batch, true);
+            check(!batch.take_wake());
+        };
+        drain({0});
+        desk.observe(0, occupied());
+        desk.observe(80, occupied());
+        check(os.events == "W");
+        drain({0, 2, 0});
+        desk.observe(100, occupied());
+        desk.observe(180, occupied());
+        drain({99, 0});
+        desk.observe(200, occupied());
+        desk.observe(280, occupied());
+        check(os.events == "W");
+        drain({1, 0});
+        desk.tick(400);
+        desk.observe(410, occupied());
+        drain({0});
+        desk.observe(489, occupied());
+        check(os.events == "W");
+        desk.observe(490, occupied());
+        check(os.events == "WW");
+        drain({0});
+        desk.observe(600, occupied());
+        desk.observe(700, occupied());
+        check(os.events == "WW");
+        drain({1, 0});
+        desk.observe(800, occupied());
+        desk.tick(2800);
+        desk.observe(2810, occupied());
+        check(os.events == "WW");
+        os.active.push_back("unselected");
+        desk.observe(2890, occupied());
+        check(os.events == "WW" && desk.wake_blocked());
+    }
+}
+
+void topology_event_order() {
+    for (bool off_last : {false, true}) {
+        for (bool clone : {false, true}) {
+            CustomBench os;
+            DisplayFleet desk(custom_config(), os, {}, {}, false, nullptr, &os, "desk");
+            SessionPowerEvents batch;
+            batch.observe(0);
+            desk.session_power_events(batch, true);
+            desk.observe(0, occupied());
+            desk.observe(80, occupied());
+            check(os.events == "W");
+            if (!off_last) batch.observe(0);
+            batch.topology_changed();
+            if (off_last) batch.observe(0);
+            desk.session_power_events(batch, true);
+            check(!batch.take_wake());
+            desk.reset(100, Reason::display_changed);
+            desk.observe(110, occupied());
+            desk.observe(189, occupied());
+            check(os.events == "W");
+            os.clone = clone;
+            desk.observe(190, occupied());
+            check(os.events == (off_last && !clone ? "WW" : "W"));
+            check(desk.wake_blocked() == (off_last && clone));
+        }
+    }
+}
+
 void independent_power_notifications() {
     SessionPowerEvents batch;
     batch.observe(0);
@@ -642,7 +744,7 @@ void independent_power_notifications() {
     desk.observe(1100, {});
     check(power.sleeps == 1);
     for (unsigned raw : {0u, 1u, 0u}) batch.observe(raw);
-    desk.session_display(batch.latest());
+    desk.session_power_events(batch, true);
     if (batch.take_wake()) desk.display_woke();
     check(batch.latest() == SessionDisplay::off);
     desk.observe(1200, occupied());
@@ -1192,6 +1294,8 @@ int main(int argc, char** argv) {
     custom_cancel_reopen();
     scoped_sleep_restore();
     independent_dark_episode();
+    topology_event_order();
+    batched_dark_episodes();
     independent_power_notifications();
     custom_return_matrix();
     custom_camera();

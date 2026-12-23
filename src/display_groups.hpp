@@ -22,10 +22,22 @@ enum class SessionDisplay { unknown, on, dim, off, unsubscribed };
 // Collapse a batch to its final observation. Dim does not confirm a wake.
 class SessionPowerEvents {
 public:
+    void topology_changed() {
+        *this = {};
+        boundary_ = true;
+    }
     void observe(unsigned value) {
         latest_ = value == 0 ? SessionDisplay::off : value == 1 ? SessionDisplay::on :
                   value == 2 ? SessionDisplay::dim : SessionDisplay::unknown;
+        if (latest_ == SessionDisplay::on) boundary_ = true;
         if (latest_ == SessionDisplay::off) saw_off_ = true;
+    }
+    // A batched On can delimit episodes without being the effective power state.
+    bool take_new_off() {
+        if (latest_ != SessionDisplay::off && latest_ != SessionDisplay::on) return false;
+        const bool fresh = boundary_ && latest_ == SessionDisplay::off;
+        boundary_ = false;
+        return fresh;
     }
     SessionDisplay latest(bool subscribed = true) const {
         return subscribed ? latest_ : SessionDisplay::unsubscribed;
@@ -38,6 +50,7 @@ public:
 private:
     SessionDisplay latest_ = SessionDisplay::unknown;
     bool saw_off_ = false;
+    bool boundary_ = false;
 };
 
 enum class WakeCause { none, return_confirmed, early_evidence, recovery, manual };
@@ -90,6 +103,7 @@ public:
     void relinquish_sleep();
     void display_woke() { relinquish_sleep(); }
     void session_display(SessionDisplay status);
+    void session_power_events(SessionPowerEvents& events, bool subscribed);
     CustomWake last_custom_wake() const { return custom_wake_; }
     void escape_software_shade(Millis now) { restore_custom(now, WakeCause::manual); }
     bool wake_blocked() const { return wake_blocked_; }

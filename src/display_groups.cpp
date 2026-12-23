@@ -290,6 +290,15 @@ void DisplayFleet::cancel_dark_candidate() {
     dark_positive_.reset();
 }
 
+void DisplayFleet::session_power_events(SessionPowerEvents& events, bool subscribed) {
+    if (subscribed && events.take_new_off()) {
+        cancel_dark_candidate();
+        wake_sent_ = false;
+        if (!sleeping_ && !software_shading()) wake_vetoed_ = false;
+    }
+    session_display(events.latest(subscribed));
+}
+
 void DisplayFleet::session_display(SessionDisplay status) {
     if (status == session_display_) return;
     cancel_dark_candidate();

@@ -565,6 +565,7 @@ LRESULT CALLBACK control_proc(HWND window, UINT message, WPARAM wparam, LPARAM l
         if (message == WM_CLOSE || wparam) controls->quit = true;
         return 0;
     case WM_DISPLAYCHANGE:
+        controls->display_events.topology_changed();
         controls->changed_display = true;
         return 0;
     case WM_DEVICECHANGE:
@@ -979,12 +980,12 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 release();
                 return 0;
             }
-            if (controls.changed_display || controls.inactive || controls.suspended) {
+            if (controls.inactive || controls.suspended) {
                 controls.display_events = {};
             }
             // A capped message batch may have left a newer power observation queued.
             if (dispatched == 32 && PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE)) continue;
-            agent.session_display(controls.display_events.latest(notifications.display != nullptr));
+            agent.session_power_events(controls.display_events, notifications.display != nullptr);
             if (controls.dismiss_shade) {
                 controls.dismiss_shade = false;
                 if (controls.reset || controls.lock_changed || controls.changed_display || controls.removed ||
