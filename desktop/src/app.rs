@@ -2546,6 +2546,8 @@ impl Desktop {
 #[cfg(all(windows, debug_assertions))]
 struct TrayProbe {
     stage: usize,
+    entered: Option<usize>,
+    published_stage: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     camera: bool,
     paused: bool,
     result: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -2559,11 +2561,24 @@ impl Desktop {
         let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
         let root = temp.path().to_owned();
         let cleanup = root.clone();
+        let stage = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let progress = stage.clone();
+        let diagnostic_route = std::sync::Arc::new(std::sync::OnceLock::<WindowRoute>::new());
+        let published_route = diagnostic_route.clone();
         let (cancel, watchdog) = mpsc::channel::<()>();
         std::thread::spawn(move || {
-            if watchdog.recv_timeout(Duration::from_secs(12)).is_err() {
+            if matches!(watchdog.recv_timeout(Duration::from_secs(12)), Err(mpsc::RecvTimeoutError::Timeout)) {
                 let _ = std::fs::remove_dir(&cleanup);
-                eprintln!("Tray probe timed out waiting for native dispatch");
+                eprintln!("Tray probe timed out at {}", tray_probe_stage(progress.load(Ordering::Acquire)));
+                if let Some(route) = published_route.get() {
+                    let (valid, visible, minimized) = route.probe_window();
+                    eprintln!("Root valid={valid} visible={visible} minimized={minimized}");
+                    for (milestone, action) in route.events() {
+                        eprintln!("  {milestone} | {action}");
+                    }
+                } else {
+                    eprintln!("Root route was never initialized");
+                }
                 std::process::exit(1);
             }
         });
@@ -2572,10 +2587,15 @@ impl Desktop {
                 let paths = Paths::new(root.join("unused"), root, true);
                 let mut app = Self::new_inner(&cc.egui_ctx, paths, PathBuf::new(), true, false, true);
                 app.bind_root(cc);
+                let _ = diagnostic_route.set(app.window_route.clone());
+                app.window_route.note("egui created scratch root", "startup");
                 let tray = Tray::open().map_err(std::io::Error::other)?;
                 tray.status(false, false, "");
                 app.tray = Some(tray);
-                app.tray_probe = Some(TrayProbe { stage: 0, camera: false, paused: false, result });
+                app.window_route.note("scratch tray ready", "startup");
+                app.tray_probe = Some(TrayProbe {
+                    stage: 0, entered: None, published_stage: stage, camera: false, paused: false, result,
+                });
                 Ok(Box::new(app))
             }));
         let _ = cancel.send(());
@@ -2592,13 +2612,18 @@ impl Desktop {
             while route.visible() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            assert!(!route.visible(), "Expected a hidden native window");
+            if route.visible() {
+                route.note("assertion failed: root stayed visible", action.trace_label());
+                return;
+            }
+            route.note("hidden root observed", action.trace_label());
             route.dispatch(&ctx, &send, action);
         });
     }
 
     fn probe_step(&mut self, ctx: &egui::Context) {
         let Some(probe) = &mut self.tray_probe else { return; };
+        let previous = probe.stage;
         let events = self.window_route.events();
         match probe.stage {
             0 => {
@@ -2608,27 +2633,52 @@ impl Desktop {
             1 if self.hidden => { probe.stage = 2; self.probe_dispatch(ctx, Action::Restore); }
             2 if probe.paused => { probe.stage = 3; self.probe_dispatch(ctx, Action::Shortcut(1)); }
             3 if probe.camera => { probe.stage = 4; self.probe_dispatch(ctx, Action::Open); }
-            4 if !self.hidden => { assert!(self.window_route.visible()); probe.stage = 5; self.window_route.wake(Action::Quit); }
+            4 if !self.hidden => { assert!(self.window_route.visible(), "Tray probe expected the native root to be visible after restore"); probe.stage = 5; self.window_route.wake(Action::Quit); }
             5 if self.hidden => { probe.stage = 6; self.probe_dispatch(ctx, Action::CameraSettings); }
             6 if !self.hidden && self.page == Page::Settings => {
-                assert!(self.window_route.visible());
+                assert!(self.window_route.visible(), "Tray probe expected the native root to be visible after restore");
                 probe.stage = 8;
                 self.window_route.wake(Action::Quit);
             }
             8 if self.hidden => { probe.stage = 7; self.probe_dispatch(ctx, Action::Quit); }
             7 if events.contains(&("maintenance guard", "quit")) => {
-                assert!(self.hidden && !self.window_route.visible());
+                assert!(self.hidden && !self.window_route.visible(), "Guarded Quit must leave the scratch root hidden");
                 probe.stage = 9;
                 self.probe_dispatch(ctx, Action::InputSettings);
             }
             9 if !self.hidden && self.page == Page::Monitors => {
-                assert!(self.window_route.visible());
+                assert!(self.window_route.visible(), "Tray probe expected the native root to be visible after restore");
                 probe.stage = 10; self.window_route.wake(Action::Quit);
             }
             10 if self.hidden => { probe.stage = 11; self.probe_dispatch(ctx, Action::Quit); }
             11 if self.closing => { probe.result.store(true, Ordering::Release); }
             _ => {}
         }
+        if let Some(probe) = &self.tray_probe {
+            if probe.stage != previous {
+                probe.published_stage.store(probe.stage, Ordering::Release);
+                self.window_route.note("probe entered stage", tray_probe_stage(probe.stage));
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, debug_assertions))]
+fn tray_probe_stage(stage: usize) -> &'static str {
+    match stage {
+        0 => "0 startup and first egui update",
+        1 => "1 initial close-to-tray",
+        2 => "2 hidden pause dispatch",
+        3 => "3 hidden camera dispatch",
+        4 => "4 Open restores root",
+        5 => "5 re-hide before Camera Settings",
+        6 => "6 Camera Settings destination",
+        7 => "7 guarded hidden Quit",
+        8 => "8 re-hide before guarded Quit",
+        9 => "9 Monitor Tools destination",
+        10 => "10 re-hide before final Quit",
+        11 => "11 orderly hidden Quit",
+        _ => "unknown stage",
     }
 }
 
@@ -2640,6 +2690,13 @@ impl Drop for Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(all(windows, debug_assertions))]
+        if let Some(probe) = &mut self.tray_probe {
+            if probe.entered != Some(probe.stage) {
+                probe.entered = Some(probe.stage);
+                self.window_route.note("egui update entered", tray_probe_stage(probe.stage));
+            }
+        }
         if let Some(deadline) = self.feedback_until {
             let wait = deadline.saturating_duration_since(Instant::now());
             if wait.is_zero() {
@@ -2757,6 +2814,8 @@ impl eframe::App for Desktop {
         }
         self.wizard.advance();
         let close = ctx.input(|input| input.viewport().close_requested());
+        #[cfg(all(windows, debug_assertions))]
+        if close && self.tray_probe.is_some() { self.window_route.note("egui observed close", "close"); }
         if reopen && !self.closing {
             self.hidden = false;
             self.window_route.note("root restored", self.page.label());

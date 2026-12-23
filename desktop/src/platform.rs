@@ -84,20 +84,29 @@ impl WindowRoute {
 
     #[cfg(any(windows, target_os = "macos"))]
     pub fn dispatch(&self, ctx: &egui::Context, send: &Sender<Action>, action: Action) {
-        self.note("menu received", action.trace_label());
+        self.note("dispatch received", action.trace_label());
         if send.send(action).is_ok() {
             self.note("queued", action.trace_label());
             #[cfg(windows)]
             self.wake(action);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
+            self.note("egui repaint requested", action.trace_label());
+        } else {
+            self.note("dispatch queue closed", action.trace_label());
         }
     }
 
     #[cfg(all(windows, debug_assertions))]
-    pub fn visible(&self) -> bool {
+    pub fn visible(&self) -> bool { self.probe_window().1 }
+
+    #[cfg(all(windows, debug_assertions))]
+    pub fn probe_window(&self) -> (bool, bool, bool) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible};
         let root = self.hwnd.load(std::sync::atomic::Ordering::Acquire)
             as windows_sys::Win32::Foundation::HWND;
-        !root.is_null() && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(root) != 0 }
+        if root.is_null() { return (false, false, false); }
+        // Only report booleans, never the window handle or title.
+        unsafe { (IsWindow(root) != 0, IsWindowVisible(root) != 0, IsIconic(root) != 0) }
     }
 
     #[cfg(windows)]
@@ -113,12 +122,16 @@ impl WindowRoute {
             match action {
                 Action::Open | Action::CameraSettings | Action::InputSettings => {
                     if IsIconic(root) != 0 {
-                        ShowWindowAsync(root, SW_RESTORE);
+                        let ok = ShowWindowAsync(root, SW_RESTORE) != 0;
+                        self.note(if ok { "native restore posted" } else { "native restore failed" }, action.trace_label());
                     } else if IsWindowVisible(root) == 0 {
-                        ShowWindowAsync(root, SW_SHOW);
+                        let ok = ShowWindowAsync(root, SW_SHOW) != 0;
+                        self.note(if ok { "native show posted" } else { "native show failed" }, action.trace_label());
+                    } else {
+                        self.note("native window already visible", action.trace_label());
                     }
-                    InvalidateRect(root, std::ptr::null(), 0);
-                    self.note("native show requested", action.trace_label());
+                    let ok = InvalidateRect(root, std::ptr::null(), 0) != 0;
+                    self.note(if ok { "native invalidation accepted" } else { "native invalidation failed" }, action.trace_label());
                 }
                 Action::Quit => {
                     if PostMessageW(root, WM_CLOSE, 0, 0) != 0 {
