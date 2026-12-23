@@ -4486,6 +4486,109 @@ mod profile_tests {
     }
 
     #[test]
+    fn workspace_confirmed_recovery_dispatches_once() {
+        for board in [crate::firmware::Board::S3, crate::firmware::Board::C3] {
+            let temp = tempfile::tempdir().unwrap();
+            let paths = Paths::new(temp.path().join("absent"), temp.path().join("empty"), true);
+            let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(1060., 1100.), time: 0. };
+            let mut app = Desktop::new(&ui.ctx, paths, PathBuf::new(), true, false);
+            ui.click(&mut app, "Devices");
+            ui.click(&mut app, "Set up & validate radar");
+            app.wizard.mock_rom(board);
+            ui.click(&mut app, "Identify and check board");
+            app.wizard.advance();
+            ui.click(&mut app, "Advanced firmware recovery");
+            ui.click(&mut app, "Reflash current firmware");
+            assert!(!app.wizard.busy());
+            app.wizard.assert_recoveries(0);
+            ui.click(&mut app, "I confirm a same-version recovery write to this board. The radar is disconnected and USB is secure.");
+            app.wizard.assert_recovery_armed();
+            ui.click(&mut app, "Reflash current firmware");
+            assert!(app.wizard.busy());
+            app.wizard.assert_recoveries(1);
+            // Replay the pointer at the old button while pending and after completion.
+            let pos = ui.ctx.pointer_latest_pos().unwrap();
+            for pending in [true, false] {
+                if !pending { app.wizard.advance(); }
+                for pressed in [true, false] {
+                    ui.draw(&mut app, vec![egui::Event::PointerButton {
+                        pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+                assert_eq!(app.wizard.busy(), pending);
+                assert!(!ui.visible(&mut app, "Reflash current firmware"));
+                app.wizard.assert_recoveries(1);
+            }
+            assert!(ui.visible(&mut app, "passed flash readback"));
+            assert!(!app.paths.root.exists());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PRESSENSE_TEST_AGENT pointing to the matching native executable"]
+    fn workspace_save_reloads_exact_policy_or_preserves_rejected_profile() {
+        let agent = PathBuf::from(std::env::var_os("PRESSENSE_TEST_AGENT").unwrap());
+        for migrated in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let paths = Paths::new(agent.clone(), temp.path().join("profile"), true);
+            let legacy = "# local note=preserve\npreset_schema=1\nanimation=crt\nkeep_awake_display=true\nabsence_ms=42000\n";
+            if migrated {
+                std::fs::create_dir_all(&paths.root).unwrap();
+                std::fs::write(&paths.profile, legacy).unwrap();
+            }
+            let mut expected = if migrated { legacy.to_string() } else { DEFAULT_PROFILE.to_string() };
+            for mode in ["system_screensaver", "os_idle"] {
+                let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(1060., 1000.), time: 0. };
+                let mut app = Desktop::new(&ui.ctx, paths.clone(), PathBuf::new(), true, false);
+                assert_eq!(app.profile.0, expected);
+                ui.click(&mut app, "Settings");
+                if mode == "system_screensaver" {
+                    if cfg!(windows) {
+                        ui.ctx.data_mut(|data| data.insert_temp(egui::Id::new("system_screensaver_status"),
+                            String::from("Screen saving enabled: yes\nConfigured saver path: yes")));
+                        ui.click(&mut app, "System Screensaver");
+                    } else {
+                        // Only exercise persistence here. Selection is Windows-only.
+                        app.profile.set("away_action", mode);
+                    }
+                    assert!(ui.visible(&mut app, "use ordinary Windows input"));
+                    if migrated {
+                        expected.push_str("away_action=system_screensaver\n");
+                    } else {
+                        expected = expected.replace("away_action=sleep", "away_action=system_screensaver");
+                    }
+                } else {
+                    ui.click(&mut app, "OS idle");
+                    expected = expected.replace("away_action=system_screensaver", "away_action=os_idle");
+                }
+                ui.click(&mut app, "Save settings");
+                assert!(app.notice.contains("Saved in temporary simulation"), "{}", app.notice);
+                drop(app);
+                assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), expected);
+                let fresh = Desktop::new(&Default::default(), paths.clone(), PathBuf::new(), true, false);
+                assert_eq!(fresh.profile.0, expected);
+                assert_eq!(fresh.profile.value("away_action"), mode);
+            }
+
+            // Unknown active settings are rejected by native validate. Never silently strip them.
+            expected.push_str("future_policy=unknown\n");
+            std::fs::write(&paths.profile, &expected).unwrap();
+            let prefs = std::fs::read(&paths.prefs).unwrap();
+            let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(1060., 1000.), time: 0. };
+            let mut app = Desktop::new(&ui.ctx, paths.clone(), PathBuf::new(), true, false);
+            ui.click(&mut app, "Settings");
+            ui.click(&mut app, "Sleep & wake");
+            assert_eq!(app.profile.value("away_action"), "sleep");
+            ui.click(&mut app, "Save settings");
+            assert!(app.notice.contains("Native agent exited"), "{}", app.notice);
+            drop(app);
+            let fresh = Desktop::new(&Default::default(), paths.clone(), PathBuf::new(), true, false);
+            assert_eq!(fresh.profile.0, expected);
+            assert_eq!(std::fs::read(&paths.prefs).unwrap(), prefs);
+        }
+    }
+
+    #[test]
     fn first_run_page_matrix() {
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths::new(temp.path().join("no-agent"), temp.path().join("empty"), true);

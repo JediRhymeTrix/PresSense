@@ -47,6 +47,8 @@ pub fn port_label(port: &str, index: usize) -> String {
 
 #[derive(Default)]
 pub struct Wizard {
+    #[cfg(test)]
+    recovery_probe: Option<(Board, usize)>,
     pub simulated: bool,
     pub open: bool,
     pub port: String,
@@ -113,7 +115,22 @@ impl Wizard {
         let cancel = Arc::new(AtomicBool::new(false));
         if self.simulated {
             let version = env!("CARGO_PKG_VERSION").to_owned();
+            #[cfg(test)]
+            if let Some((board, count)) = &mut self.recovery_probe {
+                if let Job::Install { port, known, signed, recovery } = &job {
+                    assert_eq!(port, "simulation");
+                    assert!(*recovery && signed.is_none());
+                    known.assert_fixture_binding(*board);
+                    *count += 1;
+                }
+            }
             let result = match job {
+                #[cfg(test)]
+                Job::Inspect { .. } if self.recovery_probe.is_some() =>
+                    ResultKind::Inspected(Inspect::bound_fixture(self.recovery_probe.unwrap().0)),
+                #[cfg(test)]
+                Job::Install { known, .. } if self.recovery_probe.is_some() =>
+                    ResultKind::Installed(known.board, firmware::VerifiedWrite { version, manual_reset: false }),
                 Job::Inspect { .. } => ResultKind::Inspected(Inspect::simulated()),
                 Job::Install { .. } => ResultKind::Installed(Board::S3, firmware::VerifiedWrite { version, manual_reset: false }),
                 Job::Health { .. } => ResultKind::Health(Observed {
@@ -485,6 +502,20 @@ mod tests {
     }
 
     impl Wizard {
+        pub(crate) fn mock_rom(&mut self, board: Board) {
+            assert!(self.simulated && !self.busy());
+            self.recovery_probe = Some((board, 0));
+        }
+
+        pub(crate) fn assert_recoveries(&self, count: usize) {
+            let (board, observed) = self.recovery_probe.unwrap();
+            assert_eq!(observed, count);
+            if count != 0 && !self.busy() {
+                assert_eq!(self.expected, Some((board, env!("CARGO_PKG_VERSION").to_owned())));
+                self.assert_recovery_cleared();
+            }
+        }
+
         pub(crate) fn assert_recovery_armed(&self) {
             assert!(self.simulated && self.recovery_confirmed && !self.busy());
             assert!(self.known.as_ref().is_some_and(Inspect::recovery_eligible));
