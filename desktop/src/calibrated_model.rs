@@ -56,7 +56,7 @@ impl Pose {
         }
     }
 
-    fn index(self) -> usize {
+    pub fn index(self) -> usize {
         match self {
             Self::Sit => 0,
             Self::Lean => 1,
@@ -157,7 +157,7 @@ impl CalibratedModel {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Timing {
     pub away_ms: u64,
     pub return_ms: u64,

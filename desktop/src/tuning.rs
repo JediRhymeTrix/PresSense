@@ -22,6 +22,7 @@ pub struct Tuning {
     seen_frame: bool,
     pub fixture_view: bool,
     pub comparison: crate::comparison::Comparison,
+    pub posture_preview: crate::posture_preview::PosturePreview,
     last_sample: Option<Instant>,
     practice_start: Option<Instant>,
     local_cursor: usize,
@@ -36,6 +37,7 @@ impl Tuning {
         let source = original.as_deref().unwrap_or(native::DEFAULT_PROFILE.as_bytes());
         let draft = Draft::load(std::str::from_utf8(source).map_err(|e| e.to_string())?);
         self.validation.cancel();
+        self.posture_preview.interrupt();
         self.setup.candidate_in_draft = false;
         self.original = original;
         self.baseline = Some(draft.clone());
@@ -90,6 +92,7 @@ impl Tuning {
             self.frame = None;
             self.last_sample = None;
             self.comparison = Default::default();
+            self.posture_preview.gap();
             if self.setup.countdown(now).is_some() {
                 self.setup.cancel();
                 self.setup.warning = Some("Practice signal interrupted. Retry during the next cycle.");
@@ -106,7 +109,7 @@ impl Tuning {
         let mut energy = [0; 18];
         energy[..9].copy_from_slice(&motion);
         energy[9..].copy_from_slice(&still);
-        self.setup.sample(now, crate::calibration::Energy(energy));
+        self.sample_fit(now, energy);
         self.setup.finish(now);
         if let (Some(saved), Some(draft)) = (&self.baseline, &self.draft) {
             self.comparison.saved.update(saved, Some((now, frame)), now);
@@ -114,8 +117,18 @@ impl Tuning {
         }
     }
 
+    fn sample_fit(&mut self, received: Instant, energy: [u8; 18]) {
+        self.setup.sample(received, crate::calibration::Energy(energy));
+        if let Some(draft) = self.draft.as_ref() {
+            if let Some(row) = self.posture_preview.push(received, energy, draft) {
+                self.setup.sample_calibrated(received, row);
+            }
+        }
+    }
+
     fn interrupt_local(&mut self, now: Instant) {
         self.frame = None;
+        self.posture_preview.interrupt();
         self.last_sample = None;
         self.comparison = Default::default();
         if self.setup.countdown(now).is_some() {
@@ -236,6 +249,7 @@ impl Tuning {
         self.seen_frame = false;
         self.last_sample = None;
         self.generation = None;
+        self.posture_preview.interrupt();
         self.comparison = Default::default();
     }
 
@@ -267,6 +281,7 @@ impl Tuning {
             self.stop();
             return Err("Radar preview ended. Check the data port or close other readers.");
         }
+        let live_stale = live.stale;
         let transport_stale = self.baseline.iter().chain(self.draft.iter())
             .map(|profile| Duration::from_millis(profile.stale)).max().unwrap_or(live.stale);
         let update = live.inbox.lock().ok().map(|box_| {
@@ -275,6 +290,7 @@ impl Tuning {
         let Some((generation, (link, frame, expiry))) = update else { return Ok(()); };
         if self.generation.is_some_and(|previous| previous != generation) {
             self.last_sample = None;
+            self.posture_preview.interrupt();
             self.comparison = Default::default();
             if self.setup.countdown(now).is_some() {
                 self.setup.cancel();
@@ -284,16 +300,21 @@ impl Tuning {
         self.preview_link = Some(link);
         self.seen_frame |= link == Link::Tracking;
         self.frame = if link == Link::Tracking { frame } else { None };
+        if link == Link::Stale {
+            self.posture_preview.gap();
+        } else if link != Link::Tracking {
+            self.posture_preview.interrupt();
+        }
         if let Some(expires) = expiry {
             ctx.request_repaint_after(expires.saturating_duration_since(now));
             let stamp = expires - transport_stale;
             if self.last_sample != Some(stamp) {
                 self.last_sample = Some(stamp);
-                if let Some(frame) = self.frame.filter(|_| now.saturating_duration_since(stamp) < live.stale) {
+                if let Some(frame) = self.frame.filter(|_| now.saturating_duration_since(stamp) < live_stale) {
                     let mut energy = [0; 18];
                     energy[..9].copy_from_slice(&frame.motion);
                     energy[9..].copy_from_slice(&frame.still);
-                    self.setup.sample(stamp, crate::calibration::Energy(energy));
+                    self.sample_fit(stamp, energy);
                 }
             }
         }

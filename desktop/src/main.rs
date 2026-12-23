@@ -15,8 +15,8 @@ mod tuning;
 mod practice;
 mod validation;
 mod calibration;
-#[cfg(test)]
 mod calibrated_model;
+mod posture_preview;
 #[path = "../tuning/src/model.rs"]
 mod tuning_model;
 mod updates;

@@ -10,6 +10,7 @@ pub struct Energy(pub [u8; 18]);
 #[derive(Default)]
 pub struct Setup {
     windows: [Vec<(Duration, Energy)>; 4],
+    calibrated_windows: [Vec<crate::calibrated_model::ModelRow>; 4],
     coverage: [Option<(Instant, Instant)>; 4],
     pub candidate_in_draft: bool,
     active: Option<(usize, Instant, Instant)>,
@@ -63,6 +64,7 @@ impl Setup {
     pub fn start(&mut self, stage: usize, now: Instant) {
         if stage >= 4 || self.active.is_some() { return; }
         self.windows[stage].clear();
+        self.calibrated_windows[stage].clear();
         self.coverage[stage] = None;
         self.next = stage;
         self.fit = None;
@@ -73,6 +75,7 @@ impl Setup {
     pub fn cancel(&mut self) {
         if let Some((stage, _, _)) = self.active.take() {
             self.windows[stage].clear();
+            self.calibrated_windows[stage].clear();
             self.coverage[stage] = None;
         }
     }
@@ -92,6 +95,22 @@ impl Setup {
         }
     }
 
+    pub fn sample_calibrated(&mut self, received: Instant, row: crate::calibrated_model::ModelRow) {
+        if let Some((stage, begin, end)) = self.active {
+            if (begin..end).contains(&received) && self.calibrated_windows[stage].len() < LIMIT {
+                self.calibrated_windows[stage].push(row);
+            }
+        }
+    }
+
+    pub fn fit_calibrated(&self, epoch: u64) -> Result<crate::calibrated_model::Fit, crate::calibrated_model::FitFailure> {
+        use crate::calibrated_model::{CalibratedModel, FitFailure};
+        if self.calibrated_windows.iter().flatten().any(|frame| frame.epoch != epoch) {
+            return Err(FitFailure::SourceChanged);
+        }
+        CalibratedModel::fit(self.calibrated_windows.each_ref().map(|rows| rows.as_slice()))
+    }
+
     pub fn finish(&mut self, now: Instant) {
         let Some((stage, _, end)) = self.active else { return; };
         if now < end { return; }
@@ -99,6 +118,7 @@ impl Setup {
         if self.windows[stage].len() < 12 || !self.coverage[stage].is_some_and(|(first, last)|
             last.saturating_duration_since(first) >= Duration::from_secs(4)) {
             self.windows[stage].clear();
+            self.calibrated_windows[stage].clear();
             self.warning = Some("Too few fresh reports across this window. Check USB and retry the capture.");
             return;
         }

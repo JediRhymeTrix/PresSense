@@ -1764,6 +1764,80 @@ impl Desktop {
         });
     }
 
+    fn posture_preview_card(&mut self, ui: &mut egui::Ui) {
+        use crate::calibrated_model::{Phase, Pose};
+        let label = |pose| match pose {
+            Pose::Sit => "Sit", Pose::Lean => "Lean", Pose::Away => "Away", Pose::Return => "Return",
+        };
+        let Some(draft) = self.tuning.draft.as_ref() else { return; };
+        let preview = &mut self.tuning.posture_preview;
+        if self.tuning.setup.fit.is_none() && !preview.active() && preview.note.is_none() { return; }
+        card(ui, |ui| {
+            ui.strong("Learned posture preview");
+            muted(ui, "Read-only draft. This does not change the saved profile, authorize Apply, or control displays or camera.");
+            if ui.add_enabled(self.tuning.setup.fit.is_some() && preview.connected(),
+                egui::Button::new("Fit and compare posture bands")).clicked()
+            {
+                if let Some(epoch) = preview.epoch() {
+                    preview.activate(self.tuning.setup.fit_calibrated(epoch), draft);
+                }
+            }
+            if let Some(note) = preview.note { muted(ui, note); }
+            if !preview.active() {
+                if !preview.connected() { muted(ui, "Connect radar preview and collect all four postures in the same session."); }
+                return;
+            }
+            if preview.separated_pairs != 0b11_1111 {
+                muted(ui, "Some captured postures overlap. The draft may hold its previous state rather than guessing.");
+            }
+            preview.refresh_timing(draft);
+            let observation = preview.view(Instant::now(), draft);
+            ui.columns(2, |columns| {
+                columns[0].strong(format!("Saved · {}", presence_title(self.tuning.comparison.saved.state)));
+                muted(&mut columns[0], self.tuning.comparison.saved.reason);
+                let ui = &mut columns[1];
+                if let Some(view) = observation {
+                    let state = view.stable.map_or_else(|| match view.phase {
+                        Phase::Unobserved => "Waiting for evidence",
+                        Phase::Occupied => "Occupied · posture unclear",
+                        Phase::Away => "Away",
+                        Phase::ReturnConfirmed => "Return confirmed",
+                    }, label);
+                    ui.strong(format!("Learned draft · {state}"));
+                    if let Some(pose) = view.pending {
+                        if view.remaining_ms == 0 {
+                            muted(ui, &format!("Possible {} · waiting for another fresh report", label(pose)));
+                        } else {
+                            muted(ui, &format!("Possible {} · {:.1}s remaining",
+                                label(pose), view.remaining_ms as f32 / 1000.));
+                        }
+                    }
+                    if view.overlap {
+                        let alternatives = view.ranked.iter().flatten().filter(|rank| rank.within_band)
+                            .take(2).map(|rank| label(rank.pose)).collect::<Vec<_>>().join(" / ");
+                        muted(ui, &format!("Unclear match · {alternatives}. Holding state."));
+                    } else if let Some(pose) = view.matched {
+                        muted(ui, &format!("Current report matches {}.", label(pose)));
+                    } else {
+                        muted(ui, "Current report fits none of the learned bands.");
+                    }
+                } else {
+                    ui.strong("Learned draft · no fresh report");
+                }
+            });
+            for pose in [Pose::Sit, Pose::Lean, Pose::Away, Pose::Return] {
+                let mut tolerance = preview.tolerance[pose.index()];
+                if ui.add(egui::Slider::new(&mut tolerance, 1..=25)
+                    .text(format!("{} tolerance", label(pose))))
+                    .on_hover_text("Higher values widen this posture's learned energy band. This only changes the preview draft.").changed()
+                {
+                    preview.adjust(pose, tolerance, draft);
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
+    }
+
     fn tuning_validation(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let now = Instant::now();
         self.tuning.validation.poll(&self.paths.agent, self.tuning.baseline.as_ref());
@@ -1930,6 +2004,7 @@ impl Desktop {
                         if ui.button("Cancel capture").clicked() { self.tuning.setup.cancel(); }
                     } else if stage < 4 && ui.button("Start capture").clicked() {
                         self.tuning.validation.cancel();
+                        self.tuning.posture_preview.clear_candidate();
                         self.tuning.setup.start(stage, Instant::now());
                     }
                     if ui.button("Disconnect preview").clicked() { self.sim_preview = None; self.tuning.stop(); }
@@ -1941,6 +2016,7 @@ impl Desktop {
                     if ui.add_enabled((self.tuning.has_live() || self.sim_preview.is_some()) && countdown.is_none() && self.tuning.setup.count(index) > 0,
                         egui::Button::new("Retry")).clicked() {
                         self.tuning.validation.cancel();
+                        self.tuning.posture_preview.clear_candidate();
                         self.tuning.setup.start(index, Instant::now());
                     }
                 });
@@ -2007,6 +2083,7 @@ impl Desktop {
                     .on_hover_text("Higher values let an existing presence survive weaker signals. They do not make a new arrival easier to detect.");
             }
         });
+        self.posture_preview_card(ui);
         self.tuning_validation(ui, ctx);
         card(ui, |ui| {
             let Some(draft) = self.tuning.draft.as_mut() else { return; };
@@ -4128,6 +4205,43 @@ mod profile_tests {
         assert_eq!(saved[0].monitor, path);
         assert_eq!(saved[0].destination, "11");
         assert!(app.registered_keys.is_none() && app.input_task.is_none());
+    }
+
+    #[test]
+    fn posture_preview_button_uses_captures_without_writing_a_draft_or_starting_workers() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path().join("absent"), temp.path().join("empty"), true);
+        let ctx = egui::Context::default();
+        let mut app = Desktop::new(&ctx, paths, PathBuf::new(), true, false);
+        app.tuning.load(&app.paths).unwrap();
+        let draft = app.tuning.draft.clone().unwrap();
+        let anchor = Instant::now();
+        for pose in 0..4 {
+            let start = anchor + Duration::from_millis(11_000 * pose as u64);
+            app.tuning.setup.start(pose, start);
+            for frame in 0..16 {
+                let at = start + crate::calibration::PREPARE + Duration::from_millis(350 * frame);
+                let mut energy = [0; 18];
+                energy[1] = [31, 13, 3, 83][pose];
+                energy[12] = [69, 38, 3, 31][pose];
+                app.tuning.setup.sample(at, crate::calibration::Energy(energy));
+                let row = app.tuning.posture_preview.push(at, energy, &draft).unwrap();
+                app.tuning.setup.sample_calibrated(at, row);
+            }
+            app.tuning.setup.finish(start + crate::calibration::PREPARE + crate::calibration::CAPTURE);
+        }
+        click_control(&ctx, "Fit and compare posture bands", |ui, _| app.posture_preview_card(ui));
+        assert!(app.tuning.posture_preview.active());
+        assert_eq!(app.tuning.posture_preview.separated_pairs, 63);
+        assert!(!app.tuning.dirty() && !app.tuning.setup.candidate_in_draft);
+        assert!(app.tuning.validation.frozen.is_none() && !app.tuning.validation.accepted);
+        assert!(app.live.is_none() && app.camera_task.is_none() && !app.paths.profile.exists());
+        app.tuning.posture_preview.interrupt();
+        app.tuning.posture_preview.push(anchor + Duration::from_secs(60), [0; 18], &draft).unwrap();
+        click_control(&ctx, "Fit and compare posture bands", |ui, _| app.posture_preview_card(ui));
+        assert!(!app.tuning.posture_preview.active());
+        assert!(app.tuning.posture_preview.note.unwrap().contains("stream changed"));
+        assert!(!app.tuning.dirty() && !app.paths.profile.exists());
     }
 
     #[test]
