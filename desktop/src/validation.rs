@@ -9,7 +9,15 @@ use std::{
 
 use crate::{native, tuning_model::Draft};
 
-const PHASES: [&str; 4] = ["sit", "lean", "away", "return"];
+const PHASES: [&str; 6] = ["sit", "lean", "depart", "away", "approach", "return"];
+const MOVE_MS: u64 = 6000;
+
+fn hold_ms(draft: &Draft, phase: usize) -> u64 {
+    match phase {
+        2 | 4 => MOVE_MS,
+        _ => grace(draft, [0, 1, 1, 2, 2, 3][phase]).saturating_add(2000),
+    }
+}
 const MAX_CAPTURE: u64 = 8_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +31,7 @@ pub struct PhaseScore {
     pub pending: u64,
     pub unavailable: u64,
     pub confirmation: Option<u64>,
+    pub during_move: bool,
     pub passed: bool,
 }
 
@@ -119,7 +128,7 @@ impl Validation {
     pub fn phase(&self, now: Instant) -> Option<(usize, Duration, bool)> {
         let capture = self.capture.as_ref()?;
         let draft = self.frozen.as_ref()?;
-        let total = grace(draft, capture.phase).saturating_add(2000);
+        let total = hold_ms(draft, capture.phase);
         Some((capture.phase, Duration::from_millis(total)
             .saturating_sub(now.saturating_duration_since(capture.since)), capture.finishing))
     }
@@ -142,6 +151,14 @@ impl Validation {
     }
 
     pub fn poll(&mut self, agent: &Path, saved: Option<&Draft>) {
+        // The operator cannot press a desk button while away.
+        if matches!(self.phase(Instant::now()), Some((2..=4, left, false)) if left.is_zero()) {
+            if let Err(error) = self.advance() {
+                self.cancel();
+                self.message = error;
+                return;
+            }
+        }
         if let Some(receiver) = &self.checking {
             let result = match receiver.try_recv() {
                 Ok(result) => result,
@@ -210,7 +227,7 @@ fn bounded(path: &Path, max: u64) -> Result<String, String> {
     Ok(text)
 }
 
-fn bounds(capture: &str) -> Result<[u64; 5], String> {
+fn bounds(capture: &str) -> Result<[u64; 7], String> {
     if capture.lines().next() != Some("# PresSense continuous holdout 1") ||
         capture.lines().any(|line| line.starts_with("# SYNTHETIC"))
     {
@@ -240,40 +257,78 @@ fn bounds(capture: &str) -> Result<[u64; 5], String> {
         return Err("Verification needs one uninterrupted connection. Check the USB path and retry.".into());
     }
     starts.push(end);
-    let result: [u64; 5] = starts.try_into().map_err(|_| "Verification needs all four posture labels.")?;
+    let result: [u64; 7] = starts.try_into().map_err(|_| "Verification needs all four posture labels.")?;
     if result[0] != 0 || !result.windows(2).all(|pair| pair[0] < pair[1]) {
         return Err("Verification phase timestamps are incomplete.".into());
+    }
+    for index in [2, 4] {
+        if !(MOVE_MS - 500..=MOVE_MS + 1500).contains(&(result[index + 1] - result[index])) {
+            return Err("Movement countdown interrupted. Retry with Tune open.".into());
+        }
     }
     Ok(result)
 }
 
 fn evaluate(profile: &Draft, times: [u64; 5], transitions: &str) -> Result<[PhaseScore; 4], String> {
+    score(profile, times, [times[2], times[3]], transitions)
+}
+
+fn score(profile: &Draft, times: [u64; 5], moves: [u64; 2], transitions: &str) -> Result<[PhaseScore; 4], String> {
     let mut sequence = vec![(0, State::Unknown)];
+    let mut last_row = None;
+    let mut last_state = None;
+    let mut finished = false;
     for line in transitions.lines() {
-        let mut fields = line.split_whitespace();
-        let (Some(time), Some(state), Some(reason)) = (fields.next(), fields.next(), fields.next()) else { continue; };
-        if reason == "reason=finished" || !state.starts_with("state=") { continue; }
-        let stamp = time.parse::<u64>().map_err(|_| "Invalid replay timestamp.")?;
-        let state = match state {
-            "state=present" => State::Present, "state=away" => State::Away,
-            "state=pending" => State::Pending, "state=unknown" => State::Unknown,
-            _ => return Err("Unknown replay state.".into()),
-        };
-        if stamp > times[4] || sequence.last().is_some_and(|&(last, _)| stamp < last) {
-            return Err("Replay state timestamps are out of order.".into());
+        let invalid = || "Malformed or incomplete native replay. Retry verification.".to_string();
+        let (time, row) = line.split_once(' ').ok_or_else(invalid)?;
+        let stamp = time.parse::<u64>().map_err(|_| invalid())?;
+        if finished || time != stamp.to_string() || stamp > times[4] ||
+            last_row.is_some_and(|at| stamp < at) { return Err(invalid()); }
+        last_row = Some(stamp);
+        // MockDisplay can report a shade at the same instant as a state change.
+        if let Some(shade) = row.strip_prefix("shade=") {
+            let valid = |s: &str, max| s.parse::<u16>().is_ok_and(|v| v <= max && v.to_string() == s);
+            let (opacity, coverage) = shade.split_once(" coverage=").unwrap_or((shade, "1000"));
+            if !valid(opacity, 100) || !valid(coverage, 1000) { return Err(invalid()); }
+            continue;
         }
+        let state = match row {
+            "state=present reason=motion" | "state=present reason=still" |
+            "state=present reason=source present" => State::Present,
+            "state=pending reason=no-evidence" => State::Pending,
+            "state=away reason=absence" => State::Away,
+            "state=unknown reason=stale" | "state=unknown reason=disconnected" |
+            "state=unknown reason=connected" | "state=unknown reason=paused" |
+            "state=unknown reason=resumed" | "state=unknown reason=reloaded" |
+            "state=unknown reason=display-changed" => State::Unknown,
+            "state=unknown reason=finished" if stamp == times[4] => {
+                finished = true;
+                continue;
+            }
+            _ => return Err(invalid()),
+        };
+        if last_state.is_some_and(|at| stamp <= at) { return Err(invalid()); }
+        last_state = Some(stamp);
         sequence.push((stamp, state));
+    }
+    if !finished && sequence.last().is_some_and(|&(_, state)| state != State::Unknown) {
+        return Err("Missing final replay state. Retry verification.".into());
     }
     sequence.push((times[4], State::Unknown));
     Ok(std::array::from_fn(|index| {
         let start = times[index];
-        let end = times[index + 1];
+        let end = match index { 1 => moves[0], 2 => moves[1], _ => times[index + 1] };
+        let earliest = match index { 2 => moves[0], 3 => moves[1], _ => start };
         let settle = start.saturating_add(grace(profile, index));
         let expected = if index == 2 { State::Away } else { State::Present };
         let mut result = PhaseScore { duration: end - start, ..Default::default() };
         let mut steady_wrong = 0;
         for window in sequence.windows(2) {
             let (at, state) = window[0];
+            // Count missing transport evidence even during unscored movement.
+            if state == State::Unknown && earliest < start && at < start && window[1].0 > earliest {
+                result.unavailable += start.min(window[1].0) - earliest.max(at);
+            }
             let low = start.max(at);
             let high = end.min(window[1].0);
             if low >= high { continue; }
@@ -283,13 +338,17 @@ fn evaluate(profile: &Draft, times: [u64; 5], transitions: &str) -> Result<[Phas
                 State::Pending => result.pending += elapsed,
                 value if value == expected => {
                     result.matching += elapsed;
-                    if at >= start && result.confirmation.is_none() { result.confirmation = Some(at - start); }
+                    if at >= earliest && result.confirmation.is_none() {
+                        result.during_move = at < start;
+                        result.confirmation = Some(at.saturating_sub(start));
+                    }
                 }
                 _ => result.wrong += elapsed,
             }
             if state != expected {
                 // A blip during grace does not establish the final stable onset.
                 result.confirmation = None;
+                result.during_move = false;
                 steady_wrong += high.saturating_sub(low.max(settle));
             }
         }
@@ -327,7 +386,7 @@ fn review(agent: &Path, recording: &mut File, saved: &Draft, draft: &Draft) -> R
         if bounded(&trace, MAX_CAPTURE)? != capture {
             return Err("Recording changed during verification. Start a fresh session.".into());
         }
-        evaluate(profile, times, &states)
+        score(profile, [times[0], times[1], times[3], times[5], times[6]], [times[2], times[4]], &states)
     };
     let draft_result = check(draft)?;
     let saved_result = check(saved)?;
@@ -353,7 +412,7 @@ mod tests {
         assert_eq!(scores[3].wrong, 80);
         assert_eq!(scores[3].confirmation, Some(80));
 
-        let stuck = evaluate(&draft, bounds, "100 state=present reason=motion").unwrap();
+        let stuck = evaluate(&draft, bounds, "100 state=present reason=motion\n9000 state=unknown reason=finished").unwrap();
         assert!(!stuck[2].passed && !stuck[3].passed);
         assert_eq!(stuck[2].wrong, 3000);
         let dropout = evaluate(&draft, bounds,
@@ -370,12 +429,12 @@ mod tests {
 
     #[test]
     fn recorder_review_rejects_missing_or_reordered_phase_labels() {
-        let complete = "# PresSense continuous holdout 1\n0 disconnect\n# label 0 sit\n10 connect\n# label 2000 lean\n# label 4000 away\n# label 7000 return\n9000 tick\n# end 9000\n";
-        assert_eq!(bounds(complete).unwrap(), [0, 2000, 4000, 7000, 9000]);
+        let complete = "# PresSense continuous holdout 1\n0 disconnect\n# label 0 sit\n10 connect\n# label 2000 lean\n# label 4000 depart\n# label 10000 away\n# label 13000 approach\n# label 19000 return\n21000 tick\n# end 21000\n";
+        assert_eq!(bounds(complete).unwrap(), [0, 2000, 4000, 10000, 13000, 19000, 21000]);
         assert!(bounds(&complete.replace("10 connect", "10 connect\n30 disconnect\n31 connect")).is_err());
-        assert!(bounds(&complete.replace("9000 tick", "8999 tick")).is_err());
-        assert!(bounds(&complete.replace("7000 return", "7000 away")).is_err());
-        assert!(bounds(&complete.replace("# end 9000", "")).is_err());
+        assert!(bounds(&complete.replace("21000 tick", "8999 tick")).is_err());
+        assert!(bounds(&complete.replace("19000 return", "7000 away")).is_err());
+        assert!(bounds(&complete.replace("# end 21000", "")).is_err());
         assert!(bounds(&complete.replace("# label 0 sit", "# SYNTHETIC QA fixture\n# label 0 sit")).is_err());
     }
 
@@ -386,18 +445,18 @@ mod tests {
         p.absence = 1000;
         p.return_delay = 80;
         let times = [0, 2000, 4000, 7000, 9000];
-        let trace = "100 state=present reason=motion\n4000 state=pending reason=empty\n5000 state=away reason=absence\n5050 state=present reason=motion\n5100 state=pending reason=empty\n5300 state=away reason=absence\n7000 state=present reason=motion";
+        let trace = "100 state=present reason=motion\n4000 state=pending reason=no-evidence\n5000 state=away reason=absence\n5050 state=present reason=motion\n5100 state=pending reason=no-evidence\n5300 state=away reason=absence\n7000 state=present reason=motion\n9000 state=unknown reason=finished";
         let score = evaluate(&p, times, trace).unwrap();
         assert!(score.iter().all(|s| s.passed));
         assert_eq!(score[2].confirmation, Some(1300));
         assert_eq!(score[3].confirmation, Some(0));
         assert!(!evaluate(&p, times, &trace.replace("5300", "5301")).unwrap()[2].passed);
-        let blip = evaluate(&p, times, &trace.replace("5300 state=away", "5300 state=pending")).unwrap();
+        let blip = evaluate(&p, times, &trace.replace("5300 state=away reason=absence", "5300 state=pending reason=no-evidence")).unwrap();
         assert!(!blip[2].passed && blip[2].confirmation.is_none());
-        let gap = evaluate(&p, times, &trace.replace("5050 state=present", "5050 state=unknown")).unwrap();
+        let gap = evaluate(&p, times, &trace.replace("5050 state=present reason=motion", "5050 state=unknown reason=stale")).unwrap();
         assert!(!gap[2].passed);
         assert_eq!(gap[2].unavailable, 50);
-        assert!(!evaluate(&p, times, &format!("{trace}\n8500 state=unknown reason=stale")).unwrap()[3].passed);
+        assert!(!evaluate(&p, times, &trace.replace("9000 state=unknown reason=finished", "8500 state=unknown reason=stale")).unwrap()[3].passed);
     }
 
     #[test]
@@ -414,9 +473,9 @@ mod tests {
         fs::write(&a, &fit).unwrap();
         fs::write(&b, fit.replace("220000 ", "221000 ")).unwrap();
         assert!(crate::calibration::check_holdout(&a, &b).unwrap_err().contains("identical evidence"));
-        let capture = "# PresSense continuous holdout 1\n0 disconnect\n# label 0 sit\n10 connect\n# label 2000 lean\n# label 4000 away\n# label 7000 return\n9000 tick\n# end 9000\n";
+        let capture = "# PresSense continuous holdout 1\n0 disconnect\n# label 0 sit\n10 connect\n# label 2000 lean\n# label 4000 depart\n# label 10000 away\n# label 13000 approach\n# label 19000 return\n21000 tick\n# end 21000\n";
         for invalid in [capture.repeat(2), capture.replace("# label 2000 lean\n", ""),
-            capture.replace("2000 lean", "2000 away"), capture.replace("# end 9000", ""),
+            capture.replace("2000 lean", "2000 away"), capture.replace("# end 21000", ""),
             capture.replace("10 connect", "10 connect\n400 disconnect\n401 connect")] {
             assert!(bounds(&invalid).is_err());
         }
@@ -445,6 +504,14 @@ mod tests {
         tune.validation.practice = true;
         assert!(tune.apply(&paths).is_err());
         tune.validation.practice = false;
+        let competing = native::profile_writer(&paths).unwrap();
+        assert!(native::save_profile(&paths, &source).unwrap_err().contains("busy"));
+        assert!(tune.apply(&paths).unwrap_err().contains("busy"));
+        fs::write(&paths.profile, "# concurrent settings").unwrap();
+        drop(competing);
+        assert!(tune.apply(&paths).unwrap_err().contains("Another settings"));
+        assert_eq!(fs::read_to_string(&paths.profile).unwrap(), "# concurrent settings");
+        fs::write(&paths.profile, &source).unwrap();
         let original = paths.profile.clone();
         paths.profile = dir.path().join("missing").join("profile");
         assert!(tune.apply(&paths).is_err());
@@ -457,5 +524,64 @@ mod tests {
         assert!(restarted.baseline.as_ref() == Some(&draft));
         assert!(!restarted.validation.approves(&draft));
         assert_eq!(fs::read(&paths.prefs).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn moving_is_unscored_but_transport_must_remain_fresh() {
+        let mut draft = Draft::load("");
+        draft.absence = 1000;
+        draft.stale = 400;
+        let times = [0, 2000, 10000, 20000, 23000];
+        let moves = [4000, 14000];
+        let good = "100 state=present reason=motion\n8000 state=pending reason=no-evidence\n9000 shade=65 coverage=1000\n9000 state=away reason=absence\n17600 state=present reason=motion\n23000 state=unknown reason=finished\n";
+        let result = score(&draft, times, moves, good).unwrap();
+        assert!(result.iter().all(|s| s.passed));
+        assert_eq!(result[1].duration, 2000);
+        assert_eq!(result[2].duration, 4000);
+        assert!(result[2].during_move && result[3].during_move);
+        let late = good.replace("8000 state", "10000 state").replace("9000 ", "11000 ");
+        assert_eq!(score(&draft, times, moves, &late).unwrap()[2].confirmation, Some(1000));
+        for stamp in [6000, 16000] {
+            let needle = if stamp == 6000 { "8000 state" } else { "17600 state" };
+            let gap = good.replace(needle, &format!("{stamp} state=unknown reason=stale\n{needle}"));
+            assert!(!score(&draft, times, moves, &gap).unwrap().iter().all(|s| s.passed));
+        }
+        for row in ["12000 state=present", "12000 state=present reason=", "12000 state=away reason=motion",
+                    "12000 state=present reason=motion extra", "12000 shade=0 extra", "12000 unknown",
+                    "9000 state=present reason=motion", "12000 state=unknown reason=finished", ""] {
+            let bad = good.replace("17600 state", &format!("{row}\n17600 state"));
+            assert!(score(&draft, times, moves, &bad).is_err(), "{row}");
+        }
+        assert!(score(&draft, times, moves, good.split("23000 ").next().unwrap()).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires PRESSENSE_TEST_AGENT pointing to the matching native executable"]
+    fn synthetic_native_replay_with_two_movement_windows() {
+        use std::io::Write;
+        let agent = std::env::var_os("PRESSENSE_TEST_AGENT").unwrap();
+        let mut draft = Draft::load(include_str!("../../tests/fixtures/fast.conf"));
+        draft.absence = 1000;
+        let sample = |offset: &str| include_str!("../../tests/fixtures/room.replay")
+            .lines().find_map(|l| l.strip_prefix(offset)).unwrap();
+        let (full, empty) = (sample("1510 "), sample("1800 "));
+        let mut text = String::from("# PresSense continuous holdout 1\n0 disconnect\n# label 0 sit\n1 connect\n");
+        for ms in (200..23000).step_by(200) {
+            let label = match ms {
+                2000 => "lean", 4000 => "depart", 10000 => "away",
+                14000 => "approach", 20000 => "return", _ => "",
+            };
+            if !label.is_empty() { text.push_str(&format!("# label {ms} {label}\n")); }
+            let frame = if (8000..17600).contains(&ms) { empty } else { full };
+            text.push_str(&format!("{ms} {frame}\n"));
+        }
+        text.push_str("23000 tick\n# end 23000\n");
+        // Test-only file descriptor. No UI import, persisted profile or acceptance.
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+        let result = review(Path::new(&agent), &mut file, &draft, &draft).unwrap();
+        assert!(result.passed(), "{:?}", result.draft);
+        assert!(result.draft[2].during_move && result.draft[3].during_move);
+        assert!(!Validation { review: Some(result), ..Default::default() }.approves(&draft));
     }
 }

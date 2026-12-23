@@ -17,7 +17,7 @@ namespace pressense {
 
 inline bool recording_label(std::string_view label) {
     return label == "sit" || label == "lean" || label == "away" ||
-           label == "blip" || label == "return";
+           label == "depart" || label == "approach" || label == "blip" || label == "return";
 }
 
 class Recording {

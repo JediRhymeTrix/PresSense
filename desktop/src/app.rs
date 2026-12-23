@@ -615,6 +615,7 @@ fn save_settings(
     if bytes.len() > 4096 || profile.len() > 8192 {
         return Err("Settings exceed the profile size limit. Shorten paths or remove unused entries.".into());
     }
+    let _writer = native::profile_writer(paths)?;
     let original = native::read(&paths.profile, 8192)?;
     register(false)?;
     let saved = native::save_file(&paths.profile, profile.as_bytes()).and_then(|()| {
@@ -1747,18 +1748,29 @@ impl Desktop {
                     }
                 }
             } else {
-                muted(ui, "Freeze the current draft and collect a new Sit, Lean, Away, Return session. The recorder owns the port and cannot control your display or camera. Mark each posture as it happens. The review allows up to half a second for the label and next report after Away or Return.");
+                muted(ui, "Freeze the current draft and collect a new Sit, Lean, Away, Return session. The recorder owns the port and cannot control your display or camera. After Lean, start the countdown. Take six seconds to leave. Stay away until the Return cue, then sit within six seconds. Keep Tune visible. Movement is unscored, but gaps still invalidate the run.");
             }
             let validation = &mut self.tuning.validation;
             if let Some((phase, left, finishing)) = validation.phase(now) {
-                let names = ["Sit normally", "Lean back", "Step away", "Return to your seat"];
+                let names = ["Sit normally", "Lean back", "Leave now", "Stay away until Return", "Return now", "Stay seated"];
                 ui.heading(names[phase]);
                 if finishing {
                     muted(ui, "Finishing the recording.");
                 } else {
-                    let actions = ["Mark Lean when in position", "Mark Away when clear", "Mark Return when seated", "Finish verification"];
-                    ui.label(format!("Hold this posture · {:.1}s", left.as_secs_f32()));
-                    if ui.add_enabled(left.is_zero(), egui::Button::new(actions[phase])).clicked() {
+                    let label = match phase {
+                        2 => "Away scoring starts in",
+                        3 => "Return cue in",
+                        4 => "Seated scoring starts in",
+                        _ => "Hold this posture",
+                    };
+                    ui.heading(format!("{label} {:.1}s", left.as_secs_f32()));
+                    let action = match phase {
+                        0 => Some("Mark Lean when in position"),
+                        1 => Some("Start 6 s departure countdown"),
+                        5 => Some("Finish verification"),
+                        _ => None,
+                    };
+                    if action.is_some_and(|text| ui.add_enabled(left.is_zero(), egui::Button::new(text)).clicked()) {
                         if let Err(error) = validation.advance() {
                             validation.cancel();
                             validation.message = error;
@@ -1782,8 +1794,8 @@ impl Desktop {
                                 score.matching as f32 / 1000., score.wrong as f32 / 1000.));
                             muted(&mut columns[column], &format!("{:.1}s pending · {:.1}s unavailable",
                                 score.pending as f32 / 1000., score.unavailable as f32 / 1000.));
-                            let timing = score.confirmation.map_or("No matching in-phase transition".into(),
-                                |ms| format!("Transition at +{:.1}s", ms as f32 / 1000.));
+                            let timing = if score.during_move { "Confirmed during movement".into() } else { score.confirmation.map_or("No matching in-phase transition".into(),
+                                |ms| format!("Transition at +{:.1}s", ms as f32 / 1000.)) };
                             muted(&mut columns[column], &timing);
                         }
                     });
@@ -2432,13 +2444,7 @@ impl Desktop {
                 if candidate.channel == Channel::App
                     && ui.button("Stage verified app package").clicked()
                 {
-                    let stage = self
-                        .paths
-                        .root
-                        .join("staged")
-                        .join(candidate.version.to_string())
-                        .join(&candidate.asset);
-                    self.notice=match native::save_file(&stage,&candidate.bytes){
+                    self.notice = match crate::updates::stage_app(candidate, &self.paths.root) {
                         Ok(())=>"Verified package staged in the local profile folder. Installation is a separate step.".into(),
                         Err(error)=>error,
                     };

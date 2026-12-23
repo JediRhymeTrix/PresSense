@@ -114,6 +114,7 @@ impl Tuning {
         }
         native::with_profile(&result, |file| {
             native::output(native::command(&paths.agent).arg("validate").arg(file))?;
+            let _writer = native::profile_writer(paths)?;
             if native::read(&paths.profile, 8192)? != self.original {
                 return Err("Another settings screen saved changes. Cancel the draft to reload before applying.".into());
             }

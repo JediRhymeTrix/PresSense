@@ -360,6 +360,7 @@ fn run(args: Args) -> Result<(), String> {
     }
     #[cfg(debug_assertions)]
     let tuning_fixture = args.tuning_fixture.as_deref().map(calibration::fixture_frames).transpose()?;
+    if !args.demo { diagnostics::recover(); }
     let recording = args.recording.as_deref().map(|file| {
         let bytes = native::read_recording(file)?;
         native::recorded_replay(&paths.agent, &bytes, native::DEFAULT_PROFILE)

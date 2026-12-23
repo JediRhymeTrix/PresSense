@@ -125,17 +125,61 @@ pub fn read(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes))
 }
 
+// Held across compare, atomic replacement and any paired rollback. All desktop
+// profile writers cooperate. An external editor need not honor this lock.
+pub fn profile_writer(paths: &Paths) -> Result<fs::File, String> {
+    fs::create_dir_all(&paths.root).map_err(|_| "Cannot create the settings directory.")?;
+    let mut options = fs::OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let busy = "Settings are busy or read-only. Close other writers, check permissions and retry.";
+    let file = options.open(paths.root.join(".profile-writer.lock")).map_err(|_| busy)?;
+    #[cfg(unix)]
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .map_err(|_| busy)?;
+    Ok(file)
+}
+
 pub fn save_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    replace_file(path, |file| file.write_all(bytes))
+}
+
+fn replace_file(path: &Path, write: impl FnOnce(&mut fs::File) -> std::io::Result<()>) -> Result<(), String> {
     let root = path.parent().ok_or("Invalid output path")?;
-    fs::create_dir_all(root).map_err(|error| error.to_string())?;
-    let mut file = tempfile::NamedTempFile::new_in(root).map_err(|error| error.to_string())?;
-    file.write_all(bytes).map_err(|error| error.to_string())?;
-    file.as_file()
-        .sync_all()
-        .map_err(|error| error.to_string())?;
-    file.persist(path)
-        .map_err(|error| error.error.to_string())?;
+    let explain = |e: std::io::Error| format!("Could not save the file. Check free space and write access, then retry ({e}).");
+    fs::create_dir_all(root).map_err(explain)?;
+    let mut file = tempfile::NamedTempFile::new_in(root).map_err(explain)?;
+    write(file.as_file_mut()).map_err(explain)?;
+    file.as_file().sync_all().map_err(explain)?;
+    file.persist(path).map_err(|e| explain(e.error))?;
     Ok(())
+}
+
+#[test]
+fn interrupted_profile_write_preserves_committed_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("presence.conf");
+    fs::write(&file, b"old profile").unwrap();
+    for kind in [std::io::ErrorKind::Interrupted, std::io::ErrorKind::StorageFull] {
+        let error = replace_file(&file, |f| {
+            f.write_all(b"incomplete")?;
+            Err(kind.into())
+        }).unwrap_err();
+        assert!(error.contains("free space") && error.contains("retry"));
+        assert_eq!(fs::read(&file).unwrap(), b"old profile");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+    save_file(&file, b"new profile").unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"new profile");
 }
 
 fn temporary(bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
@@ -153,6 +197,7 @@ pub fn with_profile<T>(
 }
 
 pub fn save_profile(paths: &Paths, text: &str) -> Result<(), String> {
+    let _writer = profile_writer(paths)?;
     let temp = temporary(text.as_bytes())?;
     output(command(&paths.agent).arg("validate").arg(temp.path()))?;
     save_file(&paths.profile, text.as_bytes())
@@ -692,3 +737,27 @@ impl Drop for Live {
     }
 }
 
+
+#[test]
+fn process_exit_before_replace_keeps_original_profile() {
+    const CHILD: &str = "PRESSENSE_TEST_PROFILE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let paths = Paths::new("unused".into(), std::env::current_dir().unwrap(), true);
+        let _guard = profile_writer(&paths).unwrap();
+        let _ = replace_file(&paths.profile, |file| {
+            file.write_all(b"unfinished")?;
+            file.sync_all()?;
+            std::process::exit(78);
+        });
+        panic!("interruption fixture did not run");
+    }
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::new("unused".into(), root.path().into(), true);
+    fs::write(&paths.profile, b"previous").unwrap();
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "native::process_exit_before_replace_keeps_original_profile"])
+        .current_dir(root.path()).env(CHILD, "1").output().unwrap();
+    assert_eq!(result.status.code(), Some(78));
+    let _guard = profile_writer(&paths).unwrap();
+    assert_eq!(fs::read(&paths.profile).unwrap(), b"previous");
+}

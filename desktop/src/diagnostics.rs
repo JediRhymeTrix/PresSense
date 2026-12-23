@@ -1,5 +1,16 @@
 //! User-requested one-shot report. No endpoint, polling or capture.
-use std::{io::{self, Write}, path::PathBuf, sync::mpsc, time::{Duration, Instant}};
+#[cfg(unix)]
+#[path = "report_lease.rs"]
+mod report_lease;
+
+pub fn recover() {
+    #[cfg(unix)]
+    if let Some(base) = directories::BaseDirs::new() {
+        let _ = report_lease::sweep(base.data_local_dir(), std::time::SystemTime::now());
+    }
+}
+
+use std::{io, path::PathBuf, sync::mpsc, time::{Duration, Instant}};
 
 pub struct Share {
     pub path: PathBuf,
@@ -18,31 +29,31 @@ impl Share {
 
     fn open(base: &std::path::Path, data: &[u8], ttl: Duration) -> io::Result<Self> {
         if data.len() > 8192 { return Err(io::ErrorKind::InvalidData.into()); }
-        let dir = tempfile::Builder::new().prefix("PresSense-report-").tempdir_in(base)?;
-        let path = dir.path().join("snapshot.json");
-        let mut options = std::fs::OpenOptions::new();
-        options.create_new(true).write(true);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
+        let (path, handle) = report_lease::publish(base, data)?;
         #[cfg(windows)]
-        {
+        let (path, handle) = {
+            use std::io::Write;
             use std::os::windows::fs::OpenOptionsExt;
-            options.custom_flags(0x04000000); // FILE_FLAG_DELETE_ON_CLOSE
-        }
-        let mut file = options.open(&path)?;
-        file.write_all(data)?;
-        file.flush()?;
+            let dir = tempfile::Builder::new().prefix("PresSense-report-").tempdir_in(base)?.keep();
+            let path = dir.join("snapshot.json");
+            let mut file = std::fs::OpenOptions::new().create_new(true).write(true)
+                .custom_flags(0x04000000).open(&path)?; // FILE_FLAG_DELETE_ON_CLOSE
+            file.write_all(data)?;
+            file.flush()?;
+            (path, (file, dir))
+        };
         let expires = Instant::now() + ttl;
         let (lease, stop) = mpsc::channel();
         std::thread::Builder::new().name("report-expiry".into()).spawn(move || {
             let _ = stop.recv_timeout(expires.saturating_duration_since(Instant::now()));
-            drop(file);
-            // Never remove other files placed in the directory.
-            let _ = std::fs::remove_file(dir.path().join("snapshot.json"));
-            let _ = std::fs::remove_dir(dir.keep());
+            #[cfg(unix)]
+            drop(handle);
+            #[cfg(windows)]
+            {
+                drop(handle.0);
+                let _ = std::fs::remove_dir(handle.1);
+            }
         })?;
         Ok(Self { path, expires, _lease: lease })
     }
