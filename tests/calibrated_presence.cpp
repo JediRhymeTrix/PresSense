@@ -478,7 +478,8 @@ static void learned_dispatch_handoff() {
     const auto fresh_leave = gate.observe({45, 8, 7}, away, true, true, true).request;
     CHECK(fresh_leave && !gate.complete(*leave, LearnedVerdict::confirms, 45)); // stale ticket
     CHECK(gate.complete(*fresh_leave, LearnedVerdict::unavailable_or_inconclusive, 46) == LearnedDirection::away);
-    CHECK(gate.acknowledge_dispatch(*fresh_leave, 46, true));
+    const auto sleep = gate.reserve_dispatch(*fresh_leave, 46);
+    CHECK(sleep && gate.acknowledge_dispatch(*sleep, true));
     const auto ambiguous_return = tied(Phase::away, Pose::returning, Pose::away);
     CHECK(!gate.observe({50, 9, 7}, ambiguous_return, false, true, false).request); // camera off
     CHECK(!gate.observe({71, 10, 7}, ambiguous_return, false, true, false).request);
@@ -508,7 +509,8 @@ static void learned_dispatch_handoff() {
     const auto boundary_away = boundary_gate.observe({31, 3, 1}, ambiguity, true, true, false).request;
     CHECK(boundary_away && boundary_away->certainty == LearnedCertainty::camera_boundary);
     CHECK(boundary_gate.complete(*boundary_away, LearnedVerdict::confirms, 32) == LearnedDirection::away);
-    CHECK(boundary_gate.acknowledge_dispatch(*boundary_away, 32, true));
+    const auto camera_sleep = boundary_gate.reserve_dispatch(*boundary_away, 32);
+    CHECK(camera_sleep && boundary_gate.acknowledge_dispatch(*camera_sleep, true));
     CHECK(!boundary_gate.observe({33, 4, 1}, sit, false, true, false).request);
     const auto restored = boundary_gate.observe({53, 5, 1}, sit, false, true, false).request;
     CHECK(restored && boundary_gate.complete(*restored, LearnedVerdict::confirms, 53) == LearnedDirection::returning);
@@ -535,18 +537,63 @@ static void learned_dispatch_handoff() {
     CHECK(candidate && backend.observe({6, 3, 5}, away, true, true, true).request == candidate);
     CHECK(backend.complete(*candidate, LearnedVerdict::confirms, 7) == LearnedDirection::away);
     CHECK(!backend.complete(*candidate, LearnedVerdict::confirms, 7)); // single camera verdict only
-    CHECK(backend.acknowledge_dispatch(*candidate, 7, false)); // selected backend denied
-    CHECK(!backend.can_dispatch(*candidate, 8));
+    const auto denied = backend.reserve_dispatch(*candidate, 7);
+    CHECK(denied && !backend.reserve_dispatch(*candidate, 7));
+    CHECK(backend.acknowledge_dispatch(*denied, false)); // selected backend denied
+    CHECK(!backend.reserve_dispatch(*candidate, 8) && !backend.acknowledge_dispatch(*denied, true));
     CHECK(!backend.observe({8, 4, 5}, away, true, true, true).request);
     CHECK(!backend.observe({37, 5, 5}, away, true, true, true).request);
     const auto retry = backend.observe({38, 6, 5}, away, true, true, true).request;
     CHECK(retry && retry != candidate);
     CHECK(backend.complete(*retry, LearnedVerdict::confirms, 39) == LearnedDirection::away);
-    CHECK(backend.can_dispatch(*retry, 39) && backend.acknowledge_dispatch(*retry, 39, true));
+    const auto accepted = backend.reserve_dispatch(*retry, 39);
+    CHECK(accepted && backend.acknowledge_dispatch(*accepted, true));
     const auto wake = backend.observe({50, 7, 5}, returning, false, true, true).request;
     CHECK(wake && backend.observe({109, 8, 5}, returning, false, true, true).request == wake);
     CHECK(!backend.complete(*wake, LearnedVerdict::confirms, 110)); // absolute camera window, still fresh radar
-    CHECK(!backend.can_dispatch(*wake, 110));
+    CHECK(!backend.reserve_dispatch(*wake, 110));
+    const auto at_deadline = backend.observe({110, 9, 5}, returning, false, true, true);
+    CHECK(!at_deadline.request);
+    const auto fallback_wake = backend.observe({111, 10, 5}, returning, false, true, true);
+    CHECK(fallback_wake.radar_fallback && fallback_wake.request && fallback_wake.request != wake);
+    CHECK(!backend.complete(*wake, LearnedVerdict::confirms, 111));
+    CHECK(!backend.complete(*fallback_wake.request, LearnedVerdict::contradicts, 111));
+    const auto wake_attempt = backend.reserve_dispatch(*fallback_wake.request, 170);
+    CHECK(wake_attempt);
+    // A synchronous real backend can accept after the admission deadline. A
+    // concurrent stale callback must not reopen or expire this reservation.
+    CHECK(!backend.reserve_dispatch(*fallback_wake.request, 171));
+    CHECK(!backend.complete(*wake, LearnedVerdict::confirms, 172));
+    CHECK(backend.acknowledge_dispatch(*wake_attempt, true));
+    CHECK(!backend.acknowledge_dispatch(*wake_attempt, false));
+    CHECK(!backend.observe({172, 11, 5}, returning, true, true, true).request);
+
+    const auto second_away = backend.observe({173, 12, 5}, away, true, true, true).request;
+    CHECK(second_away);
+    CHECK(!backend.complete(*second_away, LearnedVerdict::confirms, 233));
+    const auto fallback_away = backend.observe({234, 13, 5}, away, true, true, true);
+    CHECK(fallback_away.radar_fallback && fallback_away.request && fallback_away.request != second_away);
+    CHECK(!backend.reserve_dispatch(*fallback_away.request, 294)); // expires before admission
+    CHECK(!backend.observe({295, 14, 5}, away, true, true, true).request);
+    CHECK(!backend.observe({324, 15, 5}, away, true, true, true).request);
+    const auto second_retry = backend.observe({325, 16, 5}, away, true, true, true);
+    CHECK(second_retry.request && !second_retry.radar_fallback);
+    CHECK(backend.complete(*second_retry.request, LearnedVerdict::confirms, 326) == LearnedDirection::away);
+    const auto second_attempt = backend.reserve_dispatch(*second_retry.request, 326);
+    CHECK(second_attempt);
+    auto wrong = *second_attempt;
+    ++wrong.ticket.epoch;
+    CHECK(!backend.acknowledge_dispatch(wrong, true));
+    CHECK(backend.acknowledge_dispatch(*second_attempt, false));
+    CHECK(!backend.acknowledge_dispatch(*second_attempt, true));
+    CHECK(!backend.observe({330, 17, 5}, away, true, true, true).request);
+    const auto third_retry = backend.observe({360, 18, 5}, away, true, true, true).request;
+    CHECK(third_retry && backend.complete(*third_retry, LearnedVerdict::confirms, 360) == LearnedDirection::away);
+    const auto third_attempt = backend.reserve_dispatch(*third_retry, 360);
+    CHECK(third_attempt);
+    backend.freeze();
+    CHECK(backend.bind_verified_epoch(6));
+    CHECK(!backend.acknowledge_dispatch(*third_attempt, true));
 }
 
 int main() {

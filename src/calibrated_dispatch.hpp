@@ -17,16 +17,28 @@ struct LearnedTicket {
     bool operator==(const LearnedTicket&) const = default;
 };
 
+// A single bounded, synchronous submission has been admitted by the gate.
+// The policy owner must serialize backend submission/acknowledgment with
+// route, hardware topology and epoch replacement.
+struct LearnedSubmission {
+    LearnedTicket ticket;
+    Time admitted_at;
+    bool operator==(const LearnedSubmission&) const = default;
+};
+
 struct LearnedOutput {
     Observation evidence;
     std::optional<LearnedTicket> request;
     bool synchronized = false;
     bool frozen = false;
+    // request is already approved from fresh settled radar following a timed
+    // out camera check. Do not start a camera worker for this new ticket.
+    bool radar_fallback = false;
 };
 
 // This gate creates evidence tickets, never calls camera/display. A policy
-// owner only dispatches the intent returned by complete(), through its normal
-// active-session backend and its existing display ownership/scope checks.
+// owner only dispatches after a reservation, through its normal active-session
+// backend and its existing display ownership/scope checks.
 class LearnedHandoff {
 public:
     explicit LearnedHandoff(Timing timing, Time camera_window_ms = 3000)
@@ -44,6 +56,8 @@ public:
         synchronized_ = false;
         away_ = false;
         blocked_.reset();
+        timed_out_clear_.reset();
+        submitted_.reset();
         require_retry_hold_ = false;
         cancel();
         return true;
@@ -52,6 +66,8 @@ public:
     void freeze() {
         bound_ = false;
         synchronized_ = false;
+        timed_out_clear_.reset();
+        submitted_.reset();
         cancel();
     }
 
@@ -77,6 +93,10 @@ public:
             return {observation, {}, synchronized_, !synchronized_};
         }
 
+        // The owner is required to resolve this bounded synchronous backend
+        // call before dispatching anything else. Never hand out extra tickets.
+        if (submitted_) return {observation, {}, true, false};
+
         if (observation.phase == Phase::unobserved) {
             freeze();
             return {observation, {}, false, true};
@@ -91,6 +111,25 @@ public:
         const bool explicitly_settled = direction == LearnedDirection::away
             ? observation.transition == Transition::enter_away
             : observation.transition == Transition::confirm_return;
+        if (timed_out_clear_) {
+            const auto expired = *timed_out_clear_;
+            if (direction != expired.direction || !matching || !settled) {
+                timed_out_clear_.reset();
+                require_retry_hold_ = true;
+            } else if (frame.received_at - expired.issued_at > camera_window_ms_) {
+                timed_out_clear_.reset();
+                if (next_id_ == UINT64_MAX) {
+                    freeze();
+                    return {observation, {}, false, true};
+                }
+                approved_ = LearnedTicket{epoch_, ++next_id_, direction, LearnedCertainty::settled_radar,
+                                          frame.received_at};
+                return {observation, approved_, true, false, true};
+            } else {
+                return {observation, {}, true, false};
+            }
+        }
+
         // Camera-only confirmation of an overlap can change the dispatched
         // state without promoting the model's independent internal phase. A
         // later clear match still needs its transition or its own evidence hold.
@@ -153,18 +192,27 @@ public:
         return ticket.direction;
     }
 
-    bool can_dispatch(LearnedTicket ticket, Time now) {
+    // Reserve exactly once, with current freshness and the original absolute
+    // deadline checked at submission. The caller must reserve immediately
+    // before its scoped, synchronous backend call and finish it exactly once.
+    std::optional<LearnedSubmission> reserve_dispatch(LearnedTicket ticket, Time now) {
         expire_ticket(now);
-        return fresh_at(now) && approved_ && ticket == *approved_;
+        if (submitted_ || !fresh_at(now) || !approved_ || ticket != *approved_) return std::nullopt;
+        submitted_ = LearnedSubmission{ticket, now};
+        cancel();
+        return submitted_;
     }
 
-    // This is acknowledgment of accepted policy dispatch, not proof of
-    // physical illumination or native operation completion.
-    bool acknowledge_dispatch(LearnedTicket ticket, Time now, bool accepted) {
-        if (!can_dispatch(ticket, now)) return false;
+    // Acceptance of this exact reserved policy request is not evidence of
+    // physical illumination. Its result still counts across the deadline:
+    // the scoped authorization was checked immediately before submission.
+    bool acknowledge_dispatch(LearnedSubmission submission, bool accepted) {
+        if (!submitted_ || submission != *submitted_ || !bound_ ||
+            submission.ticket.epoch != epoch_) return false;
+        submitted_.reset();
         cancel();
         require_retry_hold_ = !accepted;
-        if (accepted) away_ = ticket.direction == LearnedDirection::away;
+        if (accepted) away_ = submission.ticket.direction == LearnedDirection::away;
         return true;
     }
 
@@ -194,7 +242,12 @@ private:
     void expire_ticket(Time now) {
         const auto candidate = ticket_ ? ticket_ : approved_;
         if (candidate && now >= candidate->issued_at && now - candidate->issued_at >= camera_window_ms_) {
-            blocked_ = Blocked{candidate->direction, candidate->certainty, LearnedVerdict::unavailable_or_inconclusive};
+            if (ticket_ && candidate->certainty == LearnedCertainty::settled_radar)
+                timed_out_clear_ = candidate;
+            else if (ticket_)
+                blocked_ = Blocked{candidate->direction, candidate->certainty, LearnedVerdict::unavailable_or_inconclusive};
+            else
+                require_retry_hold_ = true; // approval was never submitted; qualify again
             cancel();
         }
     }
@@ -215,6 +268,8 @@ private:
     std::optional<Pending> pending_;
     std::optional<LearnedTicket> ticket_;
     std::optional<LearnedTicket> approved_;
+    std::optional<LearnedTicket> timed_out_clear_;
+    std::optional<LearnedSubmission> submitted_;
 };
 
 } // namespace pressense::calibrated
