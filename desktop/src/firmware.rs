@@ -327,6 +327,30 @@ pub fn contract_test(
 }
 
 #[cfg(test)]
+impl Inspect {
+    // Synthetic output of a successful factory inspection. These opaque bindings
+    // represent the chip + partition map and the selected USB interface.
+    pub(crate) fn bound_fixture(board: Board) -> Self {
+        Self {
+            board,
+            device: format!("fixture-{}-factory", board.target()),
+            usb: format!("fixture-{}-usb", board.target()),
+            auto_boot: true,
+            ..Self::simulated()
+        }
+    }
+
+    pub(crate) fn assert_fixture_binding(&self, board: Board) {
+        assert_eq!(self.board, board);
+        assert_eq!(self.device, format!("fixture-{}-factory", board.target()));
+        assert_eq!(self.usb, format!("fixture-{}-usb", board.target()));
+        assert!(self.auto_boot);
+        assert_eq!(self.state, "pressense");
+        assert_eq!(self.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    }
+}
+
+#[cfg(test)]
 mod recovery_tests {
     use super::*;
 

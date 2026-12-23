@@ -79,6 +79,24 @@ impl Tuning {
         })
     }
 
+    pub fn start_learned_holdout(&mut self, paths: &Paths, source: crate::validation::Source) -> Result<(), String> {
+        if !source.concrete() || source.verified.is_none() || self.validation.active() {
+            return Err("A fresh learned verification requires a validated live bridge and an idle recorder.".into());
+        }
+        // Recheck the reader's inbox, not the rendered button's frame. A Lost,
+        // reattach or expired sample may have arrived during this UI frame.
+        let changed = "Radar changed or expired before verification started. Reconnect and collect a fresh capture set.";
+        if !self.ready_to_freeze() { return Err(changed.into()); }
+        let draft = self.draft.as_ref().ok_or("Open tuning first.")?;
+        if let Some(error) = crate::validation::freeze_budget_error(draft) { return Err(error); }
+        let frozen = self.posture_preview.freeze(&self.setup, draft)
+            .ok_or("Could not freeze this learned draft on the connected capture set.")?;
+        let draft = draft.clone();
+        if !self.ready_to_freeze() { return Err(changed.into()); }
+        self.stop();
+        self.validation.start_learned(&paths.agent, source, draft, frozen)
+    }
+
     pub fn practice_label(&self, now: Instant) -> String {
         let Some(start) = self.practice_start else { return "Starting synthetic practice".into(); };
         let (label, left, _) = crate::practice::signal(now.saturating_duration_since(start));
@@ -430,6 +448,49 @@ mod ordered_preview_capture {
         still[3] = [69, 38, 3, 31][stage];
         Frame { presence: crate::telemetry::Presence::Unknown, gate: None,
             display_ok: false, motion, still }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_queued_loss_or_reconnect_between_draw_and_click_refuses_the_handoff() {
+        use crate::validation::Source;
+        for reconnect in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let native = folder.path().join("must-not-spawn");
+            let paths = Paths::new(native, folder.path().join("unused"), true);
+            let mut tune = Tuning::default();
+            let mut draft = Draft::load("");
+            draft.stale = 2000;
+            tune.draft = Some(draft.clone());
+            let live = Live::control_fixture(&Preferences::default(), "Preview only", &folder.path().join("sink"));
+            let now = Instant::now();
+            let epoch;
+            {
+                let mut inbox = live.inbox.lock().unwrap();
+                epoch = inbox.set_view(true).unwrap();
+                assert!(inbox.accept(epoch, now, Event::Attached));
+                assert!(inbox.accept(epoch, now, Event::Sample(frame(0))));
+                tune.generation = Some(inbox.sensor.generation);
+            }
+            tune.frame = Some(frame(0));
+            tune.last_sample = Some(now);
+            tune.live = Some((live, folder, draft));
+            assert!(tune.ready_to_freeze(), "would be enabled when initially drawn");
+            {
+                let mut inbox = tune.live.as_ref().unwrap().0.inbox.lock().unwrap();
+                let changed = Instant::now();
+                assert!(inbox.accept(epoch, changed, Event::Lost));
+                if reconnect {
+                    assert!(inbox.accept(epoch, changed, Event::Attached));
+                    assert!(inbox.accept(epoch, changed, Event::Sample(frame(0))));
+                }
+            }
+            let source = Source { port: "verified-bridge".into(), verified: Some(("esp32s3".into(), "1".into())) };
+            let result = tune.start_learned_holdout(&paths, source);
+            assert!(result.unwrap_err().contains("changed or expired"));
+            assert!(tune.has_live() && !tune.validation.active() && !tune.validation.learned_mode());
+            assert!(!paths.root.exists());
+        }
     }
 
     #[test]
