@@ -25,9 +25,13 @@ def read_bounded(path, ceiling):
     return data
 
 
-def load_labels(data):
+def load_labels(data, embedded=False):
     labels = []
     for line in data.decode("ascii").splitlines():
+        if embedded:
+            if not line.startswith("# label "):
+                continue
+            line = line.removeprefix("# label ")
         if not line or line.startswith("#"):
             continue
         when, phase = line.split()
@@ -79,13 +83,20 @@ def replay(executable, profile, trace, label_file):
     frozen = {
         "profile": read_bounded(profile, 8192),
         "trace": read_bounded(trace, MAX_TRACE_BYTES),
-        "labels": read_bounded(label_file, 65536),
+        "labels": read_bounded(label_file, 65536) if label_file else None,
     }
-    labels = load_labels(frozen["labels"])
+    embedded = frozen["labels"] is None
+    if embedded:
+        frozen["labels"] = b"\n".join(line for line in frozen["trace"].splitlines() if line.startswith(b"# label "))
+    labels = load_labels(frozen["labels"], embedded=embedded)
     records = [line for line in frozen["trace"].splitlines() if line and not line.startswith(b"#")]
     if not records:
         raise ValueError("Holdout has no replay records.")
     end = int(records[-1].split(b" ", 1)[0])
+    recorded = embedded or frozen["trace"].startswith(b"# PresSense continuous holdout 1")
+    if recorded and (records[-1] != f"{end} tick".encode("ascii") or
+                     frozen["trace"].splitlines()[-1] != f"# end {end}".encode("ascii")):
+        raise ValueError("Incomplete recorder output. End the recording with stop.")
     with tempfile.TemporaryDirectory(prefix="pressense-holdout-") as directory:
         root = Path(directory)
         (root / "frozen.conf").write_bytes(frozen["profile"])
@@ -108,8 +119,9 @@ def replay(executable, profile, trace, label_file):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("executable", "profile", "trace", "labels"):
+    for arg in ("executable", "profile", "trace"):
         parser.add_argument(arg, type=Path)
+    parser.add_argument("labels", type=Path, nargs="?", help="optional sidecar, otherwise use recorder labels")
     args = parser.parse_args()
     try:
         result = replay(args.executable, args.profile, args.trace, args.labels)

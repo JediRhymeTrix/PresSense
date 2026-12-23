@@ -1,4 +1,5 @@
 #include "session.hpp"
+#include "recording.hpp"
 #include "desktop_bridge.hpp"
 #include "display_groups.hpp"
 #ifdef __APPLE__
@@ -195,6 +196,9 @@ void usage() {
         "  pressense validate CONFIG\n"
         "  pressense preview-strip CONFIG\n"
         "  pressense replay FILE [CONFIG] [--trace-power | --trace-actions | --trace-fade | --telemetry]\n"
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
+        "  pressense record PORT  (explicit local export via stdout, type stop to finish)\n"
+#endif
         "  pressense presets CONFIG [NEW_CONFIG]\n"
         "  pressense preview CONFIG\n"
         "  pressense display-plan CONFIG GROUPS\n"
@@ -328,6 +332,7 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
         if (argc == 2 && argv[1] == "monitor-timings"sv) return monitor_timings();
 #endif
+        if (argc == 3 && argv[1] == "record"sv) return record_serial(argv[2]);
         if (argc == 2 && argv[1] == "monitors"sv) return monitors();
         if (argc >= 4 && argv[1] == "live"sv) {
             const bool desktop = argv[argc - 1] == "--telemetry"sv;

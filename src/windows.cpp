@@ -4,6 +4,7 @@
 #include "monitor_input.hpp"
 #include "calibration.hpp"
 #include "session.hpp"
+#include "recording.hpp"
 
 #include <windows.h>
 #include <dbt.h>
@@ -1104,4 +1105,39 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
         release();
         throw;
     }
+}
+
+int record_serial(const char* port) {
+    const auto path = port_path(port);
+    auto serial = std::make_unique<Serial>(path);
+    std::cerr << "Recording. Enter lean, away, blip, return, sit, or stop. Start seated.\n";
+    RecordingRun run(std::cout);
+    run.recording.link(0, true);
+    while (run.running()) {
+        if (!serial) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            if (!run.running()) break;
+            try { serial = std::make_unique<Serial>(path); }
+            catch (const std::runtime_error&) { continue; }
+            run.recording.link(run.now(), true);
+        }
+        try {
+            if (!serial->pending()) {
+                if (const auto data = serial->begin()) {
+                    run.recording.ingest(run.now(), *data);
+                    continue;
+                }
+            }
+            const auto event = WaitForSingleObject(serial->signal(), 100);
+            if (event == WAIT_TIMEOUT) continue;
+            if (event != WAIT_OBJECT_0) system_error("waiting for USB data");
+            run.recording.ingest(run.now(), serial->finish());
+        } catch (const std::runtime_error&) {
+            run.recording.link(run.now(), false);
+            serial.reset();
+        }
+    }
+    serial.reset();
+    run.recording.finish(run.now());
+    return 0;
 }

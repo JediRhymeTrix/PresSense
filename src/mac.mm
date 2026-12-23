@@ -3,6 +3,7 @@
 #include "display_groups.hpp"
 #include "session.hpp"
 #include "posix_serial.hpp"
+#include "recording_posix.hpp"
 
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -708,4 +709,15 @@ int live(const char* port, const char* config, const char* display, const char* 
         bridge.on_stop({});
     }
     return 0;
+}
+
+int record_serial(const char* port) {
+    const std::string target(port);
+    if (!target.starts_with("/dev/cu.usbmodem"))
+        throw std::runtime_error("Choose an explicit USB modem callout from the radar device list.");
+    const RecordingDescriptor lease{acquire_instance_lock()};
+    return record_posix([&] {
+        const auto device = matching_device(target, false);
+        return device ? open_serial(device->path.c_str()) : -1;
+    });
 }

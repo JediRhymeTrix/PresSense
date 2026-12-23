@@ -7,6 +7,7 @@
 #include "linux_session.hpp"
 #include "posix_serial.hpp"
 #include "session.hpp"
+#include "recording_posix.hpp"
 
 #include <systemd/sd-bus.h>
 #include <poll.h>
@@ -423,4 +424,24 @@ int live(const char* port, const char* config, const char* display, const char* 
     if (!pressense::kde_wayland_environment())
         throw std::runtime_error("Linux live monitoring requires a native KDE Plasma Wayland user session. Run linux-probe.");
     return pressense::LinuxHost(port, config, display, groups, bridge).run();
+}
+
+int record_serial(const char* port) {
+    using namespace pressense;
+    if (!stable_linux_radar_route(port))
+        throw std::runtime_error("Choose the explicit radar /dev/serial/by-id/ path from serial-ports.");
+    LinuxRadarDiscovery discovery;
+    return record_posix([&] {
+        for (const auto& device : discovery.devices()) {
+            if (device.stable != port) continue;
+            const int fd = open_serial(port);
+            if (fd < 0) return -1;
+            struct stat identity{};
+            if (fstat(fd, &identity) == 0 && S_ISCHR(identity.st_mode) &&
+                identity.st_rdev == device.device_number) return fd;
+            close(fd);
+            return -1;
+        }
+        return -1;
+    });
 }
