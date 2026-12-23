@@ -112,6 +112,7 @@ def replay(executable, profile, trace, label_file):
             time, state, reason = match.groups()
             transitions.append((int(time), state, reason))
     result = score(labels, transitions, end)
+    result["input_provenance"] = ("synthetic_fixture" if frozen["trace"].startswith(b"# PresSense continuous holdout 1\n# SYNTHETIC QA fixture") else "unverified")
     result["sha256"] = {name: hashlib.sha256(content).hexdigest()
                         for name, content in frozen.items()}
     return result

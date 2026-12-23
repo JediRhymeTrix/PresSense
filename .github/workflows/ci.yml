@@ -116,12 +116,15 @@ jobs:
           New-Item -ItemType Directory $package, $extracted | Out-Null
           Copy-Item "$nativeDir/pressense$ext", "desktop/target/release/pressense-desktop$ext", "config.example.conf", "docs/START-HERE.md", "docs/compatibility.md", "docs/FIRMWARE-START-HERE.md" $package
           Copy-Item "build/desktop-setup" -Destination "$package/setup" -Recurse
-          if ($env:INCLUDE_TUNING -eq 'true') {
+          if ($env:UI_PREVIEW -eq 'true') {
             New-Item -ItemType Directory "$package/qa" | Out-Null
             Copy-Item "docs/desktop-tuning.md" "$package/"
             Copy-Item "docs/qa/ui-combined-acceptance.md" "$package/qa/"
+            $python = if ($IsWindows) { "python" } else { "python3" }
             $checkout = (git rev-parse HEAD).Trim()
             if ($LASTEXITCODE -ne 0 -or $checkout -ne $env:GITHUB_SHA) { throw "Unexpected UI preview checkout" }
+            & $python .github/scripts/stage-holdout-support.py $package $checkout
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             @("commit=$checkout", "platform=$env:RUNNER_OS", "arch=$env:RUNNER_ARCH", "kind=private-ui-preview") |
               Set-Content -Encoding ascii "$package/BUILD-INFO.txt"
           }
@@ -193,12 +196,14 @@ jobs:
           } finally {
             $env:PATH = $originalPath
           }
-          if ($env:INCLUDE_TUNING -eq 'true') {
+          if ($env:UI_PREVIEW -eq 'true') {
             $packaged = Join-Path $extracted "PresSense-portable"
             $identity = Get-Content "$packaged/BUILD-INFO.txt"
             if ($identity -notcontains "commit=$env:GITHUB_SHA" -or -not (Test-Path "$packaged/qa/ui-combined-acceptance.md")) {
               throw "The extracted preview is missing candidate identification or acceptance instructions"
             }
+            & $python -B tests/portable_smoke.py $packaged --holdout-only
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $digest = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
             "$digest  $archive" | Set-Content -Encoding ascii "UI-PREVIEW-SHA256SUMS.txt"
 
