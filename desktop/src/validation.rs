@@ -19,6 +19,21 @@ fn hold_ms(draft: &Draft, phase: usize) -> u64 {
     }
 }
 const MAX_CAPTURE: u64 = 8_000_000;
+// Match RecordingRun's 30-minute hard stop. Leave time to label phases,
+// finish explicitly, and absorb ordinary UI/serial scheduling delay.
+const RECORDER_LIMIT_MS: u64 = 30 * 60 * 1000;
+const OPERATOR_MARGIN_MS: u64 = 30_000;
+
+pub fn freeze_budget_error(draft: &Draft) -> Option<String> {
+    let minimum = (0..PHASES.len()).map(|phase| hold_ms(draft, phase))
+        .fold(0u64, u64::saturating_add);
+    let planned_limit = RECORDER_LIMIT_MS - OPERATOR_MARGIN_MS;
+    if minimum < planned_limit { return None; }
+    let maximum_away = planned_limit.saturating_sub(1)
+        .saturating_sub(minimum.saturating_sub(draft.absence));
+    Some(format!("This draft needs at least {:.1} s of guided recording. The recorder has a 30-minute limit with a 30-second margin for marking steps. Set Away delay to at most {} ms with these other timings, or keep your saved profile unchanged.",
+        minimum as f64 / 1000., maximum_away))
+}
 
 fn review_directory_in(parent: Option<&Path>) -> Result<tempfile::TempDir, String> {
     let mut builder = tempfile::Builder::new();
@@ -166,6 +181,7 @@ impl Validation {
         if native::simulation_active() { return Err("Live capture is unavailable in simulation.".into()); }
         self.cancel();
         if !source.concrete() { return Err("Select a specific bridge in Devices before verification.".into()); }
+        if let Some(error) = freeze_budget_error(&draft) { return Err(error); }
         // Keep the acquisition on an anonymous handle until the recorder finishes.
         let recording = tempfile::tempfile().map_err(|e| e.to_string())?;
         let output = recording.try_clone().map_err(|e| e.to_string())?;
@@ -278,7 +294,12 @@ impl Validation {
 fn grace(profile: &Draft, phase: usize) -> u64 {
     // A label is an operator timestamp. The next qualifying report may arrive later.
     let boundary = profile.stale.min(500);
-    match phase { 0 => profile.stale, 1 => 0, 2 => profile.absence + boundary, _ => profile.return_delay + boundary }
+    match phase {
+        0 => profile.stale,
+        1 => 0,
+        2 => profile.absence.saturating_add(boundary),
+        _ => profile.return_delay.saturating_add(boundary),
+    }
 }
 
 fn bounded(path: &Path, max: u64) -> Result<String, String> {
@@ -500,6 +521,23 @@ fn review(agent: &Path, recording: &mut File, saved: &Draft, draft: &Draft, stop
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guided_freeze_checks_the_full_timing_budget_before_opening_recorder() {
+        let mut draft = Draft::load("");
+        draft.stale = 900;
+        draft.return_delay = 80;
+        let non_away = 20_000 + 900 + 80 + 2 * 500;
+        let limit = RECORDER_LIMIT_MS - OPERATOR_MARGIN_MS - non_away;
+        draft.absence = limit - 1;
+        assert!(freeze_budget_error(&draft).is_none());
+        for requested in [limit, limit + 1, 3_600_000] {
+            draft.absence = requested;
+            let error = freeze_budget_error(&draft).unwrap();
+            assert!(error.contains("30-minute") && error.contains(&(limit - 1).to_string()));
+            assert_eq!(draft.absence, requested);
+        }
+    }
 
     #[test]
     #[cfg(unix)]
