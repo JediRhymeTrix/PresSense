@@ -593,6 +593,23 @@ void camera_clear_vetoes_repeated_source_presence() {
     check(!source.accept(generation, 15201, late));
 }
 
+void camera_radar_evidence_matrix() {
+    for (const auto phase : {CameraPhase::sleep, CameraPhase::wake}) {
+        for (const auto verdict : {CameraResult::dark, CameraResult::uncertain, CameraResult::denied,
+                                  CameraResult::busy, CameraResult::missing, CameraResult::timeout,
+                                  CameraResult::unavailable, CameraResult::limited}) {
+            check(camera_decision(phase, verdict, true) == CameraDecision::proceed);
+            check(camera_decision(phase, verdict, false) == CameraDecision::hold);
+        }
+        for (const bool clear : {false, true}) {
+            check(camera_decision(phase, CameraResult::person, clear) ==
+                  (phase == CameraPhase::sleep ? CameraDecision::os_idle : CameraDecision::proceed));
+            check(camera_decision(phase, CameraResult::clear, clear) ==
+                  (phase == CameraPhase::wake ? CameraDecision::veto_wake : CameraDecision::proceed));
+        }
+    }
+}
+
 void camera_failures_and_independent_switches() {
     const std::string device_id(64, 'a');
     check(camera_sensitivity(device_id, "1") == 1u && camera_sensitivity(device_id, "100") == 100u);
@@ -639,5 +656,6 @@ int main(int argc, char** argv) {
     camera_failure_follows_radar_and_stale_cancel();
     camera_wake_cannot_trap();
     camera_clear_vetoes_repeated_source_presence();
+    camera_radar_evidence_matrix();
     camera_failures_and_independent_switches();
 }

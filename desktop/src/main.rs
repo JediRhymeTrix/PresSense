@@ -11,6 +11,7 @@ mod setup_runtime;
 mod wizard;
 mod telemetry;
 mod tuning;
+mod calibration;
 #[path = "../tuning/src/model.rs"]
 mod tuning_model;
 mod updates;
@@ -319,6 +320,18 @@ fn inspect_replay() -> Result<String, ()> {
 }
 
 fn main() {
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if arguments.first().is_some_and(|arg| arg == "--calibration-check") {
+        if arguments.len() != 3 {
+            eprintln!("Usage: pressense-desktop --calibration-check FIT.gates HOLDOUT.gates");
+            std::process::exit(2);
+        }
+        match calibration::check_holdout(std::path::Path::new(&arguments[1]), std::path::Path::new(&arguments[2])) {
+            Ok(report) => println!("{report}"),
+            Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+        }
+        return;
+    }
     #[cfg(windows)]
     {
         // Let the Windows event-loop thread finish its thread-local COM cleanup

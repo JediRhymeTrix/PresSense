@@ -42,6 +42,14 @@ void CameraGate::cancel() {
     attempts_ = 0;
 }
 
+CameraDecision camera_decision(CameraPhase phase, CameraResult result, bool clear_radar) {
+    if (result == CameraResult::clear)
+        return phase == CameraPhase::wake ? CameraDecision::veto_wake : CameraDecision::proceed;
+    if (result == CameraResult::person)
+        return phase == CameraPhase::sleep ? CameraDecision::os_idle : CameraDecision::proceed;
+    return clear_radar ? CameraDecision::proceed : CameraDecision::hold;
+}
+
 CameraDecision CameraGate::finish(Millis now, CameraResult result) {
     const auto phase = *phase_;
     const auto elapsed = capturing_ ? now - started_ : 0;
@@ -57,11 +65,8 @@ CameraDecision CameraGate::finish(Millis now, CameraResult result) {
         return CameraDecision::waiting;
     }
     cancel();
-    if (phase == CameraPhase::wake && result == CameraResult::clear) return CameraDecision::veto_wake;
-    if (phase == CameraPhase::sleep && result == CameraResult::person) return CameraDecision::os_idle;
-    // Unavailable or inconclusive verification leaves the already-qualified radar
-    // decision to the caller, which still owns freshness, output and session gates.
-    return CameraDecision::proceed;
+    // Existing runtime reaches this path after a qualified radar decision.
+    return camera_decision(phase, result, true);
 }
 
 CameraDecision CameraGate::check(Millis now, CameraPhase phase, const CameraSettings& settings) {

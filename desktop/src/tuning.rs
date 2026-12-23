@@ -5,8 +5,8 @@ use eframe::egui;
 
 use crate::{
     native::{self, Live, Paths, Preferences},
-    telemetry::{Frame, Link, Presence},
-    tuning_model::{Draft, Guide, Step},
+    telemetry::{Frame, Link},
+    tuning_model::Draft,
 };
 
 #[derive(Default)]
@@ -14,12 +14,9 @@ pub struct Tuning {
     pub draft: Option<Draft>,
     pub baseline: Option<Draft>,
     original: Option<Vec<u8>>,
-    pub guide: Guide,
-    pub trace: Vec<(Step, Presence)>,
-    pub demo: bool,
+    pub setup: crate::calibration::Setup,
     pub frame: Option<Frame>,
     last_sample: Option<Instant>,
-    sequence: u64,
     live: Option<(Live, tempfile::TempDir, Draft)>,
 }
 
@@ -34,6 +31,7 @@ impl Tuning {
     }
 
     pub fn apply(&mut self, paths: &Paths) -> Result<String, String> {
+        if self.setup.candidate_in_draft { return Err("The fitted draft needs an independent validation session before Apply.".into()); }
         let draft = self.draft.as_ref().ok_or("Open tuning first.")?;
         let source = self.original.as_deref().unwrap_or(native::DEFAULT_PROFILE.as_bytes());
         let result = draft.write_into(std::str::from_utf8(source).map_err(|e| e.to_string())?, self.baseline.as_ref());
@@ -58,7 +56,7 @@ impl Tuning {
 
     pub fn stop(&mut self) {
         self.live = None;
-        self.demo = false;
+        self.setup.cancel();
         self.frame = None;
         self.last_sample = None;
     }
@@ -71,12 +69,6 @@ impl Tuning {
         self.live.as_ref().is_some_and(|(_, _, snapshot)| Some(snapshot) == self.draft.as_ref())
     }
 
-    fn begin_guide(&mut self) {
-        self.trace.clear();
-        self.sequence = 0;
-        self.guide.restart(0);
-    }
-
     pub fn start(&mut self, paths: &Paths, port: &str, ctx: &egui::Context) -> Result<(), String> {
         self.stop();
         let draft = self.draft.as_ref().ok_or("Open tuning first.")?.clone();
@@ -87,31 +79,7 @@ impl Tuning {
         let mut live = Live::start(&scratch, &prefs, Duration::from_millis(draft.stale), false, ctx)?;
         live.view(true)?;
         self.live = Some((live, folder, draft));
-        self.begin_guide();
         Ok(())
-    }
-
-    pub fn start_demo(&mut self) {
-        self.stop();
-        self.demo = true;
-        self.begin_guide();
-    }
-
-    pub fn demo_sample(&mut self) {
-        if !self.demo || self.guide.step == Step::Complete { return; }
-        let away = self.guide.step == Step::Away;
-        let lean = self.guide.step == Step::Lean;
-        let gate = if lean { 4usize } else { 2 };
-        let presence = if away { Presence::Away } else { Presence::Present };
-        let mut motion = [0; 9];
-        let mut still = [0; 9];
-        if !away {
-            motion[gate] = if lean { 16 } else { 58 };
-            still[gate] = if lean { 42 } else { 75 };
-        }
-        self.frame = Some(Frame { presence, gate: (!away).then_some(gate as u8), display_ok: false, motion, still });
-        self.sequence += 1;
-        self.record();
     }
 
     pub fn poll(&mut self, ctx: &egui::Context, now: Instant) -> Result<(), &'static str> {
@@ -127,41 +95,19 @@ impl Tuning {
             ctx.request_repaint_after(expires.saturating_duration_since(now));
             let stamp = expires - Duration::from_millis(draft.stale);
             if self.last_sample != Some(stamp) {
-                self.sequence += 1;
                 self.last_sample = Some(stamp);
-                if self.guide.step == Step::Away {
-                    self.record();
+                if let Some(frame) = self.frame {
+                    let mut energy = [0; 18];
+                    energy[..9].copy_from_slice(&frame.motion);
+                    energy[9..].copy_from_slice(&frame.still);
+                    self.setup.sample(stamp, crate::calibration::Energy(energy));
                 }
             }
         }
+        self.setup.finish(now);
+        if let Some((_, remaining)) = self.setup.countdown(now) {
+            ctx.request_repaint_after(remaining.min(Duration::from_millis(250)));
+        }
         Ok(())
     }
-
-    pub fn ready(&self) -> bool {
-        self.is_current() && self.guide.ready(self.sequence, self.frame.map(|f| f.presence))
-    }
-
-    pub fn record(&mut self) {
-        if !self.demo && !self.is_current() { return; }
-        if let Some(frame) = self.frame {
-            let step = self.guide.step;
-            if self.guide.record(self.sequence, Some(frame.presence)) {
-                self.trace.push((step, frame.presence));
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn demo_is_opt_in_four_stage_and_opens_no_live_agent() {
-    let mut tune = Tuning::default();
-    tune.start_demo();
-    for _ in 0..5 { tune.demo_sample(); }
-    assert_eq!(tune.guide.step, Step::Complete);
-    assert_eq!(tune.trace.len(), 4);
-    assert_eq!(tune.trace[2], (Step::Away, Presence::Away));
-    assert!(!tune.has_live());
-    tune.stop();
-    assert!(!tune.demo && tune.frame.is_none());
 }

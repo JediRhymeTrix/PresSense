@@ -13,7 +13,8 @@ using Millis = std::uint64_t;
 
 enum class CameraPhase { sleep, wake };
 enum class CameraResult { person, clear, dark, uncertain, denied, busy, missing, timeout, unavailable, limited };
-enum class CameraDecision { waiting, proceed, os_idle, veto_wake };
+enum class CameraDecision { waiting, proceed, os_idle, veto_wake, hold };
+CameraDecision camera_decision(CameraPhase phase, CameraResult result, bool clear_radar);
 
 struct CameraSettings {
     std::string device;

@@ -12,7 +12,7 @@ use crate::{
     shortcuts::{self, Shortcuts},
     telemetry::{Event, Frame as Reading, Link, Presence, Sensor, View},
     tuning::Tuning,
-    tuning_model::{Draft, Step},
+    tuning_model::Draft,
     updates::{self, Candidate, Channel},
 };
 
@@ -90,7 +90,8 @@ impl Appearance {
         if self == Self::Oled {
             colors.back = Color32::BLACK;
             colors.panel = Color32::BLACK;
-            colors.border = Color32::from_gray(66);
+            colors.panel = Color32::from_rgb(13, 17, 17);
+            colors.border = Color32::from_gray(71);
             colors.hero = Color32::from_rgb(13, 30, 25);
         }
         colors
@@ -99,7 +100,7 @@ impl Appearance {
 
 fn visual_palette(visuals: &egui::Visuals) -> Palette {
     let mode = if !visuals.dark_mode { Appearance::Light }
-        else if visuals.panel_fill == Color32::BLACK { Appearance::Oled }
+        else if visuals.extreme_bg_color == Color32::BLACK { Appearance::Oled }
         else { Appearance::Dark };
     mode.palette()
 }
@@ -1505,60 +1506,90 @@ impl Desktop {
             }
         }
         card(ui, |ui| {
-            let step = self.tuning.guide.step;
-            let color = colors(ui);
-            Frame::new().fill(color.hero).corner_radius(11).inner_margin(14).show(ui, |ui| {
+            let names = ["Sit normally", "Lean back", "Step away", "Return to your seat"];
+            let stage = self.tuning.setup.stage();
+            let countdown = self.tuning.setup.countdown(Instant::now());
+            Frame::new().fill(colors(ui).hero).corner_radius(11).inner_margin(14).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.label(RichText::new(if self.tuning.demo { "GUIDED DEMO" } else { "RADAR CALIBRATION" }).size(11.).strong().color(color.mint));
-                ui.heading(RichText::new(step.title()).size(25.));
-                muted(ui, step.instruction());
-            });
-            ui.horizontal_wrapped(|ui| {
-                for (station, label) in [(Step::Sit, "Sit"), (Step::Lean, "Lean"), (Step::Away, "Away"), (Step::Return, "Return")] {
-                    let recorded = self.tuning.trace.iter().any(|(done, _)| *done == station);
-                    let label = if recorded { format!("{label} · Done") } else { label.into() };
-                    Frame::new().fill(if station == step { color.hero } else { color.back })
-                        .corner_radius(7).inner_margin(8).show(ui, |ui| {
-                            ui.label(RichText::new(label).strong().color(if station == step || recorded { color.mint } else { color.muted }));
-                        });
+                ui.heading(names.get(stage).copied().unwrap_or("Review your captures"));
+                if let Some((capturing, remaining)) = countdown {
+                    ui.label(RichText::new(format!("{}", remaining.as_secs_f32().ceil() as u32)).size(58.).strong());
+                    ui.label(if capturing { "Capturing radar energy" } else { "Get into position" });
                 }
             });
+            let blocker = if self.input_demo { Some("Exit demo mode to connect a radar.") }
+                else if !platform::live_supported() { Some("Live radar preview is unavailable in this desktop session.") }
+                else if self.wizard.open { Some("Close the setup wizard in Devices before opening preview.") }
+                else if self.prefs.port.is_empty() { Some("Select your radar bridge in Devices.") }
+                else if self.live.is_some() { Some("Stop monitoring to release the radar port.") }
+                else if self.camera_task.is_some() { Some("Wait for the camera check to finish.") }
+                else if !ctx.input(|i| i.viewport().focused.unwrap_or(i.focused)) { Some("Focus this window to start capture.") }
+                else { None };
+            if let Some(reason) = blocker { muted(ui, reason); }
             ui.horizontal_wrapped(|ui| {
-                let can_start = !self.input_demo && platform::live_supported() && !self.prefs.port.is_empty()
-                    && self.live.is_none() && !self.wizard.open && self.camera_task.is_none()
-                    && ctx.input(|i| i.viewport().focused.unwrap_or(i.focused));
-                if ui.add_enabled(can_start && !self.tuning.is_current(), egui::Button::new(
-                    if self.tuning.has_live() { "Test changed draft" } else { "Start live preview" }
-                )).on_disabled_hover_text("Choose a radar in Device setup and stop normal monitoring first.").clicked() {
+                if ui.add_enabled(blocker.is_none() && !self.tuning.has_live(), egui::Button::new("Connect preview")).clicked() {
                     self.replay = None;
                     self.notice = self.tuning.start(&self.paths, &self.prefs.port, ctx).err().unwrap_or_default();
                 }
-                if ui.button("Start guided demo").clicked() { self.tuning.start_demo(); }
-                if self.tuning.demo {
-                    if ui.add_enabled(step != Step::Complete, egui::Button::new("Simulate this step")).clicked() {
-                        self.tuning.demo_sample();
+                if self.wizard.open || self.prefs.port.is_empty() {
+                    if ui.button("Open Devices").clicked() { self.navigate(Page::Devices); }
+                }
+                if self.live.is_some() && ui.button("Stop monitoring").clicked() { self.restore(); }
+                if self.tuning.has_live() {
+                    if countdown.is_some() {
+                        if ui.button("Cancel capture").clicked() { self.tuning.setup.cancel(); }
+                    } else if stage < 4 && ui.button("Start capture").clicked() {
+                        self.tuning.setup.start(stage, Instant::now());
                     }
-                } else if ui.add_enabled(self.tuning.ready(), egui::Button::new("Record step")).clicked() {
-                    self.tuning.record();
+                    if ui.button("Disconnect preview").clicked() { self.tuning.stop(); }
                 }
-                if (self.tuning.has_live() || self.tuning.demo) && ui.button("Stop preview").clicked() {
-                    self.tuning.stop();
-                }
-                if ui.link("Device setup").clicked() { self.navigate(Page::Devices); }
             });
+            for (index, label) in names.into_iter().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("{label} · {} reports", self.tuning.setup.count(index)));
+                    if ui.add_enabled(self.tuning.has_live() && countdown.is_none() && self.tuning.setup.count(index) > 0,
+                        egui::Button::new("Retry")).clicked() {
+                        self.tuning.setup.start(index, Instant::now());
+                    }
+                });
+            }
+            if let Some(warning) = self.tuning.setup.warning { muted(ui, warning); }
+            if let Some(fit) = &self.tuning.setup.fit {
+                ui.strong("Calibration candidate · awaiting independent validation");
+                if !self.input_demo && ui.button("Save local engineering capture").on_hover_text(
+                    "Writes stage labels, relative timestamps and gate energies to the local profile. No images or device IDs."
+                ).clicked() {
+                    self.notice = match self.tuning.setup.export(&self.paths.root) {
+                        Ok(file) => format!("Capture saved locally to {}", file.display()),
+                        Err(error) => error,
+                    };
+                }
+                if fit.overlap { muted(ui, "An occupied posture overlaps the empty-desk energy band. Retry before using this candidate."); }
+                egui::CollapsingHeader::new("Median energy per channel").show(ui, |ui| {
+                    for (label, profile) in names.into_iter().zip(fit.baseline) {
+                        ui.label(format!("{label}: {profile:?}"));
+                    }
+                });
+                if ui.add_enabled(!fit.overlap, egui::Button::new("Compare as draft")).clicked() {
+                    if let Some(draft) = &mut self.tuning.draft {
+                        draft.motion.copy_from_slice(&fit.thresholds[..9]);
+                        draft.still.copy_from_slice(&fit.thresholds[9..]);
+                        self.tuning.setup.candidate_in_draft = true;
+                    }
+                }
+            }
             if let Some(frame) = self.tuning.frame {
-                ui.label(format!("{} · {}", presence_title(frame.presence),
-                    frame.gate.map_or("No gate".into(), |gate| format!("Gate {gate}"))));
                 graph(ui, Some(frame));
-            } else {
-                muted(ui, "Start a preview to see current motion and still energy.");
+                let above = |values: &[u8], thresholds: &[u8]| values.iter().zip(thresholds)
+                    .filter(|(energy, threshold)| **threshold > 0 && energy > threshold).count();
+                if let Some(base) = &self.tuning.baseline {
+                    ui.label(format!("Saved thresholds: {} active channels", above(&frame.motion, &base.motion) + above(&frame.still, &base.still)));
+                }
+                if let Some(draft) = &self.tuning.draft {
+                    ui.label(format!("Draft thresholds: {} active channels", above(&frame.motion, &draft.motion) + above(&frame.still, &draft.still)));
+                }
             }
-            if self.tuning.has_live() && !self.tuning.is_current() {
-                muted(ui, "The live preview is using the previous draft. Test the changed draft to continue.");
-            }
-            if self.live.is_some() {
-                muted(ui, "Stop monitoring before opening a separate radar preview.");
-            }
+
         });
         card(ui, |ui| {
             let Some(draft) = self.tuning.draft.as_mut() else { return; };
@@ -1583,7 +1614,10 @@ impl Desktop {
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(self.tuning.dirty() && !self.input_demo && self.live.is_none() && !self.tuning.has_live(),
+                if self.tuning.setup.candidate_in_draft {
+                    muted(ui, "Apply is locked for fitted thresholds until independent validation.");
+                }
+                if ui.add_enabled(self.tuning.dirty() && !self.tuning.setup.candidate_in_draft && !self.input_demo && self.live.is_none() && !self.tuning.has_live(),
                     egui::Button::new("Apply radar draft")).clicked() {
                     let old = self.tuning.baseline.clone();
                     let edit = self.tuning.draft.clone();
@@ -1599,6 +1633,7 @@ impl Desktop {
                 }
                 if ui.button("Reset draft to defaults").clicked() {
                     self.tuning.draft = Some(Draft::load(DEFAULT_PROFILE));
+                    self.tuning.setup.candidate_in_draft = false;
                 }
                 if ui.button("Cancel draft").clicked() {
                     self.tuning = Tuning::default();
@@ -3721,6 +3756,6 @@ fn appearance_round_trips_and_keeps_legacy_dark_default() {
     theme(&ctx, Appearance::Oled);
     let visuals = &ctx.style().visuals;
     assert_eq!(visuals.panel_fill, Color32::BLACK);
-    assert_eq!(visuals.window_fill, Color32::BLACK);
+    assert_eq!(visuals.window_fill, Appearance::Oled.palette().panel);
     assert_eq!(visuals.extreme_bg_color, Color32::BLACK);
 }
