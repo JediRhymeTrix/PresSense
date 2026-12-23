@@ -52,6 +52,8 @@ pub(super) struct Lease(File, String, File);
 impl Drop for Lease {
     fn drop(&mut self) {
         let _ = remove_if_owned(&self.0, &self.1, &self.2, None);
+        // A forked helper can retain the open description until exec.
+        let _ = fs::flock(&self.2, FlockOperation::Unlock);
     }
 }
 
@@ -81,6 +83,7 @@ pub(super) fn sweep(base: &Path, now: SystemTime) -> io::Result<()> {
         let file = File::from(fd);
         if fs::flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok() {
             let _ = remove_if_owned(&dir, name, &file, Some(now));
+            let _ = fs::flock(&file, FlockOperation::Unlock);
         }
     }
     Ok(())
@@ -91,6 +94,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn report_owner_releases_with_duplicate_descriptor() {
+        let base = tempfile::tempdir().unwrap();
+        let (path, mut lease) = publish(base.path(), b"{}").unwrap();
+        let duplicate = lease.2.try_clone().unwrap();
+        let expired = path.metadata().unwrap().modified().unwrap() + Duration::from_secs(61);
+        sweep(base.path(), expired).unwrap();
+        assert!(path.exists());
+        lease.1.clear(); // Leave the sealed file for recovery.
+        drop(lease);
+        sweep(base.path(), expired).unwrap();
+        assert!(!path.exists());
+        drop(duplicate);
+    }
+
+    #[test]
     fn restart_requires_expiry_identity_and_exclusive_ownership() {
         let base = tempfile::tempdir().unwrap();
         let root = base.path().join(ROOT);
@@ -99,7 +117,7 @@ mod tests {
         let future = at + Duration::from_secs(61);
         sweep(base.path(), future).unwrap();
         assert!(path.exists());
-        // Simulate process death by closing both handles without the lease destructor.
+        // Leave the sealed file in place. Actual process death is tested separately.
         let mut lease = lease;
         lease.1.clear();
         drop(lease);

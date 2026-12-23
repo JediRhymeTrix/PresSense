@@ -129,6 +129,32 @@ pub fn read(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
 // profile writers cooperate. An external editor need not honor this lock.
 pub struct ProfileWriter { _file: fs::File }
 
+#[cfg(unix)]
+impl Drop for ProfileWriter {
+    fn drop(&mut self) {
+        // A concurrent fork may retain the same open description until exec.
+        // End the transaction here instead of waiting for its last descriptor.
+        let _ = rustix::fs::flock(&self._file, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn profile_owner_releases_with_duplicate_descriptor() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("unused"), dir.path().into(), true);
+    let writer = profile_writer(&paths).unwrap();
+    // Model a forked child holding the same open file description until exec.
+    let duplicate = writer._file.try_clone().unwrap();
+    assert!(profile_writer(&paths).is_err());
+    drop(writer);
+    let next = profile_writer(&paths).unwrap();
+    drop(duplicate);
+    assert!(profile_writer(&paths).is_err());
+    drop(next);
+    assert!(profile_writer(&paths).is_ok());
+}
+
 pub fn profile_writer(paths: &Paths) -> Result<ProfileWriter, String> {
     fs::create_dir_all(&paths.root).map_err(|_| "Cannot create the settings directory.")?;
     let mut options = fs::OpenOptions::new();

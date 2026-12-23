@@ -287,7 +287,7 @@ impl Wizard {
             format!("Verified {} firmware {version} and {count} fresh radar reports. Display settings were not exercised.", target.label())
         } else {
             let reason = if observed.radar_mode.as_deref() == Some("waiting") {
-                "The radar has not acknowledged engineering mode. Check its power and crossed UART connections."
+                "The bridge is waiting for fresh engineering-mode data. Check radar power, shared ground and crossed UART connections."
             } else {
                 "Radar reports are missing or stale. Check radar power, data wiring and shared ground."
             };
@@ -559,6 +559,19 @@ mod tests {
     }
 
     #[test]
+    fn legacy_ready_status_still_requires_fresh_reports() {
+        let mut wizard = Wizard::default();
+        for count in [0, 1, 2] {
+            let mut old = reading(true, count, Some("esp32s3"));
+            old.radar_mode = Some("ready".into());
+            let message = wizard.health_result(old);
+            assert_eq!(wizard.health, Some(count >= 2));
+            assert!(!message.contains("acknowledged"));
+            assert_eq!(message.contains("Verified"), count >= 2);
+        }
+    }
+
+    #[test]
     fn setup_reports_bridge_and_radar_as_separate_outcomes() {
         let mut wizard = Wizard {
             expected: Some((Board::S3, "0.2.0-alpha.7".into())),
@@ -569,7 +582,7 @@ mod tests {
         assert_eq!(wizard.health, Some(false));
         assert!(wizard.health_result(reading(true, 3, Some("esp32c3"))).contains("Unexpected bridge"));
         assert_eq!(wizard.health, Some(false));
-        assert!(wizard.health_result(reading(true, 0, Some("esp32s3"))).contains("engineering mode"));
+        assert!(wizard.health_result(reading(true, 0, Some("esp32s3"))).contains("waiting for fresh engineering-mode data"));
         assert_eq!(wizard.health, Some(false));
         assert!(wizard.last_check().contains("failed"));
         assert!(wizard.last_check().contains("heartbeat received, zero fresh"));
