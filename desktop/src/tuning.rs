@@ -23,6 +23,7 @@ pub struct Tuning {
     pub fixture_view: bool,
     pub comparison: crate::comparison::Comparison,
     pub posture_preview: crate::posture_preview::PosturePreview,
+    saved_posture: crate::saved_posture_preview::SavedPreview,
     last_sample: Option<Instant>,
     practice_start: Option<Instant>,
     local_cursor: usize,
@@ -35,7 +36,9 @@ impl Tuning {
     pub fn load(&mut self, paths: &Paths) -> Result<(), String> {
         let original = native::read(&paths.profile, 8192)?;
         let source = original.as_deref().unwrap_or(native::DEFAULT_PROFILE.as_bytes());
-        let draft = Draft::load(std::str::from_utf8(source).map_err(|e| e.to_string())?);
+        let source = std::str::from_utf8(source).map_err(|e| e.to_string())?;
+        let draft = Draft::load(source);
+        self.saved_posture.load(source);
         self.validation.cancel();
         self.posture_preview.interrupt();
         self.setup.candidate_in_draft = false;
@@ -127,7 +130,7 @@ impl Tuning {
         let mut energy = [0; 18];
         energy[..9].copy_from_slice(&motion);
         energy[9..].copy_from_slice(&still);
-        self.sample_fit(now, energy);
+        let _ = self.sample_fit(now, energy);
         self.setup.finish_continuous(now);
         if let (Some(saved), Some(draft)) = (&self.baseline, &self.draft) {
             self.comparison.saved.update(saved, Some((now, frame)), now);
@@ -135,10 +138,11 @@ impl Tuning {
         }
     }
 
-    fn sample_fit(&mut self, received: Instant, energy: [u8; 18]) {
+    fn sample_fit(&mut self, received: Instant, energy: [u8; 18]) -> Option<crate::calibrated_model::ModelRow> {
         let row = self.draft.as_ref()
             .and_then(|draft| self.posture_preview.push(received, energy, draft));
         self.setup.receive(received, crate::calibration::Energy(energy), row);
+        row
     }
 
     fn interrupt_local(&mut self, now: Instant) {
@@ -316,6 +320,7 @@ impl Tuning {
             native::save_file(&paths.profile, replacement.as_bytes())
         })?;
         self.original = Some(replacement.as_bytes().to_vec());
+        self.saved_posture.load(&replacement);
         self.validation.cancel();
         Ok(replacement)
     }
@@ -343,6 +348,7 @@ impl Tuning {
             native::save_file(&paths.profile, profile.as_bytes())
         })?;
         self.original = Some(profile.as_bytes().to_vec());
+        self.saved_posture.load(&profile);
         self.baseline = Some(Draft::load(&profile));
         // Legacy-only edits were never approved by the learned holdout. Keep
         // them as a separate unsaved draft; do not call them applied.
@@ -367,6 +373,7 @@ impl Tuning {
         self.last_sample = None;
         self.generation = None;
         self.posture_preview.interrupt();
+        self.saved_posture.clear();
         self.comparison = Default::default();
     }
 
@@ -393,13 +400,25 @@ impl Tuning {
         Ok(())
     }
 
-    pub fn poll(&mut self, ctx: &egui::Context, now: Instant) -> Result<(), &'static str> {
+    pub fn saved_posture_readout(&self, now: Instant, source: &crate::validation::Source,
+        practice: bool, same_snapshot: bool) -> crate::saved_posture_preview::SavedReadout
+    {
+        let live = self.live.as_ref().map(|(live, _, _)| live);
+        let fresh = live.zip(self.saved_posture.timeout()).is_some_and(|(live, timeout)|
+            !live.finished.load(Ordering::Acquire) && live.inbox.lock().is_ok_and(|inbox|
+                inbox.sensor.ready_to_freeze(self.generation, now, timeout)));
+        self.saved_posture.view(now, source, live.map(|live| live.launch_route().port.as_str()),
+            fresh, practice || self.fixture_view || self.practice_start.is_some() || self.posture_preview.offline(), same_snapshot)
+    }
+
+    pub fn poll(&mut self, ctx: &egui::Context, now: Instant, source: &crate::validation::Source) -> Result<(), &'static str> {
         let Some((live, _, _)) = &self.live else { return Ok(()); };
         if live.finished.load(Ordering::Acquire) {
             self.stop();
             return Err("Radar preview ended. Check the data port or close other readers.");
         }
         let live_stale = live.stale;
+        let launch_matches = self.saved_posture.accepts_route(source, &live.launch_route().port);
         let transport_stale = self.baseline.iter().chain(self.draft.iter())
             .map(|profile| Duration::from_millis(profile.stale)).max().unwrap_or(live.stale);
         let update = live.inbox.lock().ok().map(|box_| {
@@ -410,12 +429,14 @@ impl Tuning {
             self.last_sample = None;
             self.posture_preview.interrupt();
             self.comparison = Default::default();
+            self.saved_posture.clear();
             settle_link_change(&mut self.setup, previous, generation, link_receipt);
         }
         self.generation = Some(generation);
         self.preview_link = Some(link);
         self.seen_frame |= link == Link::Tracking;
         self.frame = if link == Link::Tracking { frame } else { None };
+        if link != Link::Tracking || !launch_matches { self.saved_posture.clear(); }
         if link == Link::Stale {
             self.posture_preview.gap();
             self.setup.interrupt_stale("Radar reports went stale during this posture. Retry with a continuous signal.");
@@ -434,7 +455,13 @@ impl Tuning {
                     let mut energy = [0; 18];
                     energy[..9].copy_from_slice(&frame.motion);
                     energy[9..].copy_from_slice(&frame.still);
-                    self.sample_fit(stamp, energy);
+                    // Both learners see the identical row. Practice paths use
+                    // sample_fit, but never send a row into the saved lane.
+                    if let Some(row) = self.sample_fit(stamp, energy).filter(|_| launch_matches) {
+                        self.saved_posture.observe(row, stamp, source, &source.port);
+                    } else {
+                        self.saved_posture.clear();
+                    }
                 }
             }
         }
@@ -536,6 +563,83 @@ mod ordered_preview_capture {
         still[3] = [69, 38, 3, 31][stage];
         Frame { presence: crate::telemetry::Presence::Unknown, gate: None,
             display_ok: false, motion, still }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_saved_learner_disagrees_with_draft_and_legacy_on_same_preview_rows() {
+        use crate::calibrated_model::{CalibratedModel, ModelRow, Pose};
+        use crate::saved_posture_preview::SavedReadout;
+        use crate::validation::Source;
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::new(root.path().join("unused"), root.path().to_owned(), true);
+        let (saved, _, shared) = crate::posture_holdout::tests::learned_profile_fixture();
+        let source = Source { port: "verified".into(), verified: Some(("esp32s3".into(), "0.2.0-alpha.13".into())) };
+        let baseline = "motion=100,100,100,100,100,100,100,100,100\nstill=100,100,100,100,100,100,100,100,100\n";
+        let profile = saved.write_profile(baseline, &shared, None, &source).unwrap();
+        std::fs::write(&paths.profile, profile).unwrap();
+        let mut tune = Tuning::default();
+        tune.load(&paths).unwrap();
+        let draft = tune.draft.clone().unwrap();
+        let prefs = Preferences { port: source.port.clone(), ..Default::default() };
+        let live = Live::control_fixture(&prefs, "Preview only", &root.path().join("log"));
+        let now = Instant::now();
+        let epoch = {
+            let mut inbox = live.inbox.lock().unwrap();
+            let epoch = inbox.set_view(true).unwrap();
+            assert!(inbox.accept(epoch, now, Event::Attached));
+            epoch
+        };
+        tune.live = Some((live, tempfile::tempdir().unwrap(), draft.clone()));
+        let ctx = egui::Context::default();
+        let relay = |tune: &mut Tuning, at| {
+            assert!(tune.live.as_ref().unwrap().0.inbox.lock().unwrap().accept(epoch, at, Event::Sample(frame(0))));
+            tune.poll(&ctx, at, &source).unwrap();
+        };
+        relay(&mut tune, now);
+        // Swap the first two fitted pose labels for a deliberately different
+        // draft. The legacy profile uses high thresholds and will say Away.
+        let rows: [Vec<ModelRow>; 4] = std::array::from_fn(|pose| (0..16).map(|n| {
+            let reading = frame([1, 0, 2, 3][pose]);
+            let mut energies = [0; 18];
+            energies[..9].copy_from_slice(&reading.motion);
+            energies[9..].copy_from_slice(&reading.still);
+            ModelRow { timestamp: 8000 * pose as u64 + 400 * n, sequence: 16 * pose as u64 + n,
+                epoch: 2, energies }
+        }).collect());
+        tune.posture_preview.activate(CalibratedModel::fit(rows.each_ref().map(Vec::as_slice)), &draft);
+        let until = now + Duration::from_millis(1400);
+        for i in 1..=7 {
+            relay(&mut tune, now + Duration::from_millis(200 * i));
+        }
+        let SavedReadout::Preview(reading) = tune.saved_posture_readout(until, &source, false, true) else {
+            panic!("no eligible saved preview");
+        };
+        assert_eq!(reading.stable, Some(Pose::Sit));
+        assert_eq!(tune.posture_preview.view(until, &draft).unwrap().stable, Some(Pose::Lean));
+        assert_eq!(tune.comparison.saved.state, crate::telemetry::Presence::Away);
+        let wrong = Source { verified: Some(("esp32c3".into(), "0.2.0-alpha.13".into())), ..source.clone() };
+        assert!(matches!(tune.saved_posture_readout(until, &wrong, false, true),
+            SavedReadout::Unavailable(reason) if reason.contains("differs")));
+        assert!(matches!(tune.saved_posture_readout(until, &source, false, false),
+            SavedReadout::Unavailable(reason) if reason.contains("changed")));
+        assert!(matches!(tune.saved_posture_readout(until, &source, true, true),
+            SavedReadout::Unavailable(reason) if reason.contains("replay")));
+        // Losing route validation without receiving a new frame also clears
+        // the old result; regaining the same metadata cannot resurrect it.
+        tune.poll(&ctx, until, &wrong).unwrap();
+        tune.poll(&ctx, until, &source).unwrap();
+        assert!(matches!(tune.saved_posture_readout(until, &source, false, true), SavedReadout::Unavailable(_)));
+        let inbox = &tune.live.as_ref().unwrap().0.inbox;
+        assert!(inbox.lock().unwrap().accept(epoch, until, Event::Lost));
+        assert!(matches!(tune.saved_posture_readout(until, &source, false, true), SavedReadout::Unavailable(_)));
+        tune.stop();
+        let replay = [(0, Event::Attached), (200, Event::Sample(frame(0))), (400, Event::Lost)];
+        tune.recorded_practice(until, &replay, Duration::from_millis(350));
+        tune.recorded_practice(until + Duration::from_millis(400), &replay, Duration::from_millis(350));
+        assert!(matches!(tune.saved_posture_readout(until, &source, true, true),
+            SavedReadout::Unavailable(reason) if reason.contains("replay")));
+        assert!(!tune.validation.accepted);
     }
 
     #[cfg(unix)]

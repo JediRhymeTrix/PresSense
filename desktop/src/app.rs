@@ -1732,6 +1732,31 @@ impl Desktop {
         });
     }
 
+    fn saved_learned_readout(&self, now: Instant) -> crate::saved_posture_preview::SavedReadout {
+        let source = self.wizard.source(&self.prefs.port);
+        self.tuning.saved_posture_readout(now, &source,
+            self.input_demo || self.sim_preview.is_some() || self.replay.is_some(),
+            self.tuning.based_on(self.profile_source.as_deref()))
+    }
+
+    fn describe_saved_preview(ui: &mut egui::Ui, reading: crate::calibrated_model::Observation) {
+        use crate::calibrated_model::{Phase, Pose};
+        let label = |pose| match pose { Pose::Sit => "Sit", Pose::Lean => "Lean", Pose::Away => "Away", Pose::Return => "Return" };
+        let state = reading.stable.map_or_else(|| match reading.phase {
+            Phase::Unobserved => "Waiting for evidence",
+            Phase::Occupied => "Occupied · posture unclear",
+            Phase::Away => "Away",
+            Phase::ReturnConfirmed => "Return confirmed",
+        }, label);
+        ui.strong(format!("Saved learned preview · {state}"));
+        muted(ui, "Preview only, not running. Fresh reports on the last validated bridge route.");
+        if let Some(pose) = reading.pending {
+            if reading.remaining_ms == 0 { muted(ui, &format!("Possible {} · waiting for a fresh report", label(pose))); }
+            else { muted(ui, &format!("Possible {} · {:.1}s remaining", label(pose), reading.remaining_ms as f32 / 1000.)); }
+        }
+        if reading.overlap { muted(ui, "Learned bands overlap. Holding the previous state."); }
+    }
+
     fn tuning_readout(&self, ui: &mut egui::Ui, now: Instant) {
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1748,10 +1773,15 @@ impl Desktop {
                 }
             });
             let learned_saved = self.tuning.saved_learned();
-            if learned_saved {
-                ui.strong("Saved learned verdict unavailable");
-                muted(ui, "The native monitor has not confirmed a saved learned verdict for this radar source. The comparison below shows legacy thresholds only.");
+            match self.saved_learned_readout(now) {
+                crate::saved_posture_preview::SavedReadout::Preview(reading) => Self::describe_saved_preview(ui, reading),
+                crate::saved_posture_preview::SavedReadout::Unavailable(reason) => {
+                    ui.strong("Saved learned verdict unavailable");
+                    muted(ui, reason);
+                }
+                crate::saved_posture_preview::SavedReadout::Absent => (),
             }
+            if learned_saved { muted(ui, "The readings below are legacy thresholds, not learned decisions."); }
             ui.columns(2, |columns| {
                 for (cell, title, lane, draft) in [
                     (0, if learned_saved { "Legacy reference" } else { "Saved" }, &self.tuning.comparison.saved, self.tuning.baseline.as_ref()),
@@ -1796,6 +1826,7 @@ impl Desktop {
             && self.tuning.ready_to_freeze() && self.live.is_none() && !self.wizard.open
             && self.camera_task.is_none() && !self.tuning.validation.active()
             && crate::validation::freeze_budget_error(draft).is_none();
+        let saved = self.saved_learned_readout(Instant::now());
         let mut start_holdout = false;
         let preview = &mut self.tuning.posture_preview;
         if self.tuning.setup.fit.is_none() && !preview.active() && preview.note.is_none() { return; }
@@ -1824,8 +1855,12 @@ impl Desktop {
             preview.refresh_timing(draft);
             let observation = preview.view(Instant::now(), draft);
             ui.columns(2, |columns| {
-                columns[0].strong(format!("{reference_title} · {}", presence_title(self.tuning.comparison.saved.state)));
-                muted(&mut columns[0], self.tuning.comparison.saved.reason);
+                if let crate::saved_posture_preview::SavedReadout::Preview(reading) = saved {
+                    Self::describe_saved_preview(&mut columns[0], reading);
+                } else {
+                    columns[0].strong(format!("{reference_title} · {}", presence_title(self.tuning.comparison.saved.state)));
+                    muted(&mut columns[0], self.tuning.comparison.saved.reason);
+                }
                 let ui = &mut columns[1];
                 if let Some(view) = observation {
                     let state = view.stable.map_or_else(|| match view.phase {
@@ -4065,7 +4100,8 @@ impl eframe::App for Desktop {
             }
             if let Some(due) = self.sim_preview { ctx.request_repaint_after(due.saturating_duration_since(now)); }
         }
-        if let Err(error) = self.tuning.poll(ctx, now) { self.notice = error.into(); }
+        let source = self.wizard.source(&self.prefs.port);
+        if let Err(error) = self.tuning.poll(ctx, now, &source) { self.notice = error.into(); }
         let observation = if view.active() {
             if let Some(replay) = &mut self.replay {
                 ctx.request_repaint_after(replay.tick(now));
