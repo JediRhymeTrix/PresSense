@@ -102,6 +102,10 @@ impl Tuning {
         self.setup.candidate_in_draft = true;
     }
 
+    pub fn based_on(&self, source: Option<&str>) -> bool {
+        self.original.as_deref() == source.map(str::as_bytes)
+    }
+
     pub fn apply(&mut self, paths: &Paths) -> Result<String, String> {
         let draft = self.draft.as_ref().ok_or("Open tuning first.")?;
         if self.setup.candidate_in_draft && !self.validation.approves(draft) {

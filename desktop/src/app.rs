@@ -324,6 +324,7 @@ pub struct Desktop {
     prefs: Preferences,
     shortcut_draft: std::collections::BTreeMap<String, String>,
     profile: Profile,
+    profile_source: Option<String>,
     page: Page,
     live: Option<Live>,
     replay: Option<Replay>,
@@ -603,6 +604,7 @@ fn header(ui: &mut egui::Ui, page: Page, subtitle: &str) {
 fn save_settings(
     paths: &Paths,
     profile: &str,
+    expected: Option<&str>,
     prefs: &Preferences,
     validate: impl FnOnce(&Path, &str) -> Result<(), String>,
     mut register: impl FnMut(bool) -> Result<(), String>,
@@ -617,6 +619,9 @@ fn save_settings(
     }
     let _writer = native::profile_writer(paths)?;
     let original = native::read(&paths.profile, 8192)?;
+    if original.as_deref() != expected.map(str::as_bytes) {
+        return Err("The saved radar profile changed. Reopen PresSense and reapply your edits. No settings were saved.".into());
+    }
     register(false)?;
     let saved = native::save_file(&paths.profile, profile.as_bytes()).and_then(|()| {
         native::save_file(&paths.prefs, &bytes).map_err(|error| {
@@ -644,11 +649,15 @@ fn local_preferences(path: &Path) -> Result<Preferences, String> {
     }
 }
 
-fn local_profile(path: &Path) -> Result<String, String> {
+fn profile_source(path: &Path) -> Result<Option<String>, String> {
     match native::read(path, 8192)? {
-        Some(bytes) => String::from_utf8(bytes).map_err(|error| error.to_string()),
-        None => Ok(DEFAULT_PROFILE.into()),
+        Some(bytes) => String::from_utf8(bytes).map(Some).map_err(|error| error.to_string()),
+        None => Ok(None),
     }
+}
+
+fn local_profile(path: &Path) -> Result<String, String> {
+    Ok(profile_source(path)?.unwrap_or_else(|| DEFAULT_PROFILE.into()))
 }
 
 fn update_feed_blocker(feed: &str, key: &str) -> Option<&'static str> {
@@ -739,10 +748,11 @@ impl Desktop {
                 Targets::default()
             })
         };
-        let profile = Profile(local_profile(&paths.profile).unwrap_or_else(|error| {
+        let profile_source = profile_source(&paths.profile).unwrap_or_else(|error| {
             notice = error;
-            DEFAULT_PROFILE.into()
-        }));
+            None
+        });
+        let profile = Profile(profile_source.clone().unwrap_or_else(|| DEFAULT_PROFILE.into()));
         let (send, tray_rx) = mpsc::channel();
         let window_route = WindowRoute::default();
         if !demo && !cfg!(test) { Tray::bind(ctx, send.clone(), window_route.clone()); }
@@ -760,6 +770,7 @@ impl Desktop {
             shortcut_draft: prefs.shortcuts.clone(),
             prefs,
             profile,
+            profile_source,
             login,
             notice,
             tray_rx,
@@ -1100,9 +1111,23 @@ impl Desktop {
             return;
         }
         let (key, title) = shortcuts::FEATURES[index];
-        // Apply only the chosen saved setting. Keep other unsaved edits in the Settings view.
-        let mut saved =
-            Profile(local_profile(&self.paths.profile).unwrap_or_else(|_| DEFAULT_PROFILE.into()));
+        self.notice = match self.persist_feature(key) {
+            Ok(enabled) => format!(
+                "{} {}.",
+                title.trim_start_matches("Toggle "),
+                if enabled { "on" } else { "off" }
+            ),
+            Err(error) => error,
+        };
+        self.refresh_tray();
+        self.shortcut_feedback(ctx);
+    }
+
+    fn persist_feature(&mut self, key: &str) -> Result<bool, String> {
+        let _writer = native::profile_writer(&self.paths)?;
+        let source = profile_source(&self.paths.profile)?;
+        let mut saved = Profile(source.clone().unwrap_or_else(|| DEFAULT_PROFILE.into()));
+        let mut grace_ms = self.prefs.lock_grace_ms;
         let (enabled, value) = match key {
             "away_action" => {
                 let enable = saved.value(key) != "sleep";
@@ -1111,11 +1136,11 @@ impl Desktop {
             "auto_lock_ms" => {
                 let duration = saved.number(key);
                 if duration > 0 {
-                    self.prefs.lock_grace_ms = duration;
+                    grace_ms = duration;
                     (false, "0".into())
                 } else {
-                    let grace = if self.prefs.lock_grace_ms > 0 {
-                        self.prefs.lock_grace_ms
+                    let grace = if grace_ms > 0 {
+                        grace_ms
                     } else {
                         30000
                     };
@@ -1128,24 +1153,28 @@ impl Desktop {
             }
         };
         saved.set(key, &value);
-        let result = native::save_profile(&self.paths, &saved.0).and_then(|()| {
+        native::validate_and_write_locked(&self.paths, &saved.0, &_writer)?;
+        // A stale editor with unsaved changes must stay stale. Never bless its
+        // unrelated fields by advancing the comparison baseline under them.
+        if self.profile.0 == self.profile_source.as_deref().unwrap_or(DEFAULT_PROFILE) {
+            self.profile = saved.clone();
+            self.profile_source = Some(saved.0.clone());
+        } else {
             self.profile.set(key, &value);
-            if let Some(live) = &mut self.live {
-                live.control('C')?;
-                live.screen_sleep = saved.screen_sleep(&self.prefs);
+            if self.profile_source == source {
+                self.profile_source = Some(saved.0.clone());
             }
-            self.save_preferences()
-        });
-        self.notice = match result {
-            Ok(()) => format!(
-                "{} {}.",
-                title.trim_start_matches("Toggle "),
-                if enabled { "on" } else { "off" }
-            ),
-            Err(error) => error,
-        };
-        self.refresh_tray();
-        self.shortcut_feedback(ctx);
+        }
+        drop(_writer);
+        if let Some(live) = &mut self.live {
+            live.control('C')?;
+            live.screen_sleep = saved.screen_sleep(&self.prefs);
+        }
+        if self.prefs.lock_grace_ms != grace_ms {
+            self.prefs.lock_grace_ms = grace_ms;
+            self.save_preferences().map_err(|e| format!("Profile changed but the remembered lock delay could not be saved. {e}"))?;
+        }
+        Ok(enabled)
     }
 
     fn camera_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1387,7 +1416,11 @@ impl Desktop {
                 return Err("Select a USB serial data port in Devices first.".into());
             }
             if !self.paths.profile.is_file() {
+                if self.profile_source.is_some() {
+                    return Err("The saved profile is missing. Reopen PresSense before starting monitoring.".into());
+                }
                 native::save_profile(&self.paths, &self.profile.0)?;
+                self.profile_source = Some(self.profile.0.clone());
             }
             let actual = Profile(local_profile(&self.paths.profile)?);
             let stale = Duration::from_millis(actual.number("stale_ms").clamp(200, 10000));
@@ -1417,14 +1450,8 @@ impl Desktop {
     }
 
     fn save(&mut self, ctx: &egui::Context) {
-        if self.input_demo {
-            self.prefs.shortcuts.clone_from(&self.shortcut_draft);
-            self.notice = match native::save_profile(&self.paths, &self.profile.0).and_then(|_| self.save_preferences()) {
-                Ok(()) => "Saved in temporary simulation only. Shortcuts are not registered.".into(),
-                Err(error) => error,
-            };
-            return;
-        }
+        let demo = self.input_demo;
+        let expected = self.profile_source.clone();
         let previous = self.active_keys.clone();
         let proposed = inputs::bindings(&self.shortcut_draft, &self.input_targets);
         let paths = self.paths.clone();
@@ -1432,10 +1459,10 @@ impl Desktop {
         let mut prefs = self.prefs.clone();
         prefs.shortcuts.clone_from(&self.shortcut_draft);
         let result = save_settings(
-            &paths, &profile, &prefs,
+            &paths, &profile, expected.as_deref(), &prefs,
             |file, groups| {
                 let mut command = native::command(&paths.agent);
-                if groups.is_empty() {
+                if demo || groups.is_empty() {
                     command.arg("validate").arg(file);
                 } else {
                     command.arg("display-plan").arg(file).arg(groups);
@@ -1443,6 +1470,7 @@ impl Desktop {
                 native::output(&mut command).map(|_| ())
             },
             |restore| {
+                if demo { return Ok(()); }
                 let keys = if restore { &previous } else { &proposed };
                 if self.replace_shortcuts(keys.clone(), self.input_epoch, ctx) {
                     Ok(())
@@ -1453,7 +1481,12 @@ impl Desktop {
         );
         match result {
             Ok(()) => {
+                self.profile_source = Some(profile);
                 self.prefs.shortcuts = prefs.shortcuts;
+                if demo {
+                    self.notice = "Saved in temporary simulation only. Shortcuts are not registered.".into();
+                    return;
+                }
                 self.refresh_tray_inputs();
                 if self.live.take().is_some() {
                     self.start(ctx);
@@ -1995,8 +2028,10 @@ impl Desktop {
                     egui::Button::new("Apply radar draft")).clicked() {
                     let old = self.tuning.baseline.clone();
                     let edit = self.tuning.draft.clone();
+                    let current = self.tuning.based_on(self.profile_source.as_deref());
                     self.notice = match self.tuning.apply(&self.paths) {
-                        Ok(_) => {
+                        Ok(committed) => {
+                            if current { self.profile_source = Some(committed); }
                             if let Some(edit) = edit {
                                 self.profile.0 = edit.write_into(&self.profile.0, old.as_ref());
                             }
@@ -3980,12 +4015,13 @@ mod profile_tests {
             ] {
                 app.profile.set(key, value);
             }
-            save_settings(&paths, &app.profile.0, &app.prefs, |file, groups| {
+            save_settings(&paths, &app.profile.0, app.profile_source.as_deref(), &app.prefs, |file, groups| {
                 assert!(groups.is_empty());
                 assert_eq!(std::fs::read_to_string(file).unwrap(), app.profile.0);
                 Ok(())
             }, |_| Ok(())).unwrap();
 
+            app.profile_source = Some(app.profile.0.clone());
             let reopened = Desktop::new(&ctx, paths.clone(), PathBuf::new(), false, false);
             assert_eq!(reopened.profile.0, app.profile.0);
             assert_eq!(reopened.profile.value("animation"), effect);
@@ -4282,6 +4318,70 @@ mod profile_tests {
         assert!(!app.paths.root.exists());
     }
 
+
+
+    #[test]
+    fn settings_compares_after_validation_before_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new("unused".into(), dir.path().into(), true);
+        std::fs::write(&paths.profile, "hysteresis=7\n").unwrap();
+        std::fs::write(&paths.prefs, "{}").unwrap();
+        let err = save_settings(&paths, "hysteresis=7\nopacity=41\n", Some("hysteresis=7\n"),
+            &Preferences::default(), |_, _| {
+                let _competing = native::profile_writer(&paths)?;
+                native::save_file(&paths.profile, b"hysteresis=9\n")
+            }, |_| panic!("conflict must precede registration")).unwrap_err();
+        assert!(err.contains("Reopen PresSense"));
+        assert_eq!(local_profile(&paths.profile).unwrap(), "hysteresis=9\n");
+        assert_eq!(std::fs::read(&paths.prefs).unwrap(), b"{}");
+        // A snapshot taken while absent must not overwrite a newly created file either.
+        assert!(save_settings(&paths, "new", None, &Preferences::default(),
+            |_, _| Ok(()), |_| panic!("no registration")).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires PRESSENSE_TEST_AGENT pointing to the matching native executable"]
+    fn delayed_feature_and_settings_after_tuning_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = std::env::var_os("PRESSENSE_TEST_AGENT").unwrap();
+        let paths = Paths::new(agent.into(), dir.path().into(), true);
+        let ctx = egui::Context::default();
+        let mut initial = Profile(DEFAULT_PROFILE.into());
+        initial.set("camera_device", "0".repeat(64));
+        initial.set("opacity", 53);
+        native::save_profile(&paths, &initial.0).unwrap();
+        let editor = || Desktop::new(&ctx, paths.clone(), PathBuf::new(), false, false);
+        let mut stale = editor();
+        let mut clean = editor();
+        stale.profile.set("opacity", 39);
+        let mut tuning = Tuning::default();
+        tuning.load(&paths).unwrap();
+        tuning.draft.as_mut().unwrap().hysteresis = 9;
+        let committed = tuning.apply(&paths).unwrap();
+        assert!(committed.contains("hysteresis=9"));
+        let busy = native::profile_writer(&paths).unwrap();
+        assert!(stale.persist_feature("camera_master").unwrap_err().contains("busy"));
+        drop(busy);
+        assert_eq!(local_profile(&paths.profile).unwrap(), committed);
+        assert!(stale.persist_feature("camera_master").unwrap());
+        let saved = Profile(local_profile(&paths.profile).unwrap());
+        assert_eq!(saved.number("hysteresis"), 9);
+        assert_eq!(saved.number("opacity"), 53);
+        assert_eq!(saved.value("camera_master"), "true");
+        assert_eq!(stale.profile.number("opacity"), 39);
+        stale.save(&ctx);
+        assert!(stale.notice.contains("Reopen PresSense"), "{}", stale.notice);
+        assert_eq!(local_profile(&paths.profile).unwrap(), saved.0);
+        // Second delayed toggle must use the committed true value, not its stale false.
+        assert!(!clean.persist_feature("camera_master").unwrap());
+        assert_eq!(clean.profile.number("hysteresis"), 9);
+        let reopened = editor();
+        assert_eq!(reopened.profile.number("hysteresis"), 9);
+        assert_eq!(reopened.profile.value("camera_master"), "false");
+        assert_eq!(reopened.profile.number("opacity"), 53);
+        assert!(!paths.prefs.exists());
+        assert!(native::save_profile(&paths, DEFAULT_PROFILE).is_err());
+    }
     #[test]
     fn rejected_settings_keep_shortcuts_and_profile() {
         let dir = tempfile::tempdir().unwrap();
@@ -4289,18 +4389,18 @@ mod profile_tests {
         let prefs = Preferences { groups: "invalid.groups".into(), ..Default::default() };
         std::fs::write(&paths.profile, "old").unwrap();
         let mut calls = vec![];
-        let error = save_settings(&paths, "new", &prefs,
+        let error = save_settings(&paths, "new", Some("old"), &prefs,
             |_, groups| { assert_eq!(groups, "invalid.groups"); Err("bad groups".into()) },
             |undo| { calls.push(undo); Ok(()) }).unwrap_err();
         assert_eq!(error, "bad groups");
         assert!(calls.is_empty());
         let prefs = Preferences::default();
-        assert!(save_settings(&paths, "new", &prefs, |_, _| Ok(()),
+        assert!(save_settings(&paths, "new", Some("old"), &prefs, |_, _| Ok(()),
             |_| Err("already registered".into())).is_err());
         assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), "old");
         // A directory at the preference path forces a real second-file save failure.
         std::fs::create_dir(&paths.prefs).unwrap();
-        assert!(save_settings(&paths, "new", &prefs, |_, _| Ok(()),
+        assert!(save_settings(&paths, "new", Some("old"), &prefs, |_, _| Ok(()),
             |undo| { calls.push(undo); Ok(()) }).is_err());
         assert_eq!(calls, [false, true]);
         assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), "old");

@@ -276,7 +276,7 @@ fn evaluate(profile: &Draft, times: [u64; 5], transitions: &str) -> Result<[Phas
 fn score(profile: &Draft, times: [u64; 5], moves: [u64; 2], transitions: &str) -> Result<[PhaseScore; 4], String> {
     let mut sequence = vec![(0, State::Unknown)];
     let mut last_row = None;
-    let mut last_state = None;
+    let mut previous = None;
     let mut finished = false;
     for line in transitions.lines() {
         let invalid = || "Malformed or incomplete native replay. Retry verification.".to_string();
@@ -307,9 +307,20 @@ fn score(profile: &Draft, times: [u64; 5], moves: [u64; 2], transitions: &str) -
             }
             _ => return Err(invalid()),
         };
-        if last_state.is_some_and(|at| stamp <= at) { return Err(invalid()); }
-        last_state = Some(stamp);
-        sequence.push((stamp, state));
+        // One serial read can produce several ordered transitions at the
+        // same ms. The last owns the following interval. No invented ticks.
+        if let Some((at, prior)) = previous {
+            if prior == state || (at == stamp && prior == State::Unknown) {
+                return Err(invalid());
+            }
+            if at == stamp && sequence.last().is_some_and(|&(t, _)| t == stamp) {
+                sequence.pop();
+            }
+        }
+        previous = Some((stamp, state));
+        if sequence.last().is_none_or(|&(_, prior)| prior != state) {
+            sequence.push((stamp, state));
+        }
     }
     if !finished && sequence.last().is_some_and(|&(_, state)| state != State::Unknown) {
         return Err("Missing final replay state. Retry verification.".into());
@@ -451,7 +462,7 @@ mod tests {
         assert_eq!(score[2].confirmation, Some(1300));
         assert_eq!(score[3].confirmation, Some(0));
         assert!(!evaluate(&p, times, &trace.replace("5300", "5301")).unwrap()[2].passed);
-        let blip = evaluate(&p, times, &trace.replace("5300 state=away reason=absence", "5300 state=pending reason=no-evidence")).unwrap();
+        let blip = evaluate(&p, times, &trace.replace("5300 state=away reason=absence\n", "")).unwrap();
         assert!(!blip[2].passed && blip[2].confirmation.is_none());
         let gap = evaluate(&p, times, &trace.replace("5050 state=present reason=motion", "5050 state=unknown reason=stale")).unwrap();
         assert!(!gap[2].passed);
@@ -527,6 +538,29 @@ mod tests {
     }
 
     #[test]
+    fn serial_batches_obey_wire_order_and_half_open_intervals() {
+        let p = Draft::load(include_str!("../../tests/fixtures/fast.conf"));
+        let times = [0, 2000, 4000, 7000, 9000];
+        let prefix = "100 state=present reason=motion\n";
+        let end = "4000 state=pending reason=no-evidence\n5000 state=away reason=absence\n7100 state=present reason=motion\n9000 state=unknown reason=finished\n";
+        let batch = "2600 state=pending reason=no-evidence\n2600 state=present reason=motion\n";
+        let check = |rows: &str| evaluate(&p, times, &format!("{prefix}{rows}{end}"));
+        let ok = check(batch).unwrap();
+        assert!(ok.iter().all(|s| s.passed));
+        assert_eq!((ok[1].matching, ok[1].pending, ok[1].confirmation), (2000, 0, None));
+        let delayed = check(&batch.replace("2600 state=present", "2800 state=present")).unwrap();
+        assert!(!delayed[1].passed);
+        assert_eq!((delayed[1].matching, delayed[1].pending), (1800, 200));
+        let wrong = check(&format!("{batch}2600 state=pending reason=no-evidence\n2800 state=present reason=motion\n")).unwrap();
+        assert!(!wrong[1].passed && wrong[1].pending == 200);
+        assert!(check(&batch.replace("2600 state=present", "2599 state=present")).is_err());
+        assert!(check(&batch.replace("reason=no-evidence", "reason=")).is_err());
+        assert!(check(&batch.replace("pending reason=no-evidence", "unknown reason=stale")).is_err());
+        let gap = check("2600 state=unknown reason=stale\n2800 state=present reason=motion\n").unwrap();
+        assert!(!gap[1].passed && gap[1].unavailable == 200);
+    }
+
+    #[test]
     fn moving_is_unscored_but_transport_must_remain_fresh() {
         let mut draft = Draft::load("");
         draft.absence = 1000;
@@ -548,7 +582,7 @@ mod tests {
         }
         for row in ["12000 state=present", "12000 state=present reason=", "12000 state=away reason=motion",
                     "12000 state=present reason=motion extra", "12000 shade=0 extra", "12000 unknown",
-                    "9000 state=present reason=motion", "12000 state=unknown reason=finished", ""] {
+                    "8999 state=present reason=motion", "12000 state=unknown reason=finished", ""] {
             let bad = good.replace("17600 state", &format!("{row}\n17600 state"));
             assert!(score(&draft, times, moves, &bad).is_err(), "{row}");
         }
@@ -572,6 +606,7 @@ mod tests {
                 14000 => "approach", 20000 => "return", _ => "",
             };
             if !label.is_empty() { text.push_str(&format!("# label {ms} {label}\n")); }
+            if ms == 2600 { text.push_str(&format!("{ms} {empty}\n")); }
             let frame = if (8000..17600).contains(&ms) { empty } else { full };
             text.push_str(&format!("{ms} {frame}\n"));
         }
@@ -581,6 +616,7 @@ mod tests {
         file.write_all(text.as_bytes()).unwrap();
         let result = review(Path::new(&agent), &mut file, &draft, &draft).unwrap();
         assert!(result.passed(), "{:?}", result.draft);
+        assert_eq!(result.draft[1].pending, 0);
         assert!(result.draft[2].during_move && result.draft[3].during_move);
         assert!(!Validation { review: Some(result), ..Default::default() }.approves(&draft));
     }

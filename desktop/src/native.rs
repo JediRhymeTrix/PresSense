@@ -127,7 +127,9 @@ pub fn read(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
 
 // Held across compare, atomic replacement and any paired rollback. All desktop
 // profile writers cooperate. An external editor need not honor this lock.
-pub fn profile_writer(paths: &Paths) -> Result<fs::File, String> {
+pub struct ProfileWriter { _file: fs::File }
+
+pub fn profile_writer(paths: &Paths) -> Result<ProfileWriter, String> {
     fs::create_dir_all(&paths.root).map_err(|_| "Cannot create the settings directory.")?;
     let mut options = fs::OpenOptions::new();
     options.create(true).read(true).write(true).truncate(false);
@@ -146,7 +148,7 @@ pub fn profile_writer(paths: &Paths) -> Result<fs::File, String> {
     #[cfg(unix)]
     rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
         .map_err(|_| busy)?;
-    Ok(file)
+    Ok(ProfileWriter { _file: file })
 }
 
 pub fn save_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -197,7 +199,15 @@ pub fn with_profile<T>(
 }
 
 pub fn save_profile(paths: &Paths, text: &str) -> Result<(), String> {
-    let _writer = profile_writer(paths)?;
+    let writer = profile_writer(paths)?;
+    if read(&paths.profile, 8192)?.is_some() {
+        return Err("A profile was created elsewhere. Reopen PresSense to use it.".into());
+    }
+    validate_and_write_locked(paths, text, &writer)
+}
+
+pub fn validate_and_write_locked(paths: &Paths, text: &str, _writer: &ProfileWriter) -> Result<(), String> {
+    if text.len() > 8192 { return Err("Profile exceeds the size limit.".into()); }
     let temp = temporary(text.as_bytes())?;
     output(command(&paths.agent).arg("validate").arg(temp.path()))?;
     save_file(&paths.profile, text.as_bytes())

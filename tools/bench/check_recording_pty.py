@@ -23,6 +23,15 @@ def run(driver, agent, profile):
         root = Path(temporary)
         port = root / "virtual-radar"
         trace = root / "synthetic.replay"
+        empty = bytearray(OCCUPIED)
+        empty[19:37] = bytes(18)
+        batch = subprocess.check_output([driver, "--batch-fixture"], input=empty + OCCUPIED, timeout=3)
+        assert [line for line in batch.splitlines() if line.startswith(b"200 ")] == [
+            b"200 " + empty.hex().encode(), b"200 " + OCCUPIED.hex().encode()]
+        trace.write_bytes(batch)
+        transitions = subprocess.check_output([agent, "replay", trace, profile], timeout=3)
+        assert [r for r in transitions.splitlines() if r.startswith(b"200 state=")] == [
+            b"200 state=pending reason=no-evidence", b"200 state=present reason=motion"]
         master, slave = pty.openpty()
         port.symlink_to(os.ttyname(slave))
         held = {master, slave}
