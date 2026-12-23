@@ -297,6 +297,7 @@ void DisplayFleet::cancel_dark_candidate() {
 void DisplayFleet::cancel_saver_candidate() {
     if (saver_positive_) camera_.cancel();
     saver_positive_.reset();
+    saver_camera_checked_ = false;
 }
 
 void DisplayFleet::session_power_events(SessionPowerEvents& events, bool subscribed) {
@@ -409,9 +410,22 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
                 if (report && !saver_positive_) saver_positive_ = now;
                 if (confirmed && saver_positive_ && now - *saver_positive_ >= defaults_.return_ms &&
                     (report || camera_.active())) {
-                    if (!power_->supports_wake(selected_)) {
+                    if (wake_vetoed_ || !power_->supports_wake(selected_)) {
                         cancel_saver_candidate();
-                    } else if (camera_allows_return(now, true, false)) {
+                        return;
+                    }
+                    // Only the lit-saver case needs this extra eligibility check.
+                    // Cache a refusal until the running episode ends, and a positive
+                    // only during this candidate. Neither authorizes dispatch.
+                    if (defaults_.camera.master && defaults_.camera.before_wake && !saver_camera_checked_) {
+                        if (!power_->saver_close_eligible(selected_)) {
+                            saver_return_attempted_ = true;
+                            cancel_saver_candidate();
+                            return;
+                        }
+                        saver_camera_checked_ = true;
+                    }
+                    if (camera_allows_return(now, true, false)) {
                         close_saver();
                         cancel_saver_candidate();
                     }

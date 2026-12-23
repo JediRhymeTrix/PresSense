@@ -280,6 +280,13 @@ public:
 
     bool saver_running() const override { return WindowsSaverClose::running(); }
 
+    bool saver_close_eligible(std::span<const std::string> selected) const override {
+        SaverScope scope{*this, selected};
+        WindowsSaverClose saver(check_saver_scope, &scope);
+        // Read-only. Discard all handles. Dispatch independently rediscovers the target.
+        return saver.find_unique_trusted_configured_saver().has_value();
+    }
+
     void start_system_saver(std::span<const std::string> selected) override {
         SaverScope scope{*this, selected};
         WindowsSaverClose saver(check_saver_scope, &scope);

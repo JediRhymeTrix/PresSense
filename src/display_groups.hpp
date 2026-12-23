@@ -67,6 +67,7 @@ public:
     virtual bool wake_displays() = 0;
     virtual bool supports_software_shade() const { return false; }
     virtual bool camera_session_unlocked() const { return true; }
+    virtual bool saver_close_eligible(std::span<const std::string>) const { return false; }
     virtual bool saver_running() const { return false; }
     virtual void start_system_saver(std::span<const std::string>) {}
     virtual void close_system_saver(std::span<const std::string>) {}
@@ -162,6 +163,7 @@ private:
     bool wake_blocked_ = false;
     bool saver_start_attempted_ = false;
     bool saver_return_attempted_ = false;
+    bool saver_camera_checked_ = false;
     std::optional<SessionDisplay> wake_basis_;
     WakeCause wake_cause_ = WakeCause::none;
     CustomWake custom_wake_ = CustomWake::none;

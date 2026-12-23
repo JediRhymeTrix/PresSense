@@ -420,11 +420,17 @@ public:
         return local && enumerated && !clone && all_outputs_selected(active, selected);
     }
     bool saver_running() const override { return saver; }
+    bool saver_close_eligible(std::span<const std::string> selected) const override {
+        ++preflights;
+        return saver && trusted && !secure && unique && unlocked && supports_wake(selected);
+    }
+    bool trusted = true, secure = false, unique = true;
+    mutable unsigned preflights = 0;
     void start_system_saver(std::span<const std::string> selected) override {
         if (supports_wake(selected) && !saver) { events += 'A'; saver = true; }
     }
     void close_system_saver(std::span<const std::string> selected) override {
-        if (supports_wake(selected) && saver) { events += 'C'; saver = false; }
+        if (supports_wake(selected) && saver && trusted && !secure && unique && unlocked) { events += 'C'; saver = false; }
     }
     bool saver = false;
     mutable unsigned scope_checks = 0;
@@ -960,6 +966,49 @@ void custom_camera() {
 
 // Each seed has five independently replayable episodes with fake time. Print the
 // shortest failing episode (seed + epoch) rather than any sensor payload.
+void saver_camera_privacy() {
+    auto cfg = custom_config(false, true);
+    cfg.away_action = AwayAction::system_screensaver;
+    for (int reason : {1, 2, 3, 0, 4}) {
+        CustomBench os;
+        os.saver = reason != 0;
+        os.trusted = reason != 1;
+        os.secure = reason == 2;
+        os.unique = reason != 3;
+        FakeCamera camera;
+        DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk", &camera);
+        desk.session_display(SessionDisplay::on);
+        for (Millis t = 0; t <= 500; t += 100) desk.observe(t, occupied());
+        check(camera.starts == (reason == 4 ? 1u : 0u));
+        check(os.preflights == (reason == 0 ? 0u : 1u) && os.events.empty());
+        if (reason == 4) {
+            os.secure = true; // Eligibility cannot authorize later dispatch.
+            camera.result = CameraResult::person;
+            desk.tick(501);
+            check(!camera.open && os.events.empty());
+        }
+        os.saver = false;
+        desk.observe(600, occupied());
+        os.saver = true;
+        os.trusted = os.unique = true;
+        os.secure = false;
+        desk.observe(1700, occupied());
+        desk.observe(1800, occupied());
+        check(os.preflights == (reason == 0 ? 1u : 2u));
+    }
+    CustomBench os;
+    os.saver = os.secure = true;
+    FakeCamera camera;
+    DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk", &camera);
+    desk.session_display(SessionDisplay::off);
+    desk.observe(0, occupied());
+    desk.observe(80, occupied());
+    check(camera.open && os.preflights == 0); // Independent power wake still has a purpose.
+    camera.result = CameraResult::person;
+    desk.tick(81);
+    check(os.events == "W" && !camera.open);
+}
+
 void system_saver_transitions() {
     auto cfg = custom_config();
     cfg.away_action = AwayAction::system_screensaver;
@@ -1434,6 +1483,7 @@ int main(int argc, char** argv) {
     independent_power_notifications();
     custom_return_matrix();
     custom_camera();
+    saver_camera_privacy();
     system_saver_transitions();
     custom_sequences();
     software_shade_dismiss_and_rearm();
