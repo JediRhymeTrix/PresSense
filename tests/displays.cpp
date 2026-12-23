@@ -1003,12 +1003,28 @@ void borderline_camera_uses_current_candidate() {
 }
 
 void screensaver_resume_is_owned_by_windows() {
-    check(saver_resume_guidance({true, true, true}, true) == "Windows owns sign-in after normal dismissal.");
-    check(saver_resume_guidance({true, true, false}, false) == "Windows owns sign-in after normal dismissal.");
-    check(saver_resume_guidance({true, true, false}, true) ==
-          "Normal dismissal can return to the desktop while Windows stays unlocked.");
-    check(saver_resume_guidance({true, std::nullopt, false}, true).starts_with("Screen saver state or policy unavailable."));
-    check(saver_resume_guidance({false, false, false}, true) == "Windows screen saving is disabled.");
+    using Result = SaverDisposition;
+    const std::array<std::optional<bool>, 3> states{std::nullopt, false, true};
+    for (auto enabled : states) for (auto secure : states) for (bool unlocked : {false, true}) {
+        check(saver_disposition({enabled, {}, secure}, unlocked) == Result::unknown);
+        const auto running = saver_disposition({enabled, true, secure}, unlocked);
+        check(running == (unlocked && secure == false ? Result::normal_input : Result::windows_resume));
+        const auto stopped = saver_disposition({enabled, false, secure}, unlocked);
+        check(stopped == (!unlocked ? Result::windows_resume :
+                          enabled == false ? Result::disabled : Result::inactive));
+    }
+
+    // Same observable sequence for an idle launch, an app request, a replacement
+    // saver, or a matching signed executable. No identity inference is possible.
+    const SaverStatus before{true, false, false}, after{true, true, false};
+    check(saver_disposition(before, true) == Result::inactive);
+    check(saver_disposition(after, true) == Result::normal_input);
+    check(saver_resume_guidance(after, true).starts_with("Saver active."));
+    check(saver_disposition(after, false) == Result::windows_resume);
+    check(saver_disposition(after, true) == Result::normal_input);
+    check(saver_disposition({true, true, true}, true) == Result::windows_resume);
+    check(saver_disposition({true, {}, false}, true) == Result::unknown);
+    check(saver_disposition(before, true) == Result::inactive);
 }
 
 void frozen_gate_evidence_equality() {

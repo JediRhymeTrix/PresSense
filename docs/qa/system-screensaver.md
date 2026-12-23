@@ -6,6 +6,28 @@ Use `pressense screensaver-status` on Windows for a read-only snapshot of screen
 
 The automatic option remains unavailable. Native attendance is needed to confirm the documented start/wake behavior for the configured saver, including secure-resume on and off, already running, no saver, an unavailable query, and a failed wake. Keep the ordinary physical input exit available. A native bench can confirm the documented behavior. Automatic dismissal still needs a supported external API that preserves Windows session policy and respects ownership of the running saver.
 
+## Why the close request is blocked
+
+[Archived KB 140723](https://www.betaarchive.com/wiki/index.php/Microsoft_KB_Archive/140723) describes an NT-era desktop enumeration technique. It does not establish ownership of the running saver. PresSense never opens a saver desktop or sends a close message to another application's window.
+
+Consider two indistinguishable cases. PresSense observes no saver and requests start. Windows then starts the expected signed built-in saver either because of this request or because the idle timeout expired concurrently. A single new process, expected path, creation time and one matching window are consistent with both histories. [SC_SCREENSAVE](https://learn.microsoft.com/windows/win32/menurc/wm-syscommand) returns no documented instance receipt. SPI reports station-wide state. [GetWindowThreadProcessId](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getwindowthreadprocessid) identifies a window creator, not which request caused launch. [IsWindow](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-iswindow) warns of handle reuse. No final check binds ownership, policy and window identity atomically to [WM_CLOSE](https://learn.microsoft.com/windows/win32/winmsg/wm-close), which the recipient can decline.
+
+**Decision.** No external close path exists in this candidate. Even the favorable unlocked, nonsecure case requires ordinary user input. No settings or authentication changes. Any independently authorized display wake remains subject to the existing scope checks. The status command never requests one. Running=false means only that Windows reported no saver at that instant. A successful command exit indicates query completion, never proof of dismissal.
+
+| Refusal or observation | Expected evidence |
+|---|---|
+| Untrusted or unknown executable, pre-existing or replaced instance, missing or multiple windows, unknown desktop, external launch, even a unique signed match | All excluded before targeting. No process inspection, desktop enumeration or close sender. These cases are indistinguishable to the read-only API. |
+| Secure resume enabled or unknown, remote, locked, inactive or uncertain session | Leave Windows in control. No targeting or authentication interaction. |
+| Running unknown, still active after a power request, or observed inactive | Report unavailable, ordinary input needed, or inactive respectively. No causal claim. |
+
+The native display suite exercises all 54 combinations of the three optional SPI results and the session predicate, plus the favorable before/after sequence and lock/policy changes. These are snapshot tests. They cannot prove desktop identity, signature, physical illumination or native dismissal. The [separate attended start/wake trial](https://github.com/JediRhymeTrix/PresSense/blob/89952ef80e39b5d92415a455901a8bc0f53bf326/tests/windows_saver_trial.cpp) has no authority to close anything and is excluded from this build.
+
+## Alternative design — Custom preview only
+
+Microsoft documents [preview mode](https://learn.microsoft.com/en-us/troubleshoot/windows/win32/screen-saver-command-line) with a child of an application-supplied parent window. A future **Custom visual** could host an explicitly selected, independently verified Microsoft built-in supporting that contract inside an app-owned preview container. Never execute an arbitrary configured path. Require a fixed system image, trusted signature, explicit consent and a bounded, proven cooperative child lifetime. If the preview does not stay embedded or cannot exit reliably when its parent closes, reject that visual. Prefer an in-process PresSense visual where those guarantees are absent. This design is unimplemented and cannot dismiss a real Windows saver.
+
+**Attended gates.** On isolated Windows 11 profiles with existing secure and nonsecure policies, record initial SPI/WTS state, request acceptance, reported running state, actual panel illumination and visible result separately. Check an already active saver, coincident idle launch, ordinary input, session loss and policy uncertainty. Leave sign-in untouched. For preview, verify parent-only rendering, Return, manual escape, pause, host exit and no orphan or input capture. Verify that independent OS idle and lock still work. Even repeated successful observations cannot replace a documented ownership and dismissal contract. Keep System Screensaver disabled.
+
 ## macOS feasibility
 
 Apple Watch Auto Unlock is an opt-in macOS feature for a paired, eligible watch. Apple documents user activity such as pressing a key or opening a laptop lid. Preserve the OS settings and authentication flow. `LAContext` evaluates authentication for an app, and its documented result is returned to that app. No supported API was identified that lets a presence agent request a login-session unlock. See [Apple Watch Auto Unlock](https://support.apple.com/guide/mac-help/unlock-your-mac-with-apple-watch-mchl4f800a42/mac) and [LocalAuthentication](https://developer.apple.com/documentation/LocalAuthentication/LAContext).
