@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cwchar>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -225,6 +226,8 @@ private:
     HANDLE handle_ = INVALID_HANDLE_VALUE;
 };
 
+bool session_unlocked();
+
 class NativePresenceActions final : public ActionBackend, public DisplayPower {
 public:
     explicit NativePresenceActions(HWND window) : window_(window) {}
@@ -246,7 +249,7 @@ public:
     }
     bool supports_software_shade() const override {
         DWORD session = 0;
-        return shade_hotkey_ && !GetSystemMetrics(SM_REMOTESESSION) &&
+        return shade_hotkey_ && !GetSystemMetrics(SM_REMOTESESSION) && session_unlocked() &&
                ProcessIdToSessionId(GetCurrentProcessId(), &session) && session == WTSGetActiveConsoleSessionId();
     }
 
@@ -280,7 +283,7 @@ public:
 
     bool wake_displays() override {
         (void)DefWindowProcW(window_, WM_SYSCOMMAND, SC_MONITORPOWER, static_cast<LPARAM>(-1));
-        // One-shot display activity also works on systems where the command is ignored.
+        // One-shot request only. Acceptance does not confirm panel illumination.
         return SetThreadExecutionState(ES_DISPLAY_REQUIRED) != 0;
     }
 
@@ -534,6 +537,7 @@ struct Control {
     bool reset = false;
     bool reload = false;
     bool feature_reload = false;
+    SessionDisplay display_state = SessionDisplay::unknown;
     bool display_off_seen = false;
     bool display_woke = false;
     bool status = false;
@@ -584,9 +588,13 @@ LRESULT CALLBACK control_proc(HWND window, UINT message, WPARAM wparam, LPARAM l
     case WM_POWERBROADCAST:
         if (wparam == PBT_POWERSETTINGCHANGE && lparam) {
             const auto* event = reinterpret_cast<const POWERBROADCAST_SETTING*>(lparam);
-            if (event->PowerSetting == session_display_status && event->DataLength == sizeof(DWORD)) {
-                if (event->Data[0] == 0) controls->display_off_seen = true;
-                if (event->Data[0] != 0 && controls->display_off_seen) {
+            if (event->PowerSetting == session_display_status) {
+                DWORD state = 0xffffffffu;
+                if (event->DataLength == sizeof(state)) std::memcpy(&state, event->Data, sizeof(state));
+                controls->display_state = state == 0 ? SessionDisplay::off : state == 1 ? SessionDisplay::on :
+                                          state == 2 ? SessionDisplay::dim : SessionDisplay::unknown;
+                if (state == 0) controls->display_off_seen = true;
+                if ((state == 1 || state == 2) && controls->display_off_seen) {
                     controls->display_off_seen = false;
                     controls->display_woke = true;
                 }
@@ -913,8 +921,11 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
             return;
         }
         LASTINPUTINFO input{sizeof(LASTINPUTINFO), 0};
-        if (!GetLastInputInfo(&input) || (shade_input && *shade_input != input.dwTime)) {
+        if (GetLastInputInfo(&input) == FALSE) {
             agent.dismiss_software_shade(GetTickCount64());
+            shade_input.reset();
+        } else if (shade_input && *shade_input != input.dwTime) {
+            agent.escape_software_shade(GetTickCount64());
             shade_input.reset();
         } else {
             shade_input = input.dwTime;
@@ -945,7 +956,8 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
         }
     };
 
-    if (!bridge.enabled()) std::cout << ((!config.wake_route_port.empty() && (monitor_path || group_path) &&
+    if (!bridge.enabled()) std::cout << (config.away_action == AwayAction::software_shade ?
+        "Custom overlay (wake request requires all active displays)" : (!config.wake_route_port.empty() && (monitor_path || group_path) &&
         config.away_action == AwayAction::sleep) ? "Display sleep/wake policy" : "OS idle fallback")
               << ". Ctrl+Alt+F8 calibrate, F9 pause, F10 reload, F11 status. Ctrl+C exits.\n";
     try {
@@ -961,9 +973,16 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 release();
                 return 0;
             }
+            if (controls.changed_display || controls.lock_changed || controls.inactive || controls.suspended) {
+                controls.display_state = SessionDisplay::unknown;
+                controls.display_off_seen = false;
+            }
+            agent.session_display(controls.display_state);
             if (controls.dismiss_shade) {
                 controls.dismiss_shade = false;
-                agent.dismiss_software_shade(GetTickCount64());
+                if (controls.reset || controls.lock_changed || controls.changed_display || controls.removed ||
+                    controls.locked || controls.paused()) agent.dismiss_software_shade(GetTickCount64());
+                else agent.escape_software_shade(GetTickCount64());
             }
             if (controls.removed) {
                 release();
@@ -1066,6 +1085,14 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
             }
             if (!bridge.enabled() && controls.status) {
                 controls.status = false;
+                if (config.away_action == AwayAction::software_shade) {
+                    const auto result = agent.last_custom_wake();
+                    std::cout << "Custom overlay " << (agent.software_shading() ? "active" : "inactive")
+                              << ", last wake: " << (result == CustomWake::already_on ? "session reported lit" :
+                                  result == CustomWake::requested ? "requested, panel unverified" :
+                                  result == CustomWake::failed ? "request failed or unconfirmed" :
+                                  result == CustomWake::suppressed ? "suppressed" : "none") << '\n';
+                }
                 std::cout << name(agent.presence().state()) << " "
                           << name(agent.presence().reason()) << " margin="
                           << agent.presence().margin() << (agent.paused() ? " paused" : "")

@@ -141,6 +141,7 @@ DisplayFleet::DisplayFleet(Config defaults, Display& primary, std::vector<Displa
 
 DisplayFleet::~DisplayFleet() {
     camera_.cancel();
+    if (software_shading()) stop_effect(0);
     wake();
 }
 
@@ -158,6 +159,7 @@ void DisplayFleet::manual_pause(Millis now, bool value) {
 
 void DisplayFleet::controls(Millis now, const Config& config) {
     if (defaults_.camera != config.camera) {
+        if (software_shading()) dismiss_software_shade(now);
         camera_.cancel();
         wake_vetoed_ = false;
     }
@@ -169,7 +171,7 @@ void DisplayFleet::controls(Millis now, const Config& config) {
     if (defaults_.away_action != config.away_action) {
         camera_.cancel();
         stop_effect(now);
-        if (config.away_action == AwayAction::os_idle) display_woke();
+        display_woke(); // Switching policy relinquishes a previous sleep without waking.
     }
     defaults_.camera = config.camera;
     defaults_.power = config.power;
@@ -236,6 +238,7 @@ void DisplayFleet::session_locked(Millis now, bool value) {
         return;
     }
     if (!sleeping_) camera_.cancel();
+    session_display_ = SessionDisplay::unknown;
     stop_effect(now);
     armed_ = false;
     update_actions(now);
@@ -259,8 +262,9 @@ void DisplayFleet::stop_effect(Millis now) {
     for (auto& output : outputs_) output.engine.pre_sleep(now, false);
 }
 
-void DisplayFleet::wake() {
+void DisplayFleet::wake(WakeCause cause) {
     if (!sleeping_) return;
+    wake_cause_ = cause;
     sleeping_ = false;
     wake_vetoed_ = false;
     if (!power_->wake_displays()) fallback_ = backend_failed_ = true;
@@ -285,59 +289,72 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
         return output.engine.presence().state() == State::away;
     });
     const bool return_evidence = has_return_evidence();
+    const bool confirmed = state == State::present || std::any_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
+        return output.engine.presence().state() == State::present;
+    });
+    const bool quiet = all_away && !return_evidence;
     if (defaults_.away_action == AwayAction::software_shade) {
-        if (!primary_.display_ok() || std::any_of(outputs_.begin(), outputs_.end(), [](const auto& output) { return !output.engine.display_ok(); })) {
-            dismiss_software_shade(now);
+        const auto valid = [&] {
+            return primary_.display_ok() && std::all_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
+                return output.engine.display_ok();
+            });
+        };
+        if (backend_failed_ || locked_ || state == State::unknown || !valid()) {
+            camera_.cancel();
+            stop_effect(now);
+            armed_ = wake_vetoed_ = false;
+            if (!valid()) fallback_ = true;
+            return;
+        }
+        if (shade_until_) {
+            if (now >= *shade_until_) {
+                dismiss_software_shade(now);
+                return;
+            }
+            if (!camera_allows_return(now, confirmed, quiet)) return;
+            restore_custom(now, WakeCause::return_confirmed);
+        }
+        if (!quiet) {
+            camera_.cancel();
+            if (confirmed) {
+                armed_ = true;
+                attempted_ = false;
+            }
+            return;
+        }
+        if (!armed_ || attempted_ || selected_.empty()) return;
+        if (!power_->supports_software_shade()) {
+            camera_.cancel();
+            fallback_ = attempted_ = true;
+            return;
+        }
+        const auto decision = check_departure(now);
+        if (decision == CameraDecision::waiting || decision == CameraDecision::hold) return;
+        attempted_ = true;
+        if (decision != CameraDecision::proceed) {
             fallback_ = true;
             return;
         }
-        if (backend_failed_ || locked_ || !all_away || return_evidence) {
-            stop_effect(now);
-            if (!locked_ && state == State::present) {
-                armed_ = true;
-                attempted_ = false;
-            } else if (locked_ || state == State::unknown) {
-                armed_ = false;
-            }
-        } else if (shade_until_ && now >= *shade_until_) {
+        custom_wake_ = CustomWake::none;
+        dark_before_shade_ = session_display_ == SessionDisplay::off;
+        fallback_ = wake_vetoed_ = false;
+        pre_sleep_ = true;
+        shade_until_ = now + 300000;
+        if (outputs_.empty()) primary_.pre_sleep(now, true);
+        for (auto& output : outputs_) output.engine.pre_sleep(now, true);
+        if (!valid()) {
             dismiss_software_shade(now);
-        } else if (armed_ && !attempted_ && !selected_.empty() && power_->supports_software_shade()) {
-            attempted_ = true;
-            pre_sleep_ = true;
-            shade_until_ = now + 300000;
-            if (outputs_.empty()) primary_.pre_sleep(now, true);
-            for (auto& output : outputs_) output.engine.pre_sleep(now, true);
-            if (!primary_.display_ok() || std::any_of(outputs_.begin(), outputs_.end(), [](const auto& output) { return !output.engine.display_ok(); })) {
-                dismiss_software_shade(now);
-                fallback_ = true;
-            }
+            fallback_ = true;
         }
         return;
     }
-    if (sleeping_ && defaults_.camera.master && defaults_.camera.before_wake && state != State::unknown) {
-        const bool confirmed = state == State::present || std::any_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
-            return output.engine.presence().state() == State::present;
-        });
-        if (!confirmed) {
-            camera_.cancel();
-            if (all_away && !return_evidence) wake_vetoed_ = false;
-            return;
-        }
-        if (wake_vetoed_) return;
-        const auto clear_return = [](const Presence& radar) {
-            return radar.state() == State::present && !radar.borderline_gates();
-        };
-        const bool clear_radar = clear_return(presence()) || std::any_of(outputs_.begin(), outputs_.end(), [&](const auto& output) {
-            return clear_return(output.engine.presence());
-        });
-        const auto decision = camera_.check(now, CameraPhase::wake, defaults_.camera, clear_radar);
-        if (decision == CameraDecision::veto_wake) wake_vetoed_ = true;
-        if (decision != CameraDecision::proceed) return;
-    }
+    if (sleeping_ && defaults_.camera.master && defaults_.camera.before_wake && state != State::unknown &&
+        !camera_allows_return(now, confirmed, quiet)) return;
     if (!all_away || return_evidence) {
         camera_.cancel();
         stop_effect(now);
-        wake();
+        wake(state == State::unknown ? WakeCause::recovery :
+             confirmed ? WakeCause::return_confirmed : WakeCause::early_evidence);
         update_actions(now);
         if (state == State::unknown || state == State::present) {
             armed_ = state == State::present && !locked_;
@@ -357,11 +374,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
             fallback_ = defaults_.away_action == AwayAction::sleep;
             return;
         }
-        const bool clear_radar = !presence().borderline_gates() &&
-            std::none_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
-                return output.engine.presence().borderline_gates();
-            });
-        const auto camera = camera_.check(now, CameraPhase::sleep, defaults_.camera, clear_radar);
+        const auto camera = check_departure(now);
         if (camera == CameraDecision::waiting || camera == CameraDecision::hold) return;
         attempted_ = true;
         if (camera == CameraDecision::os_idle) {
@@ -390,8 +403,61 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
     }
 }
 
+CameraDecision DisplayFleet::check_departure(Millis now) {
+    const bool clear = !presence().borderline_gates() &&
+        std::none_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
+            return output.engine.presence().borderline_gates();
+        });
+    return camera_.check(now, CameraPhase::sleep, defaults_.camera, clear);
+}
+
+bool DisplayFleet::camera_allows_return(Millis now, bool confirmed, bool quiet) {
+    if (!confirmed) {
+        camera_.cancel();
+        if (quiet) wake_vetoed_ = false;
+        return false;
+    }
+    if (wake_vetoed_) return false;
+    const auto clear = [](const Presence& radar) {
+        return radar.state() == State::present && !radar.borderline_gates();
+    };
+    const bool strong = clear(presence()) || std::any_of(outputs_.begin(), outputs_.end(), [&](const auto& output) {
+        return clear(output.engine.presence());
+    });
+    const auto result = camera_.check(now, CameraPhase::wake, defaults_.camera, strong);
+    if (result == CameraDecision::veto_wake) wake_vetoed_ = true;
+    return result == CameraDecision::proceed;
+}
+
+void DisplayFleet::restore_custom(Millis now, WakeCause cause) {
+    if (!software_shading()) {
+        if (cause == WakeCause::manual && defaults_.away_action == AwayAction::software_shade &&
+            camera_.active()) {
+            camera_.cancel();
+            armed_ = false;
+            attempted_ = true;
+        }
+        return;
+    }
+    const bool expired = now >= *shade_until_ || !presence().deadline() || now >= *presence().deadline();
+    dismiss_software_shade(now); // Consume ownership before any fallible native request.
+    if (session_display_ == SessionDisplay::on || session_display_ == SessionDisplay::dim) {
+        custom_wake_ = CustomWake::already_on;
+    } else if (expired || locked_ || paused() || dark_before_shade_ || !power_->healthy() ||
+               !power_->supports_software_shade() || !power_->supports_sleep(selected_)) {
+        // Session-wide power requires the same active-console/all-output scope as sleep.
+        custom_wake_ = CustomWake::suppressed;
+    } else {
+        wake_cause_ = cause;
+        custom_wake_ = power_->wake_displays() ? CustomWake::requested : CustomWake::failed;
+        if (custom_wake_ == CustomWake::failed) fallback_ = true;
+    }
+}
+
 void DisplayFleet::dismiss_software_shade(Millis now) {
     if (!software_shading()) return;
+    camera_.cancel();
+    wake_vetoed_ = false;
     stop_effect(now);
     armed_ = false;
     attempted_ = true;

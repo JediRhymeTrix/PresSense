@@ -69,6 +69,7 @@ public:
     bool supports_sleep(std::span<const std::string> selected) const override {
         return selected.size() == 1 && selected.front() == "replay";
     }
+    bool supports_software_shade() const override { return true; }
     bool sleep_displays() override {
         std::cout << now_ << " simulated-display-sleep\n";
         return true;

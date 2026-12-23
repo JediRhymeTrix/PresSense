@@ -18,6 +18,10 @@ struct DisplayBinding {
 std::vector<DisplayBinding> read_display_groups(const std::filesystem::path& path);
 Config display_config(const DisplayBinding& binding, Config defaults, bool force_reduced_motion);
 
+enum class SessionDisplay { unknown, on, dim, off };
+enum class WakeCause { none, return_confirmed, early_evidence, recovery, manual };
+enum class CustomWake { none, already_on, suppressed, requested, failed };
+
 class DisplayPower {
 public:
     virtual ~DisplayPower() = default;
@@ -52,6 +56,10 @@ public:
     void pause(Millis now, bool value);
     void session_locked(Millis now, bool value);
     void display_woke();
+    void session_display(SessionDisplay status) { session_display_ = status; }
+    CustomWake last_custom_wake() const { return custom_wake_; }
+    void escape_software_shade(Millis now) { restore_custom(now, WakeCause::manual); }
+    WakeCause last_wake_cause() const { return wake_cause_; }
     void manual_pause(Millis now, bool value);
     void controls(Millis now, const Config& config);
     std::optional<Millis> deadline() const;
@@ -71,7 +79,10 @@ private:
     bool update_actions(Millis now);
     void update_power(Millis now, bool just_locked = false);
     void stop_effect(Millis now);
-    void wake();
+    void wake(WakeCause cause = WakeCause::recovery);
+    void restore_custom(Millis now, WakeCause cause);
+    bool camera_allows_return(Millis now, bool confirmed, bool quiet);
+    CameraDecision check_departure(Millis now);
     bool sleep_eligible() const;
     bool has_return_evidence() const;
     std::optional<CameraPhase> capturing_phase() const { return camera_.capturing_phase(); }
@@ -92,6 +103,10 @@ private:
     bool wake_vetoed_ = false;
     bool fallback_ = false;
     bool backend_failed_ = false;
+    SessionDisplay session_display_ = SessionDisplay::unknown;
+    WakeCause wake_cause_ = WakeCause::none;
+    CustomWake custom_wake_ = CustomWake::none;
+    bool dark_before_shade_ = false;
     std::optional<Millis> shade_until_;
 };
 

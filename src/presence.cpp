@@ -405,7 +405,9 @@ void Agent::render(Millis now) {
         const bool play = pre_sleep_ && state == State::away && !presence_.has_return_evidence() &&
                           !config_.reduced_motion && config_.animation != Animation::instant && config_.fade_ms;
         const bool shade = config_.away_action == AwayAction::software_shade;
-        const bool away = pre_sleep_ && state == State::away && !presence_.has_return_evidence();
+        // Custom is owned by DisplayFleet until a qualified return, escape or cleanup.
+        // A provisional radar hit must not expose the desktop during verification.
+        const bool away = pre_sleep_ && state != State::unknown;
         const int intensity = config_.target == Target::distance && distance_target_ > 0 ? distance_target_ : config_.opacity;
         target = shade ? (away ? (config_.shade_blank ? 100 : intensity) : 0) : (play ? intensity : 0);
     }

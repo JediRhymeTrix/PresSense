@@ -28,8 +28,14 @@ The current power requests cover the desktop session. DDC/CI is read-only on Win
 
 ## Software dim or blank on Windows
 
-Choose **Settings → Display → Software dim / blank**, select one display or a group, and save. The overlay covers ordinary desktop apps on verified SDR outputs while Windows retains its idle and lock policies. The software shade never issues a display power or DDC command. It cannot cover the Windows secure desktop or guarantee coverage of protected or exclusive surfaces.
+Choose **Settings → Display → Custom**, select one display or a group, and save. The overlay covers ordinary desktop apps on verified SDR outputs while Windows retains its idle and lock policies. Custom never commands standby, DDC or lock. Windows can independently turn the displays off. It cannot cover the Windows secure desktop or guarantee coverage of protected or exclusive surfaces.
 
 Choose whether any keyboard or mouse activity dismisses the shade. The emergency **Ctrl+Alt+Shift+F12** shortcut is always required to enable shading. If Windows cannot reserve it, PresSense leaves displays clear. Manual dismissal, stale data, disconnect, pause, session lock, output change and the five-minute watchdog clear the shade. After dismissal PresSense waits for a fresh present-to-away cycle. **Simulate software shade** exercises dismissal inside the settings window.
+
+On confirmed Return or manual escape the shade clears first. When all active displays are selected, Windows may receive one session-wide display-on request if power is off or unknown. A dimmed or lit session needs no request. A screen already reported off before shading, a changed or ambiguous selection, and cleanup alone do not authorize wake. Windows [session display notifications](https://learn.microsoft.com/windows/win32/power/power-setting-guids) do not identify who turned a screen off. Pause before intentionally turning off a screen during shading. A request cannot guarantee illumination, dismiss a Windows saver or unlock the session. Use ordinary input if needed.
+
+Optional camera checks apply before shading and on confirmed Return. A person can veto shading. A clear no-person result blocks automatic restoration until fresh absence and return, manual escape or safety cleanup. Missing evidence follows clear radar or holds the current state on borderline readings. Manual escape never waits for the camera.
+
+**Try in simulation.** With simulated devices, explore Custom blanking and get back to the normal preview using the keyboard. Check whether the preview explains what happens if Windows turns off the screen on its own. Record anything confusing. The miniature preview cannot test Windows power, global shortcuts or lock behavior.
 
 The new mode is opt-in. Other modes preserve their saved sleep, lock and presence policies.

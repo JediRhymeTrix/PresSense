@@ -2765,7 +2765,7 @@ impl Desktop {
             ui.add_enabled(saver.automatic(), egui::Button::new("System Screensaver"))
                 .on_disabled_hover_text("Requires a verified native screensaver provider for this platform.");
             muted(ui, if saver.fallback("system_screensaver") == "software_shade" {
-                "System Screensaver · Windows supports start and display wake. Dismiss with normal input. Windows handles sign-in."
+                "System Screensaver · Unavailable. Display wake can leave the saver active. Windows handles sign-in."
             } else {
                 "System Screensaver · No verified app-controlled provider on this platform."
             });
@@ -2773,6 +2773,7 @@ impl Desktop {
             let away = policy == "sleep";
             if policy == "software_shade" {
                 muted(ui, "Shades selected, supported SDR displays over ordinary desktop apps. Windows still handles its idle and lock policies.");
+                muted(ui, "Return or escape clears the shade. If Windows turned displays off, a wake request requires all active displays selected. Sign-in stays with Windows.");
                 let mut blank = self.profile.value("shade_blank") == "true";
                 if ui.checkbox(&mut blank, "Blank instead of dimming").changed() { self.profile.set("shade_blank", blank); }
                 let mut dismiss = self.profile.value("shade_dismiss_input") != "false";
