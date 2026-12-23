@@ -4,6 +4,7 @@
 #include "monitor_input.hpp"
 #include "calibration.hpp"
 #include "session.hpp"
+#include "saver_status.hpp"
 #include "recording.hpp"
 
 #include <windows.h>
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cwchar>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -741,7 +743,9 @@ int monitor_input(const char* monitor_path, const char* requested, bool cycle) {
         if (current) report << "Current input: " << (*current < 16 ? "0" : "") << *current;
         else {
             report << "Switch blocked. ";
-            if (received) report << "Invalid current input 0x" << raw_input << ". Do not shorten this value.";
+            if (received) report << "Invalid current input 0x" << std::uppercase << std::setfill('0')
+                                 << std::setw(4) << raw_input << std::nouppercase
+                                 << ". Use the monitor controls to switch inputs. When available, compare read-only scans on separate inputs.";
             else report << "DDC/CI returned no current input. Check the connection.";
         }
         report << "\nAdvertised VCP 0x60 values:";
@@ -1140,4 +1144,25 @@ int record_serial(const char* port) {
     serial.reset();
     run.recording.finish(run.now());
     return 0;
+}
+
+int screensaver_status() {
+    const auto query = [](UINT action) -> std::optional<bool> {
+        BOOL value = FALSE;
+        if (!SystemParametersInfoW(action, 0, &value, 0)) return std::nullopt;
+        return value != FALSE;
+    };
+    const SaverStatus status{
+        query(SPI_GETSCREENSAVEACTIVE), query(SPI_GETSCREENSAVERRUNNING),
+        query(SPI_GETSCREENSAVESECURE),
+    };
+    const auto report = [](std::optional<bool> state) {
+        return state ? (*state ? "yes" : "no") : "unknown";
+    };
+    std::cout << "Screen saving enabled: " << report(status.enabled)
+              << "\nSaver running: " << report(status.running)
+              << "\nSecure resume: " << report(status.secure_resume)
+              << '\n' << saver_resume_guidance(status, session_unlocked())
+              << "\nAutomatic saver dismissal: unavailable.\n";
+    return status.enabled && status.running && status.secure_resume ? 0 : 1;
 }

@@ -371,11 +371,11 @@ pub struct Desktop {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SaverCapability { Unavailable, StartOnly, StartAndOwnedStop }
+enum SaverCapability { Unavailable, StartAndWakeOnly, StartAndOwnedStop }
 
 impl SaverCapability {
     fn for_platform() -> Self {
-        if cfg!(windows) { Self::StartOnly } else { Self::Unavailable }
+        if cfg!(windows) { Self::StartAndWakeOnly } else { Self::Unavailable }
     }
 
     fn automatic(self) -> bool {
@@ -2412,7 +2412,7 @@ impl Desktop {
             ui.add_enabled(saver.automatic(), egui::Button::new("System Screensaver"))
                 .on_disabled_hover_text("Requires a verified native screensaver provider for this platform.");
             muted(ui, if saver.fallback("system_screensaver") == "software_shade" {
-                "System Screensaver · Windows documents start only. Use Custom for dimming or blanking with automatic restore."
+                "System Screensaver · Windows supports start and display wake. Dismiss with normal input. Windows handles sign-in."
             } else {
                 "System Screensaver · No verified app-controlled provider on this platform."
             });
@@ -3794,7 +3794,7 @@ mod profile_tests {
 
     #[test]
     fn screensaver_capabilities_keep_custom_serialized_key() {
-        for capability in [SaverCapability::Unavailable, SaverCapability::StartOnly] {
+        for capability in [SaverCapability::Unavailable, SaverCapability::StartAndWakeOnly] {
             assert!(!capability.automatic());
             assert_eq!(capability.fallback("software_shade"), "software_shade");
             assert_ne!(capability.fallback("system_screensaver"), "system_screensaver");

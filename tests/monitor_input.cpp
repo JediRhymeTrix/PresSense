@@ -77,6 +77,7 @@ int main() {
     for (auto bad : {0u, 0x12u, 0x0f0fu}) {
         if (cycle(order, bad, bad, 0) != InputSwitch::unavailable || writes) return 16;
     }
+    if (cycle(order, 17, 0x0f0f, 15) != InputSwitch::unavailable || writes || reads != 2) return 21;
     if (cycle(order, 17, 27, 15) != InputSwitch::unavailable || writes) return 17;
     if (cycle({17, 18}, 17, 17, 18) != InputSwitch::unavailable || reads || writes) return 18;
     if (cycle(order, 17, 17, 15, false) != InputSwitch::failed || writes || reads != 2) return 19;

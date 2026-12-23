@@ -24,6 +24,7 @@ int monitors();
 int monitor_timings();
 #endif
 #ifdef _WIN32
+int screensaver_status();
 int probe_monitor(const char* monitor);
 int monitor_input(const char* monitor, const char* requested, bool cycle = false);
 #endif
@@ -205,6 +206,7 @@ void usage() {
 #ifdef _WIN32
         "  pressense monitors\n"
         "  pressense monitor-timings (read-only configured target refresh)\n"
+        "  pressense screensaver-status (read-only Windows settings)\n"
         "  pressense probe MONITOR_PATH\n"
         "  pressense monitor-inputs MONITOR_PATH\n"
         "  pressense monitor-input MONITOR_PATH HEX_CODE\n"
@@ -331,6 +333,7 @@ int main(int argc, char** argv) {
 #if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
 #ifdef _WIN32
         if (argc == 2 && argv[1] == "monitor-timings"sv) return monitor_timings();
+        if (argc == 2 && argv[1] == "screensaver-status"sv) return screensaver_status();
 #endif
         if (argc == 3 && argv[1] == "record"sv) return record_serial(argv[2]);
         if (argc == 2 && argv[1] == "monitors"sv) return monitors();

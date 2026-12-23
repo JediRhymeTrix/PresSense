@@ -1,3 +1,4 @@
+#include "saver_status.hpp"
 #include "display_groups.hpp"
 #include "session.hpp"
 
@@ -644,6 +645,15 @@ void borderline_camera_uses_current_candidate() {
     check(!camera.open);
 }
 
+void screensaver_resume_is_owned_by_windows() {
+    check(saver_resume_guidance({true, true, true}, true) == "Windows owns sign-in after normal dismissal.");
+    check(saver_resume_guidance({true, true, false}, false) == "Windows owns sign-in after normal dismissal.");
+    check(saver_resume_guidance({true, true, false}, true) ==
+          "Normal dismissal can return to the desktop while Windows stays unlocked.");
+    check(saver_resume_guidance({true, std::nullopt, false}, true).starts_with("Screen saver state or policy unavailable."));
+    check(saver_resume_guidance({false, false, false}, true) == "Windows screen saving is disabled.");
+}
+
 void frozen_gate_evidence_equality() {
     Config config;
     config.motion = {14};
@@ -722,6 +732,7 @@ int main(int argc, char** argv) {
     camera_wake_cannot_trap();
     camera_clear_vetoes_repeated_source_presence();
     borderline_camera_uses_current_candidate();
+    screensaver_resume_is_owned_by_windows();
     frozen_gate_evidence_equality();
     camera_radar_evidence_matrix();
     camera_failures_and_independent_switches();

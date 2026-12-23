@@ -22,6 +22,31 @@ struct Chord {
     key: u8,
 }
 
+const PUNCTUATION: &[u8] = b"`~-=+[],.;'/\\";
+const TAB: u8 = 9;
+
+fn named_key(part: &str) -> Option<u8> {
+    Some(match part {
+        "TAB" => TAB, "BACKTICK" | "BACKQUOTE" | "GRAVE" => b'`', "TILDE" => b'~',
+        "MINUS" => b'-', "EQUALS" => b'=', "PLUS" => b'+', "OPENBRACKET" => b'[',
+        "CLOSEBRACKET" => b']', "COMMA" => b',', "PERIOD" => b'.', "SEMICOLON" => b';',
+        "QUOTE" => b'\'', "SLASH" => b'/', "BACKSLASH" => b'\\',
+        _ => match part.as_bytes() {
+            [code] if code.is_ascii_alphanumeric() || PUNCTUATION.contains(code) => *code,
+            _ => part.strip_prefix('F')?.parse::<u8>().ok().filter(|n| (1..=12).contains(n))? + 111,
+        },
+    })
+}
+
+#[cfg(any(windows, test))]
+fn windows_layout_mapping(scan: i16, modifiers: u32) -> Option<(u32, u32)> {
+    if scan == -1 || (scan as u16 >> 8) & !1 != 0 {
+        // Avoid binding AltGr/dead-key sequences as ordinary Ctrl+Alt shortcuts.
+        return None;
+    }
+    Some((modifiers | (u32::from(scan as u16 >> 8) << 2), u32::from(scan as u8)))
+}
+
 impl Chord {
     fn parse(value: &str) -> Result<Self, &'static str> {
         let mut bits = 0;
@@ -33,16 +58,7 @@ impl Chord {
                 "SHIFT" => 4,
                 "CMD" | "COMMAND" | "SUPER" | "WIN" => 8,
                 _ => {
-                    let bytes = part.as_bytes();
-                    let code = match bytes {
-                        [c] if c.is_ascii_alphanumeric() => *c,
-                        _ => part
-                            .strip_prefix('F')
-                            .and_then(|num| num.parse::<u8>().ok())
-                            .filter(|num| (1..=12).contains(num))
-                            .map(|num| 111 + num)
-                            .ok_or("Use one letter, digit or F1–F12 as the key.")?,
-                    };
+                    let code = named_key(part).ok_or("Unsupported key for a global shortcut.")?;
                     if key.replace(code).is_some() {
                         return Err("Enter exactly one key.");
                     }
@@ -54,13 +70,16 @@ impl Chord {
             }
             bits |= bit;
         }
-        if bits & 11 == 0 || (bits == 8 && matches!(key, Some(b'Q' | b'L' | b'W'))) {
-            return Err("Use Ctrl, Alt or Command and choose a shortcut outside reserved system combinations.");
+        let key = key.ok_or("Enter a key after the modifiers.")?;
+        if bits == 0 || (bits == 4 && key != TAB) {
+            return Err("Use a non-Shift modifier for this key, or use Shift+Tab.");
         }
-        Ok(Self {
-            bits,
-            key: key.ok_or("Enter a key after the modifiers.")?,
-        })
+        if (bits == 8 && matches!(key, b'Q' | b'L' | b'W' | TAB)) ||
+            (bits & 1 != 0 && key == TAB)
+        {
+            return Err("Reserved system shortcut.");
+        }
+        Ok(Self { bits, key })
     }
 }
 
@@ -92,6 +111,7 @@ impl Recorder {
                 egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
                 _ => None,
             })) {
+                ui.input_mut(|input| { input.consume_key(mods, key); });
                 if key == egui::Key::Escape {
                     self.cancel();
                 } else {
@@ -112,8 +132,8 @@ impl Recorder {
         }
         if self.active == Some(action) {
             ui.label(if cfg!(windows) {
-                "Listening. Use Ctrl or Alt with a letter, digit or F1-F12. Esc cancels. Windows key capture unavailable."
-            } else { "Listening. Use Command, Control or Option with a letter, digit or F1-F12. Esc cancels." });
+                "Listening. Try Shift+Tab or Ctrl/Alt with a letter, digit, punctuation or function key. Esc cancels."
+            } else { "Listening. Try Shift+Tab or a modified letter, digit, punctuation or function key. Esc cancels." });
             if let Some(reason) = self.error { ui.colored_label(egui::Color32::YELLOW, reason); }
         }
         if !value.is_empty() {
@@ -164,6 +184,26 @@ fn pointer_capture_tracks_the_selected_row() {
     assert_eq!(values, ["", "Ctrl+Alt+F9"]);
 }
 
+#[test]
+fn recorder_accepts_shift_tab_and_escape_discards_a_draft() {
+    use egui::{Event, Key, Modifiers};
+    let ctx = egui::Context::default();
+    let mut recorder = Recorder { active: Some("pause"), error: None };
+    let mut value = String::new();
+    for (key, modifiers) in [(Key::Tab, Modifiers::SHIFT), (Key::Escape, Modifiers::NONE)] {
+        recorder.active = Some("pause");
+        let mut input = egui::RawInput::default();
+        input.events.push(Event::Key {
+            key, physical_key: Some(key), pressed: true, repeat: false, modifiers,
+        });
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| recorder.capture(ui, "pause", &mut value));
+        });
+        assert_eq!(value, "Shift+Tab");
+        assert!(recorder.active.is_none());
+    }
+}
+
 pub fn supported(index: usize) -> bool {
     crate::platform::SUPPORTED && index < FEATURES.len()
 }
@@ -205,6 +245,14 @@ pub fn validate(values: &BTreeMap<String, String>) -> Result<(), String> {
     validate_impl(values, true).map(|_| ())
 }
 
+fn activation(id: usize, input_epoch: u64) -> Action {
+    if id < FEATURES.len() {
+        Action::Shortcut(id)
+    } else {
+        Action::Input(input_epoch, id - FEATURES.len())
+    }
+}
+
 pub struct Shortcuts {
     _native: native::Registered,
 }
@@ -223,12 +271,7 @@ impl Shortcuts {
         }
         let repaint = ctx.clone();
         native::Registered::new(&bindings, move |id| {
-            let action = if id < FEATURES.len() {
-                Action::Shortcut(id)
-            } else {
-                Action::Input(input_epoch, id - FEATURES.len())
-            };
-            route.dispatch(&repaint, &output, action);
+            route.dispatch(&repaint, &output, activation(id, input_epoch));
         })
         .map(|native| Some(Self { _native: native }))
     }
@@ -250,7 +293,7 @@ mod native {
 
 #[cfg(windows)]
 mod native {
-    use super::{action_item, Chord};
+    use super::{action_item, windows_layout_mapping, Chord, PUNCTUATION};
     use std::{ffi::c_void, ptr, sync::mpsc, thread};
 
     #[repr(C)]
@@ -267,6 +310,8 @@ mod native {
     const HOTKEY: u32 = 0x0312;
     #[link(name = "user32")]
     extern "system" {
+        fn GetKeyboardLayout(thread: u32) -> isize;
+        fn VkKeyScanExW(ch: u16, layout: isize) -> i16;
         fn RegisterHotKey(window: *mut c_void, id: i32, mods: u32, key: u32) -> i32;
         fn UnregisterHotKey(window: *mut c_void, id: i32) -> i32;
         fn PeekMessageW(
@@ -282,6 +327,7 @@ mod native {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentThreadId() -> u32;
+        fn GetLastError() -> u32;
     }
 
     pub struct Registered(u32, Option<thread::JoinHandle<()>>);
@@ -291,7 +337,25 @@ mod native {
             publish: impl Fn(usize) + Send + 'static,
         ) -> Result<Self, String> {
             let (send, receive) = mpsc::sync_channel(1);
-            let bindings = bindings.to_vec();
+            let layout = unsafe { GetKeyboardLayout(0) };
+            let mut mapped = Vec::new();
+            for &(index, chord) in bindings {
+                let title = action_item(index).1;
+                if chord.bits & 8 != 0 || chord.key == 123 {
+                    return Err(format!("{title}: reserved by Windows."));
+                }
+                let binding = if PUNCTUATION.contains(&chord.key) {
+                    let scan = unsafe { VkKeyScanExW(u16::from(chord.key), layout) };
+                    windows_layout_mapping(scan, chord.bits)
+                        .ok_or_else(|| format!("{title}: unsupported key on the active keyboard layout."))?
+                } else {
+                    (chord.bits, u32::from(chord.key))
+                };
+                if mapped.iter().any(|&(_, previous)| previous == binding) {
+                    return Err(format!("{title}: conflicts with another shortcut on this keyboard layout."));
+                }
+                mapped.push((index, binding));
+            }
             let thread = thread::Builder::new()
                 .name("pressense-hotkeys".into())
                 .spawn(move || unsafe {
@@ -299,18 +363,22 @@ mod native {
                     let mut msg: Message = std::mem::zeroed();
                     PeekMessageW(&mut msg, window, 0, 0, 0);
                     let mut registered = Vec::new();
-                    for (index, chord) in bindings {
+                    for (index, (mods, key)) in mapped {
                         if RegisterHotKey(
                             window,
                             index as i32,
-                            chord.bits | 0x4000,
-                            u32::from(chord.key),
+                            mods | 0x4000,
+                            key,
                         ) == 0
                         {
-                            let _ = send.send(Err(format!(
-                                "Windows could not register {}. Choose an unused combination.",
-                                action_item(index).1
-                            )));
+                            let error = GetLastError();
+                            let title = action_item(index).1;
+                            let message = if error == 1409 {
+                                format!("{title}: shortcut is already occupied.")
+                            } else {
+                                format!("{title}: Windows refused registration (error {error}).")
+                            };
+                            let _ = send.send(Err(message));
                             for id in registered {
                                 UnregisterHotKey(window, id);
                             }
@@ -347,7 +415,7 @@ mod native {
 
 #[cfg(target_os = "macos")]
 mod native {
-    use super::{action_item, Chord, ACTION_COUNT};
+    use super::{action_item, Chord, ACTION_COUNT, TAB};
     use std::{ffi::c_void, ptr};
 
     type CarbonRef = *mut c_void;
@@ -407,6 +475,9 @@ mod native {
         u32::from(match key {
             b'A'..=b'Z' => LETTERS[usize::from(key - b'A')],
             b'0'..=b'9' => DIGITS[usize::from(key - b'0')],
+            TAB => 48,
+            b'`' | b'~' => 50, b'-' => 27, b'=' | b'+' => 24, b'[' => 33, b']' => 30,
+            b',' => 43, b'.' => 47, b';' => 41, b'\'' => 39, b'/' => 44, b'\\' => 42,
             _ => FUNCTIONS[usize::from(key - 112)],
         })
     }
@@ -466,7 +537,7 @@ mod native {
                     return Err("macOS could not install the global shortcut handler.".into());
                 }
                 for &(index, chord) in bindings {
-                    let bits = chord.bits;
+                    let bits = chord.bits | if matches!(chord.key, b'~' | b'+') { 4 } else { 0 };
                     let modifiers = ((bits & 1) << 11)
                         | ((bits & 2) << 11)
                         | ((bits & 4) << 7)
@@ -476,19 +547,21 @@ mod native {
                         index: index as u32,
                     };
                     let mut native = ptr::null_mut();
-                    if RegisterEventHotKey(
+                    let status = RegisterEventHotKey(
                         hardware_key(chord.key),
                         modifiers,
                         id,
                         target,
                         1,
                         &mut native,
-                    ) != 0
-                    {
-                        return Err(format!(
-                            "macOS could not register {}. Choose an unused combination.",
-                            action_item(index).1
-                        ));
+                    );
+                    if status != 0 {
+                        let title = action_item(index).1;
+                        return Err(if status == -9878 {
+                            format!("{title}: shortcut is already occupied.")
+                        } else {
+                            format!("{title}: macOS refused registration (error {status}).")
+                        });
                     }
                     registered.keys.push(native);
                 }
@@ -514,6 +587,34 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extended_chords_preserve_explicit_and_layout_required_modifiers() {
+        assert_eq!(Chord::parse("Shift+Tab"), Ok(Chord { bits: 4, key: TAB }));
+        assert_eq!(Chord::parse("Ctrl+Backtick"), Chord::parse("control+`"));
+        assert_eq!(Chord::parse("Alt+Tilde").unwrap().key, b'~');
+        assert_eq!(Chord::parse("Ctrl+Plus").unwrap().key, b'+');
+        assert!(Chord::parse("Alt+Tab").unwrap_err().contains("Reserved"));
+        assert!(Chord::parse("Ctrl+Unknown").unwrap_err().contains("Unsupported"));
+        assert!(Chord::parse("Shift+Backtick").is_err());
+        assert_eq!(windows_layout_mapping(0x01c0, 2), Some((6, 0xc0)));
+        assert_eq!(windows_layout_mapping(0x06c0, 2), None);
+        assert_eq!(windows_layout_mapping(-1, 2), None);
+    }
+
+    #[test]
+    fn extended_shortcuts_round_trip_to_their_actions() {
+        let values = BTreeMap::from([
+            ("pause".to_owned(), "Shift+Tab".to_owned()),
+            ("input_1".to_owned(), "Ctrl+Backtick".to_owned()),
+        ]);
+        let encoded = serde_json::to_string(&values).unwrap();
+        let decoded = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(values, decoded);
+        let bindings = validate_impl(&decoded, false).unwrap();
+        assert!(matches!(activation(bindings[0].0, 42), Action::Shortcut(0)));
+        assert!(matches!(activation(bindings[1].0, 42), Action::Input(42, 0)));
+    }
 
     #[test]
     fn validates_optional_and_conflicting_shortcuts() {

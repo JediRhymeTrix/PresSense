@@ -392,7 +392,7 @@ fn discovery_keeps_identity_and_distinguishes_hints_from_readback() {
     assert_eq!(monitors(row)[0].1, r"\\?\DISPLAY#A");
     assert!(monitors(&format!("{row}\n{row}")).is_empty());
     assert!(monitors(&row.replace("SDR", "SDR  cloned")).is_empty());
-    let report = "Switch blocked. Invalid current input 0xf0f.\nAdvertised VCP 0x60 values: 0f 11 12 1b";
+    let report = "Switch blocked. Invalid current input 0x0F0F. Use the monitor controls to switch inputs. When available, compare read-only scans on separate inputs.\nAdvertised VCP 0x60 values: 0f 11 12 1b";
     assert_eq!(choices(report, true)[3].0, "Possible USB-C (1B)");
     assert!(choices(&format!("{report} 0F"), true).is_empty());
     assert!(choices(&format!("{report} 0f0f"), true).is_empty());

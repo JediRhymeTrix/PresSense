@@ -12,11 +12,11 @@ PresSense can save up to six named input targets on each host. Each target is on
 
 With no saved targets, choose **Switch monitor input > Set up monitor inputs...** in the tray or menu bar. Only saved, labeled targets provide switch actions. No shortcut is required.
 
-If the current VCP value is unavailable, zero or wider than one byte, PresSense reports the advertised codes but blocks the switch. For example, a raw `0x0F0F` does not establish that the current input is `0F`. Do not truncate it or assume a connector mapping.
+If the current VCP value is unavailable, zero or wider than one byte, PresSense reports the advertised codes but blocks the switch. For example, a raw `0x0F0F` does not establish that the current input is `0F`. Windows returns the full value through `GetVCPFeatureAndVCPFeatureReply`. PresSense preserves it and blocks writes. Use the monitor controls to switch manually. When available, collect separate read-only scans on distinct known inputs with the same firmware and link path. [Microsoft VCP readback](https://learn.microsoft.com/en-us/windows/win32/api/lowlevelmonitorconfigurationapi/nf-lowlevelmonitorconfigurationapi-getvcpfeatureandvcpfeaturereply)
 
 1. In **Monitors** (or **Settings > Monitor inputs** in alpha.13), choose a target slot. On Windows select **Refresh monitors**, choose your monitor, then **Scan inputs (read only)**. On macOS select **Refresh Shortcuts**.
 2. Choose a destination. Verify the suggested label against the physical connection and edit it if needed. Existing custom labels are preserved.
-3. Optionally select **Record shortcut**, press a combination and check the draft. Esc cancels. Windows key capture is unavailable. The OS can reject a binding at save time.
+3. Optionally select **Record shortcut**, press a combination and check the draft. Esc cancels. Shift+Tab and modified punctuation such as Ctrl+Backtick are available where the platform can register them. A saved Shift+Tab acts globally. Windows resolves punctuation using the active layout when registering. Restart PresSense after changing layouts to resolve the bindings again. macOS punctuation uses ANSI key positions. Save reports unsupported, reserved, or occupied bindings before writing settings.
 4. Select **Save input targets**. Test **Switch to saved input** first. With the tray or menu bar enabled, you can then select the same label under **Switch monitor input**. Clearing the label and saving removes the target and its binding.
 
 ### Cycle inputs on Windows
