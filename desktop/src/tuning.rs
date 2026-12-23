@@ -16,6 +16,7 @@ pub struct Tuning {
     original: Option<Vec<u8>>,
     pub setup: crate::calibration::Setup,
     pub frame: Option<Frame>,
+    pub fixture_view: bool,
     pub comparison: crate::comparison::Comparison,
     last_sample: Option<Instant>,
     generation: Option<u64>,

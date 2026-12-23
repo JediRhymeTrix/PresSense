@@ -30,6 +30,7 @@ struct Args {
     setup_test: bool,
     tune: bool,
     fixture: Option<PathBuf>,
+    tuning_fixture: Option<PathBuf>,
     agent: Option<PathBuf>,
     portable: Option<PathBuf>,
 }
@@ -57,7 +58,7 @@ fn options(input: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Option
             }
             return Ok(None);
         }
-        if matches!(flag, "--demo" | "--background" | "--tune" | "--self-test" | "--setup-self-test") {
+        if matches!(flag, "--demo" | "--background" | "--tune" | "--tune-fixture" | "--self-test" | "--setup-self-test") {
             if mode { return Err(format!("Choose one startup mode.\n{USAGE}")); }
             mode = true;
         }
@@ -69,6 +70,12 @@ fn options(input: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Option
             "--self-test" => args.test = true,
             "--setup-self-test" => args.setup_test = true,
             "--tune" => args.tune = true,
+            #[cfg(debug_assertions)]
+            "--tune-fixture" => {
+                args.tuning_fixture = Some(path()?);
+                args.demo = true;
+                args.tune = true;
+            }
             "--native" => args.agent = Some(path()?),
             "--portable" => args.portable = Some(path()?),
             "--pipe-fixture" => args.fixture = Some(path()?),
@@ -271,6 +278,8 @@ fn run(args: Args) -> Result<(), String> {
     if args.setup_test {
         return wizard::packaged_smoke(&executable, &paths.root);
     }
+    #[cfg(debug_assertions)]
+    let tuning_fixture = args.tuning_fixture.as_deref().map(calibration::fixture_frames).transpose()?;
     let title = format!("PresSense · {}", app::build_label());
     let icon = egui::IconData { rgba: brand::render(32, [151, 239, 193], false, true), width: 32, height: 32 };
     let window = eframe::NativeOptions {
@@ -286,15 +295,20 @@ fn run(args: Args) -> Result<(), String> {
         &title,
         window,
         move |cc| {
-            let mut app = app::Desktop::new(
+            let mut app = app::Desktop::new_inner(
                 &cc.egui_ctx,
                 paths,
                 executable,
                 args.demo,
                 args.background,
+                args.tuning_fixture.is_some(),
             );
             app.bind_root(cc);
             if args.tune { app.open_tuning(); }
+            #[cfg(debug_assertions)]
+            if let Some(frames) = tuning_fixture {
+                app.load_tuning_fixture(&frames);
+            }
             Ok(app)
         },
     )

@@ -256,6 +256,7 @@ void Presence::observe_reading(Millis now, const PresenceReading& reading) {
 void Presence::observe_evidence(Millis now, Evidence evidence) {
     last_ = now;
     margin_ = evidence.margin;
+    gate_evidence_ = evidence.kind == Reason::motion || evidence.kind == Reason::still;
     gate_ = evidence.gate;
 
     if (margin_ >= 0) {
@@ -293,6 +294,7 @@ void Presence::reset(Reason reason) {
     state_ = State::unknown;
     reason_ = reason;
     margin_ = -100;
+    gate_evidence_ = false;
     gate_.reset();
     last_.reset();
     absent_since_.reset();

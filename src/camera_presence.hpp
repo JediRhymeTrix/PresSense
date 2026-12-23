@@ -61,13 +61,13 @@ public:
     CameraGate(const CameraGate&) = delete;
     CameraGate& operator=(const CameraGate&) = delete;
 
-    CameraDecision check(Millis now, CameraPhase phase, const CameraSettings& settings);
+    CameraDecision check(Millis now, CameraPhase phase, const CameraSettings& settings, bool clear_radar = true);
     void cancel();
     std::optional<Millis> deadline() const { return deadline_; }
     bool active() const { return phase_.has_value(); }
 
 private:
-    CameraDecision finish(Millis now, CameraResult result);
+    CameraDecision finish(Millis now, CameraResult result, bool clear_radar);
 
     CameraProbe* probe_;
     Report report_;
@@ -77,6 +77,7 @@ private:
     Millis started_ = 0;
     unsigned attempts_ = 0;
     bool capturing_ = false;
+    bool held_ = false;
 };
 
 } // namespace pressense

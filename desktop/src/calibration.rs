@@ -149,6 +149,23 @@ impl Setup {
     }
 }
 
+#[cfg(debug_assertions)]
+pub fn fixture_frames(path: &std::path::Path) -> Result<Vec<(Duration, crate::telemetry::Frame)>, String> {
+    use crate::telemetry::{Frame, Presence};
+    let bytes = crate::native::read(path, 250_000)?.ok_or("Synthetic fixture is missing.")?;
+    let session = Setup::parse(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?)?;
+    Ok(session.windows.into_iter().enumerate().flat_map(|(stage, rows)| {
+        rows.into_iter().map(move |(offset, energy)| {
+            let mut motion = [0; 9];
+            let mut still = [0; 9];
+            motion.copy_from_slice(&energy.0[..9]);
+            still.copy_from_slice(&energy.0[9..]);
+            (Duration::from_secs(stage as u64 * CAPTURE.as_secs()) + offset,
+                Frame { presence: Presence::Unknown, motion, still, gate: None, display_ok: false })
+        })
+    }).collect())
+}
+
 pub fn check_holdout(train: &std::path::Path, holdout: &std::path::Path) -> Result<String, String> {
     let read = |path: &std::path::Path| -> Result<String, String> {
         let bytes = crate::native::read(path, 250_000)?.ok_or("Capture file is missing.")?;

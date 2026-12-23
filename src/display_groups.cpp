@@ -324,7 +324,13 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
             return;
         }
         if (wake_vetoed_) return;
-        const auto decision = camera_.check(now, CameraPhase::wake, defaults_.camera);
+        const auto clear_return = [](const Presence& radar) {
+            return radar.state() == State::present && !radar.borderline_gates();
+        };
+        const bool clear_radar = clear_return(presence()) || std::any_of(outputs_.begin(), outputs_.end(), [&](const auto& output) {
+            return clear_return(output.engine.presence());
+        });
+        const auto decision = camera_.check(now, CameraPhase::wake, defaults_.camera, clear_radar);
         if (decision == CameraDecision::veto_wake) wake_vetoed_ = true;
         if (decision != CameraDecision::proceed) return;
     }
@@ -351,8 +357,12 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
             fallback_ = defaults_.away_action == AwayAction::sleep;
             return;
         }
-        const auto camera = camera_.check(now, CameraPhase::sleep, defaults_.camera);
-        if (camera == CameraDecision::waiting) return;
+        const bool clear_radar = !presence().borderline_gates() &&
+            std::none_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
+                return output.engine.presence().borderline_gates();
+            });
+        const auto camera = camera_.check(now, CameraPhase::sleep, defaults_.camera, clear_radar);
+        if (camera == CameraDecision::waiting || camera == CameraDecision::hold) return;
         attempted_ = true;
         if (camera == CameraDecision::os_idle) {
             fallback_ = true;

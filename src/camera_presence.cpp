@@ -40,6 +40,7 @@ void CameraGate::cancel() {
     deadline_.reset();
     phase_.reset();
     attempts_ = 0;
+    held_ = false;
 }
 
 CameraDecision camera_decision(CameraPhase phase, CameraResult result, bool clear_radar) {
@@ -50,7 +51,7 @@ CameraDecision camera_decision(CameraPhase phase, CameraResult result, bool clea
     return clear_radar ? CameraDecision::proceed : CameraDecision::hold;
 }
 
-CameraDecision CameraGate::finish(Millis now, CameraResult result) {
+CameraDecision CameraGate::finish(Millis now, CameraResult result, bool clear_radar) {
     const auto phase = *phase_;
     const auto elapsed = capturing_ ? now - started_ : 0;
     if (capturing_) probe_->cancel();
@@ -64,12 +65,17 @@ CameraDecision CameraGate::finish(Millis now, CameraResult result) {
         deadline_ = now + sleep_veto_grace;
         return CameraDecision::waiting;
     }
-    cancel();
-    // Existing runtime reaches this path after a qualified radar decision.
-    return camera_decision(phase, result, true);
+    const auto decision = camera_decision(phase, result, clear_radar);
+    if (decision == CameraDecision::hold) {
+        deadline_.reset();
+        held_ = true;
+    } else {
+        cancel();
+    }
+    return decision;
 }
 
-CameraDecision CameraGate::check(Millis now, CameraPhase phase, const CameraSettings& settings) {
+CameraDecision CameraGate::check(Millis now, CameraPhase phase, const CameraSettings& settings, bool clear_radar) {
     const bool enabled = settings.master && (phase == CameraPhase::sleep ? settings.before_sleep : settings.before_wake);
     if (phase_ && *phase_ != phase) cancel();
     if (!enabled) {
@@ -77,18 +83,23 @@ CameraDecision CameraGate::check(Millis now, CameraPhase phase, const CameraSett
         return CameraDecision::proceed;
     }
     phase_ = phase;
+    if (held_) {
+        if (!clear_radar) return CameraDecision::hold;
+        cancel();
+        return CameraDecision::proceed;
+    }
     if (capturing_) {
-        if (now >= *deadline_) return finish(now, CameraResult::timeout);
-        if (const auto result = probe_->take_result()) return finish(now, *result);
+        if (now >= *deadline_) return finish(now, CameraResult::timeout, clear_radar);
+        if (const auto result = probe_->take_result()) return finish(now, *result, clear_radar);
         return CameraDecision::waiting;
     }
     if (deadline_ && now < *deadline_) return CameraDecision::waiting;
-    if (!probe_ || !probe_->capabilities().available || settings.device.empty()) return finish(now, CameraResult::unavailable);
-    if (now < next_capture_) return finish(now, CameraResult::limited);
+    if (!probe_ || !probe_->capabilities().available || settings.device.empty()) return finish(now, CameraResult::unavailable, clear_radar);
+    if (now < next_capture_) return finish(now, CameraResult::limited, clear_radar);
     const auto sensitivity = phase == CameraPhase::sleep ? settings.sleep_sensitivity : settings.wake_sensitivity;
     next_capture_ = now + attempt_interval;
     ++attempts_;
-    if (!probe_->start(settings.device, sensitivity)) return finish(now, CameraResult::unavailable);
+    if (!probe_->start(settings.device, sensitivity)) return finish(now, CameraResult::unavailable, clear_radar);
     capturing_ = true;
     started_ = now;
     deadline_ = now + camera_capture_limit;

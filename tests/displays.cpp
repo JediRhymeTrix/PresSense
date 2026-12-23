@@ -593,6 +593,57 @@ void camera_clear_vetoes_repeated_source_presence() {
     check(!source.accept(generation, 15201, late));
 }
 
+void borderline_camera_uses_current_candidate() {
+    auto config = camera_config(true, true);
+    config.motion = {20, 0, 20};
+    config.still = {};
+    config.hysteresis = 0;
+    Sample near_away{};
+    near_away.motion[0] = 19;
+    Sample near_return{};
+    near_return.motion[0] = 21;
+    MockDisplay desk;
+    ScreenPower power;
+    FakeCamera camera;
+    {
+        DisplayFleet fleet(config, desk, {}, {}, false, nullptr, &power, "desk", &camera);
+        fleet.observe(0, occupied());
+        fleet.observe(100, near_away);
+        fleet.observe(1100, near_away);
+        check(camera.open && !power.sleeps);
+        fleet.observe(2100, near_away);
+        fleet.observe(2900, near_away);
+        check(!camera.open && !power.sleeps && camera.starts == 1);
+        fleet.observe(3000, near_away);
+        check(camera.starts == 1 && !power.sleeps);
+        fleet.observe(3100, {});
+        check(power.sleeps == 1);
+        fleet.observe(23100, {}); // stale link deliberately resets owned sleep
+        check(power.wakes == 1);
+        fleet.observe(24000, occupied());
+        fleet.observe(24100, {});
+        fleet.observe(25100, {});
+        check(camera.open);
+        camera.result = CameraResult::clear;
+        fleet.tick(25110);
+        check(power.sleeps == 2);
+        for (Millis now = 26000; now <= 28000; now += 1000) fleet.observe(now, {});
+        fleet.observe(28200, near_return);
+        fleet.observe(28300, near_return);
+        check(camera.open && power.wakes == 1);
+        camera.result = CameraResult::uncertain;
+        fleet.tick(28310);
+        check(!camera.open && power.wakes == 1);
+        fleet.observe(28400, occupied());
+        check(power.wakes == 2);
+        fleet.observe(49000, occupied());
+        fleet.observe(49100, {});
+        fleet.observe(50100, {});
+        check(camera.open);
+    }
+    check(!camera.open);
+}
+
 void camera_radar_evidence_matrix() {
     for (const auto phase : {CameraPhase::sleep, CameraPhase::wake}) {
         for (const auto verdict : {CameraResult::dark, CameraResult::uncertain, CameraResult::denied,
@@ -656,6 +707,7 @@ int main(int argc, char** argv) {
     camera_failure_follows_radar_and_stale_cancel();
     camera_wake_cannot_trap();
     camera_clear_vetoes_repeated_source_presence();
+    borderline_camera_uses_current_candidate();
     camera_radar_evidence_matrix();
     camera_failures_and_independent_switches();
 }

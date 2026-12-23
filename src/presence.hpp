@@ -89,6 +89,7 @@ public:
     State state() const { return state_; }
     Reason reason() const { return reason_; }
     int margin() const { return margin_; }
+    bool borderline_gates() const { return gate_evidence_ && margin_ >= -2 && margin_ <= 2; }
     std::optional<int> gate() const { return gate_; }
     bool has_return_evidence() const { return return_since_.has_value(); }
 
@@ -98,6 +99,7 @@ private:
     State state_ = State::unknown;
     Reason reason_ = Reason::startup;
     int margin_ = -100;
+    bool gate_evidence_ = false;
     std::optional<int> gate_;
     std::optional<Millis> last_;
     std::optional<Millis> absent_since_;

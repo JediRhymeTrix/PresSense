@@ -370,6 +370,27 @@ pub struct Desktop {
     wizard: Wizard,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaverCapability { Unavailable, StartOnly, StartAndOwnedStop }
+
+impl SaverCapability {
+    fn for_platform() -> Self {
+        if cfg!(windows) { Self::StartOnly } else { Self::Unavailable }
+    }
+
+    fn automatic(self) -> bool {
+        self == Self::StartAndOwnedStop
+    }
+
+    fn fallback(self, requested: &str) -> &str {
+        if requested == "system_screensaver" && !self.automatic() {
+            if cfg!(windows) { "software_shade" } else { "os_idle" }
+        } else {
+            requested
+        }
+    }
+}
+
 fn theme(ctx: &egui::Context, appearance: Appearance) {
     let light = appearance == Appearance::Light;
     let colors = appearance.palette();
@@ -658,6 +679,28 @@ impl Desktop {
         self.navigate(Page::Tune);
     }
 
+    #[cfg(debug_assertions)]
+    pub fn load_tuning_fixture(&mut self, frames: &[(Duration, crate::telemetry::Frame)]) {
+        let mut saved = Draft::load(DEFAULT_PROFILE);
+        saved.absence = 1500;
+        saved.motion = [20; 9];
+        saved.still = [20; 9];
+        let mut draft = saved.clone();
+        draft.absence = 4000;
+        draft.return_delay = 1000;
+        draft.stale = 1100;
+        let start = Instant::now();
+        for &(offset, frame) in frames.iter().take_while(|(offset, _)| *offset < Duration::from_secs(15)) {
+            let timestamp = start + offset;
+            self.tuning.comparison.saved.update(&saved, Some((timestamp, frame)), timestamp);
+            self.tuning.comparison.draft.update(&draft, Some((timestamp, frame)), timestamp);
+            self.tuning.frame = Some(frame);
+        }
+        self.tuning.baseline = Some(saved);
+        self.tuning.draft = Some(draft);
+        self.tuning.fixture_view = true;
+    }
+
     pub fn new(
         ctx: &egui::Context,
         paths: Paths,
@@ -668,7 +711,7 @@ impl Desktop {
         Self::new_inner(ctx, paths, executable, demo, background, false)
     }
 
-    fn new_inner(
+    pub(crate) fn new_inner(
         ctx: &egui::Context, paths: Paths, executable: PathBuf,
         demo: bool, background: bool, scratch: bool,
     ) -> Self {
@@ -1522,6 +1565,23 @@ impl Desktop {
                 return;
             }
         }
+        if self.tuning.fixture_view {
+            ui.strong("Synthetic fixture · no device or display actions");
+        }
+            if self.tuning.has_live() || self.tuning.fixture_view {
+                ui.horizontal_wrapped(|ui| {
+                    for (label, lane) in [
+                        ("Saved", &self.tuning.comparison.saved),
+                        ("Draft", &self.tuning.comparison.draft),
+                    ] {
+                        ui.group(|ui| {
+                            ui.strong(format!("{label} · {}", presence_title(lane.state)));
+                            muted(ui, lane.reason);
+                        });
+                    }
+                });
+                muted(ui, "Both profiles use the same readings. Editing a radar setting restarts that profile’s timing.");
+            }
         card(ui, |ui| {
             let names = ["Sit normally", "Lean back", "Step away", "Return to your seat"];
             let stage = self.tuning.setup.stage();
@@ -1598,20 +1658,7 @@ impl Desktop {
             if let Some(frame) = self.tuning.frame {
                 graph(ui, Some(frame));
             }
-            if self.tuning.has_live() {
-                ui.horizontal_wrapped(|ui| {
-                    for (label, lane) in [
-                        ("Saved", &self.tuning.comparison.saved),
-                        ("Draft", &self.tuning.comparison.draft),
-                    ] {
-                        ui.group(|ui| {
-                            ui.strong(format!("{label} · {}", presence_title(lane.state)));
-                            muted(ui, lane.reason);
-                        });
-                    }
-                });
-                muted(ui, "Both profiles use the same readings. Editing a radar setting restarts that profile’s timing.");
-            }
+
 
         });
         card(ui, |ui| {
@@ -2361,9 +2408,10 @@ impl Desktop {
                     ui.selectable_value(&mut policy, "software_shade".into(), "Custom");
                 });
             });
-            ui.add_enabled(false, egui::Button::new("System Screensaver"))
+            let saver = SaverCapability::for_platform();
+            ui.add_enabled(saver.automatic(), egui::Button::new("System Screensaver"))
                 .on_disabled_hover_text("Requires a verified native screensaver provider for this platform.");
-            muted(ui, if cfg!(windows) {
+            muted(ui, if saver.fallback("system_screensaver") == "software_shade" {
                 "System Screensaver · Windows documents start only. Use Custom for dimming or blanking with automatic restore."
             } else {
                 "System Screensaver · No verified app-controlled provider on this platform."
@@ -3742,6 +3790,17 @@ mod profile_tests {
             |undo| { calls.push(undo); Ok(()) }).is_err());
         assert_eq!(calls, [false, true]);
         assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), "old");
+    }
+
+    #[test]
+    fn screensaver_capabilities_keep_custom_serialized_key() {
+        for capability in [SaverCapability::Unavailable, SaverCapability::StartOnly] {
+            assert!(!capability.automatic());
+            assert_eq!(capability.fallback("software_shade"), "software_shade");
+            assert_ne!(capability.fallback("system_screensaver"), "system_screensaver");
+        }
+        assert!(SaverCapability::StartAndOwnedStop.automatic());
+        assert_eq!(SaverCapability::StartAndOwnedStop.fallback("system_screensaver"), "system_screensaver");
     }
 
     #[test]
