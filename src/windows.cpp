@@ -4,7 +4,7 @@
 #include "monitor_input.hpp"
 #include "calibration.hpp"
 #include "session.hpp"
-#include "saver_status.hpp"
+#include "windows_saver_close.hpp"
 #include "recording.hpp"
 
 #include <windows.h>
@@ -277,6 +277,26 @@ public:
         }
     }
 
+    bool saver_running() const override { return WindowsSaverClose::running(); }
+
+    void start_system_saver(std::span<const std::string> selected) override {
+        SaverScope scope{*this, selected};
+        WindowsSaverClose saver(check_saver_scope, &scope);
+        if (saver.running()) return;
+        std::cerr << (saver.start(window_) ? "Windows saver start requested.\n" :
+                     "Windows saver start refused: policy, scope or configured image unavailable.\n");
+    }
+
+    void close_system_saver(std::span<const std::string> selected) override {
+        SaverScope scope{*this, selected};
+        WindowsSaverClose saver(check_saver_scope, &scope);
+        SaverCloseEpisode episode; // DisplayFleet owns the one attempt per observed episode.
+        const auto result = episode.confirmed_return(saver, true);
+        std::cerr << (result == SaverCloseResult::dispatched ? "Windows saver close dispatched.\n" :
+                     result == SaverCloseResult::failed ? "Windows saver close failed or timed out.\n" :
+                     "Windows saver close refused. Windows handles normal dismissal and sign-in.\n");
+    }
+
     bool sleep_displays() override {
         (void)DefWindowProcW(window_, WM_SYSCOMMAND, SC_MONITORPOWER, 2);
         return true; // Dispatch has no panel acknowledgement.
@@ -291,6 +311,14 @@ public:
 private:
     HWND window_;
     const bool& inactive_;
+    struct SaverScope {
+        const NativePresenceActions& power;
+        std::span<const std::string> selected;
+    };
+    static bool check_saver_scope(void* value) {
+        const auto& scope = *static_cast<const SaverScope*>(value);
+        return scope.power.supports_wake(scope.selected);
+    }
     bool shade_hotkey_ = false;
     NativeRequest display_{PowerRequestDisplayRequired};
     NativeRequest system_{PowerRequestSystemRequired};
@@ -1203,9 +1231,10 @@ int screensaver_status() {
         return state ? (*state ? "yes" : "no") : "unknown";
     };
     std::cout << "Screen saving enabled: " << report(status.enabled)
+              << "\nConfigured saver path: " << (WindowsSaverClose::configured() ? "yes" : "no")
               << "\nSaver running: " << report(status.running)
               << "\nSecure resume: " << report(status.secure_resume)
               << '\n' << saver_resume_guidance(status, session_unlocked())
-              << "\nAutomatic saver dismissal: unavailable.\n";
+              << "\nAutomatic saver dismissal: requires unlocked local console, non-password policy, trusted configured saver and all active displays selected.\n";
     return status.enabled && status.running && status.secure_resume ? 0 : 1;
 }

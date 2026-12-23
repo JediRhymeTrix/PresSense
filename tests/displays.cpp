@@ -418,6 +418,14 @@ public:
     bool supports_sleep(std::span<const std::string> selected) const override {
         return local && enumerated && !clone && all_outputs_selected(active, selected);
     }
+    bool saver_running() const override { return saver; }
+    void start_system_saver(std::span<const std::string> selected) override {
+        if (supports_wake(selected) && !saver) { events += 'A'; saver = true; }
+    }
+    void close_system_saver(std::span<const std::string> selected) override {
+        if (supports_wake(selected) && saver) { events += 'C'; saver = false; }
+    }
+    bool saver = false;
     bool healthy() const override { return good; }
     bool local = true, enumerated = true;
     bool sleep_displays() override { events += 'S'; return true; }
@@ -910,6 +918,42 @@ void custom_camera() {
 
 // Each seed has five independently replayable episodes with fake time. Print the
 // shortest failing episode (seed + epoch) rather than any sensor payload.
+void system_saver_transitions() {
+    auto cfg = custom_config();
+    cfg.away_action = AwayAction::system_screensaver;
+    for (const bool external : {false, true}) {
+        CustomBench os;
+
+        DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
+        departure(desk, 0);
+        os.saver = external;
+        desk.observe(1100, {});
+        check(os.events == (external ? "" : "A"));
+        desk.observe(1200, occupied());
+        desk.observe(1300, occupied());
+        desk.observe(1400, occupied());
+        check(os.events == (external ? "C" : "AC"));
+    }
+    for (const bool locked : {false, true}) {
+        CustomBench os;
+        os.saver = true;
+        DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
+        desk.session_locked(0, locked);
+        desk.session_display(SessionDisplay::off);
+        desk.observe(10, occupied());
+        desk.observe(100, occupied());
+        desk.observe(200, occupied());
+        check(os.events == (locked ? "W" : "WC"));
+    }
+    CustomBench os;
+    os.saver = true;
+    os.active = {"desk", "other"};
+    DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
+    desk.observe(0, occupied());
+    desk.observe(100, occupied());
+    check(os.events.empty());
+}
+
 void custom_sequences() {
     for (unsigned seed = 1; seed <= 50; ++seed) {
         unsigned bits = seed;
@@ -1299,6 +1343,7 @@ int main(int argc, char** argv) {
     independent_power_notifications();
     custom_return_matrix();
     custom_camera();
+    system_saver_transitions();
     custom_sequences();
     software_shade_dismiss_and_rearm();
     camera_failure_follows_radar_and_stale_cancel();

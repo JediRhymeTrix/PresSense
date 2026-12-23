@@ -110,7 +110,8 @@ void setting(Config& config, std::string_view key, std::string_view value) {
         if (value == "sleep") config.away_action = AwayAction::sleep;
         else if (value == "os_idle") config.away_action = AwayAction::os_idle;
         else if (value == "software_shade") config.away_action = AwayAction::software_shade;
-        else throw std::runtime_error("away_action must be sleep, os_idle or software_shade");
+        else if (value == "system_screensaver") config.away_action = AwayAction::system_screensaver;
+        else throw std::runtime_error("unknown away_action");
     } else if (key == "shade_dismiss_input" || key == "shade_blank") {
         value = trim(value);
         if (value != "true" && value != "false") throw std::runtime_error("shade setting must be true or false");

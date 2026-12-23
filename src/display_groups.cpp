@@ -123,7 +123,7 @@ DisplayFleet::DisplayFleet(Config defaults, Display& primary, std::vector<Displa
     : primary_(system_motion(defaults, force_reduced_motion), primary, power != nullptr),
       actions_(actions), power_(power), defaults_(defaults), camera_(camera, std::move(camera_report)) {
     if (primary_id) selected_.emplace_back(primary_id);
-    if (actions_ && defaults.away_action == AwayAction::software_shade) {
+    if (actions_ && (defaults.away_action == AwayAction::software_shade || defaults.away_action == AwayAction::system_screensaver)) {
         auto policy = defaults.power;
         policy.lock_ms = 0;
         actions_->configure(policy);
@@ -166,10 +166,12 @@ void DisplayFleet::controls(Millis now, const Config& config) {
     }
     if (actions_ && (defaults_.power != config.power || defaults_.away_action != config.away_action)) {
         auto policy = config.power;
-        if (config.away_action == AwayAction::software_shade) policy.lock_ms = 0;
+        if (config.away_action == AwayAction::software_shade ||
+            config.away_action == AwayAction::system_screensaver) policy.lock_ms = 0;
         actions_->configure(policy);
     }
     if (defaults_.away_action != config.away_action) {
+        saver_start_attempted_ = saver_return_attempted_ = false;
         camera_.cancel();
         stop_effect(now);
         relinquish_sleep(); // Switching policy relinquishes a previous sleep without waking.
@@ -190,7 +192,8 @@ void DisplayFleet::reconfigure(Millis now, Config defaults, bool force_reduced_m
     fallback_ = backend_failed_;
     if (actions_) {
         auto policy = defaults.power;
-        if (defaults.away_action == AwayAction::software_shade) policy.lock_ms = 0;
+        if (defaults.away_action == AwayAction::software_shade ||
+            defaults.away_action == AwayAction::system_screensaver) policy.lock_ms = 0;
         actions_->configure(policy);
     }
     primary_.reconfigure(now, system_motion(defaults, force_reduced_motion));
@@ -331,6 +334,13 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
     // Only fresh sensor reports accrue confirmation time. A tick can finish an
     // already-qualified verifier but cannot promote a cached Present reading.
     const bool dark = session_display_ == SessionDisplay::off;
+    const bool system_saver = defaults_.away_action == AwayAction::system_screensaver;
+    const auto close_saver = [&] {
+        if (system_saver && !locked_ && !saver_return_attempted_ && power_->saver_running()) {
+            saver_return_attempted_ = true;
+            power_->close_system_saver(selected_);
+        }
+    };
     if (!dark || wake_sent_ || sleeping_ || software_shading() || paused() ||
         state == State::unknown || !power_->healthy() || selected_.empty()) {
         cancel_dark_candidate();
@@ -355,6 +365,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
                 wake_basis_ = session_display_;
                 fallback_ = !power_->wake_displays();
             } else fallback_ = true;
+            close_saver();
             armed_ = !locked_;
             attempted_ = false;
             return;
@@ -364,6 +375,36 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
             stop_effect(now);
             return; // Do not issue redundant standby to an already dark console.
         }
+    }
+    if (system_saver) {
+        if (paused() || locked_ || state == State::unknown || backend_failed_) {
+            if (!verifying_dark_) camera_.cancel();
+            return;
+        }
+        if (quiet) {
+            saver_return_attempted_ = false;
+            wake_vetoed_ = false;
+            if (!dark && !saver_start_attempted_ && power_->supports_wake(selected_)) {
+                const auto decision = check_departure(now);
+                if (decision != CameraDecision::waiting && decision != CameraDecision::hold) {
+                    saver_start_attempted_ = true;
+                    if (decision == CameraDecision::proceed) power_->start_system_saver(selected_);
+                }
+            }
+        } else if (confirmed) {
+            saver_start_attempted_ = false;
+            if (!dark && (report || camera_.active())) {
+                if (!power_->saver_running()) {
+                    saver_return_attempted_ = false;
+                    camera_.cancel();
+                } else if (!saver_return_attempted_ && camera_allows_return(now, true, false)) {
+                    close_saver();
+                }
+            }
+        } else if (!verifying_dark_) {
+            camera_.cancel();
+        }
+        return;
     }
     if (defaults_.away_action == AwayAction::software_shade) {
         const auto valid = [&] {

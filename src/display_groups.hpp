@@ -66,6 +66,9 @@ public:
     virtual bool supports_wake(std::span<const std::string>) const { return true; }
     virtual bool wake_displays() = 0;
     virtual bool supports_software_shade() const { return false; }
+    virtual bool saver_running() const { return false; }
+    virtual void start_system_saver(std::span<const std::string>) {}
+    virtual void close_system_saver(std::span<const std::string>) {}
 };
 
 // Windows power commands affect the complete console. Re-enumerate immediately
@@ -155,6 +158,8 @@ private:
     bool backend_failed_ = false;
     SessionDisplay session_display_ = SessionDisplay::unknown;
     bool wake_blocked_ = false;
+    bool saver_start_attempted_ = false;
+    bool saver_return_attempted_ = false;
     std::optional<SessionDisplay> wake_basis_;
     WakeCause wake_cause_ = WakeCause::none;
     CustomWake custom_wake_ = CustomWake::none;

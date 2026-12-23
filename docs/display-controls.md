@@ -47,3 +47,17 @@ While monitoring, Windows **Off** can start a wake check in any away mode, inclu
 Immediately before requesting session wake, PresSense checks the active local console and re-enumerates the original selection. A matching locked session may wake to Windows sign-in. A clone, replacement, split, newly added output, failed enumeration or console handoff cancels that recovery. Use ordinary input after a blocked wake. Windows has no atomic check-and-wake operation, so a simultaneous hotplug remains an attended test.
 
 An unavailable display power subscription and a subscription awaiting a usable event both mean **unknown**. Ctrl+Alt+F11 in the standalone Windows agent reports the last request's basis. A single scoped fallback can light a screen that was already dark before observation began. Only an actual Off notification counts as observed Off. Dispatch and request acceptance do not verify illumination or dismiss a saver.
+
+## Windows System Screensaver preview
+
+In Settings, check the Windows screensaver status before selecting System
+Screensaver. This opt-in mode requires all active outputs to be selected.
+On confirmed Away it requests the Windows-configured signed saver. On confirmed
+Return it can request one cooperative close of the exact configured, signed,
+non-password saver on an eligible unlocked local console. The same checks apply
+to a saver started by Windows. If the target or desktop cannot be verified, use
+normal Windows input. Display wake follows its existing scope and confirmation
+checks independently. Windows owns secure dismissal and sign-in.
+
+Treat "start requested" and "close dispatched" as request status. Check the native
+running flag separately. Panel illumination remains a physical observation.

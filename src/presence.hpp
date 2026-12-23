@@ -17,7 +17,7 @@ namespace pressense {
 using Thresholds = std::array<int, gate_count>;
 
 enum class Target { fixed, distance };
-enum class AwayAction { sleep, os_idle, software_shade };
+enum class AwayAction { sleep, os_idle, software_shade, system_screensaver };
 
 struct PowerPolicy {
     bool display = false;

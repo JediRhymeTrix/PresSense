@@ -38,6 +38,23 @@ public:
     using ScopeCheck = bool (*)(void*);
     WindowsSaverClose(ScopeCheck scope, void* state) : scope_(scope), state_(state) {}
 
+    static bool configured() { return !configured_path().empty(); }
+    static bool running() { return get_flag(SPI_GETSCREENSAVERRUNNING) == true; }
+
+    bool start(HWND owner) const {
+        if (!start_eligible()) return false;
+        const auto path = configured_path();
+        auto image = open_image(path);
+        if (!image || !trusted_image(image.get(), path) ||
+            configured_path() != path || !start_eligible()) return false;
+        DWORD pid = 0;
+        if (!GetWindowThreadProcessId(owner, &pid) || pid != GetCurrentProcessId()) return false;
+        const auto secure = get_flag(SPI_GETSCREENSAVESECURE);
+        if (!secure || !start_eligible()) return false;
+        (void)DefWindowProcW(owner, WM_SYSCOMMAND, SC_SCREENSAVE | (*secure ? SCF_ISSECURE : 0), 0);
+        return true;
+    }
+
     SaverCloseContext context() const {
         const auto query = [](UINT action) -> std::optional<bool> {
             BOOL value = FALSE;
@@ -95,6 +112,20 @@ public:
     }
 
 private:
+    static std::optional<bool> get_flag(UINT action) {
+        BOOL value = FALSE;
+        if (!SystemParametersInfoW(action, 0, &value, 0)) return {};
+        return value != FALSE;
+    }
+
+    bool start_eligible() const {
+        if (!scope_ || !scope_(state_) || !active_local_unlocked() ||
+            get_flag(SPI_GETSCREENSAVEACTIVE) != true ||
+            get_flag(SPI_GETSCREENSAVERRUNNING) != false) return false;
+        Desktop current(OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS));
+        return desktop_name(current.get()) == L"Default";
+    }
+
     static bool active_local_unlocked() {
         wchar_t station[64]{};
         DWORD size_needed = 0;

@@ -385,7 +385,7 @@ enum SaverCapability { Unavailable, StartAndWakeOnly, StartAndOwnedStop }
 
 impl SaverCapability {
     fn for_platform() -> Self {
-        if cfg!(windows) { Self::StartAndWakeOnly } else { Self::Unavailable }
+        if cfg!(windows) { Self::StartAndOwnedStop } else { Self::Unavailable }
     }
 
     fn automatic(self) -> bool {
@@ -2773,13 +2773,29 @@ impl Desktop {
                 });
             });
             let saver = SaverCapability::for_platform();
-            ui.add_enabled(saver.automatic(), egui::Button::new("System Screensaver"))
-                .on_disabled_hover_text("Requires a verified native screensaver provider for this platform.");
-            muted(ui, if saver.fallback("system_screensaver") == "software_shade" {
-                "System Screensaver · Unavailable. Display wake can leave the saver active. Windows handles sign-in."
-            } else {
-                "System Screensaver · No verified app-controlled provider on this platform."
+            let saver_status_id = egui::Id::new("system_screensaver_status");
+            if saver.automatic() && !native::simulation_active() &&
+                ui.button("Check Windows screensaver").clicked()
+            {
+                let result = native::output(native::command(&self.paths.agent).arg("screensaver-status"))
+                    .ok().filter(|result| result.status.success())
+                    .and_then(|result| String::from_utf8(result.stdout).ok())
+                    .unwrap_or_else(|| "Windows screensaver status unavailable.".into());
+                ui.data_mut(|data| data.insert_temp(saver_status_id, result));
+            }
+            let saver_status = ui.data(|data| data.get_temp::<String>(saver_status_id));
+            let configured = saver_status.as_ref().is_some_and(|status|
+                status.lines().any(|line| line == "Screen saving enabled: yes") &&
+                status.lines().any(|line| line == "Configured saver path: yes"));
+            ui.add_enabled_ui(saver.automatic() && configured, |ui| {
+                ui.selectable_value(&mut policy, "system_screensaver".into(), "System Screensaver");
             });
+            if let Some(status) = saver_status {
+                muted(ui, status.trim());
+            }
+            if policy == "system_screensaver" {
+                muted(ui, "Uses the configured Windows saver. Select all active displays to authorize it. Secure resume uses ordinary Windows dismissal and sign-in.");
+            }
             if policy != self.profile.value("away_action") { self.profile.set("away_action", &policy); }
             let away = policy == "sleep";
             if policy == "software_shade" {
