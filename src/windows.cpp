@@ -8,6 +8,7 @@
 #include "recording.hpp"
 
 #include <windows.h>
+#include "windows_health_write.hpp"
 #include <dbt.h>
 #include <highlevelmonitorconfigurationapi.h>
 #include <lowlevelmonitorconfigurationapi.h>
@@ -501,6 +502,7 @@ public:
     }
 
     ~Serial() {
+        health_.invalidate();
         if (pending_) {
             CancelIoEx(port_.value, &operation_);
             DWORD discarded = 0;
@@ -509,7 +511,7 @@ public:
     }
 
     void purge() {
-        // This run loop does not submit any write operations.
+        health_.invalidate(); // Cancel only this inquiry, never abort or clear unrelated TX.
         if (!PurgeComm(port_.value, PURGE_RXABORT | PURGE_RXCLEAR)) system_error("flushing USB input");
         if (pending_) {
             DWORD discarded = 0;
@@ -517,6 +519,26 @@ public:
             pending_ = false;
         }
         next_size_ = 1;
+    }
+
+    // Called only by the explicit learned-route attach path. True means
+    // complete or queued, never proof of identity or a successful reply.
+    bool begin_health_request(std::span<const char, 14> packet, Millis now) noexcept {
+        return health_.begin(packet, now);
+    }
+    // A failed inquiry is not proof that no bytes went out. Never retry on
+    // this handle. Only a failed policy rollback also invalidates serial reads.
+    bool health_transport_trusted() const noexcept { return health_.trusted(); }
+    bool take_health_write_failure() noexcept {
+        service_health_write();
+        return health_.take_failure();
+    }
+    void service_health_write() noexcept {
+        if (health_.signal()) health_.service(GetTickCount64());
+    }
+    HANDLE health_signal() const noexcept { return health_.signal(); }
+    DWORD health_wait(DWORD other) const noexcept {
+        return health_.signal() ? health_.limit(other, GetTickCount64()) : other;
     }
 
     HANDLE port() const { return port_.value; }
@@ -553,6 +575,7 @@ private:
     }
 
     Handle port_;
+    WindowsHealthWrite health_{port_.value};
     Handle event;
     OVERLAPPED operation_{};
     std::array<std::uint8_t, 256> bytes_{};
@@ -1019,6 +1042,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
             if (controls.inactive || controls.suspended) {
                 controls.display_events = {};
             }
+            if (serial) serial->service_health_write();
             // A capped message batch may have left a newer power observation queued.
             if (dispatched == 32 && PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE)) continue;
             agent.session_power_events(controls.display_events, notifications.display != nullptr);
@@ -1156,24 +1180,30 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
             trace_state();
 
             try {
+                if (serial && !serial->health_transport_trusted()) {
+                    throw std::runtime_error("USB timeout restoration unverified; retiring serial session");
+                }
                 if (serial && !serial->pending() && !controls.paused()) {
                     if (const auto bytes = serial->begin()) {
                         feed(*bytes);
                         continue;
                     }
                 }
-                std::array<HANDLE, 2> events{};
+                std::array<HANDLE, 3> events{};
                 const bool serial_pending = serial && serial->pending();
                 DWORD count = 0;
+                if (serial && serial->health_signal()) events[count++] = serial->health_signal();
+                const DWORD read_index = count;
                 if (serial_pending) events[count++] = serial->signal();
                 if (const auto pending = camera.signal()) events[count++] = pending;
-                const auto wait = timeout(agent, calibration);
+                auto wait = timeout(agent, calibration);
+                if (serial) wait = serial->health_wait(wait);
                 const auto result = MsgWaitForMultipleObjectsEx(count, events.data(),
                     agent.software_shading() && config.shade_dismiss_input ? std::min<DWORD>(wait, 80) : wait,
                                                                 QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 if (result == WAIT_FAILED) system_error("waiting for USB or Windows events");
                 // Dispatch queued system transitions before processing a completed read.
-                if (serial_pending && result == WAIT_OBJECT_0 &&
+                if (serial_pending && result == WAIT_OBJECT_0 + read_index &&
                     !PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE)) feed(serial->finish());
             } catch (const std::exception& error) {
                 if (!serial) throw;

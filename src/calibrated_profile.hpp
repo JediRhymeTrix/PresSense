@@ -134,6 +134,10 @@ public:
     }
 
     std::optional<Time> deadline() const { return deadline_; }
+    std::optional<std::uint64_t> attested_epoch() const {
+        if (!probe_ || probe_->status() != HealthProof::attested) return std::nullopt;
+        return last_epoch_;
+    }
     std::string_view status() const { return status_; }
 
 private:

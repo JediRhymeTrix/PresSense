@@ -2,6 +2,7 @@
 #include "calibrated_health.hpp"
 #include "calibrated_profile.hpp"
 #include "calibrated_dispatch.hpp"
+#include "calibrated_controller.hpp"
 
 #include <string>
 
@@ -596,7 +597,77 @@ static void learned_dispatch_handoff() {
     CHECK(!backend.acknowledge_dispatch(*third_attempt, true));
 }
 
+static void learned_controller_end_to_end() {
+    using namespace pressense;
+    struct Camera : CameraProbe {
+        VerifierCapabilities capabilities() const override {
+            return {"fake", VerifierConsent::synthetic, true, true};
+        }
+        bool start(std::string_view, unsigned) override { ++starts; return true; }
+        std::optional<CameraResult> take_result() override { return std::exchange(result, {}); }
+        void cancel() override { ++cancels; result.reset(); }
+        unsigned starts = 0, cancels = 0;
+        std::optional<CameraResult> result;
+    } camera;
+    LearnedController controller(&camera);
+    auto profile = ProfileApproval{*fitted(examples()).model, Timing{30,20,5,100,125}, "COM9", "esp32s3", "test"};
+    const CameraSettings enabled{"fake", true, true, true};
+    bool scoped = true, backend_accepts = true;
+    std::vector<LearnedDirection> sent;
+    auto scope = [&](LearnedDirection) { return scoped; };
+    auto dispatch = [&](LearnedDirection step) { sent.push_back(step); return backend_accepts; };
+    auto send = [&](std::uint64_t epoch, Time now, Energies energy, bool safe) {
+        Sample sample{};
+        std::copy_n(energy.begin(), gate_count, sample.motion.begin());
+        std::copy_n(energy.begin() + gate_count, gate_count, sample.still.begin());
+        controller.frame(epoch, now, sample, safe, enabled, scope, dispatch);
+    };
+    auto tick = [&](Time now) { controller.tick(now, enabled, scope, dispatch); };
+    const auto sit = features(31,69), away = features(3,3), returned = features(83,31);
+    send(2, 0, sit, true);
+    CHECK(!controller.owns_policy() && !camera.starts);
+    CHECK(controller.bind_attested(profile, 2, enabled));
+    send(2, 1, sit, false); send(2, 6, sit, false);
+    CHECK(!controller.owns_policy() && sent.empty());
+    send(2, 7, sit, true);
+    CHECK(controller.owns_policy() && controller.evidence().stable == Pose::sit);
+    send(2, 10, away, false);
+    CHECK(controller.evidence().pending == Pose::away && controller.evidence().remaining_ms == 30);
+    tick(40);
+    CHECK(!camera.starts && sent.empty()); // stale cached measurement cannot qualify
+    send(2, 40, away, false); send(2, 41, away, false);
+    CHECK(camera.starts == 1 && sent.empty());
+    camera.result = CameraResult::clear;
+    tick(42);
+    CHECK(camera.cancels == 1 && sent == std::vector{LearnedDirection::away});
+    send(1, 47, returned, false); // previous port owner
+    send(2, 55, returned, false);
+    tick(75);
+    CHECK(camera.starts == 1 && sent.size() == 1);
+    send(2, 75, returned, false);
+    CHECK(camera.starts == 2 && sent.size() == 1);
+    backend_accepts = false;
+    camera.result = CameraResult::uncertain;
+    tick(76); // clear radar falls back; chosen backend still denies
+    CHECK(sent.size() == 2 && sent.back() == LearnedDirection::returning);
+    backend_accepts = true;
+    send(2, 77, returned, false); send(2, 96, returned, false);
+    CHECK(camera.starts == 2);
+    send(2, 97, returned, false);
+    CHECK(camera.starts == 3);
+    scoped = false;
+    camera.result = CameraResult::person;
+    tick(98); // topology/ownership revoked before policy call; discard pending worker
+    CHECK(controller.mode() == LearnedController::Mode::frozen && sent.size() == 2);
+    scoped = true;
+    controller.release(false);
+    CHECK(!controller.bind_attested(profile, 3, enabled));
+    controller.release(true);
+    CHECK(!controller.bind_attested(profile, 2, enabled));
+    CHECK(controller.bind_attested(profile, 3, enabled));
+}
 int main() {
+    learned_controller_end_to_end();
     learned_dispatch_handoff();
     native_approved_attach_gate();
     native_health_and_radar_proof();
