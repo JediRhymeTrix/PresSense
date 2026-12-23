@@ -20,6 +20,9 @@ tempfile = "3"
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = { version = "=0.20.1", default-features = false }
 
+[build-dependencies]
+cc = "=1.12.0"
+
 [profile.release]
 lto = "thin"
 strip = "symbols"
