@@ -520,6 +520,67 @@ pub struct Live {
     pub screen_sleep: bool,
 }
 
+fn receive_telemetry(
+    mut reader: BufReader<impl Read>,
+    publish: &Mutex<Inbox>,
+    mut repaint: impl FnMut(),
+) {
+    use std::io::BufRead;
+    let mut buffer = Vec::with_capacity(256);
+    while matches!(telemetry::line(&mut reader, &mut buffer), Ok(true)) {
+        let Some((epoch, stamp, event)) = telemetry::parse(&buffer) else {
+            continue;
+        };
+        let Ok(mut inbox) = publish.lock() else { continue };
+        let now = Instant::now();
+        if !inbox.accept(epoch, now, event) {
+            continue;
+        }
+        // The agent flushes frame + detail together. Never wait for more pipe data
+        // or consume another epoch, timestamp, or control event as a pair.
+        if matches!(event, Event::Sample(_)) {
+            let bytes = reader.buffer();
+            if let Some(end) = bytes.iter().take(256).position(|b| *b == b'\n') {
+                if let Some((e, t, detail @ Event::Detail(_))) = telemetry::parse(&bytes[..=end]) {
+                    if (e, t) == (epoch, stamp) {
+                        inbox.accept(epoch, now, detail);
+                        reader.consume(end + 1);
+                    }
+                }
+            }
+        }
+        drop(inbox);
+        repaint();
+    }
+}
+
+#[test]
+fn buffered_detail_shares_a_wake_without_waiting_or_losing_events() {
+    const FRAME: &str = "PS2 1 100 frame present 2 1 0 4 90 0 0 0 0 0 0 0 0 70 0 0 0 0 0 0\n";
+    const DETAIL: &str = "PS2 1 100 detail no-evidence away 59700 none\n";
+    for (tail, capacity, active, expected, detail) in [
+        (DETAIL, 8192, true, 1, true),
+        (DETAIL, FRAME.len() + 3, true, 2, true),
+        (DETAIL, 8192, false, 0, false),
+        ("PS2 2 100 detail no-evidence away 59700 none\n", 8192, true, 1, false),
+        ("PS2 1 101 detail no-evidence away 59700 none\n", 8192, true, 2, true),
+        ("PS2 1 100 lost\n", 8192, true, 2, false),
+        ("PS2 1 100 detail", 8192, true, 1, false),
+    ] {
+        let inbox = Mutex::new(Inbox::default());
+        inbox.lock().unwrap().set_view(active);
+        inbox.lock().unwrap().accept(1, Instant::now(), Event::Attached);
+        let input = format!("{FRAME}{tail}");
+        let mut calls = 0;
+        receive_telemetry(BufReader::with_capacity(capacity, input.as_bytes()), &inbox, || {
+            assert!(inbox.try_lock().is_ok());
+            calls += 1;
+        });
+        assert_eq!(calls, expected, "{tail}");
+        assert_eq!(inbox.lock().unwrap().sensor.detail.is_some(), detail, "{tail}");
+    }
+}
+
 impl Live {
     pub fn start(
         paths: &Paths,
@@ -565,18 +626,7 @@ impl Live {
         let reader = thread::Builder::new()
             .name("pressense-telemetry".into())
             .spawn(move || {
-                let mut reader = BufReader::new(pipe);
-                let mut buffer = Vec::with_capacity(256);
-                while matches!(telemetry::line(&mut reader, &mut buffer), Ok(true)) {
-                    if let Some((epoch, _, event)) = telemetry::parse(&buffer) {
-                        if publish
-                            .lock()
-                            .is_ok_and(|mut inbox| inbox.accept(epoch, Instant::now(), event))
-                        {
-                            repaint.request_repaint();
-                        }
-                    }
-                }
+                receive_telemetry(BufReader::new(pipe), &publish, || repaint.request_repaint());
                 exited.store(true, Ordering::Release);
                 repaint.request_repaint();
             });
