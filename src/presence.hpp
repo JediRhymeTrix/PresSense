@@ -131,6 +131,8 @@ public:
         : presence_(config), config_(config), display_(display), transition_only_(transition_only) {}
 
     void pre_sleep(Millis now, bool enabled);
+    // The policy owner supplies only a previously accepted state, never a tentative match.
+    void approved_render_state(Millis now, std::optional<State> state);
     bool animating() const { return next_step_.has_value(); }
 
     void observe(Millis now, const Sample& sample);
@@ -169,6 +171,7 @@ private:
     bool paused_ = false;
     bool display_ok_ = true;
     bool transition_only_;
+    std::optional<State> approved_render_state_;
     bool pre_sleep_ = false;
 };
 

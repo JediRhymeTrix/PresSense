@@ -288,15 +288,27 @@ public:
         return saver.find_unique_trusted_configured_saver().has_value();
     }
 
+    bool supports_learned_saver() const override { return true; }
+
     void start_system_saver(std::span<const std::string> selected) override {
+        (void)request_system_saver_start(selected);
+    }
+
+    bool request_system_saver_start(std::span<const std::string> selected) override {
         SaverScope scope{*this, selected};
         WindowsSaverClose saver(check_saver_scope, &scope);
-        if (saver.running()) return;
-        std::cerr << (saver.start(window_) ? "Windows saver start requested.\n" :
+        if (saver.running()) return false;
+        const bool dispatched = saver.start(window_);
+        std::cerr << (dispatched ? "Windows saver start requested.\n" :
                      "Windows saver start refused: policy, scope or configured image unavailable.\n");
+        return dispatched;
     }
 
     void close_system_saver(std::span<const std::string> selected) override {
+        (void)request_system_saver_close(selected);
+    }
+
+    bool request_system_saver_close(std::span<const std::string> selected) override {
         SaverScope scope{*this, selected};
         WindowsSaverClose saver(check_saver_scope, &scope);
         SaverCloseEpisode episode; // DisplayFleet owns the one attempt per observed episode.
@@ -304,6 +316,7 @@ public:
         std::cerr << (result == SaverCloseResult::dispatched ? "Windows saver close dispatched.\n" :
                      result == SaverCloseResult::failed ? "Windows saver close failed or timed out.\n" :
                      "Windows saver close refused: Wallpaper Engine fullscreen saver could not be verified.\n");
+        return result == SaverCloseResult::dispatched;
     }
 
     bool sleep_displays() override {

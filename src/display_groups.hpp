@@ -71,6 +71,9 @@ public:
     virtual bool saver_running() const { return false; }
     virtual void start_system_saver(std::span<const std::string>) {}
     virtual void close_system_saver(std::span<const std::string>) {}
+    virtual bool supports_learned_saver() const { return false; }
+    virtual bool request_system_saver_start(std::span<const std::string>) { return false; }
+    virtual bool request_system_saver_close(std::span<const std::string>) { return false; }
 };
 
 // Windows power commands affect the complete console. Re-enumerate immediately

@@ -345,6 +345,12 @@ void Agent::pre_sleep(Millis now, bool enabled) {
     render(now);
 }
 
+void Agent::approved_render_state(Millis now, std::optional<State> state) {
+    if (!transition_only_) return;
+    approved_render_state_ = state;
+    render(now);
+}
+
 void Agent::observe(Millis now, const Sample& sample) {
     if (!paused_) {
         presence_.tick(now);
@@ -427,11 +433,12 @@ void Agent::reset_distance() {
 }
 
 void Agent::render(Millis now) {
-    const auto state = presence_.state();
+    const auto state = approved_render_state_.value_or(presence_.state());
     if (state == State::unknown) reset_distance();
     int target = state == State::away ? config_.opacity : distance_target_;
     if (transition_only_) {
-        const bool play = pre_sleep_ && state == State::away && !presence_.has_return_evidence() &&
+        const bool play = pre_sleep_ && state == State::away &&
+                          (approved_render_state_.has_value() || !presence_.has_return_evidence()) &&
                           !config_.reduced_motion && config_.animation != Animation::instant && config_.fade_ms;
         const bool shade = config_.away_action == AwayAction::software_shade;
         // Custom is owned by DisplayFleet until a qualified return, escape or cleanup.
