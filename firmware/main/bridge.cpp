@@ -174,12 +174,14 @@ extern "C" void app_main() {
     constexpr auto read_window = pdMS_TO_TICKS(250);
     constexpr auto error_pause = pressense::bridge_read_error_pause(pdMS_TO_TICKS(25));
     pressense::BridgeRecovery recovery(stale, backoff);
+    pressense::BasicModeQualification basic_mode(pdMS_TO_TICKS(400), pdMS_TO_TICKS(250));
     pressense::RadarParser parser;
     std::array<std::uint8_t, 128> input{};
     const auto configure_engineering = [&] {
         // Do not interpret delayed or partial packets from the previous
         // receive epoch as evidence that the new handshake succeeded.
         parser.reset();
+        basic_mode.reset();
         auto configured = false;
         if (uart_flush_input(radar_port) == ESP_OK && send(0xff, config_key)) {
             const auto engineering = send(0x62);
@@ -190,6 +192,7 @@ extern "C" void app_main() {
     };
     const auto expire_epoch = [&] {
         if (recovery.expire(xTaskGetTickCount(), parser)) {
+            basic_mode.reset();
             radar_ready.store(false, std::memory_order_relaxed);
         }
     };
@@ -215,20 +218,29 @@ extern "C" void app_main() {
             expire_epoch();
             if (extra < 0) {
                 parser.reset();
+                basic_mode.reset();
                 vTaskDelay(error_pause);
             } else if (recovery.listen_for_reports()) {
                 const auto bytes = Bytes(input.data(), 1 + extra);
                 for (const auto byte : bytes) {
-                    if (const auto report = parser.push(byte)) {
+                    const auto decoded = parser.push_decode(byte);
+                    if (decoded.discarded) basic_mode.reset();
+                    if (const auto& report = decoded.engineering) {
+                        basic_mode.reset();
                         const auto was_ready = recovery.ready();
                         recovery.accepted_report(xTaskGetTickCount());
                         if (!was_ready) radar_ready.store(true, std::memory_order_relaxed);
                         write_usb(report->wire.data(), report->wire.size());
+                    } else if (decoded.basic && recovery.ready() && basic_mode.observe(xTaskGetTickCount()) &&
+                               recovery.confirm_basic_mode()) {
+                        basic_mode.reset();
+                        radar_ready.store(false, std::memory_order_relaxed);
                     }
                 }
             }
         } else if (first < 0) {
             parser.reset();
+            basic_mode.reset();
             vTaskDelay(error_pause);
         }
         expire_epoch();

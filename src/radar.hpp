@@ -24,7 +24,20 @@ public:
         std::span<const std::uint8_t> wire;
     };
 
+    struct Decode {
+        std::optional<Report> engineering;
+        bool basic = false;
+        bool discarded = false;
+    };
+
     std::optional<Report> push(std::uint8_t byte) {
+        return push_decode(byte).engineering;
+    }
+
+    // Bridge mode detection uses the complete typed wire frame. The public
+    // engineering interface still never emits Basic data or invented gates.
+    Decode push_decode(std::uint8_t byte) {
+        Decode decoded;
         if (consumed_ != 0) {
             std::move(buffer_.begin() + consumed_, buffer_.begin() + size_, buffer_.begin());
             size_ -= consumed_;
@@ -34,6 +47,7 @@ public:
         while (size_ != 0) {
             const auto prefix = std::min(size_, head.size());
             if (!std::equal(buffer_.begin(), buffer_.begin() + prefix, head.begin())) {
+                decoded.discarded = true;
                 discard_first();
                 continue;
             }
@@ -41,7 +55,8 @@ public:
                 break;
             }
             const auto length = static_cast<std::size_t>(buffer_[5]) * 256 + buffer_[4];
-            if (length != 33 && length != 35) {
+            if (length != 13 && length != 33 && length != 35) {
+                decoded.discarded = true;
                 discard_first();
                 continue;
             }
@@ -49,6 +64,18 @@ public:
                 break;
             }
             const auto* payload = buffer_.data() + 6;
+            if (length == 13) {
+                if (payload[0] == 2 && payload[1] == 0xaa && payload[2] <= 3 &&
+                    payload[5] <= 100 && payload[8] <= 100 && payload[11] == 0x55 && payload[12] == 0 &&
+                    std::equal(tail.begin(), tail.end(), payload + length)) {
+                    consumed_ = length + 10;
+                    decoded.basic = true;
+                    return decoded;
+                }
+                decoded.discarded = true;
+                discard_first();
+                continue;
+            }
             Sample sample;
             std::copy_n(payload + 13, gate_count, sample.motion.begin());
             std::copy_n(payload + 22, gate_count, sample.still.begin());
@@ -57,6 +84,7 @@ public:
                 payload[length - 2] != 0x55 || payload[length - 1] != 0 ||
                 !std::equal(tail.begin(), tail.end(), payload + length) ||
                 !valid_energy(sample.motion) || !valid_energy(sample.still)) {
+                decoded.discarded = true;
                 discard_first();
                 continue;
             }
@@ -64,9 +92,10 @@ public:
             std::fill(sample.motion.begin() + payload[11] + 1, sample.motion.end(), std::uint8_t{0});
             std::fill(sample.still.begin() + payload[12] + 1, sample.still.end(), std::uint8_t{0});
             consumed_ = frame.size();
-            return Report{sample, frame};
+            decoded.engineering = Report{sample, frame};
+            return decoded;
         }
-        return std::nullopt;
+        return decoded;
     }
 
     void reset() { size_ = consumed_ = 0; }

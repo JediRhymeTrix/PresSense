@@ -177,6 +177,56 @@ void read_spanning_deadline() {
             && !startup.ready(), "expired startup ACK must return to negotiation, not accept suffix");
 }
 
+void accelerated_basic_qualification() {
+    RadarParser parser;
+    unsigned classified = 0;
+    for (const auto b : basic) {
+        const auto decoded = parser.push_decode(b);
+        classified += decoded.basic;
+        require(!decoded.discarded && !decoded.engineering, "valid Basic is a separate typed frame");
+    }
+    require(classified == 1, "complete valid Basic exactly once");
+    parser.reset();
+    for (const auto b : basic) require(!parser.push(b), "legacy API never reports Basic");
+
+    for (const auto damaged_index : {8u, 11u, 14u, 17u, 18u, 22u}) {
+        auto damaged = basic;
+        damaged[damaged_index] = 255; // invalid state, energies, end tag or trailer
+        parser.reset();
+        bool discarded = false;
+        for (const auto b : damaged) {
+            const auto decoded = parser.push_decode(b);
+            require(!decoded.basic && !decoded.engineering, "invalid Basic isn't evidence");
+            discarded |= decoded.discarded;
+        }
+        require(discarded, "invalid bytes must reset qualification");
+    }
+
+    pressense::BasicModeQualification time(400, 250);
+    for (unsigned n=0; n<128; ++n) require(!time.observe(100), "same-tick burst is one distinct sample");
+    require(!time.observe(200) && !time.observe(300) && !time.observe(400), "qualified too early");
+    require(time.observe(500), "five well-spaced Basic reports qualify");
+    time.reset();
+    require(!time.observe(500) && !time.observe(751) && !time.observe(850) &&
+            !time.observe(950) && !time.observe(1050), "gap over 250ms clears old cohort");
+    require(time.observe(1151), "new cohort qualifies on its own dwell");
+    time.reset();
+    constexpr auto wrap = std::numeric_limits<std::uint32_t>::max();
+    require(!time.observe(wrap - 299) && !time.observe(wrap - 199) && !time.observe(wrap - 99) &&
+            !time.observe(0) && time.observe(100), "short dwell works over tick wrap");
+
+    BridgeRecovery recovery(2500, 1500);
+    recovery.finished_attempt(10, true);
+    require(!recovery.confirm_basic_mode(), "no fast claim before previously proven engineering");
+    recovery.accepted_report(100);
+    require(recovery.confirm_basic_mode() && !recovery.ready() && recovery.listen_for_reports(),
+            "known-mode loss goes waiting and still listens");
+    require(!recovery.should_attempt(1509) && recovery.should_attempt(1510),
+            "fast mode loss cannot override command cooldown");
+    recovery.accepted_report(1510);
+    require(recovery.ready() && !recovery.should_attempt(1510), "fresh engineering preempts even an eligible retry");
+}
+
 void read_error_rate() {
     require(pressense::bridge_read_error_pause(0) == 1, "always yield on driver error");
     constexpr std::uint32_t wait_ticks = pressense::bridge_read_error_pause(2);
@@ -205,6 +255,7 @@ int main() {
     lost_ack_and_spontaneous_resume();
     epoch_expiry_discards_partial_frames();
     read_spanning_deadline();
+    accelerated_basic_qualification();
     read_error_rate();
     tick_wrap();
 }
