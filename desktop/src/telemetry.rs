@@ -44,6 +44,44 @@ pub struct PresenceDetail {
     pub verifying: &'static str,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CalibrationMode { Legacy, Synchronizing, Active, Frozen }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CalibrationStatus {
+    pub mode: CalibrationMode,
+    pub pose: Option<&'static str>,
+    pub pending: Option<&'static str>,
+    pub remaining: u64,
+}
+
+pub fn parse_calibration(line: &[u8]) -> Option<(u64, u64, CalibrationStatus)> {
+    let mut fields = std::str::from_utf8(line).ok()?.split_ascii_whitespace();
+    let unsigned = |v: &str| if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+        v.parse::<u64>().ok()
+    } else { None };
+    if fields.next()? != "PS2" { return None; }
+    let epoch = unsigned(fields.next()?)?;
+    let stamp = unsigned(fields.next()?)?;
+    if epoch == 0 || fields.next()? != "calibration" { return None; }
+    let mode = match fields.next()? {
+        "legacy" => CalibrationMode::Legacy,
+        "synchronizing" => CalibrationMode::Synchronizing,
+        "active" => CalibrationMode::Active,
+        "frozen" => CalibrationMode::Frozen,
+        _ => return None,
+    };
+    let pose = |v: &str| if v == "none" { Some(None) }
+        else { ["sit", "lean", "away", "return"].into_iter().find(|&label| label == v).map(Some) };
+    let current = pose(fields.next()?)?;
+    let pending = pose(fields.next()?)?;
+    let remaining = unsigned(fields.next()?)?;
+    if fields.next().is_some() || remaining > 3_600_000 || (pending.is_none() && remaining != 0) {
+        return None;
+    }
+    Some((epoch, stamp, CalibrationStatus { mode, pose: current, pending, remaining }))
+}
+
 pub fn parse(line: &[u8]) -> Option<(u64, u64, Event)> {
     let mut fields = std::str::from_utf8(line).ok()?.split_ascii_whitespace();
     if fields.next()? != "PS2" {
@@ -177,6 +215,7 @@ pub struct Sensor {
     latest: Option<(Instant, Frame)>,
     pub camera: Option<CameraCheck>,
     pub detail: Option<(Instant, PresenceDetail)>,
+    calibration: Option<(Instant, CalibrationStatus)>,
     pub generation: u64,
     last_link_receipt: Option<Instant>,
 }
@@ -188,6 +227,7 @@ pub struct Observation {
     pub expires: Option<Instant>,
     pub age: Option<Duration>,
     pub detail: Option<(Instant, PresenceDetail)>,
+    pub calibration: Option<(Instant, CalibrationStatus)>,
 }
 
 impl Sensor {
@@ -204,6 +244,8 @@ impl Sensor {
             link, frame, expires,
             age: self.latest.map(|(at, _)| now.saturating_duration_since(at)),
             detail: self.detail.filter(|_| link == Link::Tracking),
+            calibration: self.calibration.filter(|(at, _)| link == Link::Tracking &&
+                now.checked_duration_since(*at).is_some_and(|age| age < stale)),
         }
     }
 
@@ -221,12 +263,14 @@ impl Sensor {
                 self.latest = None;
                 self.camera = None;
                 self.detail = None;
+                self.calibration = None;
                 self.link = Link::Validating;
             }
             Event::Held => {
                 self.latest = None;
                 self.camera = None;
                 self.detail = None;
+                self.calibration = None;
                 self.link = Link::Held;
             }
             Event::Lost => *self = Self { generation: self.generation, ..Self::default() },
@@ -234,6 +278,7 @@ impl Sensor {
                 self.link = Link::Tracking;
                 self.latest = Some((now, value));
                 self.detail = None;
+                self.calibration = None;
             }
             Event::Camera(check) if matches!(self.link, Link::Validating | Link::Tracking) => {
                 self.camera = Some(check)
@@ -364,6 +409,8 @@ pub struct Inbox {
     pub sensor: Sensor,
     generation: u64,
     active: bool,
+    calibration_floor: Option<u64>,
+    calibration_frame: Option<(u64, u64, Instant, bool)>,
 }
 
 impl Inbox {
@@ -394,12 +441,51 @@ impl Inbox {
         self.active = active;
         self.trace.clear();
         self.sensor = Sensor::default();
+        self.calibration_floor = None;
+        self.calibration_frame = None;
         if active {
             self.generation = self.generation.wrapping_add(1).max(1);
             Some(self.generation)
         } else {
             Some(0)
         }
+    }
+
+    pub fn accept_wire(&mut self, epoch: u64, stamp: u64, now: Instant, event: Event) -> bool {
+        if !self.accept(epoch, now, event) { return false; }
+        match event {
+            Event::Sample(_) if self.sensor.link == Link::Tracking => {
+                self.calibration_frame = self.calibration_floor.filter(|last| stamp < *last)
+                    .is_none().then_some((stamp, self.sensor.generation, now, false));
+                self.calibration_floor = Some(self.calibration_floor.map_or(stamp, |last| stamp.max(last)));
+            }
+            Event::Detail(_) => {
+                self.calibration_frame = self.calibration_frame.filter(|(frame, generation, _, detailed)|
+                    *frame == stamp && !detailed && *generation == self.sensor.generation)
+                    .map(|(stamp, generation, receipt, _)| (stamp, generation, receipt, true));
+            }
+            _ => {
+                self.calibration_frame = None;
+                if matches!(event, Event::Attached | Event::Resumed | Event::Held | Event::Lost) {
+                    self.calibration_floor = Some(self.calibration_floor.map_or(stamp, |last| stamp.max(last)));
+                }
+            }
+        }
+        true
+    }
+
+    pub fn break_calibration_pair(&mut self) { self.calibration_frame = None; }
+
+    pub fn accept_calibration(&mut self, epoch: u64, stamp: u64, status: CalibrationStatus) -> bool {
+        if !self.active || self.generation != epoch { return false; }
+        let Some((_, _, receipt, _)) = self.calibration_frame.take().filter(|(frame, generation, _, detailed)|
+            *frame == stamp && *detailed && *generation == self.sensor.generation && self.sensor.link == Link::Tracking)
+        else {
+            self.sensor.calibration = None;
+            return false;
+        };
+        self.sensor.calibration = Some((receipt, status));
+        true
     }
 
     pub fn accept(&mut self, epoch: u64, now: Instant, event: Event) -> bool {
@@ -590,4 +676,50 @@ fn native_transition_detail_is_cleared_at_the_next_frame_and_on_loss() {
     sensor.accept(now, detail);
     sensor.accept(now, Event::Lost);
     assert!(sensor.detail.is_none());
+}
+
+#[test]
+fn calibration_status_requires_an_adjacent_current_frame_and_detail() {
+    let mut inbox = Inbox::default();
+    let now = Instant::now();
+    let epoch = inbox.set_view(true).unwrap();
+    let parse_event = |line: &str| parse(line.as_bytes()).unwrap().2;
+    let frame = parse_event("PS2 1 100 frame present 2 1 0 4 90 0 0 0 0 0 0 0 0 70 0 0 0 0 0 0");
+    let detail = parse_event("PS2 1 100 detail no-evidence away 59700 none");
+    let (_, _, status) = parse_calibration(b"PS2 1 100 calibration active sit away 500").unwrap();
+    assert!(parse(b"PS2 1 100 calibration active sit away 500").is_none(), "replay never sees this event");
+    for bad in [
+        "PS2 0 100 calibration active sit none 1", "PS2 1 100 calibration unknown sit none 0",
+        "PS2 1 100 calibration active jump away 1", "PS2 1 100 calibration active sit none 1",
+        "PS2 1 100 calibration active sit away 3600001", "PS2 1 100 calibration active sit away +5",
+        "PS2 1 100 calibration active sit away 2 extra",
+    ] {
+        assert!(parse_calibration(bad.as_bytes()).is_none(), "{bad}");
+    }
+    let read = |inbox: &Inbox, at| inbox.sensor.observation(at, Duration::from_millis(500)).calibration;
+    assert!(inbox.accept_wire(epoch, 10, now, Event::Attached));
+    assert!(!inbox.accept_calibration(epoch, 100, status));
+    assert!(inbox.accept_wire(epoch, 100, now, frame));
+    assert!(!inbox.accept_calibration(epoch, 100, status), "need paired detail");
+    assert!(inbox.accept_wire(epoch, 100, now, frame));
+    assert!(inbox.accept_wire(epoch, 100, now, detail));
+    assert!(!inbox.accept_calibration(epoch + 1, 100, status));
+    assert!(inbox.accept_calibration(epoch, 100, status));
+    assert_eq!(read(&inbox, now), Some((now, status)));
+    assert!(read(&inbox, now + Duration::from_millis(500)).is_none());
+    assert!(inbox.accept_wire(epoch, 101, now, frame));
+    assert!(read(&inbox, now).is_none(), "next frame cannot inherit previous status");
+    assert!(inbox.accept_wire(epoch, 101, now, detail));
+    assert!(!inbox.accept_calibration(epoch, 100, status), "wrong frame stamp");
+    assert!(inbox.accept_wire(epoch, 110, now, Event::Lost));
+    assert!(inbox.accept_wire(epoch, 111, now, Event::Attached));
+    assert!(inbox.accept_wire(epoch, 109, now, frame));
+    assert!(inbox.accept_wire(epoch, 109, now, detail));
+    assert!(!inbox.accept_calibration(epoch, 109, status), "pre-disconnect monotonic stamp");
+    assert!(inbox.accept_wire(epoch, 112, now, frame));
+    assert!(inbox.accept_wire(epoch, 112, now, detail));
+    inbox.break_calibration_pair();
+    assert!(!inbox.accept_calibration(epoch, 112, status), "interleaved line");
+    inbox.set_view(false);
+    assert!(read(&inbox, now).is_none());
 }

@@ -657,12 +657,18 @@ fn receive_telemetry(
     use std::io::BufRead;
     let mut buffer = Vec::with_capacity(256);
     while matches!(telemetry::line(&mut reader, &mut buffer), Ok(true)) {
+        if let Some((epoch, stamp, calibration)) = telemetry::parse_calibration(&buffer) {
+            let accepted = publish.lock().is_ok_and(|mut inbox| inbox.accept_calibration(epoch, stamp, calibration));
+            if accepted { repaint(); }
+            continue;
+        }
         let Some((epoch, stamp, event)) = telemetry::parse(&buffer) else {
+            if let Ok(mut inbox) = publish.lock() { inbox.break_calibration_pair(); }
             continue;
         };
         let Ok(mut inbox) = publish.lock() else { continue };
         let now = Instant::now();
-        if !inbox.accept(epoch, now, event) {
+        if !inbox.accept_wire(epoch, stamp, now, event) {
             continue;
         }
         // The agent flushes frame + detail together. Never wait for more pipe data
@@ -672,7 +678,7 @@ fn receive_telemetry(
             if let Some(end) = bytes.iter().take(256).position(|b| *b == b'\n') {
                 if let Some((e, t, detail @ Event::Detail(_))) = telemetry::parse(&bytes[..=end]) {
                     if (e, t) == (epoch, stamp) {
-                        inbox.accept(epoch, now, detail);
+                        inbox.accept_wire(epoch, stamp, now, detail);
                         reader.consume(end + 1);
                     }
                 }
@@ -680,6 +686,31 @@ fn receive_telemetry(
         }
         drop(inbox);
         repaint();
+    }
+}
+
+#[test]
+fn native_calibration_is_exposed_only_after_current_frame_and_detail() {
+    const FRAME: &str = "PS2 1 100 frame present 2 1 0 4 90 0 0 0 0 0 0 0 0 70 0 0 0 0 0 0\n";
+    const DETAIL: &str = "PS2 1 100 detail no-evidence away 59700 none\n";
+    const CALIBRATION: &str = "PS2 1 100 calibration active sit away 500\n";
+    for (capacity, middle, accepted) in [
+        (8192, DETAIL, true),
+        (FRAME.len() + 3, DETAIL, true),
+        (8192, "", false),
+        (8192, "PS2 1 100 detail no-evidence away 59700 none\ninjected noise\n", false),
+    ] {
+        let inbox = Mutex::new(Inbox::default());
+        inbox.lock().unwrap().set_view(true);
+        let input = format!("PS2 1 95 attached\n{FRAME}{middle}{CALIBRATION}");
+        receive_telemetry(BufReader::with_capacity(capacity, input.as_bytes()), &inbox, || {});
+        let actual = inbox.lock().unwrap().sensor.observation(Instant::now(), Duration::from_secs(1)).calibration;
+        assert_eq!(actual.is_some(), accepted);
+        if let Some((_, actual)) = actual {
+            assert_eq!(actual.mode, telemetry::CalibrationMode::Active);
+            assert_eq!(actual.pose, Some("sit"));
+            assert_eq!(actual.pending, Some("away"));
+        }
     }
 }
 

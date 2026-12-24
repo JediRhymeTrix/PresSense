@@ -615,6 +615,40 @@ fn action(ui: &mut egui::Ui, text: &str) -> bool {
     .clicked()
 }
 
+fn show_native_calibration(view: bool, demo: bool, live: bool, paused: bool) -> bool {
+    view && !demo && live && !paused
+}
+
+#[test]
+fn calibration_copy_describes_only_active_live_ownership() {
+    use crate::telemetry::CalibrationMode::*;
+    assert!(show_native_calibration(true, false, true, false));
+    for (view, demo, live, paused) in [
+        (false, false, true, false), (true, true, true, false),
+        (true, false, false, false), (true, false, true, true),
+    ] {
+        assert!(!show_native_calibration(view, demo, live, paused));
+    }
+    assert_eq!(calibration_mode_copy(Legacy).0, "Native detector: threshold mode");
+    assert!(calibration_mode_copy(Synchronizing).1.contains("not confirmed"));
+    assert!(calibration_mode_copy(Active).1.contains("does not confirm a display action"));
+    assert!(calibration_mode_copy(Frozen).0.ends_with("held"));
+}
+
+fn calibration_mode_copy(mode: crate::telemetry::CalibrationMode) -> (&'static str, &'static str) {
+    use crate::telemetry::CalibrationMode::*;
+    match mode {
+        Legacy => ("Native detector: threshold mode", "The monitor reports that it is using ordinary motion and still thresholds."),
+        Synchronizing => ("Native learned detector: synchronizing", "The monitor has not confirmed active learned detection for this connection."),
+        Active => ("Native learned detector: active", "The live monitor reports that the learned detector owns decisions. This does not confirm a display action or grant permission to Apply."),
+        Frozen => ("Native learned detector: held", "The monitor reports that learned detection is held for this connection."),
+    }
+}
+
+fn calibration_pose_name(pose: &str) -> &str {
+    match pose { "sit" => "Sit", "lean" => "Lean", "away" => "Away", "return" => "Return", _ => pose }
+}
+
 fn header(ui: &mut egui::Ui, page: Page, subtitle: &str) {
     ui.label(RichText::new(page.label()).size(32.).strong());
     muted(ui, subtitle);
@@ -1562,10 +1596,11 @@ impl Desktop {
         view: bool,
         observation: Observation,
     ) {
-        let Observation { link, frame: reading, age, detail, .. } = observation;
+        let Observation { link, frame: reading, age, detail, calibration, .. } = observation;
         ui.heading(RichText::new("Presence overview").size(30.));
         let demo = self.replay.is_some();
         let detail = detail.filter(|_| view && (demo || !self.prefs.paused));
+        let calibration = calibration.filter(|_| show_native_calibration(view, demo, self.live.is_some(), self.prefs.paused));
         let (title, reason, next) = match (link, reading.map(|r| r.presence)) {
             _ if self.prefs.paused && self.live.is_some() =>
                 ("Paused", "Presence actions are suspended.", "Resume when you’re ready."),
@@ -1632,8 +1667,26 @@ impl Desktop {
                             muted(ui, if detail.verifying == "wake" { "Camera verifying return" } else { "Camera verifying absence" });
                         }
                     }
-                    if self.profile_source.as_deref().is_some_and(crate::posture_holdout::has_saved_fields) {
-                        muted(ui, "Learned model saved · this status does not verify native activation.");
+                    if let Some((received, calibration)) = calibration {
+                        let (mode, description) = calibration_mode_copy(calibration.mode);
+                        ui.label(mode).on_hover_text(description);
+                        if calibration.mode == crate::telemetry::CalibrationMode::Active {
+                            if let Some(pose) = calibration.pose {
+                                muted(ui, &format!("Native learned pose: {}", calibration_pose_name(pose)));
+                            }
+                            if let Some(pending) = calibration.pending {
+                                let left = Duration::from_millis(calibration.remaining).saturating_sub(received.elapsed());
+                                let pending = calibration_pose_name(pending);
+                                if left.is_zero() {
+                                    muted(ui, &format!("{pending} pending · waiting for a fresh report."));
+                                } else {
+                                    muted(ui, &format!("{pending} pending · {:.1}s", left.as_secs_f32()));
+                                    ctx.request_repaint_after(left.min(Duration::from_millis(250)));
+                                }
+                            }
+                        }
+                    } else if self.profile_source.as_deref().is_some_and(crate::posture_holdout::has_saved_fields) {
+                        muted(ui, "Learned model saved · no fresh native activation report.");
                     }
                     if self.tuning.dirty() { muted(ui, "Tune draft unapplied. Monitoring uses saved settings."); }
                 };
