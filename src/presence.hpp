@@ -86,6 +86,7 @@ public:
     void reconfigure(Config config);
     std::optional<Millis> deadline() const;
 
+    Millis stale_ms() const { return config_.stale_ms; }
     State state() const { return state_; }
     Reason reason() const { return reason_; }
     int margin() const { return margin_; }

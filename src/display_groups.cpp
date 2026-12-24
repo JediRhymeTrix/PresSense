@@ -478,6 +478,28 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
         }
         return;
     }
+    // A UART outage on the same handle isn't evidence of a return.
+    // Preserve only ownership, not a presence verdict. Explicit disconnect,
+    // pause and other lifecycle resets retain their own fail-safe policy.
+    if (sleeping_ && state == State::unknown && presence().reason() == Reason::stale) {
+        camera_.cancel();
+        stale_sleep_ = true;
+        recovery_positive_.reset();
+        wake_vetoed_ = false;
+        armed_ = false;
+        return;
+    }
+    if (sleeping_ && stale_sleep_ && state != State::unknown) {
+        if (!confirmed && !return_evidence) {
+            recovery_positive_.reset();
+            camera_.cancel();
+            return;
+        }
+        if (report && !recovery_positive_) recovery_positive_ = now;
+        if (!confirmed || !report || !recovery_positive_ || now - *recovery_positive_ < defaults_.return_ms) return;
+        stale_sleep_ = false;
+        recovery_positive_.reset();
+    }
     if (sleeping_ && dark && state != State::unknown && !confirmed) {
         camera_allows_return(now, false, quiet);
         return;
@@ -532,6 +554,8 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
     }
     wake_blocked_ = false;
     wake_sent_ = false;
+    stale_sleep_ = false;
+    recovery_positive_.reset();
     sleeping_ = true;
     if (!power_->sleep_displays()) {
         fallback_ = backend_failed_ = true;

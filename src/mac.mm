@@ -601,7 +601,7 @@ private:
             const auto result = read_serial(fd, bytes);
             if (result.status == ReadStatus::removed) {
                 detach();
-            } else if (!holds_) {
+            } else if (!holds_ && sensor_.begin_batch(generation, now_ms())) {
                 for (std::size_t i = 0; i < result.bytes; ++i) {
                     if (const auto sample = sensor_.decode(generation, bytes[i])) {
                         const auto time = now_ms();

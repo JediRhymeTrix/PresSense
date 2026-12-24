@@ -968,7 +968,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
         }
     };
     const auto feed = [&](std::span<const std::uint8_t> bytes) {
-        if (controls.paused()) return;
+        if (controls.paused() || !sensor.begin_batch(generation, GetTickCount64())) return;
         for (const auto byte : bytes) {
             if (const auto sample = sensor.decode(generation, byte)) {
                 const auto now = GetTickCount64();

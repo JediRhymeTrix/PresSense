@@ -154,6 +154,8 @@ private:
     bool pre_sleep_ = false;
     bool suppress_effect_ = false;
     bool sleeping_ = false;
+    bool stale_sleep_ = false;
+    std::optional<Millis> recovery_positive_;
     bool wake_vetoed_ = false;
     bool fallback_ = false;
     bool backend_failed_ = false;

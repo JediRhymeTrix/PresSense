@@ -283,6 +283,7 @@ private:
             disconnect(Reason::disconnected);
             return;
         }
+        if (!sensor_.begin_batch(generation_, linux_now())) return;
         for (auto byte : std::span(buffer).first(reading.bytes)) {
             if (const auto sample = sensor_.decode(generation_, byte)) {
                 const auto now = linux_now();

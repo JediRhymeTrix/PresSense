@@ -160,6 +160,7 @@ int replay(const char* path, Config config, bool record_steps, bool desktop, boo
             emit(time, event == "pause" ? Link::hold : Link::resumed);
         } else {
             if (event.empty() || event.size() % 2 != 0) throw malformed();
+            sensor.begin_batch(generation, time); // replay timestamps are checked above and decode rejects disconnected handles
             for (std::size_t i = 0; i < event.size(); i += 2) {
                 unsigned byte = 0;
                 const auto end = event.data() + i + 2;

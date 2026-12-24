@@ -194,8 +194,15 @@ void reversible_sleep(const std::filesystem::path& fixtures) {
     departure(fleet, 4900);
     fleet.observe(6000, {});
     fleet.tick(6500);
-    check(power.sleeps == 3 && power.wakes == 3 && !fleet.deadline());
+    check(power.sleeps == 3 && power.wakes == 2 && !fleet.deadline());
+    check(fleet.presence().reason() == Reason::stale);
+    fleet.observe(6510, {});
+    fleet.observe(6520, occupied());
+    fleet.tick(6600); // A timer alone cannot complete a recovered return.
+    fleet.observe(6601, {});
+    check(power.wakes == 2);
     departure(fleet, 6700);
+    check(power.wakes == 3 && fleet.last_wake_cause() == WakeCause::return_confirmed);
     fleet.observe(7800, {});
     SensorSession sensor(fleet);
     const auto obsolete = sensor.connect(7810); // A new local owner cancels an old request.
@@ -285,6 +292,66 @@ public:
     bool lock_session() override { ++attempts; return true; }
     int attempts = 0;
 };
+
+// Synthetic LD2410C reports traverse the live session/parser and normal fleet.
+// Arrival times, not gate equality, define fresh observations.
+void radar_continuity() {
+    constexpr std::array<std::uint8_t, 23> basic{
+        0xf4,0xf3,0xf2,0xf1,13,0,2,0xaa,0,0,0,0,0,0,0,0,0,0x55,0,0xf8,0xf7,0xf6,0xf5};
+    constexpr std::array<std::uint8_t, 43> empty{
+        0xf4,0xf3,0xf2,0xf1,33,0,1,0xaa,0,0,0,0,0,0,0,0,0,8,8,
+        0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x55,0,0xf8,0xf7,0xf6,0xf5};
+    auto positive = empty;
+    positive[21] = 90;
+    Config config;
+    config.absence_ms = 1000;
+    config.wake_route_port = "replay";
+    config.power.lock_ms = 1200;
+    LockCallback lock;
+    PresenceActions actions(config.power, lock);
+    MockDisplay desk;
+    ScreenPower power;
+    DisplayFleet fleet(config, desk, {}, {}, false, &actions, &power, "desk");
+    SensorSession sensor(fleet);
+    auto id = sensor.connect(0);
+    auto send = [&](Millis now, std::span<const std::uint8_t> bytes) {
+        check(sensor.begin_batch(id, now));
+        unsigned count = 0;
+        for (auto byte : bytes) if (auto sample = sensor.decode(id, byte)) {
+            fleet.observe(now, *sample);
+            ++count;
+        }
+        fleet.tick(now);
+        return count;
+    };
+    check(send(0, basic) == 0 && fleet.presence().state() == State::unknown);
+    for (Millis i = 1; i <= 100; ++i) check(send(i * 100, positive) == 1);
+    for (Millis i = 1; i <= 5; ++i) check(send(10000 + i * 100, basic) == 0);
+    check(fleet.presence().state() == State::present && send(10600, positive) == 1);
+    check(!sensor.begin_batch(id, 10599)); // old receipt
+    auto report = std::span<const std::uint8_t>(positive);
+    check(!send(10700, report.first(22)));
+    fleet.tick(11499);
+    check(fleet.presence().state() == State::present);
+    check(!send(11500, report.subspan(22)));
+    check(fleet.presence().state() == State::unknown && fleet.presence().reason() == Reason::stale);
+    check(!send(11600, basic) && !send(12000, basic));
+    check(!power.sleeps && !power.wakes && !lock.attempts && !desk.current);
+    check(send(12100, positive) == 1 && fleet.presence().state() == State::present);
+    check(send(12200, empty) == 1 && send(12700, empty) == 1 && send(13200, empty) == 1);
+    check(actions.deadline() == 14400);
+    fleet.tick(14100);
+    fleet.tick(14400);
+    check(!lock.attempts && !actions.deadline() && !power.sleeps);
+    check(!send(14500, report.first(22)));
+    sensor.disconnect(14510);
+    const auto old = id;
+    id = sensor.connect(14600);
+    check(!sensor.begin_batch(old, 14601) && !sensor.decode(old, 0xf4));
+    check(!send(14602, report.subspan(22)));
+    check(send(14700, positive) == 1 && fleet.presence().state() == State::present);
+    check(!power.wakes && !power.sleeps && !desk.current);
+}
 
 void lock_grace_keeps_return_cancellable() {
     Config defaults;
@@ -1275,27 +1342,36 @@ void borderline_camera_uses_current_candidate() {
         check(camera.starts == 1 && !power.sleeps);
         fleet.observe(3100, {});
         check(power.sleeps == 1);
-        fleet.observe(23100, {}); // stale link deliberately resets owned sleep
-        check(power.wakes == 1);
+        fleet.observe(23100, {}); // stale + fresh empty input cannot imply return
+        check(power.wakes == 0);
+        fleet.observe(23920, occupied());
+        fleet.observe(23999, occupied());
+        check(power.wakes == 0);
         fleet.observe(24000, occupied());
-        fleet.observe(24100, {});
-        fleet.observe(25100, {});
+        check(camera.open && !power.wakes);
+        camera.result = CameraResult::person;
+        fleet.tick(24010);
+        check(power.wakes == 1);
+        fleet.observe(25000, occupied());
+        fleet.observe(26000, occupied());
+        fleet.observe(27100, {});
+        fleet.observe(28100, {});
         check(camera.open);
         camera.result = CameraResult::clear;
-        fleet.tick(25110);
+        fleet.tick(28110);
         check(power.sleeps == 2);
-        for (Millis now = 26000; now <= 28000; now += 1000) fleet.observe(now, {});
-        fleet.observe(28200, near_return);
-        fleet.observe(28300, near_return);
+        for (Millis now = 29000; now <= 31000; now += 1000) fleet.observe(now, {});
+        fleet.observe(31200, near_return);
+        fleet.observe(31300, near_return);
         check(camera.open && power.wakes == 1);
         camera.result = CameraResult::uncertain;
-        fleet.tick(28310);
+        fleet.tick(31310);
         check(!camera.open && power.wakes == 1);
-        fleet.observe(28400, occupied());
+        fleet.observe(31400, occupied());
         check(power.wakes == 2);
-        fleet.observe(49000, occupied());
-        fleet.observe(49100, {});
-        fleet.observe(50100, {});
+        fleet.observe(52000, occupied());
+        fleet.observe(52100, {});
+        fleet.observe(53100, {});
         check(camera.open);
     }
     check(!camera.open);
@@ -1379,6 +1455,7 @@ void camera_failures_and_independent_switches() {
 int main(int argc, char** argv) {
     check(argc == 2);
     independent_outputs(argv[1]);
+    radar_continuity();
     reversible_sleep(argv[1]);
     transient_group_and_fail_open();
     lock_grace_keeps_return_cancellable();
