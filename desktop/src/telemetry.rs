@@ -452,7 +452,10 @@ impl Inbox {
     }
 
     pub fn accept_wire(&mut self, epoch: u64, stamp: u64, now: Instant, event: Event) -> bool {
-        if !self.accept(epoch, now, event) { return false; }
+        if !self.accept(epoch, now, event) {
+            self.break_calibration_pair();
+            return false;
+        }
         match event {
             Event::Sample(_) if self.sensor.link == Link::Tracking => {
                 self.calibration_frame = self.calibration_floor.filter(|last| stamp < *last)
@@ -477,7 +480,10 @@ impl Inbox {
     pub fn break_calibration_pair(&mut self) { self.calibration_frame = None; }
 
     pub fn accept_calibration(&mut self, epoch: u64, stamp: u64, status: CalibrationStatus) -> bool {
-        if !self.active || self.generation != epoch { return false; }
+        if !self.active || self.generation != epoch {
+            self.break_calibration_pair();
+            return false;
+        }
         let Some((_, _, receipt, _)) = self.calibration_frame.take().filter(|(frame, generation, _, detailed)|
             *frame == stamp && *detailed && *generation == self.sensor.generation && self.sensor.link == Link::Tracking)
         else {
@@ -704,6 +710,13 @@ fn calibration_status_requires_an_adjacent_current_frame_and_detail() {
     assert!(inbox.accept_wire(epoch, 100, now, frame));
     assert!(inbox.accept_wire(epoch, 100, now, detail));
     assert!(!inbox.accept_calibration(epoch + 1, 100, status));
+    assert!(!inbox.accept_calibration(epoch, 100, status), "foreign calibration broke adjacency");
+    assert!(inbox.accept_wire(epoch, 100, now, frame));
+    assert!(inbox.accept_wire(epoch, 100, now, detail));
+    assert!(!inbox.accept_wire(epoch + 1, 100, now, detail));
+    assert!(!inbox.accept_calibration(epoch, 100, status), "foreign ordinary record broke adjacency");
+    assert!(inbox.accept_wire(epoch, 100, now, frame));
+    assert!(inbox.accept_wire(epoch, 100, now, detail));
     assert!(inbox.accept_calibration(epoch, 100, status));
     assert_eq!(read(&inbox, now), Some((now, status)));
     assert!(read(&inbox, now + Duration::from_millis(500)).is_none());
@@ -720,6 +733,12 @@ fn calibration_status_requires_an_adjacent_current_frame_and_detail() {
     assert!(inbox.accept_wire(epoch, 112, now, detail));
     inbox.break_calibration_pair();
     assert!(!inbox.accept_calibration(epoch, 112, status), "interleaved line");
+    let detail_at = now + Duration::from_millis(480);
+    assert!(inbox.accept_wire(epoch, 113, now, frame));
+    assert!(inbox.accept_wire(epoch, 113, detail_at, detail));
+    assert!(inbox.accept_calibration(epoch, 113, status));
+    assert_eq!(read(&inbox, detail_at), Some((now, status)), "split detail cannot extend receipt TTL");
+    assert!(read(&inbox, now + Duration::from_millis(500)).is_none());
     inbox.set_view(false);
     assert!(read(&inbox, now).is_none());
 }

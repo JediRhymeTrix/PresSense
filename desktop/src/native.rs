@@ -684,6 +684,19 @@ fn receive_telemetry(
                 }
             }
         }
+        // Native puts calibration immediately after detail. If it is already
+        // buffered, publish the complete record under one lock and repaint only
+        // once. A split line stays on the existing checked fallback path.
+        if matches!(event, Event::Sample(_) | Event::Detail(_)) {
+            let bytes = reader.buffer();
+            if let Some(end) = bytes.iter().take(256).position(|b| *b == b'\n') {
+                if let Some((e, t, calibration)) = telemetry::parse_calibration(&bytes[..=end]) {
+                    if (e, t) == (epoch, stamp) && inbox.accept_calibration(e, t, calibration) {
+                        reader.consume(end + 1);
+                    }
+                }
+            }
+        }
         drop(inbox);
         repaint();
     }
@@ -697,8 +710,11 @@ fn native_calibration_is_exposed_only_after_current_frame_and_detail() {
     for (capacity, middle, accepted) in [
         (8192, DETAIL, true),
         (FRAME.len() + 3, DETAIL, true),
+        (100, DETAIL, true), // DETAIL line crosses the buffer boundary
         (8192, "", false),
         (8192, "PS2 1 100 detail no-evidence away 59700 none\ninjected noise\n", false),
+        (8192, "PS2 1 100 detail no-evidence away 59700 none\nPS2 2 100 lost\n", false),
+        (8192, "PS2 1 100 detail no-evidence away 59700 none\nPS2 2 100 calibration active sit none 0\n", false),
     ] {
         let inbox = Mutex::new(Inbox::default());
         inbox.lock().unwrap().set_view(true);
@@ -712,6 +728,26 @@ fn native_calibration_is_exposed_only_after_current_frame_and_detail() {
             assert_eq!(actual.pending, Some("away"));
         }
     }
+}
+
+#[test]
+fn buffered_frame_detail_and_calibration_publish_in_one_tracking_wake() {
+    let inbox = Mutex::new(Inbox::default());
+    let now = Instant::now();
+    inbox.lock().unwrap().set_view(true);
+    inbox.lock().unwrap().accept(1, now, Event::Attached);
+    let record = concat!(
+        "PS2 1 100 frame present 2 1 0 4 90 0 0 0 0 0 0 0 0 70 0 0 0 0 0 0\n",
+        "PS2 1 100 detail no-evidence away 59700 none\n",
+        "PS2 1 100 calibration active sit away 500\n",
+    );
+    let mut wakes = 0;
+    receive_telemetry(BufReader::new(record.as_bytes()), &inbox, || {
+        wakes += 1;
+        let observation = inbox.lock().unwrap().sensor.observation(Instant::now(), Duration::from_secs(1));
+        assert!(observation.frame.is_some() && observation.detail.is_some() && observation.calibration.is_some());
+    });
+    assert_eq!(wakes, 1);
 }
 
 #[test]
