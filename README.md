@@ -4,7 +4,7 @@
 
 **Step away and your displays can sleep. Come back and they wake.** PresSense uses a USB desk radar to run display and idle actions locally on Windows, macOS, and KDE Plasma Wayland. Display sleep requires every active output to be selected and a verified USB wake route.
 
-[**Download v0.2.0-alpha.12**](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.12) · [Quick start](#quick-start) · [Board and platform compatibility](docs/compatibility.md) · [Build status](https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml) · [Changelog](CHANGELOG.md)
+[**Published package · v0.2.0-alpha.12**](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.12) · [Quick start](#quick-start) · [Board and platform compatibility](docs/compatibility.md) · [Build status](https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml) · [Changelog](CHANGELOG.md)
 
 ![PresSense desktop Live Telemetry view with synthetic radar gate values and presence status](docs/media/desktop-replay.png)
 
@@ -13,6 +13,8 @@
 Start a new sensor build with the **ESP32-S3 Super Mini** and an **LD2410C**. Use the separate ESP32-C3 image for an existing C3 setup. The desktop supports both through native USB Serial/JTAG.
 
 ## Quick start
+
+**Check your build.** The release link above points to alpha.12. This guide describes the candidate. Match the version and **Workspace** prefix in the navigation area to the supplied candidate commit and verify the archive checksum separately. A `local` label cannot identify a commit. Published packages may have different controls.
 
 1. Download the portable archive for your platform from [Releases](https://github.com/JediRhymeTrix/PresSense/releases). Repository access is required. Verify it against `SHA256SUMS` using the [download guide](docs/releases.md#verify-a-download).
 2. Extract the entire archive so the desktop app and its companion agent stay in the same folder. Start the no-hardware demo from that folder.
@@ -23,13 +25,19 @@ Start a new sensor build with the **ESP32-S3 Super Mini** and an **LD2410C**. Us
    .\pressense-desktop.exe --demo
    ```
 
-   **macOS Apple silicon or Linux x64** (Terminal)
+   **macOS Apple silicon** (Terminal)
+
+   ```sh
+   ./PresSense.app/Contents/MacOS/pressense-desktop --demo
+   ```
+
+   **Linux x64** (Terminal)
 
    ```sh
    ./pressense-desktop --demo
    ```
 
-3. In **Presence overview**, try the built-in replay. Open **Tune presence** to rehearse sit, lean, away and return in the same window. To set up hardware, launch the app normally and select **Devices & updates → Set up & validate radar**. The wizard identifies your board, prepares its own flashing tools, offers matching firmware and checks the bridge and radar separately. [Setup guide](docs/FIRMWARE-START-HERE.md) · [Board wiring](docs/compatibility.md#wire-and-power-the-radar)
+3. In **Presence overview**, try the built-in replay. Open **Tune presence** to [practice a capture and recover from mistakes](docs/desktop-tuning.md#practice-without-hardware). To set up hardware, launch the app normally and select **Devices & updates → Set up & validate radar**. The wizard identifies your board, prepares its own flashing tools, offers matching firmware and checks the bridge and radar separately. [Setup guide](docs/FIRMWARE-START-HERE.md) · [Board wiring](docs/compatibility.md#wire-and-power-the-radar)
 
 Use `--portable ./profile` if you want settings beside the extracted app. Portable mode disables login-launch changes. Packages are unsigned and distributed only inside this private repository.
 
@@ -39,11 +47,11 @@ Optional local camera checks run on Windows 11 x64, macOS, and KDE Plasma Waylan
 
 | What you want | What PresSense provides |
 | --- | --- |
-| A less distracting empty desk | Request display sleep after confirmed absence and wake on the first qualifying return signal. New profiles start with animations off. |
+| A less distracting empty desk | Request display sleep after confirmed absence and request wake on qualifying presence. New profiles start with animations off. |
 | Different behavior on each screen | Assign displays to groups and override the optional transitions per display. If an active output is unselected, the OS keeps control of display power. |
 | A calmer animation | Preview a short SDR transition and adjust intensity, motion and effect-local black point. The overlay clears before the sleep request. |
 | Normal OS behavior when you leave | Optionally keep the display or system awake during presence. Optionally lock Windows or macOS after confirmed absence and a grace period. macOS requires Accessibility permission for the native agent. |
-| Switch your monitor between computers | Save labeled targets under **Monitors** in this UI preview (**Settings → Monitor inputs** in alpha.13), then use the tray/menu bar or your own shortcuts. [Windows DDC/CI and macOS BetterDisplay setup](docs/monitor-inputs.md) |
+| Switch your monitor between computers | Save labeled targets under **Monitor tools** in this candidate, then use the tray/menu bar or your own shortcuts. [Windows DDC/CI and macOS BetterDisplay setup](docs/monitor-inputs.md) |
 | A dashboard you can put away | Keep sensor automation running in the Windows tray or macOS menu bar. Live readings stream into the app only while the Live telemetry view is visible and focused. |
 
 ## Platforms and hardware
@@ -61,7 +69,7 @@ Linux setup, runtime dependencies and camera scope are documented in the [Plasma
 
 ## Privacy and support
 
-Radar processing stays local. Live telemetry uses one volatile sample, with no reading history or external transmission. A USB interruption, stale data, loss of ownership, or pause clears a transition and requests wake if PresSense put the displays to sleep. Each host uses an independent local profile. The [hardware guide](docs/hardware.md) covers radar Bluetooth commissioning and KVM handoff.
+Radar processing stays local. Live telemetry is local. Guided captures and verification use bounded local data. Keep optional exports private. **Pause monitoring** suspends automation and can leave a sleeping screen dark. Use ordinary keyboard or mouse input to wake it and sign in if prompted. Each host uses an independent local profile. The [hardware guide](docs/hardware.md) covers radar Bluetooth commissioning and KVM handoff.
 
 - [Desktop workspace and guided tuning](docs/desktop-tuning.md) · [Combined acceptance matrix](docs/qa/ui-combined-acceptance.md)
 - [Start here and troubleshoot](docs/START-HERE.md) · [Desktop controls](docs/desktop.md) · [Multiple displays](docs/display-groups.md)

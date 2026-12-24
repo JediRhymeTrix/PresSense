@@ -1,3 +1,4 @@
+#include <random>
 #include "camera_windows.hpp"
 #include "desktop_bridge.hpp"
 #include "display_groups.hpp"
@@ -6,8 +7,10 @@
 #include "session.hpp"
 #include "windows_saver_close.hpp"
 #include "recording.hpp"
+#include "calibrated_capture_proof.hpp"
 
 #include <windows.h>
+#include "windows_health_write.hpp"
 #include <dbt.h>
 #include <highlevelmonitorconfigurationapi.h>
 #include <lowlevelmonitorconfigurationapi.h>
@@ -254,6 +257,7 @@ public:
                ProcessIdToSessionId(GetCurrentProcessId(), &session) && session == WTSGetActiveConsoleSessionId();
     }
 
+    bool camera_session_unlocked() const override { return session_unlocked(); }
     bool supports_lock() const override { return true; }
     bool lock_session() override { return LockWorkStation() != FALSE; }
 
@@ -279,15 +283,34 @@ public:
 
     bool saver_running() const override { return WindowsSaverClose::running(); }
 
-    void start_system_saver(std::span<const std::string> selected) override {
+    bool saver_close_eligible(std::span<const std::string> selected) const override {
         SaverScope scope{*this, selected};
         WindowsSaverClose saver(check_saver_scope, &scope);
-        if (saver.running()) return;
-        std::cerr << (saver.start(window_) ? "Windows saver start requested.\n" :
+        // Read-only. Discard all handles. Dispatch independently rediscovers the target.
+        return saver.find_unique_trusted_configured_saver().has_value();
+    }
+
+    bool supports_learned_saver() const override { return true; }
+
+    void start_system_saver(std::span<const std::string> selected) override {
+        (void)request_system_saver_start(selected);
+    }
+
+    bool request_system_saver_start(std::span<const std::string> selected) override {
+        SaverScope scope{*this, selected};
+        WindowsSaverClose saver(check_saver_scope, &scope);
+        if (saver.running()) return false;
+        const bool dispatched = saver.start(window_);
+        std::cerr << (dispatched ? "Windows saver start requested.\n" :
                      "Windows saver start refused: policy, scope or configured image unavailable.\n");
+        return dispatched;
     }
 
     void close_system_saver(std::span<const std::string> selected) override {
+        (void)request_system_saver_close(selected);
+    }
+
+    bool request_system_saver_close(std::span<const std::string> selected) override {
         SaverScope scope{*this, selected};
         WindowsSaverClose saver(check_saver_scope, &scope);
         SaverCloseEpisode episode; // DisplayFleet owns the one attempt per observed episode.
@@ -295,6 +318,7 @@ public:
         std::cerr << (result == SaverCloseResult::dispatched ? "Windows saver close dispatched.\n" :
                      result == SaverCloseResult::failed ? "Windows saver close failed or timed out.\n" :
                      "Windows saver close refused: Wallpaper Engine fullscreen saver could not be verified.\n");
+        return result == SaverCloseResult::dispatched;
     }
 
     bool sleep_displays() override {
@@ -493,6 +517,7 @@ public:
     }
 
     ~Serial() {
+        health_.invalidate();
         if (pending_) {
             CancelIoEx(port_.value, &operation_);
             DWORD discarded = 0;
@@ -501,7 +526,7 @@ public:
     }
 
     void purge() {
-        // This run loop does not submit any write operations.
+        health_.invalidate(); // Cancel only this inquiry, never abort or clear unrelated TX.
         if (!PurgeComm(port_.value, PURGE_RXABORT | PURGE_RXCLEAR)) system_error("flushing USB input");
         if (pending_) {
             DWORD discarded = 0;
@@ -509,6 +534,26 @@ public:
             pending_ = false;
         }
         next_size_ = 1;
+    }
+
+    // Called only by the explicit learned-route attach path. True means
+    // complete or queued, never proof of identity or a successful reply.
+    bool begin_health_request(std::span<const char, 14> packet, Millis now) noexcept {
+        return health_.begin(packet, now);
+    }
+    // A failed inquiry is not proof that no bytes went out. Never retry on
+    // this handle. Only a failed policy rollback also invalidates serial reads.
+    bool health_transport_trusted() const noexcept { return health_.trusted(); }
+    bool take_health_write_failure() noexcept {
+        service_health_write();
+        return health_.take_failure();
+    }
+    void service_health_write() noexcept {
+        if (health_.signal()) health_.service(GetTickCount64());
+    }
+    HANDLE health_signal() const noexcept { return health_.signal(); }
+    DWORD health_wait(DWORD other) const noexcept {
+        return health_.signal() ? health_.limit(other, GetTickCount64()) : other;
     }
 
     HANDLE port() const { return port_.value; }
@@ -545,6 +590,7 @@ private:
     }
 
     Handle port_;
+    WindowsHealthWrite health_{port_.value};
     Handle event;
     OVERLAPPED operation_{};
     std::array<std::uint8_t, 256> bytes_{};
@@ -565,6 +611,8 @@ struct Control {
     bool console_changed = false;
     bool suspended = false;
     bool manual = false;
+    bool manual_boundary = false;
+    bool suspended_boundary = false;
     bool reset = false;
     bool reload = false;
     bool feature_reload = false;
@@ -628,6 +676,7 @@ LRESULT CALLBACK control_proc(HWND window, UINT message, WPARAM wparam, LPARAM l
         if (wparam == PBT_APMSUSPEND || wparam == PBT_APMRESUMEAUTOMATIC ||
             wparam == PBT_APMRESUMESUSPEND) {
             controls->suspended = wparam == PBT_APMSUSPEND;
+            controls->suspended_boundary = true;
             controls->reset = true;
         }
         return TRUE;
@@ -638,12 +687,17 @@ LRESULT CALLBACK control_proc(HWND window, UINT message, WPARAM wparam, LPARAM l
         if (wparam == 'C') controls->feature_reload = true;
         else {
             controls->manual = wparam == 'P';
+            controls->manual_boundary = true;
             controls->reset = true;
         }
         return 0;
     case WM_HOTKEY:
         if (wparam == escape_shade_key) controls->dismiss_shade = true;
-        if (wparam == pause_key) { controls->manual = !controls->manual; controls->reset = true; }
+        if (wparam == pause_key) {
+            controls->manual = !controls->manual;
+            controls->manual_boundary = true;
+            controls->reset = true;
+        }
         if (wparam == reload_key) controls->reload = true;
         if (wparam == status_key) controls->status = true;
         if (wparam == calibration_key) controls->calibrate = true;
@@ -915,7 +969,36 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
     bridge.on_stop([window = control.value] { PostMessageW(window, WM_CLOSE, 0, 0); });
     SensorSession sensor(agent);
     std::uint64_t generation = 0;
+    std::uint64_t learned_policy_epoch = 0;
+    calibrated::NativeLearnedAttach learned_probe;
+    std::optional<std::uint64_t> learned_frames_epoch;
+    bool recover_learned_stale = false;
+    std::string_view learned_summary;
+    const auto forget_learned = [&] {
+        learned_probe.detach();
+        learned_frames_epoch.reset();
+        recover_learned_stale = false;
+        agent.invalidate_learned();
+    };
+    const auto can_reuse_proof = [&](const Config& candidate) {
+        return serial && serial->health_transport_trusted() && !serial->health_signal() &&
+            learned_probe.matches_verified_source(candidate.calibration, port, generation);
+    };
+    const auto invalidate_policy_epoch = [&] {
+        learned_frames_epoch.reset();
+        recover_learned_stale = false;
+        agent.invalidate_learned();
+        if (learned_policy_epoch != UINT64_MAX) ++learned_policy_epoch;
+    };
+    const auto trace_learned = [&] {
+        const auto label = learned_probe.status();
+        if (label != learned_summary) {
+            learned_summary = label;
+            if (!label.empty()) std::cerr << "PresSense calibration: " << label << '\n';
+        }
+    };
     const auto release = [&] {
+        forget_learned();
         sensor.disconnect(GetTickCount64());
         bridge.event(GetTickCount64(), Link::lost);
         controls.serial_handle = nullptr;
@@ -938,6 +1021,23 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
         notifications.device = RegisterDeviceNotificationW(control.value, &filter,
                                                             DEVICE_NOTIFY_WINDOW_HANDLE);
         generation = sensor.connect(GetTickCount64(), port);
+        if (learned_policy_epoch != UINT64_MAX) ++learned_policy_epoch;
+        if (config.calibration.candidate && !agent.learned_supported())
+            std::cerr << "PresSense calibration: this display policy or selected route requires legacy detection.\n";
+        if (agent.learned_supported()) {
+            const auto nonce = []() -> std::optional<calibrated::NativeLearnedAttach::Nonce> {
+                try {
+                    std::random_device source;
+                    std::uniform_int_distribution<unsigned> nibble(0, 15);
+                    calibrated::NativeLearnedAttach::Nonce value{};
+                    for (auto& c : value) c = "0123456789abcdef"[nibble(source)];
+                    return value;
+                } catch (...) { return std::nullopt; }
+            };
+            const auto now = GetTickCount64();
+            learned_probe.attach(config.calibration, port, generation, now, nonce,
+                [&](auto request) { return serial->begin_health_request(request, now); });
+        }
         bridge.event(GetTickCount64(), Link::attached);
         if (!bridge.enabled()) std::cout << "Sensor attached\n";
     };
@@ -969,15 +1069,51 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
     };
     const auto feed = [&](std::span<const std::uint8_t> bytes) {
         if (controls.paused() || !sensor.begin_batch(generation, GetTickCount64())) return;
+        if (serial->take_health_write_failure()) {
+            learned_probe.write_failed(generation);
+            learned_frames_epoch.reset();
+            recover_learned_stale = false;
+            agent.invalidate_learned();
+        }
+        if (!serial->health_transport_trusted())
+            throw std::runtime_error("USB timeout restoration unverified; retiring serial session");
+        if (agent.take_learned_stale_rebind() && learned_frames_epoch) {
+            learned_frames_epoch.reset();
+            if (learned_policy_epoch != UINT64_MAX) ++learned_policy_epoch;
+            recover_learned_stale = true;
+        }
+        const auto attested = learned_frames_epoch;
+        const bool waiting_for_final_write = serial->health_signal() != nullptr;
+        const auto previously_proven = learned_probe.attested_epoch();
+        learned_probe.observe(generation, GetTickCount64(), bytes);
+        if (!attested) {
+            const auto bound = calibrated::bind_verified_windows_policy(learned_probe,
+                config.calibration, port, generation, learned_policy_epoch, waiting_for_final_write,
+                [&](auto policy_epoch) {
+                    return agent.bind_learned(GetTickCount64(), policy_epoch, recover_learned_stale);
+                });
+            if (bound) {
+                // Neither an earlier frame in this batch nor a parser remainder
+                // may become the first learned observation.
+                sensor.flush();
+                learned_frames_epoch = bound;
+                recover_learned_stale = false;
+                return;
+            }
+            if (!previously_proven && learned_probe.attested_epoch()) sensor.flush();
+        }
         for (const auto byte : bytes) {
             if (const auto sample = sensor.decode(generation, byte)) {
                 const auto now = GetTickCount64();
                 if (calibration) calibration->observe(now, *sample);
                 else {
                     dismiss_on_activity();
-                    agent.observe(now, *sample);
+                    if (attested) agent.observe_verified(now, *sample, *attested);
+                    else agent.observe(now, *sample);
                     dismiss_on_activity();
-                    bridge.frame(now, agent, *sample);
+                    bridge.frame(now, agent, *sample,
+                        config.calibration.status != calibrated::ProfileStatus::absent ||
+                        agent.learned_mode() != calibrated::LearnedController::Mode::legacy);
                 }
                 trace_state();
             }
@@ -998,6 +1134,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
             }
             if (controls.console_changed) {
                 controls.console_changed = false;
+                forget_learned();
                 controls.display_events = {};
                 agent.relinquish_sleep(); // Relinquish old ownership even on a batched reconnect.
                 agent.dismiss_software_shade(GetTickCount64());
@@ -1011,6 +1148,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
             if (controls.inactive || controls.suspended) {
                 controls.display_events = {};
             }
+            if (serial) serial->service_health_write();
             // A capped message batch may have left a newer power observation queued.
             if (dispatched == 32 && PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE)) continue;
             agent.session_power_events(controls.display_events, notifications.display != nullptr);
@@ -1031,6 +1169,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 agent.display_woke();
             }
             if (controls.changed_display) {
+                forget_learned();
                 agent.reset(GetTickCount64(), Reason::display_changed);
                 bridge.event(GetTickCount64(), controls.paused() ? Link::hold : serial ? Link::resumed : Link::lost);
                 sensor.flush();
@@ -1041,12 +1180,31 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 trace_state();
             }
             if (controls.lock_changed) {
+                if (!controls.locked) {
+                    // A normal OS unlock resets logical evidence. Keep only
+                    // already-proven source identity on this same live handle.
+                    if (can_reuse_proof(config)) {
+                        invalidate_policy_epoch();
+                        sensor.flush();
+                        try { serial->purge(); } catch (const std::exception&) { release(); }
+                    } else forget_learned();
+                }
                 agent.session_locked(GetTickCount64(), controls.locked);
                 calibration.reset();
                 controls.lock_changed = false;
                 trace_state();
             }
             if (controls.reset) {
+                const bool retain = controls.manual_boundary && !controls.suspended_boundary &&
+                    !controls.inactive && serial && serial->health_transport_trusted() &&
+                    !serial->health_signal() && learned_probe.matches_verified_source(config.calibration, port, generation);
+                controls.manual_boundary = controls.suspended_boundary = false;
+                if (retain) {
+                    learned_frames_epoch.reset();
+                    recover_learned_stale = false;
+                    agent.invalidate_learned();
+                    if (!controls.paused() && learned_policy_epoch != UINT64_MAX) ++learned_policy_epoch;
+                } else forget_learned();
                 calibration.reset();
                 if (controls.manual) agent.manual_pause(GetTickCount64(), true);
                 else agent.pause(GetTickCount64(), controls.paused());
@@ -1067,7 +1225,21 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
             if (controls.feature_reload) {
                 controls.feature_reload = false;
                 try {
-                    auto candidate = bind_wake_route(read_config(config_path), port);
+                    const auto candidate = bind_wake_route(read_config(config_path), port);
+                    const bool changed = config.camera != candidate.camera || config.power != candidate.power ||
+                        config.away_action != candidate.away_action;
+                    if (changed) {
+                        if (can_reuse_proof(candidate)) {
+                            invalidate_policy_epoch();
+                            sensor.flush();
+                            try { serial->purge(); } catch (const std::exception&) { release(); }
+                        } else forget_learned();
+                        if (config.away_action != candidate.away_action)
+                            power.allow_software_shade(candidate.away_action == AwayAction::software_shade);
+                        config.camera = candidate.camera;
+                        config.power = candidate.power;
+                        config.away_action = candidate.away_action;
+                    }
                     agent.controls(GetTickCount64(), candidate);
                 } catch (const std::exception&) {}
             }
@@ -1075,6 +1247,11 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 controls.reload = false;
                 try {
                     auto candidate = bind_wake_route(read_config(config_path), port);
+                    if (can_reuse_proof(candidate)) {
+                        invalidate_policy_epoch();
+                        sensor.flush();
+                        try { serial->purge(); } catch (const std::exception&) { release(); }
+                    } else forget_learned();
                     power.allow_software_shade(candidate.away_action == AwayAction::software_shade);
                     agent.reconfigure(GetTickCount64(), candidate, system_reduced_motion());
                     config = candidate;
@@ -1148,24 +1325,42 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
             trace_state();
 
             try {
+                if (serial && serial->take_health_write_failure()) {
+                    learned_probe.write_failed(generation);
+                    learned_frames_epoch.reset();
+                    recover_learned_stale = false;
+                    agent.invalidate_learned();
+                }
+                learned_probe.tick(GetTickCount64());
+                trace_learned();
+                if (serial && !serial->health_transport_trusted()) {
+                    throw std::runtime_error("USB timeout restoration unverified; retiring serial session");
+                }
                 if (serial && !serial->pending() && !controls.paused()) {
                     if (const auto bytes = serial->begin()) {
                         feed(*bytes);
                         continue;
                     }
                 }
-                std::array<HANDLE, 2> events{};
+                std::array<HANDLE, 3> events{};
                 const bool serial_pending = serial && serial->pending();
                 DWORD count = 0;
+                if (serial && serial->health_signal()) events[count++] = serial->health_signal();
+                const DWORD read_index = count;
                 if (serial_pending) events[count++] = serial->signal();
                 if (const auto pending = camera.signal()) events[count++] = pending;
-                const auto wait = timeout(agent, calibration);
+                auto wait = timeout(agent, calibration);
+                if (const auto deadline = learned_probe.deadline()) {
+                    const auto now = GetTickCount64();
+                    wait = std::min<DWORD>(wait, static_cast<DWORD>(*deadline > now ? *deadline - now : 0));
+                }
+                if (serial) wait = serial->health_wait(wait);
                 const auto result = MsgWaitForMultipleObjectsEx(count, events.data(),
                     agent.software_shading() && config.shade_dismiss_input ? std::min<DWORD>(wait, 80) : wait,
                                                                 QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 if (result == WAIT_FAILED) system_error("waiting for USB or Windows events");
                 // Dispatch queued system transitions before processing a completed read.
-                if (serial_pending && result == WAIT_OBJECT_0 &&
+                if (serial_pending && result == WAIT_OBJECT_0 + read_index &&
                     !PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE)) feed(serial->finish());
             } catch (const std::exception& error) {
                 if (!serial) throw;
@@ -1213,6 +1408,124 @@ int record_serial(const char* port) {
         }
     }
     serial.reset();
+    run.recording.finish(run.now());
+    return 0;
+}
+
+// This runs on the already-owned exclusive Serial object. It never opens,
+// resets or purges a device. A new connection must use a new nonce and proof.
+static bool verify_capture_handle(Serial& serial, const char* port, const char* board,
+                                  const char* firmware, const pressense::DesktopBridge* preview) {
+    using pressense::calibrated::OwnedCaptureProof;
+    std::array<char, 8> nonce{};
+    std::random_device random;
+    std::uniform_int_distribution<unsigned> nibble(0, 15);
+    for (char& c : nonce) c = "0123456789abcdef"[nibble(random)];
+    constexpr std::uint64_t epoch = 1; // one handle and one proof in this process
+    const auto started = GetTickCount64();
+    OwnedCaptureProof proof({port, port, board, firmware, epoch},
+                            std::string_view(nonce.data(), nonce.size()), started);
+    const auto request = proof.request(epoch, started);
+    if (!request || !serial.begin_health_request(*request, started)) return false;
+    while (proof.state() == OwnedCaptureProof::State::verifying && (!preview || !preview->stopping())) {
+        const bool failed = serial.take_health_write_failure() || !serial.health_transport_trusted();
+        proof.service(epoch, GetTickCount64(), failed ? OwnedCaptureProof::WriteStatus::failed :
+            serial.health_signal() ? OwnedCaptureProof::WriteStatus::pending : OwnedCaptureProof::WriteStatus::complete);
+        if (proof.state() != OwnedCaptureProof::State::verifying) break;
+        if (!serial.pending()) {
+            if (const auto data = serial.begin()) {
+                (void)proof.receive(epoch, GetTickCount64(), *data);
+                continue;
+            }
+        }
+        const auto ready = WaitForSingleObject(serial.signal(), serial.health_wait(25));
+        if (ready == WAIT_TIMEOUT) continue;
+        if (ready != WAIT_OBJECT_0) system_error("waiting for verified radar data");
+        (void)proof.receive(epoch, GetTickCount64(), serial.finish());
+    }
+    return proof.state() == OwnedCaptureProof::State::ready;
+}
+
+int record_serial_verified(const char* port, const char* board, const char* firmware,
+                           pressense::DesktopBridge* preview) {
+    using namespace pressense;
+    if (!calibrated::RadarHealthProbe::supports_route({port, port, board, firmware, 1})) {
+        std::cerr << "The selected bridge metadata cannot be verified for learned capture.\n";
+        return 2;
+    }
+    Serial serial(port_path(port));
+    if (!verify_capture_handle(serial, port, board, firmware, preview)) {
+        std::cerr << "Could not verify the selected bridge board, firmware and fresh radar reports.\n";
+        return 2;
+    }
+    const auto read_batch = [&](auto&& consume, unsigned long wait_ms = 100) {
+        if (!serial.pending()) {
+            if (const auto data = serial.begin()) { consume(*data); return; }
+        }
+        const auto event = WaitForSingleObject(serial.signal(), wait_ms);
+        if (event == WAIT_TIMEOUT) return;
+        if (event != WAIT_OBJECT_0) system_error("waiting for verified radar data");
+        consume(serial.finish());
+    };
+    if (preview) {
+        // This endpoint has no Display, camera, power policy or control sink.
+        struct PreviewReading {
+            Presence state{Config{}};
+            const Presence& presence() const { return state; }
+            bool paused() const { return false; }
+            bool display_ok() const { return false; }
+        } view;
+        RadarParser parser;
+        // The proof batch is discarded. Bound startup independently of proof
+        // and normal streaming, including silent or malformed reads.
+        const auto verified_at = GetTickCount64();
+        constexpr std::uint64_t first_report_ms = 1500;
+        bool awaiting_first = true;
+        preview->event(verified_at, Link::attached);
+        try {
+            while (!preview->stopping()) {
+                const auto now = GetTickCount64();
+                const auto elapsed = now - verified_at;
+                if (awaiting_first && elapsed >= first_report_ms) {
+                    preview->event(now, Link::lost);
+                    std::cerr << "Verified bridge, but no fresh preview report within 1500 ms. Check radar power and UART, then validate again.\n";
+                    return 2;
+                }
+                const auto wait_ms = awaiting_first
+                    ? static_cast<unsigned long>(std::min<std::uint64_t>(100, first_report_ms - elapsed))
+                    : 100UL;
+                read_batch([&](const auto bytes) {
+                    const auto received = GetTickCount64();
+                    if (preview->stopping() || (awaiting_first &&
+                        (received <= verified_at || received - verified_at >= first_report_ms))) return;
+                    for (const auto byte : bytes) {
+                        if (const auto report = parser.push(byte)) {
+                            const auto at = GetTickCount64();
+                            if (preview->stopping() || (awaiting_first && at - verified_at >= first_report_ms)) return;
+                            view.state.observe(at, report->sample);
+                            if (preview->preview_frame(at, view, report->sample, verified_at,
+                                    first_report_ms, awaiting_first, [] { return GetTickCount64(); })) {
+                                awaiting_first = false;
+                            }
+                        }
+                    }
+                }, wait_ms);
+            }
+        } catch (const std::runtime_error&) {
+            preview->event(GetTickCount64(), Link::lost);
+            throw;
+        }
+        return 0;
+    }
+    // Keep the file empty until same-handle verification succeeds. Receipt of
+    // the flush is how the desktop starts its own operator countdown.
+    RecordingRun run(std::cout);
+    run.recording.link(0, true);
+    std::cout.flush();
+    if (!std::cout) return 2;
+    while (run.running()) {
+        read_batch([&](const auto bytes) { run.recording.ingest(run.now(), bytes); });
+    }
     run.recording.finish(run.now());
     return 0;
 }

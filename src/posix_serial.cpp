@@ -1,6 +1,7 @@
 #include "posix_serial.hpp"
 
 #include <cerrno>
+#include <string_view>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
@@ -57,6 +58,30 @@ SerialRead read_serial(int fd, std::span<std::uint8_t> buffer) {
         return {ReadStatus::retry};
     }
     return {ReadStatus::removed};
+}
+
+bool try_write_health_request(int fd, std::span<const char, 14> request) {
+    const int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || !(flags & O_NONBLOCK)) return false;
+    // A short write or interruption disables this diagnostic attempt. No
+    // retry, baud/line setting changes, blocking, or port reopen follows.
+    return ::write(fd, request.data(), request.size()) == static_cast<ssize_t>(request.size());
+}
+
+std::optional<std::array<char, 8>> native_health_nonce() {
+    std::array<std::uint8_t, 4> bytes{};
+    const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return std::nullopt;
+    const auto count = ::read(fd, bytes.data(), bytes.size());
+    ::close(fd);
+    if (count != static_cast<ssize_t>(bytes.size())) return std::nullopt;
+    constexpr std::string_view digits = "0123456789abcdef";
+    std::array<char, 8> text{};
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        text[2 * i] = digits[bytes[i] >> 4];
+        text[2 * i + 1] = digits[bytes[i] & 15];
+    }
+    return text;
 }
 
 } // namespace pressense

@@ -103,6 +103,7 @@ fn phase_title(phase: &str) -> &'static str {
         "rom_manual" => "Synchronize with ROM in manual BOOT mode",
         "chip_flash" => "Check chip, security and flash geometry",
         "physical_identity" => "Recheck physical chip identity",
+        "factory_recheck" => "Recheck the inspected factory image before writing",
         "factory_read" => "Read factory firmware and partitions",
         "ram_loader" => "Start the RAM loader",
         "flash_preflight" => "Validate the pending flash command",
@@ -323,6 +324,30 @@ pub fn contract_test(
         "The packaged Espressif API contract test failed.")?;
     println!("Pinned Espressif firmware API contract passed for both targets");
     Ok(())
+}
+
+#[cfg(test)]
+impl Inspect {
+    // Synthetic output of a successful factory inspection. These opaque bindings
+    // represent the chip + partition map and the selected USB interface.
+    pub(crate) fn bound_fixture(board: Board) -> Self {
+        Self {
+            board,
+            device: format!("fixture-{}-factory", board.target()),
+            usb: format!("fixture-{}-usb", board.target()),
+            auto_boot: true,
+            ..Self::simulated()
+        }
+    }
+
+    pub(crate) fn assert_fixture_binding(&self, board: Board) {
+        assert_eq!(self.board, board);
+        assert_eq!(self.device, format!("fixture-{}-factory", board.target()));
+        assert_eq!(self.usb, format!("fixture-{}-usb", board.target()));
+        assert!(self.auto_boot);
+        assert_eq!(self.state, "pressense");
+        assert_eq!(self.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    }
 }
 
 #[cfg(test)]

@@ -1,9 +1,11 @@
 #pragma once
 
 #include "presence_actions.hpp"
+#include "calibrated_controller.hpp"
 
 #include <functional>
 #include <memory>
+#include <iosfwd>
 #include <span>
 #include <vector>
 
@@ -17,6 +19,10 @@ struct DisplayBinding {
 
 std::vector<DisplayBinding> read_display_groups(const std::filesystem::path& path);
 Config display_config(const DisplayBinding& binding, Config defaults, bool force_reduced_motion);
+
+enum class LearnedHostPlatform { unsupported, windows, linux_kde };
+int validate_learned_command(std::span<char*> args, LearnedHostPlatform platform,
+                             std::ostream& out, std::ostream& error);
 
 enum class SessionDisplay { unknown, on, dim, off, unsubscribed };
 // Collapse a batch to its final observation. Dim does not confirm a wake.
@@ -66,9 +72,14 @@ public:
     virtual bool supports_wake(std::span<const std::string>) const { return true; }
     virtual bool wake_displays() = 0;
     virtual bool supports_software_shade() const { return false; }
+    virtual bool camera_session_unlocked() const { return true; }
+    virtual bool saver_close_eligible(std::span<const std::string>) const { return false; }
     virtual bool saver_running() const { return false; }
     virtual void start_system_saver(std::span<const std::string>) {}
     virtual void close_system_saver(std::span<const std::string>) {}
+    virtual bool supports_learned_saver() const { return false; }
+    virtual bool request_system_saver_start(std::span<const std::string>) { return false; }
+    virtual bool request_system_saver_close(std::span<const std::string>) { return false; }
 };
 
 // Windows power commands affect the complete console. Re-enumerate immediately
@@ -98,6 +109,18 @@ public:
 
     void reconfigure(Millis now, Config defaults, bool force_reduced_motion);
     void observe(Millis now, const Sample& sample);
+    void observe_verified(Millis now, const Sample& sample, std::uint64_t epoch);
+    bool bind_learned(Millis now, std::uint64_t epoch, bool recover_stale = false);
+    bool take_learned_stale_rebind() { return learned_.take_stale_rebind(); }
+    void invalidate_learned() { learned_.invalidate(); }
+    bool learned_supported() const;
+    calibrated::LearnedController::Mode learned_mode() const { return learned_.mode(); }
+    const calibrated::Observation& learned_evidence() const { return learned_.evidence(); }
+    bool learned_owns_policy() const { return learned_.owns_policy(); }
+    State learned_committed_state() const { return learned_render_; }
+    auto learned_pending_direction() const { return learned_.pending_direction(); }
+    Millis learned_pending_remaining() const { return learned_.pending_remaining(); }
+    auto learned_verifying_phase() const { return learned_.verifying_phase(); }
     void observe_reading(Millis now, const PresenceReading& reading);
     void tick(Millis now);
     void reset(Millis now, Reason reason);
@@ -126,9 +149,19 @@ private:
         DisplayBinding binding;
         std::unique_ptr<Display> display;
         Agent engine;
+        bool radar_compatible = false;
+        bool immediate_sleep = false;
     };
 
     bool update_actions(Millis now);
+    bool learned_scope() const;
+    bool learned_external_return(Millis now);
+    void clear_approved_render(Millis now);
+    bool dispatch_learned(Millis now, calibrated::LearnedDirection direction);
+    void render_learned(Millis now, State approved);
+    bool learned_clear_away() const;
+    bool learned_sleep_animated() const;
+    void advance_learned_sleep(Millis now, bool just_locked, bool fresh_report);
     void update_power(Millis now, bool just_locked = false, bool report = false);
     void cancel_dark_candidate();
     void cancel_saver_candidate();
@@ -146,6 +179,10 @@ private:
     DisplayPower* power_;
     Config defaults_;
     CameraGate camera_;
+    calibrated::LearnedController learned_;
+    State learned_render_ = State::present;
+    bool learned_recovering_dark_ = false;
+    bool pending_learned_sleep_ = false;
     std::vector<Output> outputs_;
     std::vector<std::string> selected_;
     bool locked_ = false;
@@ -163,6 +200,9 @@ private:
     bool wake_blocked_ = false;
     bool saver_start_attempted_ = false;
     bool saver_return_attempted_ = false;
+    bool saver_camera_checked_ = false;
+    bool saver_cached_running_ = false;
+    std::optional<Millis> saver_sample_at_;
     std::optional<SessionDisplay> wake_basis_;
     WakeCause wake_cause_ = WakeCause::none;
     CustomWake custom_wake_ = CustomWake::none;

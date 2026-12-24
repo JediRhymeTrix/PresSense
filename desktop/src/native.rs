@@ -129,6 +129,32 @@ pub fn read(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
 // profile writers cooperate. An external editor need not honor this lock.
 pub struct ProfileWriter { _file: fs::File }
 
+#[cfg(unix)]
+impl Drop for ProfileWriter {
+    fn drop(&mut self) {
+        // A concurrent fork may retain the same open description until exec.
+        // End the transaction here instead of waiting for its last descriptor.
+        let _ = rustix::fs::flock(&self._file, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn profile_owner_releases_with_duplicate_descriptor() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("unused"), dir.path().into(), true);
+    let writer = profile_writer(&paths).unwrap();
+    // Model a forked child holding the same open file description until exec.
+    let duplicate = writer._file.try_clone().unwrap();
+    assert!(profile_writer(&paths).is_err());
+    drop(writer);
+    let next = profile_writer(&paths).unwrap();
+    drop(duplicate);
+    assert!(profile_writer(&paths).is_err());
+    drop(next);
+    assert!(profile_writer(&paths).is_ok());
+}
+
 pub fn profile_writer(paths: &Paths) -> Result<ProfileWriter, String> {
     fs::create_dir_all(&paths.root).map_err(|_| "Cannot create the settings directory.")?;
     let mut options = fs::OpenOptions::new();
@@ -198,6 +224,126 @@ pub fn with_profile<T>(
     task(file.path())
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LearnedDisplayRoute { Display(String), Groups(String) }
+
+impl LearnedDisplayRoute {
+    pub fn from_preferences(prefs: &Preferences) -> Result<Self, &'static str> {
+        match (prefs.overlay.is_empty(), prefs.groups.is_empty()) {
+            (false, true) => Ok(Self::Display(prefs.overlay.clone())),
+            (true, false) => Ok(Self::Groups(prefs.groups.clone())),
+            _ => Err("Select one display route or a display group in Devices before checking learned mode."),
+        }
+    }
+
+    pub fn capture(&self) -> Result<LearnedDisplaySelection, String> {
+        let manifest = match self {
+            Self::Display(_) => None,
+            Self::Groups(file) => {
+                let path = Path::new(file);
+                if !path.is_file() { return Err("Choose a regular file for the selected display group.".into()); }
+                Some(read(path, 32 * 1024).ok().flatten()
+                    .ok_or("The selected display group must be readable and no larger than 32 KiB.")?)
+            }
+        };
+        Ok(LearnedDisplaySelection { route: self.clone(), manifest })
+    }
+
+    fn append(&self, command: &mut Command) {
+        match self {
+            Self::Display(id) => { command.arg("--display").arg(id); }
+            Self::Groups(file) => { command.arg("--display-groups").arg(file); }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LearnedDisplaySelection {
+    pub route: LearnedDisplayRoute,
+    manifest: Option<Vec<u8>>,
+}
+
+fn learned_denial(bytes: &[u8]) -> Option<&'static str> {
+    let line = std::str::from_utf8(bytes).ok()?.strip_suffix('\n')?;
+    match line.strip_suffix('\r').unwrap_or(line).strip_prefix("PS-CALIBRATION-V1 denied ")? {
+        "platform" => Some("Learned monitoring is not supported by this native platform build."),
+        "profile" => Some("The native monitor rejected the learned profile or its timing."),
+        "wake-route" => Some("Use the matching verified wake route for this bridge before applying."),
+        "display-selection" => Some("Select a supported display route or display group in Devices."),
+        "display-plan" => Some("The selected display group has a missing or unsupported override."),
+        "display-policy" => Some("The chosen display action is not supported with learned monitoring."),
+        "camera" => Some("The configured camera policy is not supported with learned monitoring."),
+        "unsupported" => Some("The native monitor cannot confirm learned mode for this route."),
+        _ => None,
+    }
+}
+
+// A bounded, non-actuating check of the compiled route. It reports no physical
+// bridge identity, backend/session readiness, or observed display result.
+pub fn learned_capability(agent: &Path, profile: &Path, port: &str,
+                          selection: &LearnedDisplaySelection) -> Result<(), String> {
+    let unsupported = || "The native monitor could not confirm learned mode on this route. Saved settings are unchanged.".to_string();
+    let changed = || "The selected display group changed. Check learned mode support again before applying.".to_string();
+    if simulation_active() { return Err(unsupported()); }
+    if selection.route.capture()? != *selection { return Err(changed()); }
+    let mut response = tempfile::tempfile().map_err(|_| unsupported())?;
+    let output = response.try_clone().map_err(|_| unsupported())?;
+    let mut diagnostics = tempfile::tempfile().map_err(|_| unsupported())?;
+    let errors = diagnostics.try_clone().map_err(|_| unsupported())?;
+    let mut cmd = command(agent);
+    cmd.arg("validate-learned").arg(profile).arg(port);
+    selection.route.append(&mut cmd);
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::from(output)).stderr(Stdio::from(errors))
+        .spawn().map_err(|_| unsupported())?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let success = loop {
+        match child.try_wait() {
+            Ok(Some(exit)) => break exit.success(),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(15)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(unsupported());
+            }
+        }
+    };
+    use std::io::Seek;
+    response.rewind().map_err(|_| unsupported())?;
+    let mut reply = Vec::with_capacity(32);
+    response.take(64).read_to_end(&mut reply).map_err(|_| unsupported())?;
+    if !success {
+        diagnostics.rewind().map_err(|_| unsupported())?;
+        let mut denial = Vec::with_capacity(64);
+        diagnostics.take(128).read_to_end(&mut denial).map_err(|_| unsupported())?;
+        return Err(learned_denial(&denial).map_or_else(unsupported, |reason| format!("{reason} Saved settings are unchanged.")));
+    }
+    if reply != b"PS-CALIBRATION-V1 ready\n" && reply != b"PS-CALIBRATION-V1 ready\r\n" {
+        return Err(unsupported());
+    }
+    if selection.route.capture()? != *selection { return Err(changed()); }
+    Ok(())
+}
+
+#[test]
+fn learned_display_selection_and_denial_are_bounded() {
+    let both = Preferences { overlay: "display".into(), groups: "manifest".into(), ..Default::default() };
+    assert!(LearnedDisplayRoute::from_preferences(&both).is_err());
+    assert!(LearnedDisplayRoute::from_preferences(&Preferences::default()).is_err());
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("routes");
+    let route = LearnedDisplayRoute::Groups(file.to_string_lossy().into_owned());
+    assert!(route.capture().is_err());
+    std::fs::write(&file, "first").unwrap();
+    let first = route.capture().unwrap();
+    std::fs::write(&file, "second").unwrap();
+    assert_ne!(first, route.capture().unwrap());
+    std::fs::write(&file, vec![b'X'; 32 * 1024 + 1]).unwrap();
+    assert!(route.capture().is_err());
+    assert_eq!(learned_denial(b"PS-CALIBRATION-V1 denied camera\r\n"),
+        Some("The configured camera policy is not supported with learned monitoring."));
+    assert!(learned_denial(b"PS-CALIBRATION-V1 denied unsupported\nprivate path").is_none());
+}
+
 pub fn save_profile(paths: &Paths, text: &str) -> Result<(), String> {
     let writer = profile_writer(paths)?;
     if read(&paths.profile, 8192)?.is_some() {
@@ -208,8 +354,14 @@ pub fn save_profile(paths: &Paths, text: &str) -> Result<(), String> {
 
 pub fn validate_and_write_locked(paths: &Paths, text: &str, _writer: &ProfileWriter) -> Result<(), String> {
     if text.len() > 8192 { return Err("Profile exceeds the size limit.".into()); }
+    let original = read(&paths.profile, 8192)?;
+    let saved = original.as_deref().map(std::str::from_utf8).transpose().map_err(|e| e.to_string())?;
+    crate::posture_holdout::protect_ordinary_save(saved, text)?;
     let temp = temporary(text.as_bytes())?;
     output(command(&paths.agent).arg("validate").arg(temp.path()))?;
+    if read(&paths.profile, 8192)? != original {
+        return Err("The saved radar profile changed during validation. Retry before replacing any settings.".into());
+    }
     save_file(&paths.profile, text.as_bytes())
 }
 
@@ -578,7 +730,8 @@ pub struct Live {
     pub inbox: Arc<Mutex<Inbox>>,
     pub finished: Arc<AtomicBool>,
     pub stale: Duration,
-    pub screen_sleep: bool,
+    launch_route: Preferences,
+    pub display_policy: &'static str,
 }
 
 fn receive_telemetry(
@@ -589,12 +742,18 @@ fn receive_telemetry(
     use std::io::BufRead;
     let mut buffer = Vec::with_capacity(256);
     while matches!(telemetry::line(&mut reader, &mut buffer), Ok(true)) {
+        if let Some((epoch, stamp, calibration)) = telemetry::parse_calibration(&buffer) {
+            let accepted = publish.lock().is_ok_and(|mut inbox| inbox.accept_calibration(epoch, stamp, calibration));
+            if accepted { repaint(); }
+            continue;
+        }
         let Some((epoch, stamp, event)) = telemetry::parse(&buffer) else {
+            if let Ok(mut inbox) = publish.lock() { inbox.break_calibration_pair(); }
             continue;
         };
         let Ok(mut inbox) = publish.lock() else { continue };
         let now = Instant::now();
-        if !inbox.accept(epoch, now, event) {
+        if !inbox.accept_wire(epoch, stamp, now, event) {
             continue;
         }
         // The agent flushes frame + detail together. Never wait for more pipe data
@@ -604,7 +763,20 @@ fn receive_telemetry(
             if let Some(end) = bytes.iter().take(256).position(|b| *b == b'\n') {
                 if let Some((e, t, detail @ Event::Detail(_))) = telemetry::parse(&bytes[..=end]) {
                     if (e, t) == (epoch, stamp) {
-                        inbox.accept(epoch, now, detail);
+                        inbox.accept_wire(epoch, stamp, now, detail);
+                        reader.consume(end + 1);
+                    }
+                }
+            }
+        }
+        // Native puts calibration immediately after detail. If it is already
+        // buffered, publish the complete record under one lock and repaint only
+        // once. A split line stays on the existing checked fallback path.
+        if matches!(event, Event::Sample(_) | Event::Detail(_)) {
+            let bytes = reader.buffer();
+            if let Some(end) = bytes.iter().take(256).position(|b| *b == b'\n') {
+                if let Some((e, t, calibration)) = telemetry::parse_calibration(&bytes[..=end]) {
+                    if (e, t) == (epoch, stamp) && inbox.accept_calibration(e, t, calibration) {
                         reader.consume(end + 1);
                     }
                 }
@@ -613,6 +785,54 @@ fn receive_telemetry(
         drop(inbox);
         repaint();
     }
+}
+
+#[test]
+fn native_calibration_is_exposed_only_after_current_frame_and_detail() {
+    const FRAME: &str = "PS2 1 100 frame present 2 1 0 4 90 0 0 0 0 0 0 0 0 70 0 0 0 0 0 0\n";
+    const DETAIL: &str = "PS2 1 100 detail no-evidence away 59700 none\n";
+    const CALIBRATION: &str = "PS2 1 100 calibration active sit away 500\n";
+    for (capacity, middle, accepted) in [
+        (8192, DETAIL, true),
+        (FRAME.len() + 3, DETAIL, true),
+        (100, DETAIL, true), // DETAIL line crosses the buffer boundary
+        (8192, "", false),
+        (8192, "PS2 1 100 detail no-evidence away 59700 none\ninjected noise\n", false),
+        (8192, "PS2 1 100 detail no-evidence away 59700 none\nPS2 2 100 lost\n", false),
+        (8192, "PS2 1 100 detail no-evidence away 59700 none\nPS2 2 100 calibration active sit none 0\n", false),
+    ] {
+        let inbox = Mutex::new(Inbox::default());
+        inbox.lock().unwrap().set_view(true);
+        let input = format!("PS2 1 95 attached\n{FRAME}{middle}{CALIBRATION}");
+        receive_telemetry(BufReader::with_capacity(capacity, input.as_bytes()), &inbox, || {});
+        let actual = inbox.lock().unwrap().sensor.observation(Instant::now(), Duration::from_secs(1)).calibration;
+        assert_eq!(actual.is_some(), accepted);
+        if let Some((_, actual)) = actual {
+            assert_eq!(actual.mode, telemetry::CalibrationMode::Active);
+            assert_eq!(actual.pose, Some("sit"));
+            assert_eq!(actual.pending, Some("away"));
+        }
+    }
+}
+
+#[test]
+fn buffered_frame_detail_and_calibration_publish_in_one_tracking_wake() {
+    let inbox = Mutex::new(Inbox::default());
+    let now = Instant::now();
+    inbox.lock().unwrap().set_view(true);
+    inbox.lock().unwrap().accept(1, now, Event::Attached);
+    let record = concat!(
+        "PS2 1 100 frame present 2 1 0 4 90 0 0 0 0 0 0 0 0 70 0 0 0 0 0 0\n",
+        "PS2 1 100 detail no-evidence away 59700 none\n",
+        "PS2 1 100 calibration active sit away 500\n",
+    );
+    let mut wakes = 0;
+    receive_telemetry(BufReader::new(record.as_bytes()), &inbox, || {
+        wakes += 1;
+        let observation = inbox.lock().unwrap().sensor.observation(Instant::now(), Duration::from_secs(1));
+        assert!(observation.frame.is_some() && observation.detail.is_some() && observation.calibration.is_some());
+    });
+    assert_eq!(wakes, 1);
 }
 
 #[test]
@@ -643,13 +863,53 @@ fn buffered_detail_shares_a_wake_without_waiting_or_losing_events() {
 }
 
 impl Live {
+    // A profile reload cannot replace the serial port or display arguments of this child.
+    fn snapshot_route(prefs: &Preferences) -> Preferences {
+        Preferences {
+            port: prefs.port.clone(),
+            overlay: prefs.overlay.clone(),
+            groups: prefs.groups.clone(),
+            ..Default::default()
+        }
+    }
+
+    pub fn launch_route(&self) -> &Preferences {
+        &self.launch_route
+    }
+
+    #[cfg(all(test, unix))]
+    pub fn control_fixture(prefs: &Preferences, display_policy: &'static str, log: &Path) -> Self {
+        // An inert pipe sink records control bytes without running a device backend.
+        let child = Command::new("/bin/cat").stdin(Stdio::piped())
+            .stdout(fs::File::create(log).unwrap()).spawn().unwrap();
+        Self {
+            child,
+            inbox: Arc::new(Mutex::new(Inbox::default())),
+            finished: Arc::new(AtomicBool::new(false)),
+            stale: Duration::from_secs(1),
+            launch_route: Self::snapshot_route(prefs),
+            display_policy,
+        }
+    }
+
     pub fn start(
         paths: &Paths,
         prefs: &Preferences,
         stale: Duration,
-        screen_sleep: bool,
+        display_policy: &'static str,
         ctx: &egui::Context,
     ) -> Result<Self, String> {
+        Self::start_internal(paths, prefs, stale, display_policy, ctx, None)
+    }
+
+    pub fn start_verified_preview(paths: &Paths, prefs: &Preferences, stale: Duration, ctx: &egui::Context,
+                                  board: &str, firmware: &str) -> Result<Self, String> {
+        if !cfg!(windows) { return Err("Bridge-verified learned capture is unavailable on this platform build.".into()); }
+        Self::start_internal(paths, prefs, stale, "Verified capture only", ctx, Some((board, firmware)))
+    }
+
+    fn start_internal(paths: &Paths, prefs: &Preferences, stale: Duration, display_policy: &'static str,
+                      ctx: &egui::Context, capture_identity: Option<(&str, &str)>) -> Result<Self, String> {
         if SIMULATION.load(Ordering::Acquire) {
             return Err("Simulation cannot start a live agent.".into());
         }
@@ -659,15 +919,24 @@ impl Live {
         if prefs.port.is_empty() {
             return Err("Select a serial data port in Devices.".into());
         }
+        let launch_route = Self::snapshot_route(prefs);
+        let prefs = &launch_route;
         let mut agent = command(&paths.agent);
-        agent.arg("live").arg(&prefs.port).arg(&paths.profile);
-        if !prefs.overlay.is_empty() && !prefs.groups.is_empty() {
-            return Err("Choose a single display or a group manifest in Settings.".into());
-        }
-        if !prefs.groups.is_empty() {
-            agent.arg("--display-groups").arg(&prefs.groups);
-        } else if !prefs.overlay.is_empty() {
-            agent.arg("--display").arg(&prefs.overlay);
+        if let Some((board, firmware)) = capture_identity {
+            if !prefs.overlay.is_empty() || !prefs.groups.is_empty() {
+                return Err("A verified capture may not control a display.".into());
+            }
+            agent.arg("record-verified").arg(&prefs.port).arg(board).arg(firmware);
+        } else {
+            agent.arg("live").arg(&prefs.port).arg(&paths.profile);
+            if !prefs.overlay.is_empty() && !prefs.groups.is_empty() {
+                return Err("Choose a single display or a group manifest in Settings.".into());
+            }
+            if !prefs.groups.is_empty() {
+                agent.arg("--display-groups").arg(&prefs.groups);
+            } else if !prefs.overlay.is_empty() {
+                agent.arg("--display").arg(&prefs.overlay);
+            }
         }
         let mut child = agent
             .arg("--telemetry")
@@ -701,7 +970,8 @@ impl Live {
             inbox,
             finished,
             stale,
-            screen_sleep,
+            launch_route,
+            display_policy,
         })
     }
 
@@ -777,3 +1047,4 @@ fn process_exit_before_replace_keeps_original_profile() {
     let _guard = profile_writer(&paths).unwrap();
     assert_eq!(fs::read(&paths.profile).unwrap(), b"previous");
 }
+

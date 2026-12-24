@@ -24,6 +24,7 @@ public:
     void configure(PowerPolicy policy);
     bool update(Millis now, State state, bool return_evidence = false, bool allow_display = true);
     std::optional<Millis> deadline() const { return lock_at_; }
+    bool supports_lock() const { return backend_.supports_lock(); }
 
 private:
     void release();

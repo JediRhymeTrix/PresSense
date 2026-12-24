@@ -19,6 +19,46 @@ fn hold_ms(draft: &Draft, phase: usize) -> u64 {
     }
 }
 const MAX_CAPTURE: u64 = 8_000_000;
+// Match RecordingRun's 30-minute hard stop. Leave time to label phases,
+// finish explicitly, and absorb ordinary UI/serial scheduling delay.
+const RECORDER_LIMIT_MS: u64 = 30 * 60 * 1000;
+const OPERATOR_MARGIN_MS: u64 = 30_000;
+
+pub fn freeze_budget_error(draft: &Draft) -> Option<String> {
+    let minimum = (0..PHASES.len()).map(|phase| hold_ms(draft, phase))
+        .fold(0u64, u64::saturating_add);
+    let planned_limit = RECORDER_LIMIT_MS - OPERATOR_MARGIN_MS;
+    if minimum < planned_limit { return None; }
+    let maximum_away = planned_limit.saturating_sub(1)
+        .saturating_sub(minimum.saturating_sub(draft.absence));
+    Some(format!("This draft needs at least {:.1} s of guided recording. The recorder has a 30-minute limit with a 30-second margin for marking steps. Set Away delay to at most {} ms with these other timings, or keep your saved profile unchanged.",
+        minimum as f64 / 1000., maximum_away))
+}
+
+fn review_directory_in(parent: Option<&Path>) -> Result<tempfile::TempDir, String> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("pressense-review-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    match parent {
+        Some(path) => builder.tempdir_in(path),
+        None => builder.tempdir(),
+    }.map_err(|e| e.to_string())
+}
+
+fn private_output(path: &Path) -> Result<File, String> {
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).map_err(|e| e.to_string())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State { Unknown, Pending, Present, Away }
@@ -48,7 +88,8 @@ struct Capture {
     child: Child,
     recording: File,
     phase: usize,
-    since: Instant,
+    since: Option<Instant>,
+    started: Instant,
     finishing: bool,
 }
 
@@ -72,13 +113,36 @@ impl Source {
     pub fn concrete(&self) -> bool { !self.port.is_empty() && self.port != "auto" }
 }
 
+enum ReviewOutcome { Legacy(Review), Learned(crate::posture_holdout::Score) }
+
+struct ReviewWorker {
+    results: Receiver<Result<ReviewOutcome, String>>,
+    stop: mpsc::Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ReviewWorker {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.thread.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Validation {
     source: Option<Source>,
     capture: Option<Capture>,
-    checking: Option<Receiver<Result<Review, String>>>,
+    checking: Option<ReviewWorker>,
     pub frozen: Option<Draft>,
     pub review: Option<Review>,
+    frozen_learned: Option<std::sync::Arc<crate::posture_holdout::FrozenPosture>>,
+    pub learned_review: Option<crate::posture_holdout::Score>,
+    learned_live_pass: bool,
+    learned_confirmed: bool,
+    learned_supported: Option<bool>,
+    learned_display: Option<native::LearnedDisplaySelection>,
     pub accepted: bool,
     practice: bool,
     pub message: String,
@@ -86,6 +150,7 @@ pub struct Validation {
 
 impl Validation {
     pub fn active(&self) -> bool { self.capture.is_some() || self.checking.is_some() }
+    pub fn learned_mode(&self) -> bool { self.frozen_learned.is_some() }
 
     pub fn cancel(&mut self) {
         *self = Self::default();
@@ -95,10 +160,10 @@ impl Validation {
         self.cancel();
         self.practice = true;
         self.frozen = Some(draft.clone());
-        let directory = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let directory = review_directory_in(None)?;
         let trace = directory.path().join("practice.replay");
         let times = [0, 4000, 8000, 73000, 77000];
-        let mut file = File::create(&trace).map_err(|e| e.to_string())?;
+        let mut file = private_output(&trace)?;
         writeln!(file, "# SYNTHETIC guided practice").map_err(|e| e.to_string())?;
         // Different from fitting samples. Preserve the engineering frame envelope.
         for (phase, energy) in [68u8, 29, 2, 72].into_iter().enumerate() {
@@ -115,27 +180,53 @@ impl Validation {
         writeln!(file, "{} tick", times[4]).map_err(|e| e.to_string())?;
         drop(file);
         self.review = Some(Review {
-            saved: evaluate(saved, times, &replay(agent, directory.path(), &trace, saved)?)?,
-            draft: evaluate(draft, times, &replay(agent, directory.path(), &trace, draft)?)?,
+            saved: evaluate(saved, times, &replay(agent, directory.path(), &trace, saved, None)?)?,
+            draft: evaluate(draft, times, &replay(agent, directory.path(), &trace, draft, None)?)?,
         });
         self.message = "Synthetic review only. Approval requires a new live verification session.".into();
         Ok(())
     }
 
     pub fn start(&mut self, agent: &Path, source: Source, draft: Draft) -> Result<(), String> {
+        self.start_capture(agent, source, draft, None)
+    }
+
+    pub fn start_learned(&mut self, agent: &Path, source: Source, draft: Draft,
+                         learned: crate::posture_holdout::FrozenPosture) -> Result<(), String> {
+        if source.verified.is_none() {
+            return Err("Validate the bridge and choose Use this bridge before a learned holdout.".into());
+        }
+        self.start_capture(agent, source, draft, Some(std::sync::Arc::new(learned)))
+    }
+
+    fn start_capture(&mut self, agent: &Path, source: Source, draft: Draft,
+                     learned: Option<std::sync::Arc<crate::posture_holdout::FrozenPosture>>) -> Result<(), String> {
         if native::simulation_active() { return Err("Live capture is unavailable in simulation.".into()); }
         self.cancel();
         if !source.concrete() { return Err("Select a specific bridge in Devices before verification.".into()); }
+        if let Some(error) = freeze_budget_error(&draft) { return Err(error); }
         // Keep the acquisition on an anonymous handle until the recorder finishes.
         let recording = tempfile::tempfile().map_err(|e| e.to_string())?;
         let output = recording.try_clone().map_err(|e| e.to_string())?;
-        let child = native::command(agent).args(["record", source.port.as_str()])
-            .stdout(output).stdin(Stdio::piped()).stderr(Stdio::null())
+        let mut command = native::command(agent);
+        let needs_proof = learned.is_some();
+        if needs_proof {
+            if !cfg!(windows) { return Err("Bridge-verified learned capture is unavailable on this platform build.".into()); }
+            let (board, firmware) = source.verified.as_ref().ok_or("Validate the bridge first.")?;
+            command.arg("record-verified").arg(&source.port).arg(board).arg(firmware);
+        } else {
+            command.arg("record").arg(&source.port);
+        }
+        let child = command.stdout(output).stdin(Stdio::piped()).stderr(Stdio::null())
             .spawn().map_err(|e| format!("Cannot start continuous radar capture. {e}"))?;
-        self.capture = Some(Capture { child, recording, phase: 0, since: Instant::now(), finishing: false });
+        let started = Instant::now();
+        self.capture = Some(Capture { child, recording, phase: 0, since: (!needs_proof).then_some(started), started, finishing: false });
         self.source = Some(source);
         self.frozen = Some(draft);
-        self.message = "Recording a fresh session. Keep seated until the timer finishes.".into();
+        self.frozen_learned = learned;
+        self.message = if needs_proof {
+            "Checking the opened bridge and fresh radar reports. Stay seated; the timer will start after verification."
+        } else { "Recording a fresh session. Keep seated until the timer finishes." }.into();
         Ok(())
     }
 
@@ -144,7 +235,7 @@ impl Validation {
         let draft = self.frozen.as_ref()?;
         let total = hold_ms(draft, capture.phase);
         Some((capture.phase, Duration::from_millis(total)
-            .saturating_sub(now.saturating_duration_since(capture.since)), capture.finishing))
+            .saturating_sub(now.saturating_duration_since(capture.since?)), capture.finishing))
     }
 
     pub fn advance(&mut self) -> Result<(), String> {
@@ -159,12 +250,26 @@ impl Validation {
             capture.finishing = true;
         } else {
             capture.phase += 1;
-            capture.since = Instant::now();
+            capture.since = Some(Instant::now());
         }
         Ok(())
     }
 
     pub fn poll(&mut self, agent: &Path, saved: Option<&Draft>) {
+        if let Some(capture) = self.capture.as_mut().filter(|capture| capture.since.is_none()) {
+            let now = Instant::now();
+            // Do not seek or read the native writer's shared file offset.
+            let admitted = capture.recording.metadata().ok().is_some_and(|m| m.len() > 0);
+            if now.saturating_duration_since(capture.started) >= Duration::from_secs(3) {
+                self.cancel();
+                self.message = "Could not verify the selected bridge and fresh radar reports. Revalidate the board and retry.".into();
+                return;
+            }
+            if admitted {
+                capture.since = Some(now);
+                self.message = "Verified live capture started. Keep seated until the timer finishes.".into();
+            }
+        }
         // The operator cannot press a desk button while away.
         if matches!(self.phase(Instant::now()), Some((2..=4, left, false)) if left.is_zero()) {
             if let Err(error) = self.advance() {
@@ -174,20 +279,35 @@ impl Validation {
             }
         }
         if let Some(receiver) = &self.checking {
-            let result = match receiver.try_recv() {
+            let result = match receiver.results.try_recv() {
                 Ok(result) => result,
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => Err("The review worker ended before returning a result.".into()),
             };
             self.checking = None;
             match result {
-                Ok(review) => {
+                Ok(ReviewOutcome::Legacy(review)) => {
                     self.message = if review.passed() {
                         "Verification passed. Review the evidence and explicitly accept this draft.".into()
                     } else {
                         "Verification did not pass. Check the phase results below, adjust the draft or repeat with fresh data.".into()
                     };
                     self.review = Some(review);
+                }
+                Ok(ReviewOutcome::Learned(review)) => {
+                    self.message = if review.continuous_match() {
+                        "This holdout matched the frozen learned draft. Check native support to see whether it can be applied."
+                    } else {
+                        "The learned draft did not pass this independent recording. Review the evidence and repeat."
+                    }.into();
+                    // This branch is reachable only from the owned native recorder
+                    // after successful termination with operator completion. Replay,
+                    // imports and fixture paths never construct this worker result.
+                    self.learned_live_pass = review.continuous_match() && !self.practice
+                        && self.frozen_learned.is_some()
+                        && self.source.as_ref().is_some_and(|s| s.concrete() && s.verified.is_some());
+                    self.learned_confirmed = false;
+                    self.learned_review = Some(review);
                 }
                 Err(error) => self.message = error,
             }
@@ -204,18 +324,33 @@ impl Validation {
         };
         let Some(mut capture) = self.capture.take() else { return; };
         if !status.success() || !capture.finishing {
-            self.message = "Capture ended early. Check USB data, release the port, and retry a fresh session.".into();
+            self.message = if capture.since.is_none() {
+                "The recorder could not confirm the opened bridge and a fresh radar report. Validate the bridge and retry."
+            } else {
+                "Capture ended early. Check USB data, release the port, and retry a fresh session."
+            }.into();
             return;
         }
         let (Some(draft), Some(saved)) = (self.frozen.clone(), saved.cloned()) else { return; };
+        let learned = self.frozen_learned.clone();
         let agent = agent.to_owned();
         let (send, receiver) = mpsc::channel();
+        let (stop, cancelled) = mpsc::channel();
         match std::thread::Builder::new().name("pressense-validation".into()).spawn(move || {
-            let _ = send.send(review(&agent, &mut capture.recording, &saved, &draft));
+            let result = if let Some(learned) = learned {
+                review_learned(&mut capture.recording, &learned, &cancelled).map(ReviewOutcome::Learned)
+            } else {
+                review(&agent, &mut capture.recording, &saved, &draft, Some(&cancelled)).map(ReviewOutcome::Legacy)
+            };
+            let _ = send.send(result);
         }) {
-            Ok(_) => {
-                self.checking = Some(receiver);
-                self.message = "Checking saved and draft profiles against the same recording.".into();
+            Ok(thread) => {
+                self.checking = Some(ReviewWorker { results: receiver, stop, thread: Some(thread) });
+                self.message = if self.learned_mode() {
+                    "Checking each posture and timing against the new recording."
+                } else {
+                    "Checking saved and draft profiles against the same recording."
+                }.into();
             }
             Err(error) => self.message = format!("Cannot start replay review. {error}"),
         }
@@ -228,8 +363,86 @@ impl Validation {
         }
     }
 
+    pub fn can_confirm_learned(&self, draft: &Draft, current: &Source) -> bool {
+        !self.active() && !self.practice && !native::simulation_active()
+            && current.concrete() && current.verified.is_some() && self.source.as_ref() == Some(current)
+            && self.frozen.as_ref() == Some(draft) && self.learned_live_pass
+            && self.frozen_learned.is_some()
+            && self.learned_review.as_ref().is_some_and(crate::posture_holdout::Score::continuous_match)
+    }
+
+    pub fn learned_support(&self, route: &native::LearnedDisplayRoute) -> Option<bool> {
+        self.learned_display.as_ref().filter(|selection| &selection.route == route)
+            .and(self.learned_supported)
+    }
+
+    pub fn learned_selection(&self, route: &native::LearnedDisplayRoute) -> Option<native::LearnedDisplaySelection> {
+        (self.learned_support(route) == Some(true)).then(|| self.learned_display.clone()).flatten()
+    }
+    pub fn mark_learned_unsupported(&mut self) {
+        self.learned_supported = Some(false);
+        self.learned_confirmed = false;
+    }
+
+
+    pub fn clear_learned_confirmation(&mut self) { self.learned_confirmed = false; }
+
+    pub fn learned_confirmed(&self) -> bool { self.learned_confirmed }
+
+    pub fn check_learned_support(&mut self, agent: &Path, profile: &str, draft: &Draft,
+                                 baseline: Option<&Draft>, source: &Source,
+                                 route: &native::LearnedDisplayRoute) -> Result<(), String> {
+        self.learned_confirmed = false;
+        self.learned_supported = None;
+        self.learned_display = None;
+        if !self.can_confirm_learned(draft, source) {
+            return Err("A fresh passing learned holdout on this exact bridge is required before checking native support.".into());
+        }
+        let frozen = self.frozen_learned.as_ref().ok_or("Missing frozen learned draft.")?;
+        let profile = frozen.write_profile(profile, draft, baseline, source)?;
+        if profile.len() > 8192 { return Err("The edited profile exceeds its size limit.".into()); }
+        let selection = route.capture()?;
+        let outcome = native::with_profile(&profile, |file| native::learned_capability(agent, file, &source.port, &selection));
+        self.learned_supported = Some(outcome.is_ok());
+        self.learned_display = Some(selection);
+        outcome
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_learned_review(frozen: crate::posture_holdout::FrozenPosture,
+        review: crate::posture_holdout::Score, draft: Draft, source: Source, inject_origin: bool,
+    ) -> Self {
+        Self { frozen: Some(draft), frozen_learned: Some(std::sync::Arc::new(frozen)),
+               learned_review: Some(review), source: Some(source), learned_live_pass: inject_origin, ..Default::default() }
+    }
+
+    // Separate explicit consent; accepting legacy evidence must never authorize
+    // a different classifier. The resulting approval is in-memory and one-shot.
+    pub fn confirm_learned(&mut self, draft: &Draft, current: &Source) -> bool {
+        self.learned_confirmed = self.can_confirm_learned(draft, current);
+        self.learned_confirmed
+    }
+
+    pub fn consume_learned(&mut self, draft: Option<&Draft>, current: &Source)
+        -> Result<std::sync::Arc<crate::posture_holdout::FrozenPosture>, String>
+    {
+        // An attempt spends consent even when preflight, validation, or save
+        // fails. Never silently reuse consent after a route change or failed I/O.
+        let confirmed = std::mem::take(&mut self.learned_confirmed);
+        if self.source.as_ref().is_some_and(|source| source != current)
+            || self.frozen.as_ref().is_some_and(|frozen| Some(frozen) != draft)
+        {
+            self.cancel();
+            return Err("The bridge or draft changed. Verify the learned draft again.".into());
+        }
+        if !confirmed || !draft.is_some_and(|draft| self.can_confirm_learned(draft, current)) {
+            return Err("Complete and explicitly accept fresh verification of this exact learned draft and bridge.".into());
+        }
+        self.frozen_learned.clone().ok_or("Missing frozen learned draft.".into())
+    }
+
     pub fn approves(&self, draft: &Draft, current: &Source) -> bool {
-        current.concrete() && self.source.as_ref() == Some(current) && !self.practice && self.accepted && self.frozen.as_ref() == Some(draft)
+        !self.learned_mode() && current.concrete() && self.source.as_ref() == Some(current) && !self.practice && self.accepted && self.frozen.as_ref() == Some(draft)
             && self.review.as_ref().is_some_and(Review::passed)
     }
 }
@@ -237,7 +450,12 @@ impl Validation {
 fn grace(profile: &Draft, phase: usize) -> u64 {
     // A label is an operator timestamp. The next qualifying report may arrive later.
     let boundary = profile.stale.min(500);
-    match phase { 0 => profile.stale, 1 => 0, 2 => profile.absence + boundary, _ => profile.return_delay + boundary }
+    match phase {
+        0 => profile.stale,
+        1 => 0,
+        2 => profile.absence.saturating_add(boundary),
+        _ => profile.return_delay.saturating_add(boundary),
+    }
 }
 
 fn bounded(path: &Path, max: u64) -> Result<String, String> {
@@ -392,29 +610,75 @@ fn score(profile: &Draft, times: [u64; 5], moves: [u64; 2], transitions: &str) -
     }))
 }
 
-fn replay(agent: &Path, directory: &Path, trace: &Path, profile: &Draft) -> Result<String, String> {
+fn await_replay(child: &mut Child, stop: Option<&Receiver<()>>, limit: Duration) -> Result<bool, String> {
+    let started = Instant::now();
+    let error = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.success()),
+            Ok(None) => (),
+            Err(e) => break format!("Could not check native replay. {e}"),
+        }
+        let remaining = limit.saturating_sub(started.elapsed());
+        if remaining.is_zero() { break "Verification replay timed out. Retry verification.".into(); }
+        let delay = remaining.min(Duration::from_millis(20));
+        if let Some(stop) = stop {
+            if !matches!(stop.recv_timeout(delay), Err(mpsc::RecvTimeoutError::Timeout)) {
+                break "Verification cancelled.".into();
+            }
+        } else {
+            std::thread::sleep(delay);
+        }
+    };
+    let _ = child.kill();
+    child.wait().map_err(|e| format!("Could not reap verification helper. {e}"))?;
+    Err(error)
+}
+
+fn replay(agent: &Path, directory: &Path, trace: &Path, profile: &Draft, stop: Option<&Receiver<()>>) -> Result<String, String> {
+    // Each side of the comparison writes new files, never reopened paths.
+    let run = review_directory_in(Some(directory))?;
+    let directory = run.path();
     let profile_path: PathBuf = directory.join("replay.conf");
     let output_path = directory.join("states.txt");
-    fs::write(&profile_path, profile.preview_profile()).map_err(|e| e.to_string())?;
-    let output = File::create(&output_path).map_err(|e| e.to_string())?;
-    let success = native::command(agent).arg("replay").arg(trace).arg(profile_path)
+    private_output(&profile_path)?.write_all(profile.preview_profile().as_bytes()).map_err(|e| e.to_string())?;
+    let output = private_output(&output_path)?;
+    if stop.is_some_and(|rx| !matches!(rx.try_recv(), Err(TryRecvError::Empty))) {
+        return Err("Verification cancelled.".into());
+    }
+    let mut child = native::command(agent).arg("replay").arg(trace).arg(profile_path)
         .stdin(Stdio::null()).stdout(output).stderr(Stdio::null())
-        .status().map_err(|e| e.to_string())?.success();
+        .spawn().map_err(|e| e.to_string())?;
+    let success = await_replay(&mut child, stop, Duration::from_secs(15))?;
     if !success { return Err("Native replay rejected the captured session or frozen settings.".into()); }
     bounded(&output_path, MAX_CAPTURE)
 }
 
-fn review(agent: &Path, recording: &mut File, saved: &Draft, draft: &Draft) -> Result<Review, String> {
+fn review_learned(recording: &mut File, learned: &crate::posture_holdout::FrozenPosture,
+                  stop: &Receiver<()>) -> Result<crate::posture_holdout::Score, String> {
+    if !matches!(stop.try_recv(), Err(TryRecvError::Empty)) { return Err("Verification cancelled.".into()); }
+    recording.rewind().map_err(|e| e.to_string())?;
+    let mut capture = String::new();
+    recording.take(MAX_CAPTURE + 1).read_to_string(&mut capture).map_err(|e| e.to_string())?;
+    if capture.len() as u64 > MAX_CAPTURE { return Err("Recording exceeds the verification limit.".into()); }
+    bounds(&capture)?; // Same production movement, startup and terminal checks as legacy.
+    // Work stays within the owned review worker and bounded raw memory. This
+    // learned route writes no trace/profile files and starts no replay child.
+    let result = learned.review(&capture).map_err(|error| error.description().to_string());
+    if !matches!(stop.try_recv(), Err(TryRecvError::Empty)) { return Err("Verification cancelled.".into()); }
+    result
+}
+
+fn review(agent: &Path, recording: &mut File, saved: &Draft, draft: &Draft, stop: Option<&Receiver<()>>) -> Result<Review, String> {
     recording.rewind().map_err(|e| e.to_string())?;
     let mut capture = String::new();
     recording.take(MAX_CAPTURE + 1).read_to_string(&mut capture).map_err(|e| e.to_string())?;
     if capture.len() as u64 > MAX_CAPTURE { return Err("Recording exceeds the verification limit.".into()); }
     let times = bounds(&capture)?;
-    let directory = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let directory = review_directory_in(None)?;
     let trace = directory.path().join("holdout.replay");
-    fs::write(&trace, &capture).map_err(|e| e.to_string())?;
+    private_output(&trace)?.write_all(capture.as_bytes()).map_err(|e| e.to_string())?;
     let check = |profile: &Draft| {
-        let states = replay(agent, directory.path(), &trace, profile)?;
+        let states = replay(agent, directory.path(), &trace, profile, stop)?;
         if bounded(&trace, MAX_CAPTURE)? != capture {
             return Err("Recording changed during verification. Start a fresh session.".into());
         }
@@ -428,6 +692,213 @@ fn review(agent: &Path, recording: &mut File, saved: &Draft, draft: &Draft) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_learned_review_cannot_authorize_legacy_apply_even_with_a_passing_score() {
+        use crate::calibrated_model::{CalibratedModel, ModelRow, Timing};
+        let rows: [Vec<ModelRow>; 4] = std::array::from_fn(|pose|
+            (0..16).map(|n| {
+                let mut energies = [0; 18];
+                energies[1] = [10, 30, 1, 70][pose];
+                energies[12] = [68, 38, 2, 80][pose];
+                ModelRow { timestamp: 8000 * pose as u64 + 400 * n,
+                    sequence: 16 * pose as u64 + n, epoch: 42, energies }
+            }).collect());
+        let stages = rows.each_ref().map(Vec::as_slice);
+        let model = CalibratedModel::fit(stages).unwrap().model;
+        let timing = Timing { away_ms: 500, return_ms: 80, posture_ms: 250,
+            stale_ms: 900, return_indication_ms: 1500 };
+        let learned = crate::posture_holdout::FrozenPosture::new(model, timing, 42, stages).unwrap();
+        let draft = Draft::load("");
+        let source = Source { port: "verified-port".into(), verified: Some(("esp32s3".into(), "1".into())) };
+        let passing = || std::array::from_fn(|_| PhaseScore { passed: true, ..Default::default() });
+        let mut review = Validation { source: Some(source.clone()), frozen: Some(draft.clone()), accepted: true,
+            review: Some(Review { saved: passing(), draft: passing() }),
+            frozen_learned: Some(std::sync::Arc::new(learned)), ..Default::default() };
+        assert!(!review.approves(&draft, &source));
+        review.check_source(&Source { port: "changed".into(), ..source.clone() });
+        assert!(!review.learned_mode() && !review.approves(&draft, &source));
+    }
+
+
+
+    #[test]
+    fn learned_approval_pins_live_origin_draft_and_route_before_atomic_profile_save() {
+        let (learned, score, draft) = crate::posture_holdout::tests::learned_profile_fixture();
+        let source = Source { port: "COM9".into(), verified: Some(("esp32s3".into(), "0.2.0-alpha.13".into())) };
+        let other = Source { port: "COM11".into(), ..source.clone() };
+        let other_version = Source { verified: Some(("esp32s3".into(), "0.2.0-alpha.14".into())), ..source.clone() };
+        let changed = Draft { stale: draft.stale + 1, ..draft.clone() };
+        let dir = tempfile::tempdir().unwrap();
+        let paths = native::Paths::new(dir.path().join("unused"), dir.path().join("profile"), true);
+        std::fs::create_dir(&paths.root).unwrap();
+        let original = "# preserved\r\naway_action=os_idle\r\ncalibration_v1_sit=old # retain note\r\n";
+        std::fs::write(&paths.profile, original).unwrap();
+        let mut tune = crate::tuning::Tuning::default();
+        tune.load(&paths).unwrap();
+        tune.draft = Some(draft.clone());
+        tune.validation = Validation {
+            source: Some(source.clone()), frozen: Some(draft.clone()), accepted: true,
+            frozen_learned: Some(std::sync::Arc::new(learned)), learned_review: Some(score), ..Default::default()
+        };
+        // A passing score loaded from a replay is not a live origin or consent.
+        assert!(!tune.validation.confirm_learned(&draft, &source));
+        assert!(tune.apply_learned_with(&paths, &source, |_, _| panic!("would validate unapproved profile")).is_err());
+        assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), original);
+        // Inject only the proven-origin bit for this pure transaction fixture.
+        tune.validation.learned_live_pass = true;
+        assert!(!tune.validation.confirm_learned(&draft, &other));
+        assert!(!tune.validation.confirm_learned(&draft, &other_version));
+        assert!(!tune.validation.confirm_learned(&changed, &source));
+        assert!(!tune.validation.approves(&draft, &source));
+        assert!(tune.validation.confirm_learned(&draft, &source));
+        assert!(tune.apply_learned_with(&paths, &other, |_, _| panic!("would validate a wrong port")).is_err());
+        assert!(!tune.validation.confirm_learned(&draft, &source), "a changed route requires a new capture");
+        assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), original);
+
+        let (next, next_score, _) = crate::posture_holdout::tests::learned_profile_fixture();
+        tune.validation = Validation {
+            source: Some(source.clone()), frozen: Some(draft.clone()), learned_live_pass: true,
+            frozen_learned: Some(std::sync::Arc::new(next)), learned_review: Some(next_score), ..Default::default()
+        };
+        let no_retry = |tune: &mut crate::tuning::Tuning, expected: &str| {
+            assert!(tune.apply_learned_with(&paths, &source, |_, _| panic!("retry must not validate without renewed consent")).is_err());
+            assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), expected);
+        };
+        assert!(tune.validation.confirm_learned(&draft, &source));
+        assert!(tune.apply_learned(&paths, &source, &native::LearnedDisplayRoute::Display("display".into())).is_err(), "an absent capability returns no authorization");
+        no_retry(&mut tune, original);
+
+        let concurrent = format!("{original}# another settings screen\r\n");
+        std::fs::write(&paths.profile, &concurrent).unwrap();
+        assert!(tune.validation.confirm_learned(&draft, &source));
+        assert!(tune.apply_learned_with(&paths, &source, |_, _| Ok(())).unwrap_err().contains("Another settings screen"));
+        no_retry(&mut tune, &concurrent);
+        std::fs::write(&paths.profile, original).unwrap();
+
+        let held = native::profile_writer(&paths).unwrap();
+        assert!(tune.validation.confirm_learned(&draft, &source));
+        assert!(tune.apply_learned_with(&paths, &source, |_, _| Ok(())).is_err());
+        drop(held);
+        no_retry(&mut tune, original);
+
+        std::fs::remove_file(&paths.profile).unwrap();
+        std::fs::create_dir(&paths.profile).unwrap();
+        assert!(tune.validation.confirm_learned(&draft, &source));
+        assert!(tune.apply_learned_with(&paths, &source, |_, _| Ok(())).is_err());
+        assert!(paths.profile.is_dir());
+        std::fs::remove_dir(&paths.profile).unwrap();
+        std::fs::write(&paths.profile, original).unwrap();
+        no_retry(&mut tune, original);
+
+        assert!(tune.validation.confirm_learned(&draft, &source));
+        let committed = tune.apply_learned_with(&paths, &source, |staged, port| {
+            assert_eq!(port, source.port);
+            let written = std::fs::read_to_string(staged).unwrap();
+            assert!(written.contains("# preserved\r\naway_action=os_idle\r\n# retain note\r\n"));
+            for setting in ["calibration_v1_approval=guided-holdout-v1", "calibration_v1_port=COM9",
+                "calibration_v1_board=esp32s3", "calibration_v1_firmware=0.2.0-alpha.13",
+                "calibration_v1_timing=1000,100,350"] {
+                assert!(written.lines().any(|line| line == setting), "{setting}");
+            }
+            assert_eq!(written.lines().filter(|line| line.starts_with("calibration_v1_")).count(), 10);
+            assert_eq!(written.lines().filter(|line| line.starts_with("calibration_v1_sit=")).count(), 1);
+            assert!(written.lines().all(|line| line.len() <= 256));
+            assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), original);
+            Ok(())
+        }).unwrap();
+        assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), committed);
+        assert!(tune.apply_learned_with(&paths, &source, |_, _| panic!("consent must be consumed")).is_err());
+
+        // A populated but valid input profile can leave too little headroom
+        // for the learned fields. Even this preflight refusal consumes consent.
+        let almost_full = format!("{original}# {}\r\n", "x".repeat(7600));
+        std::fs::write(&paths.profile, &almost_full).unwrap();
+        tune.load(&paths).unwrap();
+        tune.draft = Some(draft.clone());
+        let (frozen, score, _) = crate::posture_holdout::tests::learned_profile_fixture();
+        tune.validation = Validation {
+            source: Some(source.clone()), frozen: Some(draft.clone()), learned_live_pass: true,
+            frozen_learned: Some(std::sync::Arc::new(frozen)), learned_review: Some(score), ..Default::default()
+        };
+        assert!(tune.validation.confirm_learned(&draft, &source));
+        let error = tune.apply_learned_with(&paths, &source, |_, _| panic!("over-budget serialization was passed to native")).unwrap_err();
+        assert!(error.contains("size limit"));
+        no_retry(&mut tune, &almost_full);
+    }
+
+    #[test]
+    fn guided_freeze_checks_the_full_timing_budget_before_opening_recorder() {
+        let mut draft = Draft::load("");
+        draft.stale = 900;
+        draft.return_delay = 80;
+        let non_away = 20_000 + 900 + 80 + 2 * 500;
+        let limit = RECORDER_LIMIT_MS - OPERATOR_MARGIN_MS - non_away;
+        draft.absence = limit - 1;
+        assert!(freeze_budget_error(&draft).is_none());
+        for requested in [limit, limit + 1, 3_600_000] {
+            draft.absence = requested;
+            let error = freeze_budget_error(&draft).unwrap();
+            assert!(error.contains("30-minute") && error.contains(&(limit - 1).to_string()));
+            assert_eq!(draft.absence, requested);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn review_workspace_is_private_from_creation_and_never_clobbers() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = review_directory_in(None).unwrap();
+        assert_eq!(directory.path().metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        let path = directory.path().join("practice.replay");
+        private_output(&path).unwrap().write_all(b"fixture").unwrap();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(private_output(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"fixture");
+        drop(directory);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn validation_cancel_joins_replay_before_returning() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let (stop, rx) = mpsc::channel();
+        let (_tx, results) = mpsc::channel();
+        let (done, receipt) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let result = await_replay(&mut child, Some(&rx), Duration::from_secs(5));
+            done.send((result, child.try_wait().unwrap().is_some())).unwrap();
+        });
+        let mut validation = Validation {
+            checking: Some(ReviewWorker { results, stop, thread: Some(thread) }),
+            ..Default::default()
+        };
+        validation.cancel();
+        let (result, exited) = receipt.try_recv().unwrap();
+        assert!(exited && result.unwrap_err().contains("cancelled") && !validation.active());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cancelled_and_expired_replays_reap_the_owned_child() {
+        for cancel in [false, true] {
+            let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+            let (stop, rx) = mpsc::channel();
+            let (send, results) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let limit = Duration::from_millis(if cancel { 5000 } else { 30 });
+                let error = await_replay(&mut child, Some(&rx), limit).unwrap_err();
+                assert!(child.try_wait().unwrap().is_some());
+                let _ = send.send(Err(error));
+                true
+            });
+            if cancel { stop.send(()).unwrap(); }
+            let result: Result<Review, String> = results.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(result.err().unwrap().contains(if cancel { "cancelled" } else { "timed out" }));
+            assert!(thread.join().unwrap());
+        }
+    }
 
     #[test]
     fn independent_review_requires_real_transitions_and_counts_unavailable_separately() {
@@ -650,10 +1121,11 @@ mod tests {
         // Test-only file descriptor. No UI import, persisted profile or acceptance.
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(text.as_bytes()).unwrap();
-        let result = review(Path::new(&agent), &mut file, &draft, &draft).unwrap();
+        let result = review(Path::new(&agent), &mut file, &draft, &draft, None).unwrap();
         assert!(result.passed(), "{:?}", result.draft);
         assert_eq!(result.draft[1].pending, 0);
         assert!(result.draft[2].during_move && result.draft[3].during_move);
         assert!(!Validation { review: Some(result), ..Default::default() }.approves(&draft, &Source::default()));
     }
 }
+

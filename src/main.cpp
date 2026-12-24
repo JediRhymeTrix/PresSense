@@ -25,6 +25,7 @@ int monitor_timings();
 #endif
 #ifdef _WIN32
 int screensaver_status();
+int record_serial_verified(const char* port, const char* board, const char* firmware, pressense::DesktopBridge* preview);
 int probe_monitor(const char* monitor);
 int monitor_input(const char* monitor, const char* requested, bool cycle = false);
 #endif
@@ -197,6 +198,9 @@ void usage() {
         "  pressense --version\n"
         "  pressense doctor [CONFIG]  (offline checks only)\n"
         "  pressense validate CONFIG\n"
+#if defined(_WIN32) || defined(__linux__)
+        "  pressense validate-learned CONFIG PORT --display ID | --display-groups FILE (offline)\n"
+#endif
         "  pressense preview-strip CONFIG\n"
         "  pressense replay FILE [CONFIG] [--trace-power | --trace-actions | --trace-fade | --telemetry]\n"
 #if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
@@ -294,6 +298,17 @@ int main(int argc, char** argv) {
 #endif
         if (argc == 3 && argv[1] == "preview"sv) return preview_preset(argv[2]);
         if (argc == 3 && argv[1] == "preview-strip"sv) return preview_strip(argv[2]);
+        if (argc >= 2 && argv[1] == "validate-learned"sv) {
+#if defined(_WIN32)
+            constexpr auto platform = LearnedHostPlatform::windows;
+#elif defined(__linux__)
+            constexpr auto platform = LearnedHostPlatform::linux_kde;
+#else
+            constexpr auto platform = LearnedHostPlatform::unsupported;
+#endif
+            return validate_learned_command(std::span(argv + 2, static_cast<std::size_t>(argc - 2)),
+                                             platform, std::cout, std::cerr);
+        }
         if (argc == 3 && argv[1] == "validate"sv) { (void)read_config(argv[2]); return 0; }
         if (argc == 4 && argv[1] == "display-plan"sv) {
             const auto defaults = read_config(argv[2]);
@@ -336,6 +351,12 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
         if (argc == 2 && argv[1] == "monitor-timings"sv) return monitor_timings();
         if (argc == 2 && argv[1] == "screensaver-status"sv) return screensaver_status();
+        if ((argc == 5 || (argc == 6 && argv[5] == "--telemetry"sv)) && argv[1] == "record-verified"sv) {
+            if (argc == 5) return record_serial_verified(argv[2], argv[3], argv[4], nullptr);
+            auto bridge = std::make_shared<DesktopBridge>(true);
+            start_desktop_io(bridge);
+            return record_serial_verified(argv[2], argv[3], argv[4], bridge.get());
+        }
 #endif
         if (argc == 3 && argv[1] == "record"sv) return record_serial(argv[2]);
         if (argc == 2 && argv[1] == "monitors"sv) return monitors();

@@ -15,6 +15,10 @@ mod tuning;
 mod practice;
 mod validation;
 mod calibration;
+mod calibrated_model;
+mod posture_preview;
+mod posture_holdout;
+mod saved_posture_preview;
 #[path = "../tuning/src/model.rs"]
 mod tuning_model;
 mod updates;
@@ -493,3 +497,4 @@ fn desktop_main() {
         std::process::exit(1);
     }
 }
+

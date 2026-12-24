@@ -30,6 +30,10 @@ class DesktopBridge {
         std::string_view transition;
         Millis remaining;
         std::optional<CameraPhase> verifying;
+        std::string_view calibration_mode;
+        std::string_view calibration_pose;
+        std::string_view calibration_pending;
+        Millis calibration_remaining = 0;
     };
     struct CameraReading {
         CameraPhase phase;
@@ -103,23 +107,88 @@ public:
         ready_.notify_one();
     }
 
-    void frame(Millis time, const auto& agent, const Sample& sample) {
+    bool frame(Millis time, const auto& agent, const Sample& sample, bool live_calibration = false) {
+        return enqueue(time, agent, sample, live_calibration, [] { return true; });
+    }
+
+    // Only the verified preview has a startup budget. The clock must be
+    // nonblocking and must not reenter the bridge while its mutex is held.
+    bool preview_frame(Millis time, const auto& agent, const Sample& sample,
+                       Millis verified_at, Millis budget, bool first, auto clock_now) {
+        return enqueue(time, agent, sample, false, [&] {
+            return !stopping() && (!first || clock_now() - verified_at < budget);
+        });
+    }
+
+private:
+    bool enqueue(Millis time, const auto& agent, const Sample& sample, bool live_calibration,
+                 auto admit) {
         const auto epoch = epoch_.load(std::memory_order_acquire);
-        if (!epoch || agent.paused()) return;
+        if (!epoch || agent.paused()) return false;
         const std::lock_guard lock(mutex_);
-        if (epoch != epoch_.load(std::memory_order_relaxed) || (last_ && time - *last_ < 125)) return;
+        if (epoch != epoch_.load(std::memory_order_relaxed) || (last_ && time - *last_ < 125)) return false;
         const auto& presence = agent.presence();
         std::optional<CameraPhase> verifying;
         if constexpr (requires { agent.capturing_phase(); }) verifying = agent.capturing_phase();
         auto reason = name(presence.reason());
         if (reason == "source present") reason = "source-present";
-        reading_ = Record{epoch, time, link_, Reading{
-            presence.state(), presence.gate().value_or(-1), agent.display_ok(), sample,
-            reason, presence.pending_transition(), presence.transition_remaining(time), verifying}, std::nullopt};
+        Reading reading{presence.state(), presence.gate().value_or(-1), agent.display_ok(), sample,
+            reason, presence.pending_transition(), presence.transition_remaining(time), verifying, {}, {}, {}, 0};
+        if (live_calibration) if constexpr (requires { agent.learned_mode(); agent.learned_evidence(); }) {
+            using Mode = decltype(agent.learned_mode());
+            using Pose = typename decltype(agent.learned_evidence().stable)::value_type;
+            const auto pose_label = [](std::optional<Pose> pose) -> std::string_view {
+                if (!pose) return "none";
+                switch (*pose) {
+                case Pose::sit: return "sit";
+                case Pose::lean: return "lean";
+                case Pose::away: return "away";
+                case Pose::returning: return "return";
+                }
+                return "none";
+            };
+            const auto mode = agent.learned_mode();
+            reading.calibration_mode = mode == Mode::active ? "active" : mode == Mode::frozen ? "frozen" :
+                mode == Mode::synchronizing ? "synchronizing" : "legacy";
+            const auto& evidence = agent.learned_evidence();
+            reading.calibration_pose = pose_label(evidence.stable);
+            reading.calibration_pending = pose_label(evidence.pending);
+            reading.calibration_remaining = evidence.pending ? evidence.remaining_ms : 0;
+            // Raw calibration pose is still diagnostic. The primary monitor
+            // must show the accepted learned policy and real pending decision
+            // when that owner, rather than the shadow gate comparator, is active.
+            if (agent.learned_owns_policy()) {
+                reading.gate = -1; // the learned classifier is not one legacy gate
+                reading.state = State::unknown;
+                reading.reason = "no-evidence";
+                reading.transition = "none";
+                reading.remaining = 0;
+                reading.verifying.reset();
+                if (mode == Mode::active) {
+                    reading.state = agent.learned_committed_state();
+                    reading.reason = reading.state == State::away ? "absence" : "source-present";
+                    reading.verifying = agent.learned_verifying_phase();
+                    if (const auto pending = agent.learned_pending_direction()) {
+                        using Direction = typename decltype(agent.learned_pending_direction())::value_type;
+                        reading.transition = *pending == Direction::away ? "away" : "return";
+                        reading.remaining = agent.learned_pending_remaining();
+                        if (*pending == Direction::away && reading.state == State::present) {
+                            reading.state = State::pending;
+                            reading.reason = "no-evidence";
+                        }
+                    }
+                }
+            }
+        }
+        // Admission and request_stop serialize on mutex_. No pipe I/O here.
+        if (!admit()) return false;
+        reading_ = Record{epoch, time, link_, reading, std::nullopt};
         last_ = time;
         ready_.notify_one();
+        return true; // Enqueued for the current subscriber, not a pipe delivery acknowledgement.
     }
 
+public:
     void camera(Millis time, CameraPhase phase, CameraResult verdict, Millis elapsed) {
         const auto epoch = epoch_.load(std::memory_order_acquire);
         if (!epoch) return;
@@ -187,6 +256,18 @@ private:
             number(value->remaining);
             line += ' ';
             line += value->verifying ? name(*value->verifying) : "none";
+            if (!value->calibration_mode.empty()) {
+                line += '\n';
+                prefix();
+                line += "calibration ";
+                line += value->calibration_mode;
+                line += ' ';
+                line += value->calibration_pose;
+                line += ' ';
+                line += value->calibration_pending;
+                line += ' ';
+                number(value->calibration_remaining);
+            }
         } else if (const auto& camera = record.camera) {
             line += "camera ";
             line += name(camera->phase);

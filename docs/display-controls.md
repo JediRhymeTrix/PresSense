@@ -8,7 +8,7 @@ New profiles select **Sleep & wake** with animations off. After fresh presence f
 | Missing, duplicated, cloned, unselected or otherwise ambiguous output | OS idle fallback. No overlay. |
 | Unverified or changed bridge port, auto-selected Mac port, or unavailable power API | OS idle fallback. Optionally use the existing keep-display-awake assertion while present. |
 | HDR, unknown SDR status, or reduced motion | Skip that output’s transition. Display sleep remains subject to complete session coverage. |
-| Linux | Replay and preview available. Live display power remains with the OS. |
+| Linux | Experimental [KDE Plasma Wayland](linux-plasma.md) display power requires explicit KWin opt-in and a verified fixed USB route. Elsewhere use replay and preview. |
 
 ## Setup and migration
 
@@ -54,10 +54,10 @@ In Settings, check the Windows screensaver status before selecting System
 Screensaver. This opt-in mode requires all active outputs to be selected.
 On confirmed Away it can request the signed Windows-configured saver. PresSense
 refuses automatic start if a Windows policy specifies a saver executable.
-On confirmed Return, PresSense can dismiss the verified Wallpaper Engine
+On confirmed Return, PresSense can request closure of the verified Wallpaper Engine
 saver on its dedicated fullscreen desktop. This requires an unlocked local
-console, non-password resume policy and all active displays selected. Other
-savers use ordinary Windows input. Confirmed Return can request
+console, non-password resume policy and all active displays selected. Locked sessions, secure resume, ambiguous targets and other
+savers require ordinary Windows input. A close request cannot guarantee dismissal. Confirmed Return can request
 display wake independently when Windows reports the displays off. The configured
 auto-lock delay still applies, and Windows handles sign-in.
 
