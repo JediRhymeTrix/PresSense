@@ -268,7 +268,6 @@ fn learned_denial(bytes: &[u8]) -> Option<&'static str> {
     match line.strip_suffix('\r').unwrap_or(line).strip_prefix("PS-CALIBRATION-V1 denied ")? {
         "platform" => Some("Learned monitoring is not supported by this native platform build."),
         "profile" => Some("The native monitor rejected the learned profile or its timing."),
-        "wake-route" => Some("Use the matching verified wake route for this bridge before applying."),
         "display-selection" => Some("Select a supported display route or display group in Settings."),
         "display-plan" => Some("The selected display group has a missing or unsupported override."),
         "display-policy" => Some("The chosen display action is not supported with learned monitoring."),
@@ -315,6 +314,9 @@ pub fn learned_capability(agent: &Path, profile: &Path, port: &str,
         diagnostics.rewind().map_err(|_| unsupported())?;
         let mut denial = Vec::with_capacity(64);
         diagnostics.take(128).read_to_end(&mut denial).map_err(|_| unsupported())?;
+        if matches!(denial.as_slice(), b"PS-CALIBRATION-V1 denied wake-route\n" | b"PS-CALIBRATION-V1 denied wake-route\r\n") {
+            return Err(format!("The saved USB wake route and learned model must both match {port}. Revalidate this port in Devices, check and save the USB route in Settings, then recapture and verify. Saved settings are unchanged."));
+        }
         return Err(learned_denial(&denial).map_or_else(unsupported, |reason| format!("{reason} Saved settings are unchanged.")));
     }
     if reply != b"PS-CALIBRATION-V1 ready\n" && reply != b"PS-CALIBRATION-V1 ready\r\n" {

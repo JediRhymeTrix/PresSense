@@ -225,6 +225,7 @@ pub struct Sensor {
 #[derive(Clone, Copy, Default)]
 pub struct Observation {
     pub interrupted: bool,
+    pub rechecking: bool,
     pub link: Link,
     pub frame: Option<Frame>,
     pub expires: Option<Instant>,
@@ -243,10 +244,16 @@ impl Sensor {
 
     pub fn observation(&self, now: Instant, stale: Duration) -> Observation {
         let (link, frame, expires) = self.view(now, stale);
+        // A refocused view can receive only an attachment snapshot. No later
+        // sample is guaranteed to wake the dashboard at the stale boundary.
+        let validation_deadline = self.last_link_receipt
+            .filter(|_| self.had_report && !self.lost_stream && link == Link::Validating)
+            .map(|at| at + stale);
         Observation {
-            link, frame, expires,
-            interrupted: self.lost_stream || (self.had_report && link == Link::Validating
-                && self.last_link_receipt.is_some_and(|at| now.saturating_duration_since(at) >= stale)),
+            link, frame,
+            expires: expires.or(validation_deadline.filter(|at| *at > now)),
+            rechecking: self.had_report && frame.is_none(),
+            interrupted: self.lost_stream || validation_deadline.is_some_and(|at| now >= at),
             age: self.latest.map(|(at, _)| now.saturating_duration_since(at)),
             detail: self.detail.filter(|_| link == Link::Tracking),
             calibration: self.calibration.filter(|(at, _)| link == Link::Tracking &&
@@ -651,8 +658,12 @@ mod tests {
         inbox.set_view(true);
         assert!(inbox.sensor.observation(now, stale).frame.is_none());
         inbox.accept(2, now, Event::Attached);
-        assert!(!inbox.sensor.observation(now, stale).interrupted);
-        assert!(inbox.sensor.observation(now + stale, stale).interrupted);
+        let waiting = inbox.sensor.observation(now, stale);
+        assert!(!waiting.interrupted && waiting.rechecking && waiting.frame.is_none());
+        assert_eq!(waiting.expires, Some(now + stale), "idle Overview must repaint on validation timeout");
+        let elapsed = inbox.sensor.observation(waiting.expires.unwrap(), stale);
+        assert!(elapsed.interrupted && elapsed.frame.is_none());
+        assert!(elapsed.expires.is_none());
         inbox.accept(2, now, Event::Lost);
         assert!(inbox.sensor.observation(now, stale).interrupted);
         inbox.accept(2, now, Event::Attached);

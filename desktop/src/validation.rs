@@ -31,7 +31,7 @@ pub fn freeze_budget_error(draft: &Draft) -> Option<String> {
     if minimum < planned_limit { return None; }
     let maximum_away = planned_limit.saturating_sub(1)
         .saturating_sub(minimum.saturating_sub(draft.absence));
-    Some(format!("This draft needs at least {:.1} s of guided recording. The recorder has a 30-minute limit with a 30-second margin for marking steps. Set Away delay to at most {} ms with these other timings, or keep your saved profile unchanged.",
+    Some(format!("This draft needs at least {:.1} s of guided recording. The recorder has a 30-minute limit with a 30-second margin for marking steps. Set Absence delay to at most {} ms with these other timings, or keep your saved profile unchanged.",
         minimum as f64 / 1000., maximum_away))
 }
 
@@ -149,6 +149,19 @@ pub struct Validation {
 }
 
 impl Validation {
+    #[cfg(test)]
+    pub fn queue_test_review(&mut self, passed: bool) {
+        let (send, results) = mpsc::channel();
+        let (stop, _) = mpsc::channel();
+        let mut review = Review { draft: Default::default(), saved: Default::default() };
+        for phase in &mut review.draft {
+            phase.passed = passed;
+            phase.matching = 3500;
+        }
+        assert!(send.send(Ok(ReviewOutcome::Legacy(review))).is_ok());
+        self.checking = Some(ReviewWorker { results, stop, thread: None });
+    }
+
     pub fn active(&self) -> bool { self.capture.is_some() || self.checking.is_some() }
     pub fn learned_mode(&self) -> bool { self.frozen_learned.is_some() }
 
@@ -226,7 +239,7 @@ impl Validation {
         self.frozen_learned = learned;
         self.message = if needs_proof {
             "Checking the opened bridge and fresh radar reports. Stay seated; the timer will start after verification."
-        } else { "Recording a fresh session. Keep seated until the timer finishes." }.into();
+        } else { "Recording a fresh session." }.into();
         Ok(())
     }
 
@@ -267,7 +280,7 @@ impl Validation {
             }
             if admitted {
                 capture.since = Some(now);
-                self.message = "Verified live capture started. Keep seated until the timer finishes.".into();
+                self.message = "Verified live recording in progress.".into();
             }
         }
         // The operator cannot press a desk button while away.

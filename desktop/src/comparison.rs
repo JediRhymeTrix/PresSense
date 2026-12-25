@@ -136,7 +136,7 @@ impl Lane {
                     self.since = None;
                 } else {
                     self.state = Presence::Pending;
-                    self.reason = "Waiting for away delay";
+                    self.reason = "Waiting for absence delay";
                 }
             }
         }
@@ -178,6 +178,7 @@ mod tests {
             let frame = Frame { presence: Presence::Unknown, gate: None, display_ok: false, motion: [energy; 9], still: [0; 9] };
             lanes.saved.update(&saved, Some((stamp, frame)), stamp);
             lanes.draft.update(&draft, Some((stamp, frame)), stamp);
+            if ms == 100 { assert_eq!(lanes.draft.reason, "Waiting for absence delay"); }
             assert_eq!((lanes.saved.state, lanes.draft.state), (saved_state, draft_state), "at {ms}");
         }
     }

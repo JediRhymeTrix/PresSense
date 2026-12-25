@@ -16,8 +16,8 @@ No sensor is needed for the demo. For live setup, launch the desktop without the
 
 - **Overview** shows live reports. A single detected port can be selected automatically. To check an existing bridge, keep the radar connected and follow [the validation guide](FIRMWARE-START-HERE.md). Use the separate installation instructions for a blank board or firmware recovery.
 - **Tune** offers [guided capture, comparison and independent verification](desktop-tuning.md). Choose a threshold draft or, on Windows, learned posture bands.
-- In **Settings**, use **List displays** to check your selection. See [display groups](display-groups.md) for multiple screens and [display controls](display-controls.md) for sleep and screensavers. In **Effects**, choose **Render preview** to see a transition.
-- Stop monitoring before opening **Settings → Camera presence checks**. Choose **Find cameras**, select one and use **Test camera**. See [camera privacy and controls](camera-presence.md).
+- In **Settings**, use **List displays** to check your selection. For multiple Windows screens, choose **Use all detected displays** and review **Before save**. See [display groups](display-groups.md) for multiple screens and [display controls](display-controls.md) for sleep and screensavers. In **Effects**, choose **Preview effect** to see a transition.
+- If monitoring is active, choose **Pause monitoring** before using **Settings → Camera presence checks**. Pause keeps the port open. Choose **Find cameras**, select one and use **Test camera**. See [camera privacy and controls](camera-presence.md).
 - In **Monitors**, use **Refresh monitors**, choose one screen and select **Scan inputs (read only)**. Review [monitor input controls](monitor-inputs.md) before saving a destination.
 - In **Settings**, assign shortcuts and choose **Save settings**. Under **Background & login**, enable the tray if you want monitoring to continue when you close the window. Use the tray menu to reopen or quit.
 
