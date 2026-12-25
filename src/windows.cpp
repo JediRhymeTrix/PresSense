@@ -817,23 +817,27 @@ int monitor_input(const char* monitor_path, const char* requested, bool cycle) {
     }
 
     constexpr BYTE feature = 0x60;
-    DWORD raw_input = 0;
-    bool received = false;
-    const auto read = [&]() -> std::optional<unsigned> {
-        received = GetVCPFeatureAndVCPFeatureReply(close.handle, feature, nullptr, &raw_input, nullptr) != FALSE;
-        if (!received) return std::nullopt;
-        return current_input(static_cast<unsigned>(raw_input));
+    std::optional<unsigned> raw_input;
+    const auto sample = [&]() -> std::optional<unsigned> {
+        DWORD value = 0;
+        if (!GetVCPFeatureAndVCPFeatureReply(close.handle, feature, nullptr, &value, nullptr)) return {};
+        return static_cast<unsigned>(value);
     };
+    const auto read = [&] { return read_current_input(codes, raw_input, sample); };
     if (!requested) {
         const auto current = read();
         auto& report = current ? std::cout : std::cerr;
         report << std::hex;
-        if (current) report << "Current input: " << (*current < 16 ? "0" : "") << *current;
-        else {
+        if (current) {
+            report << "Current input: " << (*current < 16 ? "0" : "") << *current;
+            if (*raw_input != *current)
+                report << " (raw 0x" << std::uppercase << std::setfill('0') << std::setw(4)
+                       << *raw_input << std::nouppercase << ", matched twice)";
+        } else {
             report << "Switch blocked. ";
-            if (received) report << "Invalid current input 0x" << std::uppercase << std::setfill('0')
-                                 << std::setw(4) << raw_input << std::nouppercase
-                                 << ". Use the monitor controls to switch inputs. When available, compare read-only scans on separate inputs.";
+            if (raw_input) report << "Invalid or unstable current input 0x" << std::uppercase << std::setfill('0')
+                                 << std::setw(4) << *raw_input << std::nouppercase
+                                 << ". Check the active input and scan again. Use the monitor controls if this persists.";
             else report << "DDC/CI returned no current input. Check the connection.";
         }
         report << "\nAdvertised VCP 0x60 values:";

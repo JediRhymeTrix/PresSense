@@ -12,7 +12,9 @@ PresSense can save up to six named input targets on each host. Each target is on
 
 With no saved targets, choose **Switch monitor input > Set up monitor inputs...** in the tray or menu bar. Only saved, labeled targets provide switch actions. No shortcut is required.
 
-If the current VCP value is unavailable, zero or wider than one byte, PresSense reports the advertised codes but blocks the switch. For example, a raw `0x0F0F` does not establish that the current input is `0F`. Windows returns the full value through `GetVCPFeatureAndVCPFeatureReply`. PresSense preserves it and blocks writes. Use the monitor controls to switch manually. When available, collect separate read-only scans on distinct known inputs with the same firmware and link path. [Microsoft VCP readback](https://learn.microsoft.com/en-us/windows/win32/api/lowlevelmonitorconfigurationapi/nf-lowlevelmonitorconfigurationapi-getvcpfeatureandvcpfeaturereply)
+Windows reports the full [VCP input value](https://learn.microsoft.com/en-us/windows/win32/api/lowlevelmonitorconfigurationapi/nf-lowlevelmonitorconfigurationapi-getvcpfeatureandvcpfeaturereply). For input selection only, PresSense also recognizes doubled bytes for 0F, 11, 12 and 1B when two reads agree exactly and the monitor advertises that code. For example, a stable 0x0F0F appears as 0F with the raw reading alongside it. Select only a two-digit destination. The reading does not prove which physical socket a code selects.
+
+Missing, zero, unadvertised, conflicting or unsupported wide readings block switching. Check the active input on the monitor and scan again. Use the joystick if the problem persists. A switch sends at most one ordinary two-digit code. If the result is unconfirmed, check the monitor before trying again.
 
 1. In **Monitors** (or **Settings > Monitor inputs** in alpha.13), choose a target slot. On Windows select **Refresh monitors**, choose your monitor, then **Scan inputs (read only)**. On macOS select **Refresh Shortcuts**.
 2. Choose a destination. Verify the suggested label against the physical connection and edit it if needed. Existing custom labels are preserved.

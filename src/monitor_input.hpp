@@ -93,7 +93,7 @@ inline InputCodes advertised_inputs(std::string_view raw) {
                 auto end = start;
                 while (end < values.size() && !space(values[end])) ++end;
                 const auto value = input_code(values.substr(start, end - start));
-                if (!value) return {};
+                if (!value || codes[*value]) return {};
                 codes[*value] = true;
                 start = end;
             }
@@ -104,6 +104,24 @@ inline InputCodes advertised_inputs(std::string_view raw) {
 inline std::optional<unsigned> current_input(unsigned value) {
     if (value == 0 || value > 255) return std::nullopt;
     return value;
+}
+
+// VCP 60 only. A duplicated selector must repeat exactly on this same handle.
+// Never mask arbitrary high bits or use the raw word as a write value.
+template<class Sample>
+std::optional<unsigned> read_current_input(const InputCodes& advertised,
+                                           std::optional<unsigned>& raw, Sample sample) {
+    raw = sample();
+    if (!raw) return {};
+    auto code = current_input(*raw);
+    if (!code) {
+        const unsigned low = *raw & 0xffu;
+        if (*raw != low * 0x101u || !advertised[low] ||
+            (low != 0x0f && low != 0x11 && low != 0x12 && low != 0x1b)) return {};
+        if (sample() != raw) return {};
+        code = low;
+    }
+    return advertised[*code] ? code : std::nullopt;
 }
 
 enum class InputSwitch { unavailable, unchanged, confirmed, sent, failed };
