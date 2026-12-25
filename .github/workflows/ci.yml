@@ -15,6 +15,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  documentation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install --require-hashes -r site/requirements.txt
+      - run: python3 tests/delivery.py
+      - run: python3 tools/guides.py site build/site
   host:
     needs: firmware
     strategy:
@@ -69,13 +79,15 @@ jobs:
       - name: Get verified firmware inputs for desktop setup
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          path: build/setup-firmware
+          path: build/firmware-input
           pattern: PresSense-firmware-*
-          merge-multiple: true
+          merge-multiple: false
       - name: Stage firmware and pinned setup launcher
         shell: pwsh
         run: |
           $python = if ($IsWindows) { "python" } else { "python3" }
+          & $python .github/scripts/inventory.py build/firmware-input build/setup-firmware --firmware-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $hash = & $python .github/scripts/stage-setup.py build/setup-firmware build/desktop-setup
           if ($LASTEXITCODE -ne 0 -or $hash -notmatch '^[0-9a-f]{64}$') {
             throw "Could not stage the verified setup bundle"
@@ -114,11 +126,13 @@ jobs:
           $package = Join-Path $PWD "PresSense-portable"
           $extracted = Join-Path $PWD "build/extracted"
           New-Item -ItemType Directory $package, $extracted | Out-Null
-          Copy-Item "$nativeDir/pressense$ext", "desktop/target/release/pressense-desktop$ext", "config.example.conf", "docs/START-HERE.md", "docs/compatibility.md", "docs/FIRMWARE-START-HERE.md" $package
+          Copy-Item "$nativeDir/pressense$ext", "desktop/target/release/pressense-desktop$ext", "config.example.conf" $package
+          $python = if ($IsWindows) { "python" } else { "python3" }
+          & $python tools/guides.py stage $package
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item "build/desktop-setup" -Destination "$package/setup" -Recurse
           if ($env:UI_PREVIEW -eq 'true') {
             New-Item -ItemType Directory "$package/qa" | Out-Null
-            Copy-Item "docs/desktop-tuning.md" "$package/"
             Copy-Item "docs/qa/ui-combined-acceptance.md" "$package/qa/"
             $python = if ($IsWindows) { "python" } else { "python3" }
             $checkout = (git rev-parse HEAD).Trim()
@@ -134,11 +148,9 @@ jobs:
           }
           if ($IsLinux) {
             Copy-Item "$nativeDir/camera" -Destination $package -Recurse
-            Copy-Item "docs/linux-plasma.md", "docs/camera-presence.md" $package
           }
           if ($IsWindows) {
             Copy-Item "$nativeDir/camera" -Destination $package -Recurse
-            Copy-Item "docs/camera-presence.md" $package
             $archive = "PresSense-windows-x64.zip"
             Compress-Archive -Path $package -DestinationPath $archive
             Expand-Archive -Path $archive -DestinationPath $extracted
@@ -150,6 +162,13 @@ jobs:
             tar -xzf $archive -C $extracted
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+          & $python tools/guides.py verify (Join-Path $extracted "PresSense-portable")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $relativeAgent = if ($IsMacOS) { "PresSense-portable/PresSense.app/Contents/MacOS/pressense" } else { "PresSense-portable/pressense$ext" }
+          & $python -B tests/radar_continuity.py (Join-Path $extracted $relativeAgent)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -B tests/portable_smoke.py (Join-Path $extracted "PresSense-portable")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $relativeApp = if ($IsMacOS) { "PresSense-portable/PresSense.app/Contents/MacOS/pressense-desktop" } else { "PresSense-portable/pressense-desktop$ext" }
           $application = Join-Path $extracted $relativeApp
           $arguments = "--portable `"$scratchProfile`" --self-test --pipe-fixture `"$fixture`""
@@ -202,8 +221,6 @@ jobs:
             if ($identity -notcontains "commit=$env:GITHUB_SHA" -or -not (Test-Path "$packaged/qa/ui-combined-acceptance.md")) {
               throw "The extracted preview is missing candidate identification or acceptance instructions"
             }
-            & $python -B tests/portable_smoke.py $packaged --holdout-only
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $digest = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
             "$digest  $archive" | Set-Content -Encoding ascii "UI-PREVIEW-SHA256SUMS.txt"
 
@@ -226,7 +243,7 @@ jobs:
         target: [esp32s3, esp32c3]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    container: espressif/idf:v5.4.4
+    container: espressif/idf:v5.4.4@sha256:9ce51d4ace496845678065dc86f8e55fb9c25fc9f01f45597042afa7ed546926
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
