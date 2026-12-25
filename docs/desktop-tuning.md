@@ -2,7 +2,7 @@
 
 Open **Tune presence** and connect the read-only preview. Stop monitoring, close the firmware wizard and finish any camera test first. Choose the radar in Devices if no bridge is selected. The preview uses the existing serial helper with a temporary OS-idle profile and no camera, display, or lock actions.
 
-Keep Tune visible and focused. Switching windows disconnects preview and stops unfinished capture or verification. Reconnect preview to continue. Completed captures remain available. Repeat all four in one session for learned tuning. Restart interrupted verification from the seated phase.
+Keep Tune visible and focused. Switching windows disconnects preview and stops unfinished capture or verification. Reconnect preview to continue. Completed captures remain available. Capture **Sit normally**, **Lean back**, **Step away** and **Return to your seat** in one uninterrupted preview for learned tuning. If the connection changes, repeat any rows marked **previous session** before fitting. Restart interrupted verification from the seated phase.
 
 During independent verification the recorder takes over from preview. Tune shows the active instructions in a separate view, even when you retry below an earlier review. Keep the window focused and follow the countdown. **Cancel verification** returns to the editor without approving the draft. The chart uses **Absence delay** for the wait before Away and **Return debounce** for the return interval.
 
@@ -58,7 +58,7 @@ Collect the fitting poses first. Freeze the candidate motion/still gates and tim
 Stop monitoring and close preview/other serial readers. Start seated and redirect stdout to a **new** file in a private local directory. Use the native agent from this build. Choose the exact radar port (Windows `COMn`, macOS `/dev/cu.usbmodem…`, Linux the radar’s `/dev/serial/by-id/…` from `pressense serial-ports`). For example:
 
 ```sh
-pressense record COM7 > continuous.replay
+pressense record COMn > continuous.replay
 ```
 
 The recorder uses the existing exclusive serial transport and engineering-frame parser. It starts at Sit and records each validated report in arrival order on one monotonic millisecond clock. It records disconnects and reconnects, preserves gaps, and never opens camera or display control. Type `lean`, `away`, `blip`, `return`, or `sit` then Enter as you begin each phase. Type `stop` and Enter to finish. EOF also stops capture. The recorder caps a run at 30 minutes or 50,000 records and stops on output failure. Keep the terminal open and check that the command exits successfully. The scorer rejects an embedded-label recording without its completion marker. Redirect to a new filename for every session.

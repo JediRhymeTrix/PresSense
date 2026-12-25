@@ -21,3 +21,5 @@ The bridge forwards validated per-gate energy reports. The agent uses the maximu
 macOS uses a click-through AppKit window, I/O Registry arrival and removal notifications, GCD serial readiness, and the next engine deadline. Both hosts associate frames with the local connection generation. See [Host handoff](host-handoff.md) for the physical ownership model.
 
 See [ADR 0001](adr/0001-local-bridge-and-display.md) for display control sequencing and the DDC/CI rollout.
+
+See [data and control flow](flows.md), [input readback](adr/0003-input-readback.md) and [delivery boundaries](adr/0004-delivery.md).

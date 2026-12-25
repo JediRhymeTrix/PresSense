@@ -1049,4 +1049,3 @@ fn process_exit_before_replace_keeps_original_profile() {
     let _guard = profile_writer(&paths).unwrap();
     assert_eq!(fs::read(&paths.profile).unwrap(), b"previous");
 }
-

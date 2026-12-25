@@ -497,4 +497,3 @@ fn desktop_main() {
         std::process::exit(1);
     }
 }
-

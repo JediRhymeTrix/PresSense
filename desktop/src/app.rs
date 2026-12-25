@@ -2020,7 +2020,7 @@ impl Desktop {
                     }
                 }
             }
-    
+
         });
     }
 
@@ -5321,7 +5321,7 @@ mod profile_tests {
             assert_eq!(app.profile.value("camera_device"), "0".repeat(64));
             assert_eq!(app.notice, if notice == "Choose a camera, check camera permissions, and test it." { "" } else { notice });
             assert!(!ui.visible(&mut app,"Select a camera from the list."));
-            
+
             assert!(app.camera_task.is_none());
         }
     }

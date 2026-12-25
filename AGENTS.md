@@ -1,0 +1,10 @@
+# Working on PresSense
+
+Read [the developer handbook](docs/developer.md) before changing a device, packaging or profile boundary. Use a clean topic branch based on the intended integration commit. Preserve other checkouts and dirty files.
+
+1. Identify the user action and the process that owns it. Follow [the flow diagrams](docs/flows.md) and read the tests covering that boundary.
+2. Reproduce with the smallest synthetic input. Add both a successful case and the closest failure. Run the relevant local commands in the handbook. Keep the original guard unless the requirement explicitly changes it.
+3. Keep missing reports distinct from absence. Never grant permission to apply a draft from replay, stale evidence, a previous session or a different route. Keep device selection explicit and abort ambiguous operations. Do not retry an uncertain hardware write.
+4. Keep live ports, camera, power, login, lock, monitor writes, global shortcuts and flashing outside automation unless separately authorized. Run the demo or use a disposable profile. Portable mode isolates profile storage only.
+5. Edit canonical guides in docs. Rebuild the site and verify staged guides. Update the changelog, compatibility notes and decisions when applicable. Do not check in generated site output, binaries, captures, logs, profile data, serials, tokens or machine paths.
+6. Report commit, commands, results, skipped checks and hardware limits separately. A passing build cannot establish a physical outcome. Keep test reports local and sanitize reproduction steps. Open a PR for review. Release, publication, repository access changes and deployments need their own scope.

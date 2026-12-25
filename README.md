@@ -1,20 +1,24 @@
-# PresSense
+<p align="center"><img width="92" src="docs/media/pressense-mark.svg" alt=""></p>
+<h1 align="center">PresSense</h1>
+<p align="center"><strong>Let your displays sleep when you leave and wake when you return.</strong></p>
+<p align="center">
+<a href="https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+<a href="docs/desktop.md"><img alt="Native Rust desktop" src="docs/media/native.svg"></a>
+<a href="docs/compatibility.md"><img alt="ESP32 USB bridge" src="docs/media/bridge.svg"></a>
+</p>
+<p align="center"><a href="#quick-start">Try the demo</a> · <a href="docs/START-HERE.md">Set up your desk</a> · <a href="https://github.com/JediRhymeTrix/PresSense/releases">Downloads</a></p>
 
-![PresSense radar sweep](docs/media/pressense-mark.svg)
+A USB radar senses movement and stillness at your desk. PresSense processes the readings locally. Choose how long to wait before the displays sleep, preview a transition, or leave power management to your operating system.
 
-**Step away and your displays can sleep. Come back and they wake.** PresSense uses a USB desk radar to run display and idle actions locally on Windows, macOS, and KDE Plasma Wayland. Display sleep requires every active output to be selected and a verified USB wake route.
+The native Rust desktop opens when you need controls. A separate local helper owns the radar connection and display actions. A camera is optional.
 
-[**Published package · v0.2.0-alpha.12**](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.12) · [Quick start](#quick-start) · [Board and platform compatibility](docs/compatibility.md) · [Build status](https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml) · [Changelog](CHANGELOG.md)
+![Built-in replay showing simulated radar readings by distance gate](docs/media/desktop-replay.png)
 
-![PresSense desktop Live Telemetry view with synthetic radar gate values and presence status](docs/media/desktop-replay.png)
-
-*PresSense desktop running its built-in replay with synthetic readings, recorded in alpha.1.*
-
-Start a new sensor build with the **ESP32-S3 Super Mini** and an **LD2410C**. Use the separate ESP32-C3 image for an existing C3 setup. The desktop supports both through native USB Serial/JTAG.
+*Replay illustration from an earlier desktop version.*
 
 ## Quick start
 
-**Check your build.** The release link above points to alpha.12. This guide describes the candidate. Match the version and **Workspace** prefix in the navigation area to the supplied candidate commit and verify the archive checksum separately. A `local` label cannot identify a commit. Published packages may have different controls.
+Use the guide bundled with your download for version-specific controls.
 
 1. Download the portable archive for your platform from [Releases](https://github.com/JediRhymeTrix/PresSense/releases). Repository access is required. Verify it against `SHA256SUMS` using the [download guide](docs/releases.md#verify-a-download).
 2. Extract the entire archive so the desktop app and its companion agent stay in the same folder. Start the no-hardware demo from that folder.
@@ -37,9 +41,9 @@ Start a new sensor build with the **ESP32-S3 Super Mini** and an **LD2410C**. Us
    ./pressense-desktop --demo
    ```
 
-3. In **Presence overview**, try the built-in replay. Open **Tune presence** to [practice a capture and recover from mistakes](docs/desktop-tuning.md#practice-without-hardware). To set up hardware, launch the app normally and select **Devices & updates → Set up & validate radar**. The wizard identifies your board, prepares its own flashing tools, offers matching firmware and checks the bridge and radar separately. [Setup guide](docs/FIRMWARE-START-HERE.md) · [Board wiring](docs/compatibility.md#wire-and-power-the-radar)
+3. In **Presence overview**, try the built-in replay. Open **Tune presence** to [practice a capture and recover from mistakes](docs/desktop-tuning.md#practice-without-hardware). To set up hardware, launch the app normally and select **Devices → Set up & validate radar**. The wizard identifies your board, prepares its own flashing tools, offers matching firmware and checks the bridge and radar separately. [Setup guide](docs/FIRMWARE-START-HERE.md) · [Board wiring](docs/compatibility.md#wire-and-power-the-radar)
 
-Use `--portable ./profile` if you want settings beside the extracted app. Portable mode disables login-launch changes. Packages are unsigned and distributed only inside this private repository.
+Use `--portable ./profile` if you want settings beside the extracted app. Portable mode disables login-launch changes. Windows and Linux packages are unsigned. The macOS app is signed ad hoc, without Apple Developer ID or notarization.
 
 Optional local camera checks run on Windows 11 x64, macOS, and KDE Plasma Wayland x64. A clear no-person result vetoes radar-triggered display wake until a fresh absence and return. Windows and macOS also support global shortcuts. [Camera and shortcut setup](docs/camera-presence.md)
 
@@ -51,8 +55,8 @@ Optional local camera checks run on Windows 11 x64, macOS, and KDE Plasma Waylan
 | Different behavior on each screen | Assign displays to groups and override the optional transitions per display. If an active output is unselected, the OS keeps control of display power. |
 | A calmer animation | Preview a short SDR transition and adjust intensity, motion and effect-local black point. The overlay clears before the sleep request. |
 | Normal OS behavior when you leave | Optionally keep the display or system awake during presence. Optionally lock Windows or macOS after confirmed absence and a grace period. macOS requires Accessibility permission for the native agent. |
-| Switch your monitor between computers | Save labeled targets under **Monitor tools** in this candidate, then use the tray/menu bar or your own shortcuts. [Windows DDC/CI and macOS BetterDisplay setup](docs/monitor-inputs.md) |
-| A dashboard you can put away | Keep sensor automation running in the Windows tray or macOS menu bar. Live readings stream into the app only while the Live telemetry view is visible and focused. |
+| Switch your monitor between computers | Save labeled targets under **Monitors**, then use the tray/menu bar or your own shortcuts. [Windows DDC/CI and macOS BetterDisplay setup](docs/monitor-inputs.md) |
+| A dashboard you can put away | Keep sensor automation running in the Windows tray or macOS menu bar. Live readings stream into the app only while the Overview is visible and focused. |
 
 ## Platforms and hardware
 
@@ -71,7 +75,7 @@ Linux setup, runtime dependencies and camera scope are documented in the [Plasma
 
 Radar processing stays local. Live telemetry is local. Guided captures and verification use bounded local data. Keep optional exports private. **Pause monitoring** suspends automation and can leave a sleeping screen dark. Use ordinary keyboard or mouse input to wake it and sign in if prompted. Each host uses an independent local profile. The [hardware guide](docs/hardware.md) covers radar Bluetooth commissioning and KVM handoff.
 
-- [Desktop workspace and guided tuning](docs/desktop-tuning.md) · [Combined acceptance matrix](docs/qa/ui-combined-acceptance.md)
+- [Desktop workspace and guided tuning](docs/desktop-tuning.md) · [Developer handbook](docs/developer.md)
 - [Start here and troubleshoot](docs/START-HERE.md) · [Desktop controls](docs/desktop.md) · [Multiple displays](docs/display-groups.md)
 - [Build from source and verify](docs/getting-started.md#build-and-test-the-desktop) · [Architecture](docs/architecture.md) · [Validation and hardware checklist](docs/validation.md)
 - [Release process](docs/releases.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Private security reports](SECURITY.md)

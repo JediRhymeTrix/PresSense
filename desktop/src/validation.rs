@@ -1141,4 +1141,3 @@ mod tests {
         assert!(!Validation { review: Some(result), ..Default::default() }.approves(&draft, &Source::default()));
     }
 }
-

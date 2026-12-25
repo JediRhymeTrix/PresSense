@@ -26,13 +26,13 @@ Use the `.exe` suffix on Windows. The Visual Studio generator places the agent u
 
 Host sensing continues while its dashboard is hidden. The bridge still uses radar engineering reports because the automation itself needs separate energies per gate. Basic reports lack these values. The dashboard stores one volatile sample, with no history, background chart timers or awaited network checks. See [Hi-Link data modes](https://github.com/ncmreynolds/ld2410/blob/main/docs/HLK-LD2410C_protocol.md) and [the telemetry wire](protocol.md).
 
-In **Monitor tools**, Windows and macOS can save labeled input targets with optional shortcuts. The tray/menu-bar submenu acts on the same saved targets. See [monitor input setup and AW3926QW Dolby Vision controls](monitor-inputs.md).
+In **Monitors**, Windows and macOS can save labeled input targets with optional shortcuts. The tray/menu-bar submenu acts on the same saved targets. See [monitor input setup and AW3926QW Dolby Vision controls](monitor-inputs.md).
 
 ## Signed local updates
 
 Supply a trusted Ed25519 public key separately from the feed. Each channel folder contains the exact `manifest.json` bytes, `manifest.sig` with their hex Ed25519 signature, and the artifact. A schema 1 manifest declares channel `app` or `firmware`, semantic version, target, basename, byte size, and SHA-256. Desktop targets use OS-architecture strings such as `macos-aarch64`. Firmware accepts `esp32s3` and `esp32c3` with `"board": "supermini-4m"`. The signed firmware asset is app-only and its ESP image chip, project name and embedded version must agree with the manifest.
 
-App packages can be staged after verification. For a signed firmware candidate, verify the feed in **Devices**, then use **Radar setup** to identify the board and explicitly select **Apply verified signed update**. Setup checks the same physical chip, an older installed version and the existing PresSense factory layout before writing only the app. GitHub prerelease downloads are checksummed and unsigned. [In-app setup and recovery](FIRMWARE-START-HERE.md)
+App packages can be staged after verification. For a signed firmware candidate, verify the feed in **Devices**, then use **Radar setup** to identify the board and explicitly select **Apply verified signed update**. Setup checks the same physical chip, an older installed version and the existing PresSense factory layout before writing only the app. GitHub prerelease downloads are checksummed separately from signed local feeds. [In-app setup and recovery](FIRMWARE-START-HERE.md)
 
 ## Verify
 

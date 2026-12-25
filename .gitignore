@@ -11,3 +11,6 @@
 /tools/bench/__pycache__/
 /tools/firmware/__pycache__/
 /desktop/tuning/target/
+
+/tools/__pycache__/
+/.github/scripts/__pycache__/

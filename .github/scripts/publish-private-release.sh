@@ -10,7 +10,7 @@ if [[ "$repo" != "JediRhymeTrix/PresSense" || "$GITHUB_REF" != "refs/heads/main"
   exit 1
 fi
 
-mkdir -p release-output
+mkdir release-output
 for package in windows-x64.zip macos-arm64.tar.gz linux-x64.tar.gz esp32s3-super-mini.zip esp32c3-super-mini.zip; do
   test -s "release-input/PresSense-$package"
   cp "release-input/PresSense-$package" "release-output/PresSense-$tag-$package"
@@ -23,11 +23,10 @@ Build and smoke tests: $GITHUB_SERVER_URL/$repo/actions/runs/$GITHUB_RUN_ID
 Build attempt: $GITHUB_RUN_ATTEMPT
 Desktop targets: Windows x64, macOS arm64, Linux x64
 Firmware targets: ESP32-S3 Super Mini (recommended) and ESP32-C3 Super Mini (legacy), default USB bridge
-Signing: unsigned
+Signing: ad hoc on macOS (no Developer ID or notarization), unsigned elsewhere
 Physical hardware validation: pending
 INFO
 (cd release-output && sha256sum BUILDINFO.txt PresSense-* > SHA256SUMS)
-expected=$(printf '%s\n' release-output/* | sed 's|.*/||' | sort)
 
 title="PresSense $tag · Experimental preview"
 release_api="repos/$repo/releases"
@@ -35,6 +34,12 @@ notes_prefix="$GITHUB_SERVER_URL/$repo/actions/runs/"
 awk -v heading="## $tag" '$0 == heading { active=1; next } /^## / { active=0 } active' CHANGELOG.md > release-notes.md
 printf '\n**Source commit:** `%s`\n\n[Hosted build and smoke tests](%s%s)\n' \
   "$source_sha" "$notes_prefix" "$GITHUB_RUN_ID" >> release-notes.md
+
+if [[ "${1:-}" == --dry-run ]]; then
+  (cd release-output && sha256sum -c SHA256SUMS)
+  cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
+  exit 0
+fi
 
 find_release() {
   # Drafts can have an internal untagged name even when the edit form shows a version.
@@ -53,8 +58,7 @@ tag_commit() {
 }
 
 verify_assets() {
-  local release="$1"
-  test "$(jq -r '.assets[] | select(.state == "uploaded" and .size > 0) | .name' <<<"$release" | sort)" = "$expected"
+  python3 .github/scripts/verify-assets.py <<<"$1"
 }
 
 if object=$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object 2>&1); then
@@ -104,8 +108,8 @@ for file in release-output/*; do
     continue
   fi
   if [[ "$asset" != null ]]; then
-    asset_id=$(jq -er '.id | numbers' <<<"$asset")
-    gh api --method DELETE "$release_api/assets/$asset_id"
+    echo "Draft asset differs: $name. Review the draft before retrying." >&2
+    exit 1
   fi
   uploaded=$(curl --fail-with-body --silent --show-error \
     -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \

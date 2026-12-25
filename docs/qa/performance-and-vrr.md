@@ -18,7 +18,7 @@ The collector reads explicit root PIDs and their descendants. It starts no PresS
 
 Report per-process and summed machine-normalized CPU across all logical CPUs. Compare stable intervals, transients and recovery separately. Report private working set and private commit independently. The sum of conventional working sets can double-count shared resident pages. Snapshot maxima omit peaks between samples. Report missing data and process restarts. For UI latency, separate app-side action timing from native compositor presentation. The [Windows bench guide](../../tools/bench/README.md) covers optional ETW/WPA and sampling effects.
 
-Vedant's goals are near-zero paused CPU and preferably single-digit MB or 10–20 MB, roughly 10 MB monitoring, around 20 MB active with 0.1–0.5% CPU, and a brief 1–2%/50–80 MB camera window followed by recovery. These are targets. Native GUI runtime, graphics driver memory and on-demand camera runtimes have different lifetimes. Decide what to optimize after comparing allocations, event wakeups, rendering and helper cleanup on matched runs. PresSense does not trim the working set as a measurement technique.
+Native GUI runtime, graphics driver memory and on-demand camera runtimes have different lifetimes. Decide what to optimize after comparing allocations, event wakeups, rendering and helper cleanup on matched runs. PresSense does not trim the working set as a measurement technique.
 
 ## Live VRR feasibility
 

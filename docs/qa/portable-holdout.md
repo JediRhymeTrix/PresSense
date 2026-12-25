@@ -6,7 +6,7 @@ Use the native agent shipped in this private QA package and an installed Python 
 2. Stop monitoring and close the tuning preview and any other serial readers. Start a new holdout seated. Open the exact radar port with the packaged native agent, for example in Windows Command Prompt:
 
    ```bat
-   pressense.exe record COM7 > continuous.replay
+   pressense.exe record COMn > continuous.replay
    ```
 
    Use a new output filename for each session. On Linux, choose the radar's explicit `/dev/serial/by-id/…` path from `serial-ports`. On macOS, use its `/dev/cu.usbmodem…` path.

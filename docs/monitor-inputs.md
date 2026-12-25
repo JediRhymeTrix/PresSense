@@ -16,7 +16,7 @@ Windows reports the full [VCP input value](https://learn.microsoft.com/en-us/win
 
 Missing, zero, unadvertised, conflicting or unsupported wide readings block switching. Check the active input on the monitor and scan again. Use the joystick if the problem persists. A switch sends at most one ordinary two-digit code. If the result is unconfirmed, check the monitor before trying again.
 
-1. In **Monitors** (or **Settings > Monitor inputs** in alpha.13), choose a target slot. On Windows select **Refresh monitors**, choose your monitor, then **Scan inputs (read only)**. On macOS select **Refresh Shortcuts**.
+1. In **Monitors**, choose a target slot. On Windows select **Refresh monitors**, choose your monitor, then **Scan inputs (read only)**. On macOS select **Refresh Shortcuts**.
 2. Choose a destination. Verify the suggested label against the physical connection and edit it if needed. Existing custom labels are preserved.
 3. Optionally select **Record shortcut**, press a combination and check the draft. Esc cancels. Shift+Tab and modified punctuation such as Ctrl+Backtick are available where the platform can register them. A saved Shift+Tab acts globally. Windows resolves punctuation using the active layout when registering. Restart PresSense after changing layouts to resolve the bindings again. macOS punctuation uses ANSI key positions. Save reports unsupported, reserved, or occupied bindings before writing settings.
 4. Select **Save input targets**. Test **Switch to saved input** first. With the tray or menu bar enabled, you can then select the same label under **Switch monitor input**. Clearing the label and saving removes the target and its binding.

@@ -77,4 +77,3 @@ def exercise(root):
 if __name__ == '__main__':
     with TemporaryDirectory() as folder:
         exercise(Path(folder))
-

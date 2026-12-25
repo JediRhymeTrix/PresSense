@@ -9,3 +9,9 @@ List the exact checks run. Separate simulated, native and physical results.
 ## Display and ownership
 
 If applicable, describe restoration on return, lock, USB loss, topology change and KVM handoff.
+
+## Release readiness
+
+- [ ] Canonical guides, compatibility and release notes reviewed
+- [ ] Negative tests and rollback documented
+- [ ] Physical limitations identified and evidence sanitized

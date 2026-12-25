@@ -760,4 +760,3 @@ pub(crate) mod tests {
         assert_eq!(score(&model, timing, 3, stages, bounds, &rows), Err(Failure::NotIndependent));
     }
 }
-
