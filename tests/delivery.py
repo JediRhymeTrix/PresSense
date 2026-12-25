@@ -1,6 +1,7 @@
 """Offline checks for guide rendering, archive parity and release collection."""
 from html.parser import HTMLParser
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -32,6 +33,21 @@ class Delivery(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name)
 
+    def test_readme_navigation(self):
+        text = (ROOT / "README.md").read_text(encoding="utf8")
+        view = Page()
+        view.feed(text)
+        for url in view.links + re.findall(r"\]\(([^)\s]+)\)", text):
+            if url.startswith("https://"):
+                continue
+            name, _, fragment = url.partition("#")
+            target = ROOT / (name or "README.md")
+            self.assertTrue(target.exists(), url)
+            if fragment:
+                headings = re.findall("^#+ (.*)$", target.read_text(encoding="utf8"), re.M)
+                self.assertIn(fragment, [re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-")
+                                         for h in headings], url)
+
     def test_guides(self):
         def run(mode, out):
             return subprocess.run([sys.executable, str(ROOT / "tools/guides.py"), mode, out],
@@ -40,6 +56,13 @@ class Delivery(unittest.TestCase):
         for mode, out in (("site", site), ("stage", self.path), ("verify", self.path)):
             result = run(mode, out)
             self.assertEqual(result.returncode, 0, result.stderr)
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        self.assertIn("](hardware.md)", (self.path / "START-HERE.md").read_text(encoding="utf8"))
+        self.assertIn(f"/blob/{sha}/CHANGELOG.md", (self.path / "releases.md").read_text(encoding="utf8"))
+        for guide in self.path.glob("*.md"):
+            text = guide.read_text(encoding="utf8")
+            self.assertNotIn("libfile_", text)
+            self.assertNotIn("JediRhymeTrix/PresSense/blob/main/", text)
         pages = {}
         for path in site.glob("*.html"):
             view = Page()

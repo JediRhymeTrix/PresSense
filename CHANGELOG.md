@@ -91,4 +91,4 @@ First private experimental preview of radar-driven display dimming and presence 
 - The default ESP32-C3 Super Mini USB bridge package includes the generated flash plan. The separate Bluetooth commissioning variant is built in CI.
 - Assets include SHA-256 checksums and a source and build record. Builds are unsigned. Physical display, firmware flashing and KVM behavior remain pending on actual hardware.
 
-See the [platform and hardware scope](https://github.com/JediRhymeTrix/PresSense#platforms-and-hardware), [setup guide](https://github.com/JediRhymeTrix/PresSense/blob/main/docs/hardware.md) and [security reporting instructions](https://github.com/JediRhymeTrix/PresSense/blob/main/SECURITY.md).
+See the [platform and hardware scope](README.md#platforms-and-hardware), [setup guide](docs/hardware.md) and [security reporting instructions](SECURITY.md).

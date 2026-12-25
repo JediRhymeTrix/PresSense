@@ -3,6 +3,7 @@ import argparse
 import html
 import re
 import shutil
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -10,19 +11,24 @@ DOCS = ROOT / "docs"
 GUIDES = """START-HERE desktop desktop-tuning FIRMWARE-START-HERE compatibility
 camera-presence display-controls display-groups monitor-inputs linux-plasma
 presence-adapters protocol presence-actions animation-presets validation releases
-host-handoff""".split()
+host-handoff hardware""".split()
 REPO = "https://github.com/JediRhymeTrix/PresSense"
 LINK = re.compile(r"\]\(([^)\s]+)\)")
 
 
 def guides():
+    revision = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], cwd=ROOT, text=True).strip()
     pages = {}
     for name in GUIDES:
         text = (DOCS / (name + ".md")).read_text(encoding="utf8")
         text = text.replace("../README.md#quick-start", "START-HERE.md")
-        for link in ("../CHANGELOG.md", "../tools/bench/README.md", "qa/ui-combined-acceptance.md"):
-            target = (DOCS / link).resolve().relative_to(ROOT).as_posix()
-            text = text.replace(f"]({link})", f"]({REPO}/blob/main/{target})")
+        for link in ("getting-started.md#firmware", "../CHANGELOG.md", "../tools/bench/README.md", "qa/ui-combined-acceptance.md"):
+            path, sep, anchor = link.partition("#")
+            source = (DOCS / path).resolve()
+            if not source.is_file():
+                raise ValueError(f"Missing guide reference: {link}")
+            target = source.relative_to(ROOT).as_posix() + sep + anchor
+            text = text.replace(f"]({link})", f"]({REPO}/blob/{revision}/{target})")
         pages[name + ".md"] = text
     for name, text in pages.items():
         for ref in LINK.findall(text):
@@ -41,7 +47,7 @@ def guides():
 def site(out, pages):
     from markdown_it import MarkdownIt
     md = MarkdownIt("commonmark", {"html": False}).enable("table")
-    for f in ["pressense-mark.svg", "desktop-replay.png"]:
+    for f in ["pressense-mark.svg", "presence-loop.svg"]:
         shutil.copyfile(DOCS / "media" / f, out / f)
     shutil.copyfile(ROOT / "site/style.css", out / "style.css")
     shell = (ROOT / "site/template.html").read_text(encoding="utf8")

@@ -12,9 +12,7 @@ A USB radar senses movement and stillness at your desk. PresSense processes the 
 
 The native Rust desktop opens when you need controls. A separate local helper owns the radar connection and display actions. A camera is optional.
 
-![Built-in replay showing simulated radar readings by distance gate](docs/media/desktop-replay.png)
-
-*Replay illustration from an earlier desktop version.*
+![Illustration of the display staying awake during presence, sleeping after confirmed absence and waking on return](docs/media/presence-loop.svg)
 
 ## Quick start
 

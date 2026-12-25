@@ -2,7 +2,7 @@
 
 Use the **ESP32-S3 Super Mini** for a new build. A working ESP32-C3 setup can keep its hardware and profile. Both report the same radar data to the desktop. The board label, connector and USB ID are clues. Use the ROM result to choose the firmware.
 
-[Private downloads](https://github.com/JediRhymeTrix/PresSense/releases) · [Verify downloads](https://github.com/JediRhymeTrix/PresSense/blob/main/docs/releases.md#verify-a-download) · [Identify and install firmware](FIRMWARE-START-HERE.md) · [Bench checks](https://github.com/JediRhymeTrix/PresSense/blob/main/docs/validation.md)
+[Private downloads](https://github.com/JediRhymeTrix/PresSense/releases) · [Verify downloads](releases.md#verify-a-download) · [Identify and install firmware](FIRMWARE-START-HERE.md) · [Bench checks](validation.md)
 
 ## Choose your board
 
@@ -48,10 +48,4 @@ Print the **S3 fit coupon** first and check the actual PCB, fitted headers, rada
 
 Leave room for cable bend and strain relief. For a later AW3926QW KVM trial, use a short USB data cable from the rear USB-A #9 where suitable and mechanically support the cable and adhesive mount. Start by proving the bridge on direct host USB. A monitor port can retain power while transferring its USB data to a different upstream host. Use the slicer profile for your printer and material.
 
-- [S3 print package](https://chatgpt.com/api/library/files/libfile_fde3_f-adafbea7dfd881918819c07cf1d292af_6b004ffc25308191be1e740c87ecd7d8/download)
-- [S3 fit coupon](https://chatgpt.com/api/library/files/libfile_fde3_f-82ebf8a7a73881918e5985adbf9c38e3_6b004ffc25308191be1e740c87ecd7d8/download)
-- [S3 CAD source](https://chatgpt.com/api/library/files/libfile_fde3_f-09803865079081918985cfa7f083e673_6b004ffc25308191be1e740c87ecd7d8/download)
-- [S3 enclosure compatibility guide](https://chatgpt.com/api/library/files/libfile_fde3_f-1174fd52d0a8819191ec8fc9cf18d8a3_6b004ffc25308191be1e740c87ecd7d8/download)
-- [Original C3 print package](https://chatgpt.com/api/library/files/libfile_fde3_f-726abfb484548191bf27ab9d5e7f476c_6b004ffc25308191be1e740c87ecd7d8/download)
-
-Enclosure files require the owner's Library access. Firmware and desktop archives require access to the private GitHub repository.
+Enclosure designs are separate from the firmware and desktop downloads. Firmware and desktop archives require access to the private GitHub repository.
