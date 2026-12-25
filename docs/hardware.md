@@ -13,6 +13,6 @@
 - [Safely flash the default bridge](FIRMWARE-START-HERE.md)
 - [Host ownership and KVM setup](host-handoff.md) · [Physical bring-up checklist](validation.md)
 
-Release packages live in the private GitHub repo. The default bridge leaves both ESP32 variants’ radios unused. Commission the radar’s own Bluetooth separately if it was shipped enabled.
+Release packages are available from GitHub Releases. The default bridge leaves both ESP32 variants’ radios unused. Commission the radar’s own Bluetooth separately if it was shipped enabled.
 
 For initial testing, connect the bridge to a data-capable USB port on the active computer. The Dell monitor can route its downstream USB data to the host assigned to the current video input. A powered bridge LED can remain on after its data moves to the other host. Validate direct USB, then KVM re-enumeration and wake behavior before relying on cross-host automation.

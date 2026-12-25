@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       publish:
-        description: Publish the private prerelease after all checks
+        description: Publish the prerelease after all checks
         type: boolean
         default: false
 
@@ -16,12 +16,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: private-release-${{ inputs.tag }}
+  group: prerelease-${{ inputs.tag }}
   cancel-in-progress: false
 
 jobs:
   eligibility:
-    if: github.repository == 'JediRhymeTrix/PresSense' && github.event.repository.private && github.ref == 'refs/heads/main'
+    if: github.repository == 'JediRhymeTrix/PresSense' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -65,7 +65,7 @@ jobs:
           pattern: PresSense-*
           merge-multiple: false
       - run: python3 .github/scripts/inventory.py release-artifacts release-input
-      - run: bash .github/scripts/publish-private-release.sh --dry-run
+      - run: bash .github/scripts/publish-prerelease.sh --dry-run
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
@@ -87,8 +87,8 @@ jobs:
           merge-multiple: false
       - name: Verify exact input inventory
         run: python3 .github/scripts/inventory.py release-artifacts release-input
-      - name: Publish verified artifacts to the private prerelease
+      - name: Publish verified artifacts to the prerelease
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
-        run: bash .github/scripts/publish-private-release.sh
+        run: bash .github/scripts/publish-prerelease.sh
