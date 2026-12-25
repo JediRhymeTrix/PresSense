@@ -232,7 +232,7 @@ impl LearnedDisplayRoute {
         match (prefs.overlay.is_empty(), prefs.groups.is_empty()) {
             (false, true) => Ok(Self::Display(prefs.overlay.clone())),
             (true, false) => Ok(Self::Groups(prefs.groups.clone())),
-            _ => Err("Select one display route or a display group in Devices before checking learned mode."),
+            _ => Err("Select one display route or a display group in Settings before checking learned mode."),
         }
     }
 
@@ -269,7 +269,7 @@ fn learned_denial(bytes: &[u8]) -> Option<&'static str> {
         "platform" => Some("Learned monitoring is not supported by this native platform build."),
         "profile" => Some("The native monitor rejected the learned profile or its timing."),
         "wake-route" => Some("Use the matching verified wake route for this bridge before applying."),
-        "display-selection" => Some("Select a supported display route or display group in Devices."),
+        "display-selection" => Some("Select a supported display route or display group in Settings."),
         "display-plan" => Some("The selected display group has a missing or unsupported override."),
         "display-policy" => Some("The chosen display action is not supported with learned monitoring."),
         "camera" => Some("The configured camera policy is not supported with learned monitoring."),

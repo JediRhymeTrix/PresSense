@@ -350,6 +350,8 @@ pub struct Desktop {
     replay: Option<Replay>,
     ports: Vec<String>,
     display_choices: Vec<(String, String)>,
+    displays_checked: bool,
+    saved_prefs: Preferences,
     displays: String,
     tray: Option<Tray>,
     tray_rx: mpsc::Receiver<Action>,
@@ -563,7 +565,9 @@ fn unix_picker_uses_exact_supported_outputs() {
 fn choose(ui: &mut egui::Ui, id: &str, value: &mut String, rows: &[(String, String)]) {
     let current = rows.iter().find(|(_, key)| key == value);
     let label = current.map(|(label, _)| label.as_str()).unwrap_or_else(|| {
-        if value.is_empty() { "Choose..." } else { "Saved selection unavailable or needs refresh" }
+        if value.is_empty() { "Choose..." } else if id == "overlay-monitor" {
+            "Selected display missing from last scan"
+        } else { "Saved selection unavailable or needs refresh" }
     });
     egui::ComboBox::from_id_salt(id).selected_text(label).show_ui(ui, |ui| {
         for (label, key) in rows {
@@ -826,6 +830,7 @@ impl Desktop {
             appearance,
             applied_appearance,
             shortcut_draft: prefs.shortcuts.clone(),
+            saved_prefs: prefs.clone(),
             prefs,
             profile,
             profile_source,
@@ -869,6 +874,7 @@ impl Desktop {
             closing: false,
             ports: Vec::new(),
             display_choices: Vec::new(),
+            displays_checked: false,
             displays: String::new(),
             preview: Vec::new(),
             preview_index: 0,
@@ -1447,9 +1453,11 @@ impl Desktop {
         }
     }
 
-    fn save_preferences(&self) -> Result<(), String> {
+    fn save_preferences(&mut self) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(&self.prefs).map_err(|error| error.to_string())?;
-        native::save_file(&self.paths.prefs, &bytes)
+        native::save_file(&self.paths.prefs, &bytes)?;
+        self.saved_prefs.clone_from(&self.prefs);
+        Ok(())
     }
 
     fn start(&mut self, ctx: &egui::Context) {
@@ -1507,6 +1515,14 @@ impl Desktop {
         }
     }
 
+    fn settings_changed(&self) -> bool {
+        let saved = &self.saved_prefs;
+        self.profile.0 != self.profile_source.as_deref().unwrap_or(DEFAULT_PROFILE)
+            || self.prefs.overlay != saved.overlay || self.prefs.groups != saved.groups
+            || self.prefs.tray != saved.tray || self.prefs.start_at_login != saved.start_at_login
+            || self.shortcut_draft.iter().any(|(k, v)| saved.shortcuts.get(k).map_or(!v.is_empty(), |old| old != v))
+    }
+
     fn save(&mut self, ctx: &egui::Context) {
         let demo = self.input_demo;
         let expected = self.profile_source.clone();
@@ -1540,6 +1556,7 @@ impl Desktop {
         match result {
             Ok(()) => {
                 self.profile_source = Some(profile);
+                self.saved_prefs = prefs.clone();
                 self.prefs.shortcuts = prefs.shortcuts;
                 if demo {
                     self.notice = "Saved in temporary simulation only. Shortcuts are not registered.".into();
@@ -1601,15 +1618,16 @@ impl Desktop {
         let demo = self.replay.is_some();
         let detail = detail.filter(|_| view && (demo || !self.prefs.paused));
         let calibration = calibration.filter(|_| show_native_calibration(view, demo, self.live.is_some(), self.prefs.paused));
+        let selected = format!("Selected radar port · {}", self.prefs.port);
         let (title, reason, next) = match (link, reading.map(|r| r.presence)) {
             _ if self.prefs.paused && self.live.is_some() =>
-                ("Paused", "Presence actions are suspended.", "Resume when you’re ready."),
+                ("Paused", "Monitoring still owns the radar port.", "Resume here or use Stop monitoring in Tune to release it."),
             _ if !view && (self.live.is_some() || demo) =>
                 ("Telemetry hidden", "The dashboard only receives reports while focused.", "Focus this window for a fresh report."),
             (Link::Held, _) =>
                 ("Session held", "The desktop session is inactive or paused.", "Return to the local session to resume."),
-            (Link::Stale, _) =>
-                ("Signal lost", "Radar reports stopped.", "Check the bridge, USB cable and KVM routing."),
+            _ if link == Link::Stale || observation.interrupted =>
+                ("Signal lost", "Radar reports stopped. Retrying automatically.", "Check the bridge, USB cable and KVM routing."),
             (_, Some(Presence::Present)) =>
                 ("Present", "The radar has fresh evidence of presence.", "Continue monitoring."),
             (_, Some(Presence::Pending)) =>
@@ -1620,6 +1638,16 @@ impl Desktop {
                 ("Waiting for replay", "Example reports are playing.", "Watch the next state transition."),
             _ if self.live.is_some() =>
                 ("Waiting for radar", "Monitoring has started.", "Wait for a fresh, validated report."),
+            _ if self.prefs.port == "auto" =>
+                ("Monitoring off", "Automatic bridge selection.", "Choose a specific port in Devices to validate it."),
+            _ if !self.prefs.port.is_empty() =>
+                ("Monitoring off", selected.as_str(), if !self.ports.contains(&self.prefs.port) {
+                    "Port not listed. Refresh Devices and check USB."
+                } else if self.wizard.source(&self.prefs.port).verified.is_some() {
+                    "Last setup check passed this session. Start monitoring when ready."
+                } else {
+                    "Unchecked this session. Use Validate bridge & radar in Devices."
+                }),
             _ =>
                 ("Monitoring off", "PresSense is ready to set up or start.", "Choose a radar bridge, or try the demo."),
         };
@@ -1641,7 +1669,7 @@ impl Desktop {
                                 format!("fresh · {} ms ago", age.as_millis())
                             };
                             muted(ui, &format!("Engineering report · {age_label}"));
-                        } else if link != Link::Held {
+                        } else if link != Link::Held && !observation.interrupted {
                             muted(ui, "Waiting for engineering reports");
                         }
                     }
@@ -1992,7 +2020,7 @@ impl Desktop {
         card(ui, |ui| {
             ui.strong(if learned_mode { "Independent learned holdout" } else { "Independent verification" });
             if learned_mode {
-                muted(ui, "Follow the new Sit, Lean, Away and Return cues. The recorder cannot control your display or camera. Reviewing the results does not change your saved settings.");
+                muted(ui, "Stay seated until you select Mark Lean, then lean back immediately. Follow the Away and Return cues. The recorder cannot control your display or camera. Reviewing the results does not change your saved settings.");
             } else if self.input_demo {
                 muted(ui, "Compare a second synthetic session. This exercise cannot approve real settings.");
                 if ui.button("Review practice session").clicked() {
@@ -2020,7 +2048,7 @@ impl Desktop {
                     };
                     ui.heading(format!("{label} {:.1}s", left.as_secs_f32()));
                     let action = match phase {
-                        0 => Some("Mark Lean when in position"),
+                        0 => Some("Mark Lean, then lean back"),
                         1 => Some("Start 6 s departure countdown"),
                         5 => Some("Finish verification"),
                         _ => None,
@@ -2062,6 +2090,9 @@ impl Desktop {
                     };
                     muted(ui, &format!("Confirmed Return at +{delay} ms from approach cue · {basis}{}",
                         if review.late_return { " · outside configured timing" } else { "" }));
+                }
+                if review.sit.final_matching_ms < 1000 {
+                    muted(ui, "Sit needs a full matching final second. Stay seated until you mark Lean.");
                 }
                 if review.expired_gaps != 0 || review.unexpected_transitions != 0 {
                     muted(ui, &format!("{} radar gaps · {} unexpected transitions",
@@ -2324,7 +2355,11 @@ impl Desktop {
             });
             for (index, label) in names.into_iter().enumerate() {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("{label} · {} reports", self.tuning.setup.count(index)));
+                    if let Some(retained) = self.tuning.setup.retained_reports(index) {
+                        ui.label(format!("{label} · {retained} reports kept until retry succeeds"));
+                    } else {
+                        ui.label(format!("{label} · {} reports", self.tuning.setup.count(index)));
+                    }
                     if ui.add_enabled((self.tuning.has_live() || self.sim_preview.is_some()) && countdown.is_none() && self.tuning.setup.count(index) > 0,
                         egui::Button::new("Retry")).clicked() {
                         self.tuning.validation.cancel();
@@ -3132,6 +3167,7 @@ impl Desktop {
         );
         card(ui, |ui| {
             ui.strong("Presence timing");
+            muted(ui, "Absence delay range: 1000–3600000 ms. Values outside this range use the nearest limit.");
             let learned = self.profile_source.as_deref().is_some_and(crate::posture_holdout::has_saved_fields);
             if learned {
                 muted(ui, "A learned model is saved. Remove it in Tune to change presence timing or thresholds. You can still save other settings.");
@@ -3273,13 +3309,18 @@ impl Desktop {
                 muted(ui, "Select the Wayland output names from List displays. Direct power is off by default. Plasma handles OS idle when the protocol, session, or selected outputs cannot be verified.");
             }
             muted(ui, "Use a direct host USB port for first setup. Recheck when moving to a hub or monitor KVM. An unverified route uses OS idle without shading.");
-            choose(ui, "overlay-monitor", &mut self.prefs.overlay, &self.display_choices);
+            if !self.displays_checked && !self.prefs.overlay.is_empty() {
+                muted(ui, "Display selection retained. Use List displays to check its name and availability.");
+            } else {
+                choose(ui, "overlay-monitor", &mut self.prefs.overlay, &self.display_choices);
+            }
             if !self.prefs.overlay.is_empty() && ui.button("Clear single display").clicked() {
                 self.prefs.overlay.clear();
             }
             if self.input_demo {
                 if ui.button("List displays").clicked() {
-                    self.display_choices = vec![("simulation".into(), "Desk display · simulated".into())];
+                    self.displays_checked = true;
+                    self.display_choices = vec![("Desk display · simulated".into(), "simulation".into())];
                 }
                 return;
             }
@@ -3290,11 +3331,13 @@ impl Desktop {
                 )
                 .clicked()
             {
+                self.displays_checked = false;
                 self.display_choices.clear();
                 self.displays.clear();
                 match native::output(native::command(&self.paths.agent).arg("monitors")) {
                     Ok(out) if out.status.success() => {
                         let text = std::str::from_utf8(&out.stdout).unwrap_or_default();
+                        self.displays_checked = true;
                         self.display_choices = if cfg!(windows) {
                             inputs::monitors(text)
                         } else { unix_displays(text, cfg!(target_os = "macos")) };
@@ -3605,8 +3648,9 @@ impl Desktop {
                 }
             }
         }
-        if self.page == Page::Settings && action(ui, "Save settings") {
-            self.save(ctx);
+        if self.page == Page::Settings {
+            if action(ui, "Save settings") { self.save(ctx); }
+            if self.settings_changed() { ui.strong("Unsaved changes"); }
         }
         if self.paths.portable {
             ui.label(RichText::new("Portable profile").color(colors(ui).mint));
@@ -4211,6 +4255,9 @@ impl Desktop {
             });
         }
         self.navigation(ctx, ctx.input(|input| input.screen_rect().width() < 760.));
+        if self.settings_changed() && matches!(self.notice.as_str(), "Profile saved on this computer." | "Saved in temporary simulation only. Shortcuts are not registered.") {
+            self.notice.clear();
+        }
         if !self.notice.is_empty() {
             egui::TopBottomPanel::bottom("notice")
                 .frame(Frame::new().fill(visual_palette(&ctx.style().visuals).panel).inner_margin(10))
@@ -5124,6 +5171,38 @@ mod profile_tests {
             app.wizard.assert_recovery_cleared();
             assert!(!app.wizard.busy() && app.live.is_none() && !app.paths.root.exists());
         }
+    }
+
+    #[test]
+    fn workspace_restart_and_unsaved_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join("absent"), tmp.path().join("profile"), true);
+        let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(1060., 3000.), time: 0. };
+        let mut app = Desktop::new(&ui.ctx, paths, PathBuf::new(), true, false);
+        app.restore();
+        app.ports = vec!["COM42".into()];
+        app.prefs.port = "COM42".into();
+        assert!(ui.visible(&mut app, "Selected radar port · COM42"));
+        assert!(ui.visible(&mut app, "Unchecked this session"));
+        app.wizard.simulated = false;
+        app.wizard.fixture_verified_source("COM42", "esp32s3", "0.2.0-alpha.13");
+        assert!(ui.visible(&mut app, "Last setup check passed this session"));
+        app.wizard.simulated = true;
+        app.prefs.overlay = "simulation".into();
+        app.saved_prefs = app.prefs.clone();
+        app.page = Page::Settings;
+        assert!(ui.visible(&mut app, "Display selection retained"));
+        assert!(ui.visible(&mut app, "1000–3600000"));
+        assert!(!app.settings_changed());
+        app.displays_checked = true;
+        assert!(ui.visible(&mut app, "missing from last scan"));
+        ui.click(&mut app, "List displays");
+        assert!(ui.visible(&mut app, "Desk display · simulated"));
+        assert_eq!(app.prefs.overlay, "simulation");
+        app.notice = "Profile saved on this computer.".into();
+        app.profile.set("absence_ms", 2000);
+        assert!(ui.visible(&mut app, "Unsaved changes"));
+        assert!(app.notice.is_empty());
     }
 
     #[test]
