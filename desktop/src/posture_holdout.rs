@@ -24,7 +24,7 @@ pub fn has_saved_fields(profile: &str) -> bool { profile.lines().any(managed_set
 
 const RADAR_FIELDS: [(&str, &str); 6] = [
     ("absence_ms", "Absence delay"), ("return_ms", "Return debounce"),
-    ("stale_ms", "Heartbeat timeout"), ("hysteresis", "Hysteresis"),
+    ("stale_ms", "Report timeout"), ("hysteresis", "Hold sensitivity"),
     ("motion", "Motion gate thresholds"), ("still", "Still gate thresholds"),
 ];
 

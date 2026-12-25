@@ -272,7 +272,6 @@ fn learned_denial(bytes: &[u8]) -> Option<&'static str> {
     match line.strip_suffix('\r').unwrap_or(line).strip_prefix("PS-CALIBRATION-V1 denied ")? {
         "platform" => Some("Learned monitoring is not supported by this native platform build."),
         "profile" => Some("The native monitor rejected the learned profile or its timing."),
-        "wake-route" => Some("Use the matching verified wake route for this bridge before applying."),
         "display-selection" => Some("Select a supported display route or display group in Settings."),
         "display-plan" => Some("The selected display group has a missing or unsupported override."),
         "display-policy" => Some("The chosen display action is not supported with learned monitoring."),
@@ -319,6 +318,9 @@ pub fn learned_capability(agent: &Path, profile: &Path, port: &str,
         diagnostics.rewind().map_err(|_| unsupported())?;
         let mut denial = Vec::with_capacity(64);
         diagnostics.take(128).read_to_end(&mut denial).map_err(|_| unsupported())?;
+        if matches!(denial.as_slice(), b"PS-CALIBRATION-V1 denied wake-route\n" | b"PS-CALIBRATION-V1 denied wake-route\r\n") {
+            return Err(format!("The saved USB wake route and learned model must both match {port}. Revalidate this port in Devices, check and save the USB route in Settings, then recapture and verify. Saved settings are unchanged."));
+        }
         return Err(learned_denial(&denial).map_or_else(unsupported, |reason| format!("{reason} Saved settings are unchanged.")));
     }
     if reply != b"PS-CALIBRATION-V1 ready\n" && reply != b"PS-CALIBRATION-V1 ready\r\n" {
@@ -510,9 +512,9 @@ pub fn camera_devices(agent: &Path) -> Result<Vec<(String, String)>, String> {
     if !out.status.success() {
         return Err(match out.status.code() {
             Some(44) => camera_denied(),
-            Some(45) => "Camera busy. Close other camera apps and try again.",
+            Some(45) => "Virtual camera busy. Check Camera in Virtual workstation.",
             _ if cfg!(windows) || cfg!(target_os = "linux") => "Camera helper is unavailable. Keep the camera subfolder with the extracted PresSense executables.",
-            _ => "Could not list cameras. Check the native helper and system camera settings.",
+            _ => "Could not list virtual cameras. Check the extracted app files.",
         }.into());
     }
     Ok(String::from_utf8_lossy(&out.stdout)
@@ -527,29 +529,12 @@ pub fn camera_devices(agent: &Path) -> Result<Vec<(String, String)>, String> {
 }
 
 fn camera_denied() -> &'static str {
-    if cfg!(windows) {
-        "Camera access was denied. Check Camera access and Let desktop apps access your camera in Windows Settings > Privacy & security > Camera."
-    } else if cfg!(target_os = "macos") {
-        "Camera access was denied. Allow PresSense in System Settings > Privacy & Security > Camera."
-    } else {
-        "Camera access was denied. Use an unlocked local Plasma Wayland session and check your video-device ACL or video group."
-    }
+    "Virtual camera access denied. Check Camera in Virtual workstation."
 }
 
-pub fn camera_permission(agent: &Path) -> String {
+pub fn camera_permission(_agent: &Path) -> String {
     if simulation_active() { return "Camera access is disabled in simulation.".into(); }
-    if cfg!(windows) {
-        return match command(agent).arg("camera-permission").status() {
-            Ok(status) if status.success() => {
-                "Windows Camera settings opened. Return here and choose Test camera.".into()
-            }
-            _ => camera_denied().into(),
-        };
-    }
-    match command(agent).arg("camera-permission").status() {
-        Ok(status) if status.success() => "Camera access granted. Select the camera and run Test camera.".into(),
-        _ => "Camera access has not been granted. Open System Settings > Privacy & Security > Camera, allow PresSense, and try again.".into(),
-    }
+    "Virtual camera access is controlled in Virtual workstation.".into()
 }
 
 #[cfg(any(windows, test))]
@@ -658,12 +643,12 @@ pub fn test_camera(agent: &Path, device: &str, sleep: u64, wake: u64, _timing: &
         match status {
         Some(40) => "person detected",
         Some(41) => "no person detected",
-        Some(42) => "too dark. Open the shutter or improve lighting",
-        Some(43) => "uncertain. Check seating, framing and sensitivity",
+        Some(42) => "too dark. Check Camera in Virtual workstation",
+        Some(43) => "uncertain. Check Camera in Virtual workstation",
         Some(44) => camera_denied().trim_end_matches('.'),
-        Some(45) => "busy. Close other apps using the selected camera",
-        Some(46) => "camera missing. Reconnect it and choose it again",
-        Some(47) => "camera timed out. Check the data connection or use another camera",
+        Some(45) => "busy. Check Camera in Virtual workstation",
+        Some(46) => "camera missing. Check Camera in Virtual workstation",
+        Some(47) => "camera timed out. Check Camera in Virtual workstation",
         _ if cfg!(windows) => "camera or detector unavailable. Check the connection and keep the camera subfolder with the extracted app",
         _ if cfg!(target_os = "linux") => "camera or detector unavailable. Use a USB V4L2 camera with YUYV streaming and keep the camera subfolder with the extracted app",
         _ => "camera unavailable",

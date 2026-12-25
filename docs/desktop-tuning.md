@@ -2,7 +2,13 @@
 
 Open **Tune presence** and connect the read-only preview. Stop monitoring, close the firmware wizard and finish any camera test first. Choose the radar in Devices if no bridge is selected. The preview uses the existing serial helper with a temporary OS-idle profile and no camera, display, or lock actions.
 
-Start each capture deliberately. Prepare for four seconds, then maintain the requested Sit, Lean, Away or Return pose for the six-second capture. Retry a stage if timing goes wrong or reports drop out. Cancel keeps the last completed capture. A retry clears draft verification. Collect all four stages in the same preview session for a learned model. The stage label comes from the operator's task. It is independent of the current classifier and absence timer. Samples are bounded timestamped engineering gate energies from the view-only telemetry stream. Paint coalescing can drop intermediate reports; this is not an exact UART byte dump.
+Keep Tune visible and focused. Switching windows disconnects preview and stops unfinished capture or verification. Reconnect preview to continue. Completed captures remain available. Repeat all four in one session for learned tuning. Restart interrupted verification from the seated phase.
+
+During independent verification the recorder takes over from preview. Tune shows the active instructions in a separate view, even when you retry below an earlier review. Keep the window focused and follow the countdown. **Cancel verification** returns to the editor without approving the draft. The chart uses **Absence delay** for the wait before Away and **Return debounce** for the return interval.
+
+Tune and Settings use **Absence delay** for time away, **Report timeout** for stale data, **Return debounce** for sustained return and **Hold sensitivity** for hysteresis.
+
+Start each capture deliberately. Prepare for four seconds, then maintain the requested Sit, Lean, Away or Return pose for the six-second capture. Retry a stage if timing goes wrong or reports drop out. **Cancel capture** keeps the last completed sample for that row. After reconnecting, rows marked **previous session** still need new captures for a learned fit. Use **Retry** on those rows. **Cancel draft** discards all posture samples and verification results. To adjust sensitivity, edit the draft directly. A retry clears draft verification. Collect all four stages in the same preview session for a learned model. The stage label comes from the operator's task. It is independent of the current classifier and absence timer. Samples are bounded timestamped engineering gate energies from the view-only telemetry stream. Paint coalescing can drop intermediate reports; this is not an exact UART byte dump.
 
 Select **Save local engineering capture** only with consent. The app writes a unique session file under the local profile's `calibration-captures` directory. It contains stage labels, monotonic offsets and motion/still gate energies. Keep it on the capture host. The app records no images and saves no automatic capture.
 
@@ -15,13 +21,25 @@ Try two mistakes. Starting Away while the room still says Lean can capture movem
 ## Learn posture bands on Windows
 
 1. In **Devices**, validate the connected bridge and choose **Use this bridge**. In **Settings**, select the display or display group. For display sleep, check that reports continue during sleep before confirming **This USB port stays connected while the display sleeps**. Save the settings before capturing.
-2. In **Tune**, choose **Connect verified preview**. Capture all four postures in one session. Choose **Fit and compare posture bands**. Review each posture and adjust its tolerance if needed.
-3. Choose **Verify learned draft with fresh radar**. Stay seated until you select **Mark Lean, then lean back**. Lean back immediately after selecting it. Follow the departure and return prompts with fresh data. This separate recording checks how the draft handles movement it has not seen before.
+2. In **Tune**, choose **Connect verified preview**. Capture all four postures in one session. After a preview disconnect, reconnect and recapture all four before fitting. Earlier samples remain available for review. Choose **Fit and compare posture bands**. Review each posture and adjust its tolerance if needed.
+3. Choose **Verify learned draft with fresh radar**. Stay seated until you select **Mark Lean, then lean back**. Lean back immediately after selecting it. Follow the departure and return prompts with fresh data. During **Return now**, come back and settle into your original Sit posture before the six seconds end. Hold Sit through **Stay seated** and finish when enabled. This separate recording checks how the draft handles movement it has not seen before.
 4. Review the results. After a passing run, stop monitoring and disconnect preview if still connected. Choose **Check learned mode support** for the intended display selection. If supported, confirm your review and choose **Apply learned draft**. Reopen Tune to inspect the saved model. **Remove saved learned model** returns to threshold tuning.
+
+**Reading the Away result.** **Confirmed Away** measures time from the Away cue. Scoring starts after the configured **Absence delay** and a short settling margin. For example, confirmation at +57,000 ms means the detector confirmed Away 57 seconds after the cue. A result of 2.2 seconds matching means the detector matched Away for 2.2 seconds during the scored interval.
+
+### If the USB wake route does not match
+
+**Check learned mode support** compares the selected bridge port, the port recorded in the learned model and the USB wake route saved in Settings. All three must match exactly. A passing holdout or a configured display group alone cannot establish this. The check does not observe a sleep cycle.
+
+On hardware, check that radar reports continue when the display sleeps before confirming the connection. If the port drops, correct the USB connection first. Leave the checkbox clear if you cannot confirm continuity.
+
+1. In **Devices**, validate the intended port and choose **Use this bridge**. In **Settings**, select **Sleep & wake**, check the display selection, and confirm **This USB port stays connected while the display sleeps** only if verified. Choose **Save settings** before capture.
+2. If you only opened Tune earlier, return to Tune. It picks up the saved route automatically. If Tune reports older settings, **Cancel draft** discards the samples and verification results and reloads the saved profile. Use it only when ready to start over. Reconnect verified preview, recapture all four postures and repeat the independent holdout.
+3. Run **Check learned mode support** again. If the same port still fails after a fresh run, leave Apply off and record the displayed port and message for support.
 
 ## Verify a threshold draft on your radar
 
-1. Launch normally with the matching native helper. Choose a specific port in Devices. Complete the four captures and select **Compare as draft**. If overlap blocks comparison, allow more settling and retry. Inspect Saved and Draft on the same live readings. If the draft stays Present at an empty desk, reduce **Hold sensitivity** and check the result again before verifying.
+1. Launch normally with the matching native helper. Choose a specific port in Devices. Complete the four captures and select **Compare as draft**. If overlap blocks comparison, allow more settling and retry. Inspect Saved and Draft on the same live readings. If the draft stays Present at an empty desk, lower **Hold sensitivity** and compare again. If Away failed, check for fresh reports throughout the absence. Leave during the six-second countdown, remain away through the full **Absence delay** and wait for **Return now** before approaching. Repeat verification after any change.
 2. Keep Tune visible with fresh engineering data. Close setup, stop monitoring and finish any camera check. In **Independent verification** select **Freeze draft & start seated**. This hands the port from preview to a new continuous recorder. The captured fit is never the verification session.
 3. Stay seated until prompted. Select **Mark Lean, then lean back** before moving. Start the six-second departure countdown and leave. Stay away until the Return cue, then sit within six seconds. Finish verification when enabled. Movement time is unscored. Gaps still invalidate the run.
 4. Review the expected and observed states, timing, wrong-state duration and unavailable evidence for both profiles. A gap, missing transition or failed score requires a new run. Cancel to keep the saved settings. Adjustments or a source change require fresh verification.

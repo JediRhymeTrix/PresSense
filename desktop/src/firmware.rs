@@ -103,7 +103,7 @@ fn phase_title(phase: &str) -> &'static str {
         "rom_auto" => "Enter and synchronize with ROM automatically",
         "rom_manual" => "Synchronize with ROM in manual BOOT mode",
         "chip_flash" => "Check chip, security and flash geometry",
-        "physical_identity" => "Recheck physical chip identity",
+        "physical_identity" => "Recheck virtual chip identity",
         "factory_recheck" => "Recheck the inspected factory image before writing",
         "factory_read" => "Read factory firmware and partitions",
         "ram_loader" => "Start the RAM loader",
@@ -112,7 +112,7 @@ fn phase_title(phase: &str) -> &'static str {
         "flash_verify" => "Compare the flash checksum",
         "app_readback" => "Verify the flashed app descriptor",
         "restart" => "Restart the verified bridge",
-        "restart_manual" => "Tap RESET to start the verified bridge",
+        "restart_manual" => "Set Bridge to ready to restart the virtual bridge",
         "heartbeat" => "Request the running bridge heartbeat",
         _ => "Unrecognized setup stage",
     }
@@ -197,7 +197,7 @@ pub fn inspect(
 ) -> Result<Inspect, String> {
     // Never pass automatic names or option-shaped arguments to external processes.
     if port.is_empty() || port == "auto" || port.starts_with('-') {
-        return Err("Select one physical native USB port.".into());
+        return Err("Select one virtual USB port.".into());
     }
     let mut args = vec!["--port", port];
     if auto {
@@ -210,7 +210,7 @@ pub fn inspect(
         return Err("The ROM did not confirm the expected 4 MiB flash and factory state.".into());
     }
     Ok(Inspect { board, state, version: checked.version,
-        device: checked.device.ok_or("The ROM did not confirm a physical device identity.")?,
+        device: checked.device.ok_or("The ROM did not confirm the virtual device identity.")?,
         usb: checked.usb.ok_or("The helper did not confirm the selected USB interface.")?,
         auto_boot: auto,
     })

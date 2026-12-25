@@ -1,8 +1,18 @@
 # Display groups
 
-Start in dry run. On Windows or macOS, use `pressense monitors` or **Settings → List displays** to find the exact monitor device path or Core Graphics display UUID. Groups opt in each physical display individually. Use one desktop profile per host, including setups that share a sensor through a USB switch.
+Use **Virtual workstation → Devices → Screens** to choose a layout. Open **Settings → List displays** in PresSense to see the simulated displays. Groups opt in each physical display individually. Use one desktop profile per host, including setups that share a sensor through a USB switch.
+
+## Select all Windows screens
+
+In **Settings → Display**, choose **List displays**. For one screen, use **Single display**. For two to sixteen screens, choose **Use all detected displays**. This replaces the single selection and creates a local group using your current profile. **Clear group** restores the single selector.
+
+For a saver, choose **Check Windows screensaver**, then **System Screensaver**. Review **Before save** and choose **Save settings**. The saver runs once for the Windows session across all active screens. An incomplete selection blocks saving a saver or starting it. The policy describes the last display check. PresSense rechecks a selected layout when you return to Settings or Overview and before saving or starting. You can also choose **List displays** after a screen changes.
+
+If a group still includes a disconnected screen, reconnect it or choose **Clear group**. Select the remaining screen under **Single display**, or choose **Use all detected displays** for several screens, then review and save again. A missing screen may appear by ID if PresSense has not seen its name this session. Choose **OS idle** to leave power management to Windows.
 
 ## Define a group
+
+For different settings per display, expand **Display identifiers** after listing displays. Copy each exact ID into the file below. Use **Choose displays.groups** to open it and **Validate group plan** to check the result. A valid file can still omit a screen. Check coverage before saving.
 
 Write a local `displays.groups` file with one assignment per line:
 
@@ -19,14 +29,11 @@ Settings apply in this order: global profile, group profile, individual profile,
 
 For example, `desk.conf` can contain `opacity=55` and `fade_ms=1200`. In `primary.conf` use `opacity=35` and `animation=spiral`. The second monitor inherits the desk defaults.
 
-## Validate and use the plan
+## Apply a group in Settings
 
-```sh
-pressense display-plan presence.conf displays.groups
-pressense live /dev/cu.usbmodem101 presence.conf --display-groups displays.groups
-```
+Choose **List displays**, then **Choose displays.groups**. The virtual picker lists .groups files in **Station → Files**. Select a file such as **Dual.groups** or enter the exact filename, including any other extension, and choose **Open**. Opening a valid group replaces the single selection automatically. Choose **Validate group plan**, check **Before save**, then **Save settings**. You do not need to clear a separate ID field or restart the desktop app.
 
-Use the exact port from your host. Automatic macOS sensor selection is available with OS idle fallback. On Windows supply the selected `COMn` data port. In the desktop app, use the group manifest field and **Validate group plan**. Clear the single display ID when selecting groups. If both fields are empty, the app still reports presence and leaves display power to the OS. The older `--overlay` flag remains an alias for `--display`. Restart after changing group assignments.
+If a selected screen is missing, display power falls back to OS idle. PresSense blocks a new saver or sleep plan with incomplete coverage. Reconnect the screen or clear the group and select the screens still connected. Save the corrected selection to replace the old plan.
 
 The agent matches live outputs by Windows display target path or macOS display UUID. A missing, cloned, mirrored or ambiguously identified monitor is skipped. PresSense never substitutes a display index or name. A monitor with incomplete EDID can participate only if the OS still exposes a unique persistent target. Recheck IDs when changing a cable, dock or KVM. Treat an unstable identity as unavailable.
 

@@ -31,7 +31,7 @@ pub fn freeze_budget_error(draft: &Draft) -> Option<String> {
     if minimum < planned_limit { return None; }
     let maximum_away = planned_limit.saturating_sub(1)
         .saturating_sub(minimum.saturating_sub(draft.absence));
-    Some(format!("This draft needs at least {:.1} s of guided recording. The recorder has a 30-minute limit with a 30-second margin for marking steps. Set Away delay to at most {} ms with these other timings, or keep your saved profile unchanged.",
+    Some(format!("This draft needs at least {:.1} s of guided recording. The recorder has a 30-minute limit with a 30-second margin for marking steps. Set Absence delay to at most {} ms with these other timings, or keep your saved profile unchanged.",
         minimum as f64 / 1000., maximum_away))
 }
 
@@ -149,6 +149,19 @@ pub struct Validation {
 }
 
 impl Validation {
+    #[cfg(test)]
+    pub fn queue_test_review(&mut self, passed: bool) {
+        let (send, results) = mpsc::channel();
+        let (stop, _) = mpsc::channel();
+        let mut review = Review { draft: Default::default(), saved: Default::default() };
+        for phase in &mut review.draft {
+            phase.passed = passed;
+            phase.matching = 3500;
+        }
+        assert!(send.send(Ok(ReviewOutcome::Legacy(review))).is_ok());
+        self.checking = Some(ReviewWorker { results, stop, thread: None });
+    }
+
     pub fn active(&self) -> bool { self.capture.is_some() || self.checking.is_some() }
     pub fn learned_mode(&self) -> bool { self.frozen_learned.is_some() }
 
@@ -226,7 +239,7 @@ impl Validation {
         self.frozen_learned = learned;
         self.message = if needs_proof {
             "Checking the opened bridge and fresh radar reports. Stay seated; the timer will start after verification."
-        } else { "Recording a fresh session. Keep seated until the timer finishes." }.into();
+        } else { "Recording a fresh session." }.into();
         Ok(())
     }
 
@@ -267,7 +280,7 @@ impl Validation {
             }
             if admitted {
                 capture.since = Some(now);
-                self.message = "Verified live capture started. Keep seated until the timer finishes.".into();
+                self.message = "Verified live recording in progress.".into();
             }
         }
         // The operator cannot press a desk button while away.
@@ -1127,5 +1140,79 @@ mod tests {
         assert!(result.draft[2].during_move && result.draft[3].during_move);
         assert!(!Validation { review: Some(result), ..Default::default() }.approves(&draft, &Source::default()));
     }
-}
+    #[test]
+    fn r4c_threshold_retry() {
+        use std::fmt::Write as _;
+        use crate::calibration::{Energy, PREPARE, CAPTURE};
+        use std::io::Write;
+        let agent = std::env::var_os("R4_HELPER").expect("provide matching virtual replay helper");
+        let agent = Path::new(&agent);
+        assert_eq!(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(std::fs::read(agent).unwrap())),option_env!("LAB_AGENT_SHA").unwrap());
+        let saved = Draft::load(native::DEFAULT_PROFILE);
+        assert_eq!((saved.absence,saved.stale,saved.hysteresis),(60000,900,7));
+        let mut runs = [0;3];
+        for seed in 1..=12u64 {
+            let mut rng = seed;
+            let mut energy = |pose: usize| {
+                let mut draw = |base: u8| {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    base - 3 + ((rng >> 32) % 7) as u8
+                };
+                let mut e = std::array::from_fn(|_| draw(3));
+                if pose != 2 {
+                    let gate = [2,1,0,3][pose];
+                    e[gate] = draw([54,66,0,89][pose]);
+                    e[gate+9] = draw([72,54,0,45][pose]);
+                }
+                e
+            };
+            let mut tune = crate::tuning::Tuning::default();
+            tune.draft=Some(saved.clone());
+            let anchor=Instant::now();
+            for pose in 0..4 {
+                let at=anchor+Duration::from_secs(15*pose as u64);
+                tune.start_capture(pose,at);
+                for i in 0..30 {
+                    tune.setup.sample(at+PREPARE+Duration::from_millis(200*i),Energy(energy(pose)));
+                }
+                tune.setup.finish_continuous(at+PREPARE+CAPTURE);
+            }
+            tune.fit_in_draft();
+            assert!(tune.setup.candidate_in_draft);
+            let mut trace=String::from("# PresSense continuous holdout 1\n0 disconnect\n# label 0 sit\n1 connect\n");
+            for ms in (100..126000).step_by(100) {
+                let mark=match ms {29900=>"lean",42000=>"depart",48000=>"away",110500=>"approach",116500=>"return",_=>""};
+                if !mark.is_empty(){writeln!(trace,"# label {ms} {mark}").unwrap();}
+                let pose=match ms {0..30000=>0,30000..45000=>1,45000..113500=>2,113500..115500=>3,_=>0};
+                let e=energy(pose);
+                let mut bytes=hex::decode("f4f3f2f1230001aa038c003f98002d9600080802043f0a071404070100012d0e050707080603015500f8f7f6f5").unwrap();
+                bytes[19..37].copy_from_slice(&e);
+                if pose==2 {bytes[8..17].fill(0);} else {
+                    let g=[2,1,0,3][pose];
+                    for i in [9,12,15] {bytes[i]=68*g as u8;}
+                    bytes[11]=e[g]; bytes[14]=e[g+9];
+                }
+                writeln!(trace,"{ms} {}",hex::encode(bytes)).unwrap();
+            }
+            trace.push_str("126000 tick\n# end 126000\n");
+            let mut file=tempfile::tempfile().unwrap();
+            file.write_all(trace.as_bytes()).unwrap();
+            for (n,(hold,offset)) in [(7,0),(0,0),(0,-4)].into_iter().enumerate() {
+                tune.adjust_fit(0,offset);
+                tune.adjust_fit(1,offset);
+                let draft=tune.draft.as_mut().unwrap();
+                draft.hysteresis=hold;
+                let r=review(agent,&mut file,&saved,draft,None).unwrap();
+                assert!(r.saved.iter().all(|phase| phase.passed),"{:?}",r.saved);
+                println!("seed {seed} hold {hold} offsets {offset} passed {} away match {} opposite {}",r.passed(),r.draft[2].matching,r.draft[2].wrong);
+                runs[n]+=usize::from(r.passed());
+                assert!(!tune.validation.accepted);
+            }
+        }
+        println!("threshold passes /12 {runs:?}");
+        assert_eq!(runs[0],0);
+        assert_eq!(runs[1],12);
+        assert_eq!(runs[2],12);
+    }
 
+}

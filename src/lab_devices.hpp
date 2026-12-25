@@ -242,30 +242,38 @@ int monitor_input(const char* monitor_path, const char* requested, bool cycle) {
         throw std::runtime_error("the monitor did not advertise usable VCP 0x60 input values");
     }
 
-    unsigned raw_input = 0;
-    bool received = false;
+    std::optional<unsigned> raw_input;
     bool wrote = false;
     unsigned reads = 0;
-    const auto read = [&]() -> std::optional<unsigned> {
+    const auto sample = [&]() -> std::optional<unsigned> {
         Sleep(60);
         ++reads;
         const auto state = lab::get("ddc","normal");
-        received = state != "silent" && !(wrote && state == "sent") && state != "unavailable";
-        if (!received) return {};
-        raw_input = state == "invalid" ? 0xffffu : input_code(lab::get(key,"0f")).value_or(0);
-        if (state == "unstable" && reads > 1 && !wrote) raw_input = raw_input == 15 ? 17 : 15;
-        return current_input(raw_input);
+        if (state == "silent" || (wrote && state == "sent") || state == "unavailable") return {};
+        if (state == "invalid") return 0xffffu;
+        unsigned value = input_code(lab::get(key,"0f")).value_or(0);
+        if (state == "unstable" && reads > 1 && !wrote) value = value == 15 ? 17 : 15;
+        if (state == "duplicate" || state == "duplicate-unstable") {
+            if (state == "duplicate-unstable" && reads > 1) value = value == 15 ? 17 : 15;
+            value *= 0x101u;
+        }
+        return value;
     };
+    const auto read = [&] { return read_current_input(codes, raw_input, sample); };
     if (!requested) {
         const auto current = read();
         auto& report = current ? std::cout : std::cerr;
         report << std::hex;
-        if (current) report << "Current input: " << (*current < 16 ? "0" : "") << *current;
-        else {
+        if (current) {
+            report << "Current input: " << (*current < 16 ? "0" : "") << *current;
+            if (*raw_input != *current)
+                report << " (raw 0x" << std::uppercase << std::setfill('0') << std::setw(4)
+                       << *raw_input << std::nouppercase << ", matched twice)";
+        } else {
             report << "Switch blocked. ";
-            if (received) report << "Invalid current input 0x" << std::uppercase << std::setfill('0')
-                                 << std::setw(4) << raw_input << std::nouppercase
-                                 << ". Use the monitor controls to switch inputs. When available, compare read-only scans on separate inputs.";
+            if (raw_input) report << "Invalid or unstable current input 0x" << std::uppercase << std::setfill('0')
+                                 << std::setw(4) << *raw_input << std::nouppercase
+                                 << ". Check the active input and scan again. Use the monitor controls if this persists.";
             else report << "DDC/CI returned no current input. Check the connection.";
         }
         report << "\nAdvertised VCP 0x60 values:";

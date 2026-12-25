@@ -132,12 +132,12 @@ impl Session<'_> {
         let usb=usb_id();
         if writing && arg("--expected-usb")!=Some(&usb) {return Err("The USB interface changed after inspection. Refresh the list and identify the board again.".into());}
         self.step("open_port",40)?;
-        if get("usb","ready")=="busy" {return Err("Close other serial tools and check USB accessory permissions.".into());}
+        if get("usb","ready")=="busy" {return Err("Virtual port busy. Set USB to ready in Virtual workstation and retry.".into());}
         self.step("usb_recheck",15)?;
         if operation=="health" {return self.health()}
         let auto=has("--auto-boot");
         self.step(if auto {"rom_auto"} else {"rom_manual"},if auto {920} else {420})?;
-        if auto && get("usb","ready")=="manual" {return Err("Hold BOOT, tap RESET, then identify the selected board again.".into());}
+        if auto && get("usb","ready")=="manual" {return Err("Manual entry requested. Choose Retry in BOOT mode for the virtual board.".into());}
         self.step("chip_flash",120)?;
         let b=factory();
         if get("usb","ready")=="wrongsize" {return Err("The ROM did not confirm the expected 4 MiB flash and factory state.".into());}

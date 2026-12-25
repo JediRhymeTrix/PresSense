@@ -187,6 +187,8 @@ impl Page {
     }
 }
 
+const MISSING_DISPLAY: &str = "Missing display · ";
+
 struct Replay {
     timeline: Vec<(u64, Event)>,
     stale: Duration,
@@ -351,6 +353,11 @@ pub struct Desktop {
     ports: Vec<String>,
     display_choices: Vec<(String, String)>,
     displays_checked: bool,
+    group_ids: Vec<String>,
+    live_ids: Vec<String>,
+    display_names: std::collections::HashMap<String, String>,
+    display_view: Option<Page>,
+    show_verdict: bool,
     saved_prefs: Preferences,
     displays: String,
     tray: Option<Tray>,
@@ -470,7 +477,7 @@ fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
 }
 
 #[cfg(windows)]
-fn pick_file(notice:&mut String)->Option<String>{crate::picker::select(notice)}
+fn pick_button(ui: &mut egui::Ui, label: &str, notice: &mut String) -> Option<String> { crate::picker::select(ui, label, notice) }
 
 #[cfg(any(not(windows), test))]
 fn picked_path(bytes: &[u8]) -> Option<String> {
@@ -640,6 +647,37 @@ fn calibration_pose_name(pose: &str) -> &str {
     match pose { "sit" => "Sit", "lean" => "Lean", "away" => "Away", "return" => "Return", _ => pose }
 }
 
+fn display_file(ui: &mut egui::Ui, notice: &mut String) -> Option<String> {
+    pick_button(ui, "Choose displays.groups", notice)
+}
+
+const RESUME_WAIT: &str = "Presence monitoring resumed. Waiting for fresh radar data.";
+
+fn phase_cue(phase: usize) -> (&'static str, &'static str) {
+    [
+        ("Sit normally", "Stay seated until you mark Lean, then lean back immediately."),
+        ("Lean back", "Hold this position until you start the departure countdown."),
+        ("Leave now", "Move out of radar range before the countdown ends."),
+        ("Stay away until Return", "Remain out of range until the return cue."),
+        ("Return now", "Return to your seat now and settle into Sit before the countdown ends."),
+        ("Stay seated", "Hold your position until Finish verification is available."),
+    ][phase]
+}
+
+#[test]
+fn each_verification_cue_matches_its_phase() {
+    for (phase, expected) in ["Sit normally", "Lean back", "Leave now", "Stay away until Return", "Return now", "Stay seated"].iter().enumerate() {
+        let (title, help) = phase_cue(phase);
+        assert_eq!(title, *expected);
+        if (2..=3).contains(&phase) { assert!(!help.contains("seat")); }
+    }
+}
+
+fn saver_configured(status: &str) -> bool {
+    status.lines().any(|line| line == "Screen saving enabled: yes") &&
+        status.lines().any(|line| line == "Configured saver path: yes")
+}
+
 fn header(ui: &mut egui::Ui, page: Page, subtitle: &str) {
     ui.label(RichText::new(page.label()).size(32.).strong());
     muted(ui, subtitle);
@@ -718,11 +756,15 @@ fn update_feed_blocker(feed: &str, key: &str) -> Option<&'static str> {
     }
 }
 
-fn camera_test_blocker(busy: bool, monitoring: bool, selected: bool) -> Option<&'static str> {
+const CAMERA_CHOICE: &str = "Choose a virtual camera, then select Test camera.";
+
+fn camera_test_blocker(busy: bool, monitoring: bool, selected: bool, listed: bool) -> Option<&'static str> {
     if busy {
         Some("Wait for the current camera task to finish.")
     } else if monitoring {
         Some("Pause presence monitoring to test the camera. Resume it when finished.")
+    } else if !selected && listed {
+        Some("Select a camera from the list.")
     } else if !selected {
         Some("Choose Find cameras, then select a camera from the list.")
     } else {
@@ -732,10 +774,10 @@ fn camera_test_blocker(busy: bool, monitoring: bool, selected: bool) -> Option<&
 
 #[test]
 fn camera_test_requires_an_idle_agent_and_selection() {
-    assert!(camera_test_blocker(true, true, true).unwrap().contains("Wait"));
-    assert!(camera_test_blocker(false, true, true).unwrap().contains("Pause"));
-    assert!(camera_test_blocker(false, false, false).unwrap().contains("Find"));
-    assert_eq!(camera_test_blocker(false, false, true), None);
+    assert!(camera_test_blocker(true, true, true, false).unwrap().contains("Wait"));
+    assert!(camera_test_blocker(false, true, true, false).unwrap().contains("Pause"));
+    assert!(camera_test_blocker(false, false, false, false).unwrap().contains("Find"));
+    assert_eq!(camera_test_blocker(false, false, true, false), None);
 }
 
 impl Desktop {
@@ -862,6 +904,11 @@ impl Desktop {
             ports: Vec::new(),
             display_choices: Vec::new(),
             displays_checked: false,
+            group_ids: Vec::new(),
+            live_ids: Vec::new(),
+            display_names: Default::default(),
+            display_view: None,
+            show_verdict: false,
             displays: String::new(),
             preview: Vec::new(),
             preview_index: 0,
@@ -1146,7 +1193,7 @@ impl Desktop {
         self.prefs.paused = pause;
         self.notice = match self.save_preferences() {
             Ok(()) if pause => "Presence monitoring paused.".into(),
-            Ok(()) => "Presence monitoring resumed. Waiting for fresh radar data.".into(),
+            Ok(()) => RESUME_WAIT.into(),
             Err(error) => error,
         };
         self.refresh_tray();
@@ -1240,7 +1287,7 @@ impl Desktop {
         }
         muted(ui, "Test camera shows a detection result and timing, without a video preview. The camera stays closed between checks.");
         let blocked = camera_test_blocker(self.camera_task.is_some(),
-            self.live.is_some() && !self.prefs.paused, !self.profile.value("camera_device").is_empty());
+            self.live.is_some() && !self.prefs.paused, !self.profile.value("camera_device").is_empty(), !self.cameras.is_empty());
         if let Some(reason) = blocked {
             ui.label(RichText::new(reason).color(colors(ui).amber));
         }
@@ -1253,19 +1300,6 @@ impl Desktop {
                 .clicked()
             {
                 self.begin_camera_task(ctx, CameraSetup::Find);
-            }
-            if platform::SUPPORTED && ui
-                .add_enabled(
-                    self.camera_task.is_none(),
-                    egui::Button::new(if cfg!(windows) {
-                        "Open camera privacy settings"
-                    } else {
-                        "Grant camera access"
-                    }),
-                )
-                .clicked()
-            {
-                self.begin_camera_task(ctx, CameraSetup::Permission);
             }
             if ui
                 .add_enabled(
@@ -1298,6 +1332,10 @@ impl Desktop {
             });
         if choice != self.profile.value("camera_device") {
             self.profile.set("camera_device", &choice);
+            if !choice.is_empty() && self.notice == CAMERA_CHOICE {
+                self.notice.clear();
+                ctx.request_repaint();
+            }
         }
 
         let mut master = self.profile.value("camera_master") == "true";
@@ -1330,17 +1368,7 @@ impl Desktop {
                 self.profile.slider(ui, sensitivity, "Sensitivity", 1..=100)
             });
         }
-        if cfg!(windows) {
-            muted(ui, "In Windows Settings > Privacy & security > Camera, check Camera access and Let desktop apps access your camera. Your organization may manage these settings.");
-        } else if cfg!(target_os = "macos") {
-            muted(
-                ui,
-                "Allow PresSense in System Settings > Privacy & Security > Camera.",
-            );
-        } else {
-            muted(ui, "Select a USB camera and run Test camera. Linux uses your session’s existing video-device permissions. If access is denied, sign in locally and check your distribution’s video ACL or group.");
-        }
-        muted(ui, "Pause monitoring to test in normal lighting, including while leaning back. Higher sensitivity accepts more possible detections.");
+        muted(ui, "Use Camera in Virtual workstation to change the simulated result. No camera or Windows privacy settings are accessed.");
     }
 
     fn begin_camera_task(&mut self, ctx: &egui::Context, request: CameraSetup) {
@@ -1389,10 +1417,7 @@ impl Desktop {
                 self.camera_task = Some(receive);
                 self.notice = match request {
                     CameraSetup::Find => "Finding available cameras…",
-                    CameraSetup::Permission if cfg!(windows) => {
-                        "Opening Windows camera privacy settings…"
-                    }
-                    CameraSetup::Permission => "Waiting for macOS camera consent…",
+                    CameraSetup::Permission => "Virtual camera access stays inside the workstation.",
                     CameraSetup::Test => "Checking the selected camera…",
                 }
                 .into();
@@ -1468,6 +1493,8 @@ impl Desktop {
             if self.prefs.port.is_empty() {
                 return Err("Select a USB serial data port in Devices first.".into());
             }
+            let active = if self.paths.profile.is_file() { Profile(local_profile(&self.paths.profile)?) } else { self.profile.clone() };
+            self.check_display_policy(&active)?;
             if !self.paths.profile.is_file() {
                 if self.profile_source.is_some() {
                     return Err("The saved profile is missing. Reopen PresSense before starting monitoring.".into());
@@ -1494,6 +1521,7 @@ impl Desktop {
                         return;
                     }
                 }
+                self.live_ids = self.selected_ids().to_vec();
                 self.live = Some(live);
                 self.notice.clear();
                 self.refresh_tray();
@@ -1510,7 +1538,151 @@ impl Desktop {
             || self.shortcut_draft.iter().any(|(k, v)| saved.shortcuts.get(k).map_or(!v.is_empty(), |old| old != v))
     }
 
+    fn scan_displays(&mut self) -> Result<(), String> {
+        self.displays_checked = false;
+        self.display_choices.clear();
+        self.displays.clear();
+        self.group_ids.clear();
+        let out = native::output(native::command(&self.paths.agent).arg("monitors"))
+            .map_err(|_| "Display discovery failed. Check the desktop session and list displays again.")?;
+        let text = std::str::from_utf8(&out.stdout).map_err(|_| "Invalid display list.")?;
+        let choices = if cfg!(windows) {
+            inputs::monitors(text)
+        } else { unix_displays(text, cfg!(target_os = "macos")) };
+        if choices.is_empty() || (cfg!(windows) && choices.len() != text.lines().count()) {
+            return Err("Cannot identify every active display. Check for missing or cloned screens and list displays again.".into());
+        }
+        self.displays_checked = true;
+        for (label, id) in &choices {
+            self.display_names.insert(id.to_ascii_lowercase(), label.clone());
+        }
+        self.display_choices = choices;
+        Ok(())
+    }
+
+    fn select_all_displays(&mut self) -> Result<(), String> {
+        use sha2::{Digest, Sha256};
+        if !self.displays_checked || !(2..=16).contains(&self.display_choices.len()) {
+            return Err("List between 2 and 16 unique displays first.".into());
+        }
+        let mut ids = Vec::new();
+        let mut plan = String::new();
+        for (_, id) in &self.display_choices {
+            if id.is_empty() || id.contains('"') || id.chars().any(char::is_control)
+                || ids.iter().any(|prior: &String| prior.eq_ignore_ascii_case(id)) {
+                return Err("A display identifier is ambiguous. List displays again.".into());
+            }
+            plan.push_str(&format!("display \"{id}\" \"-\" \"-\"\n"));
+            ids.push(id.clone());
+        }
+        // A different selection must never modify a running agent's manifest.
+        let filename = format!("displays-{}.groups", hex::encode(Sha256::digest(plan.as_bytes())));
+        let file = self.paths.root.join(filename);
+        let path = file.to_str().ok_or("Cannot represent the local group path.")?;
+        if native::read(&file, 65536)?.as_deref() != Some(plan.as_bytes()) {
+            native::save_file(&file, plan.as_bytes())?;
+        }
+        self.prefs.groups = path.to_owned();
+        self.prefs.overlay.clear();
+        self.group_ids = ids;
+        self.displays.clear();
+        Ok(())
+    }
+
+    fn validate_group(&mut self, profile: &str) -> Result<(), String> {
+        self.group_ids.clear();
+        self.displays.clear();
+        if self.prefs.groups.is_empty() { return Ok(()); }
+        let result = native::with_profile(profile, |file| {
+            native::output(native::command(&self.paths.agent).arg("display-plan").arg(file).arg(&self.prefs.groups))
+        }).map_err(|_| "Invalid display group. Check the file, unique display IDs and referenced profiles.")?;
+        let plan = String::from_utf8(result.stdout).map_err(|_| "Unreadable group plan.")?;
+        self.group_ids = plan.lines().map(|line| line.rsplit_once("  opacity=")
+            .map(|(id, _)| id.to_owned()).ok_or("Unrecognized group plan."))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.displays = plan;
+        Ok(())
+    }
+
+    fn refresh_display_view(&mut self, focused: bool) {
+        if !cfg!(windows) || self.input_demo { return; }
+        let page = (focused && matches!(self.page, Page::Live | Page::Settings | Page::Devices))
+            .then_some(self.page);
+        if self.display_view == page { return; }
+        self.display_view = page;
+        if !self.displays_checked && self.prefs.overlay.is_empty() && self.prefs.groups.is_empty()
+            && (self.live.is_none() || self.live_ids.is_empty()) { return; }
+        self.displays_checked = false;
+        if page.is_none() { return; }
+        if self.scan_displays().is_ok() && !self.prefs.groups.is_empty() {
+            let profile = self.profile.0.clone();
+            if self.validate_group(&profile).is_err() {
+                self.displays = "Group unavailable. Validate group plan or clear the group.".into();
+            }
+        }
+    }
+
+    fn selected_ids(&self) -> &[String] {
+        if self.prefs.groups.is_empty() && !self.prefs.overlay.is_empty() {
+            std::slice::from_ref(&self.prefs.overlay)
+        } else if self.prefs.overlay.is_empty() { &self.group_ids } else { &[] }
+    }
+
+    fn selection_problem(&self, ids: &[String]) -> Option<String> {
+        if !self.displays_checked { return Some("List displays to check coverage.".into()); }
+        let missing = ids.iter().find(|id| !self.display_choices.iter()
+            .any(|(_, active)| active.eq_ignore_ascii_case(id)))?;
+        let label = self.display_names.get(&missing.to_ascii_lowercase()).unwrap_or(missing);
+        let clear = if ids.len() > 1 || !self.prefs.groups.is_empty() { "Clear group" } else { "Clear single display" };
+        let next = if let [(name, _)] = self.display_choices.as_slice() {
+            format!("choose {name}")
+        } else { "select the active displays".into() };
+        Some(format!("{MISSING_DISPLAY}{label}. OS idle while the layout is incomplete. Reconnect it or open Settings, select {clear} and {next}."))
+    }
+
+    fn live_display_summary(&self) -> Option<String> {
+        let policy = self.live.as_ref()?.display_policy;
+        if !cfg!(windows) || !matches!(policy, "System Screensaver configured" | "Sleep & wake configured") {
+            return Some(policy.into());
+        }
+        if let Some(reason) = self.selection_problem(&self.live_ids) { return Some(reason); }
+        if !self.covers_displays(&self.live_ids) { return Some("Display layout changed · select all active displays in Settings".into()); }
+        Some(format!("{policy} · last display check"))
+    }
+
+    fn all_displays_selected(&self) -> bool { self.covers_displays(self.selected_ids()) }
+
+    fn covers_displays(&self, ids: &[String]) -> bool {
+        self.displays_checked && !self.display_choices.is_empty() && self.display_choices.len() == ids.len() && self.display_choices.iter()
+            .all(|(_, id)| ids.iter().any(|selected| selected.eq_ignore_ascii_case(id)))
+    }
+
+    fn check_display_policy(&mut self, profile: &Profile) -> Result<(), String> {
+        if !cfg!(windows) || self.input_demo { return Ok(()); }
+        let policy = profile.value("away_action");
+        if policy != "system_screensaver" && !(policy == "sleep" &&
+            (!self.prefs.overlay.is_empty() || !self.prefs.groups.is_empty())) { return Ok(()); }
+        self.scan_displays()?;
+        self.validate_group(&profile.0)?;
+        if !self.all_displays_selected() {
+            return Err(self.selection_problem(self.selected_ids()).unwrap_or_else(||
+                "Incomplete display selection. In Settings select all active displays or choose OS idle.".into()));
+        }
+        if policy == "system_screensaver" {
+            let status = native::output(native::command(&self.paths.agent).arg("screensaver-status"))?;
+            let text = String::from_utf8_lossy(&status.stdout);
+            if !saver_configured(&text) {
+                return Err("The screensaver is unavailable. Check Windows screensaver in Settings or choose OS idle.".into());
+            }
+        }
+        Ok(())
+    }
+
     fn save(&mut self, ctx: &egui::Context) {
+        if let Err(reason) = self.check_display_policy(&self.profile.clone()) {
+            self.notice = format!("Settings not saved. {reason}");
+            return;
+        }
         let demo = self.input_demo;
         let expected = self.profile_source.clone();
         let previous = self.active_keys.clone();
@@ -1606,15 +1778,17 @@ impl Desktop {
         let detail = detail.filter(|_| view && (demo || !self.prefs.paused));
         let calibration = calibration.filter(|_| show_native_calibration(view, demo, self.live.is_some(), self.prefs.paused));
         let selected = format!("Selected radar port · {}", self.prefs.port);
+        let paused = self.prefs.paused && self.live.is_some();
+        let hidden = !view && !paused && (self.live.is_some() || demo);
         let (title, reason, next) = match (link, reading.map(|r| r.presence)) {
-            _ if self.prefs.paused && self.live.is_some() =>
+            _ if paused =>
                 ("Paused", "Monitoring still owns the radar port.", "Resume here or use Stop monitoring in Tune to release it."),
-            _ if !view && (self.live.is_some() || demo) =>
+            _ if hidden =>
                 ("Telemetry hidden", "The dashboard only receives reports while focused.", "Focus this window for a fresh report."),
             (Link::Held, _) =>
                 ("Session held", "The desktop session is inactive or paused.", "Return to the local session to resume."),
             _ if link == Link::Stale || observation.interrupted =>
-                ("Signal lost", "Radar reports stopped. Retrying automatically.", "Check the bridge, USB cable and KVM routing."),
+                ("Signal lost", "Radar reports stopped. Retrying automatically.", "Check Bridge, USB and Room in Virtual workstation."),
             (_, Some(Presence::Present)) =>
                 ("Present", "The radar has fresh evidence of presence.", "Continue monitoring."),
             (_, Some(Presence::Pending)) =>
@@ -1624,7 +1798,9 @@ impl Desktop {
             _ if demo =>
                 ("Waiting for replay", "Example reports are playing.", "Watch the next state transition."),
             _ if self.live.is_some() =>
-                ("Waiting for radar", "Monitoring has started.", "Wait for a fresh, validated report."),
+                (if observation.rechecking { "Rechecking radar" } else { "Waiting for radar" },
+                 "Waiting for a fresh, validated report. Retrying automatically.",
+                 "Check Bridge, USB and Room in Virtual workstation if reports do not arrive."),
             _ if self.prefs.port == "auto" =>
                 ("Monitoring off", "Automatic bridge selection.", "Choose a specific port in Devices to validate it."),
             _ if !self.prefs.port.is_empty() =>
@@ -1670,7 +1846,7 @@ impl Desktop {
                         });
                         if detail.transition != "none" {
                             let remaining = Duration::from_millis(detail.remaining).saturating_sub(received.elapsed());
-                            let name = if detail.transition == "return" { "Return" } else { "Away" };
+                            let name = if detail.transition == "return" { "Return debounce" } else { "Absence delay" };
                             if remaining.is_zero() {
                                 muted(ui, &format!("{name} · waiting for fresh confirmation"));
                             } else {
@@ -1739,8 +1915,17 @@ impl Desktop {
             _ => "None",
         };
         let gate = reading.and_then(|f| f.gate).map_or("—".into(), |gate| format!("Gate {gate}"));
-        overview_metrics(ui, ownership, &gate, self.live.as_ref().map(|live| live.display_policy),
-            demo, reading.is_some_and(|frame| !frame.display_ok));
+        let fault = reading.is_some_and(|frame| !frame.display_ok);
+        let summary = self.live_display_summary();
+        let policy = if fault && summary.as_deref().is_some_and(|s| s.contains("configured")) {
+            Some("Display action unavailable")
+        } else { summary.as_deref() };
+        if hidden {
+            let masked = "Hidden while unfocused";
+            overview_metrics(ui, masked, masked, Some(masked), demo, false);
+        } else {
+            overview_metrics(ui, ownership, &gate, policy, demo, fault);
+        }
         if view {
             if let Some(reading) = reading {
                 card(ui, |ui| {
@@ -1827,7 +2012,22 @@ impl Desktop {
 
     fn tuning_readout(&self, ui: &mut egui::Ui, now: Instant) {
         card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.;
+            let validation = &self.tuning.validation;
+            if !validation.active() && validation.learned_mode() && validation.frozen == self.tuning.draft
+                && !self.tuning.has_live() && self.sim_preview.is_none() && !self.input_demo {
+                if let Some(review) = &validation.learned_review {
+                    ui.strong(if review.continuous_match() { "Learned holdout passed" } else { "Learned holdout did not pass" });
+                    muted(ui, "Preview stopped after verification. Review the recorded results below.");
+                    return;
+                }
+            }
             ui.horizontal_wrapped(|ui| {
+                if self.tuning.posture_preview.active() {
+                    ui.strong("Posture fit ready · review below");
+                } else if self.tuning.posture_preview.note.is_some() {
+                    ui.strong("Check the posture fit message below");
+                }
                 if self.sim_preview.is_some() && self.recording.is_some() {
                     ui.strong(if self.tuning.frame.is_some() { "Local replay · practice only" } else { "Local replay · waiting for radar" });
                 } else if self.sim_preview.is_some() { ui.strong(self.tuning.practice_label(now)); }
@@ -1865,8 +2065,8 @@ impl Desktop {
                         muted(ui, &format!("{bank} gate {gate} · {evidence} ({margin:+})"));
                     }
                     if let Some(remaining) = lane.remaining(now) {
-                        let label = if lane.state == Presence::Away { "Return" } else { "Away" };
-                        muted(ui, &format!("{label} delay · {:.1}s remaining", remaining.as_secs_f32()));
+                        let label = if lane.state == Presence::Away { "Return debounce" } else { "Absence delay" };
+                        muted(ui, &format!("{label} · {:.1}s remaining", remaining.as_secs_f32()));
                         if !remaining.is_zero() && self.tuning.has_live() {
                             ui.ctx().request_repaint_after(remaining.min(Duration::from_millis(250)));
                         }
@@ -1905,7 +2105,11 @@ impl Desktop {
             if preview.offline() {
                 muted(ui, "Recording finished · fit completed captures offline. Live comparison and Apply are unavailable.");
             }
-            if ui.add_enabled(self.tuning.setup.fit.is_some() && preview.epoch().is_some(),
+            let current = preview.epoch().is_some_and(|epoch| self.tuning.setup.captures_match(epoch));
+            if self.tuning.setup.fit.is_some() && preview.connected() && !current {
+                muted(ui, "Previous captures are from a different or incomplete session. Recapture all four postures without disconnecting preview before fitting.");
+            }
+            if ui.add_enabled(self.tuning.setup.fit.is_some() && current,
                 egui::Button::new(if preview.offline() { "Fit completed replay captures" }
                     else { "Fit and compare posture bands" })).clicked()
             {
@@ -1996,7 +2200,6 @@ impl Desktop {
 
     fn tuning_validation(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let now = Instant::now();
-        self.tuning.validation.poll(&self.paths.agent, self.tuning.baseline.as_ref());
         if self.tuning.validation.frozen.as_ref().is_some_and(|draft| Some(draft) != self.tuning.draft.as_ref()) {
             self.tuning.validation.cancel();
             self.tuning.validation.message = "Draft changed. Collect a new verification session.".into();
@@ -2006,8 +2209,15 @@ impl Desktop {
         if !self.tuning.setup.candidate_in_draft && !learned_mode { return; }
         card(ui, |ui| {
             ui.strong(if learned_mode { "Independent learned holdout" } else { "Independent verification" });
-            if learned_mode {
-                muted(ui, "Stay seated until you select Mark Lean, then lean back immediately. Follow the Away and Return cues. The recorder cannot control your display or camera. Reviewing the results does not change your saved settings.");
+            if self.tuning.validation.active() {
+                muted(ui, "Preview paused for verification. Keep Tune focused.");
+                if ui.button("Cancel verification").clicked() {
+                    self.tuning.validation.cancel();
+                    return;
+                }
+                ctx.request_repaint_after(Duration::from_millis(250));
+            } else if learned_mode {
+                muted(ui, "Review the separate recording before deciding whether to apply the draft.");
             } else if self.input_demo {
                 muted(ui, "Compare a second synthetic session. This exercise cannot approve real settings.");
                 if ui.button("Review practice session").clicked() {
@@ -2022,8 +2232,9 @@ impl Desktop {
             }
             let validation = &mut self.tuning.validation;
             if let Some((phase, left, finishing)) = validation.phase(now) {
-                let names = ["Sit normally", "Lean back", "Leave now", "Stay away until Return", "Return now", "Stay seated"];
-                ui.heading(names[phase]);
+                let (title, help) = phase_cue(phase);
+                ui.heading(title);
+                if !finishing { muted(ui, help); }
                 if finishing {
                     muted(ui, "Finishing the recording.");
                 } else {
@@ -2048,11 +2259,14 @@ impl Desktop {
                     }
                 }
             }
-            if validation.active() {
-                if ui.button("Cancel verification").clicked() { validation.cancel(); }
-                ctx.request_repaint_after(Duration::from_millis(250));
+            if !validation.message.is_empty() {
+                let message = ui.strong(&validation.message);
+                if std::mem::take(&mut self.show_verdict) {
+                    message.scroll_to_me(Some(egui::Align::TOP));
+                    ctx.request_discard("Reveal the verification result");
+                    ctx.request_repaint();
+                }
             }
-            if !validation.message.is_empty() { muted(ui, &validation.message); }
             if let Some(review) = &validation.learned_review {
                 use crate::posture_holdout::ReturnBasis;
                 ui.strong(if review.continuous_match() { "Holdout passed" } else { "Holdout did not pass" });
@@ -2091,6 +2305,9 @@ impl Desktop {
                 return;
             }
             if let Some(review) = &validation.review {
+                if !review.draft[2].passed {
+                    muted(ui, "Away did not pass. Leave during the six-second countdown and stay out of range until Return now. If the empty desk still reads Present after Absence delay, lower Hold sensitivity, compare again and repeat verification.");
+                }
                 muted(ui, "You label each posture. Detection checks presence or absence, not posture identity.");
                 let phases = ["Sit", "Lean", "Away", "Return"];
                 for (index, name) in phases.into_iter().enumerate() {
@@ -2108,12 +2325,7 @@ impl Desktop {
                         }
                     });
                 }
-                if self.input_demo {
-                    if !review.draft[2].passed {
-                        muted(ui, "Still present while away? A high hold sensitivity can keep weak background energy above the release threshold. Lower it and review again.");
-                    }
-                    return;
-                }
+                if self.input_demo { return; }
                 if review.passed() {
                     ui.checkbox(&mut validation.accepted, "I reviewed the fresh evidence. Enable Apply for this exact draft.");
                 } else {
@@ -2139,11 +2351,27 @@ impl Desktop {
                         }
                     }
                 }
-                if explicit && budget_error.is_none() && !can_start && self.tuning.validation.review.is_none() {
+                if explicit && budget_error.is_none() && !can_start && !self.tuning.validation.active() && self.tuning.validation.review.is_none() {
                     muted(ui, "Reconnect preview or wait for a new radar report within the draft timeout.");
                 }
             }
         });
+    }
+
+    fn learned_route_issue(&self, port: &str) -> Option<String> {
+        if !self.tuning.based_on(self.profile_source.as_deref()) {
+            return Some(format!("Settings changed after Tune loaded for {port}. Cancel draft discards samples and reloads settings. Then reconnect, recapture all four postures and verify again."));
+        }
+        let saved = Profile(self.profile_source.clone().unwrap_or_else(|| DEFAULT_PROFILE.into()));
+        let wake = saved.value("wake_route_port");
+        if self.profile.value("wake_route_port") != wake {
+            return Some(format!("The USB wake route has unsaved changes. Check the route for {port} in Settings and save before starting a new verification."));
+        }
+        if cfg!(windows) && wake != port {
+            let previous = if wake.is_empty() { "none" } else { wake };
+            return Some(format!("Learned mode needs a saved USB wake route for {port}. Saved route: {previous}. In Settings, select Sleep & wake. Confirm USB continuity only after checking it, save, then recapture and verify."));
+        }
+        None
     }
 
     fn learned_profile_actions(&mut self, ui: &mut egui::Ui) {
@@ -2169,6 +2397,7 @@ impl Desktop {
         let source = self.wizard.source(&self.prefs.port);
         let eligible = self.tuning.draft.as_ref().is_some_and(|draft|
             self.tuning.validation.can_confirm_learned(draft, &source));
+        let route_issue = self.learned_route_issue(&source.port);
         card(ui, |ui| {
             ui.strong("Learned profile");
             if self.tuning.saved_learned() {
@@ -2199,6 +2428,8 @@ impl Desktop {
                 muted(ui, reason);
             } else if let Err(reason) = &route {
                 muted(ui, reason);
+            } else if let Some(reason) = &route_issue {
+                muted(ui, reason);
             } else if let Ok(route) = &route {
                 muted(ui, match self.tuning.validation.learned_support(route) {
                     None => "Native policy support has not been checked for this draft and display selection.",
@@ -2206,7 +2437,7 @@ impl Desktop {
                     Some(true) => "Native policy supports this draft and display selection. Monitoring still needs to verify the live bridge and session.",
                 });
             }
-            let eligible = eligible && quiet && packaged && route.is_ok();
+            let eligible = eligible && quiet && packaged && route.is_ok() && route_issue.is_none();
             if ui.add_enabled(eligible, egui::Button::new("Check learned mode support")).clicked() {
                 if let Ok(route) = &route {
                     self.notice = match self.tuning.check_learned_support(&self.paths, &source, route) {
@@ -2261,7 +2492,7 @@ impl Desktop {
     }
 
     fn tune(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        header(ui, Page::Tune, "Check your usual range before applying radar settings.");
+        header(ui, Page::Tune, "Keep Tune visible and focused. Switching windows disconnects preview and cancels unfinished capture or verification. Completed captures stay here.");
         if self.tuning.draft.is_none() {
             if let Err(error) = self.tuning.load(&self.paths) {
                 self.notice = error;
@@ -2342,10 +2573,14 @@ impl Desktop {
             });
             for (index, label) in names.into_iter().enumerate() {
                 ui.horizontal_wrapped(|ui| {
+                    let session = if self.tuning.posture_preview.epoch()
+                        .is_some_and(|epoch| self.tuning.setup.previous_session(index, epoch)) {
+                        " · previous session"
+                    } else { "" };
                     if let Some(retained) = self.tuning.setup.retained_reports(index) {
-                        ui.label(format!("{label} · {retained} reports kept until retry succeeds"));
+                        ui.label(format!("{label} · {retained} reports kept until retry succeeds{session}"));
                     } else {
-                        ui.label(format!("{label} · {} reports", self.tuning.setup.count(index)));
+                        ui.label(format!("{label} · {} reports{session}", self.tuning.setup.count(index)));
                     }
                     if ui.add_enabled((self.tuning.has_live() || self.sim_preview.is_some()) && countdown.is_none() && self.tuning.setup.count(index) > 0,
                         egui::Button::new("Retry")).clicked() {
@@ -2423,7 +2658,7 @@ impl Desktop {
             let Some(draft) = self.tuning.draft.as_mut() else { return; };
             ui.strong("Radar draft");
             egui::CollapsingHeader::new("Advanced timing and gate thresholds").show(ui, |ui| {
-                ui.add(egui::Slider::new(&mut draft.absence, 1000..=3_600_000).logarithmic(true).text("Away delay (ms)"));
+                ui.add(egui::Slider::new(&mut draft.absence, 1000..=3_600_000).logarithmic(true).text("Absence delay (ms)"));
                 ui.add(egui::Slider::new(&mut draft.stale, 200..=10_000).text("Report timeout (ms)"));
                 let max_return = (draft.stale - 1).min(2000);
                 draft.return_delay = draft.return_delay.min(max_return);
@@ -2468,11 +2703,14 @@ impl Desktop {
                     self.tuning.setup.candidate_in_draft = false;
                     self.tuning.validation.cancel();
                 }
-                if ui.button("Cancel draft").clicked() {
-                    self.tuning = Tuning::default();
-                    if let Err(error) = self.tuning.load(&self.paths) { self.notice = error; }
-                }
             });
+            if (0..4).any(|i| self.tuning.setup.count(i) > 0 || self.tuning.setup.retained_reports(i).is_some()) {
+                muted(ui, "Cancel draft discards all posture samples and verification results.");
+            }
+            if ui.button("Cancel draft").clicked() {
+                self.tuning = Tuning::default();
+                if let Err(error) = self.tuning.load(&self.paths) { self.notice = error; }
+            }
         });
         card(ui, |ui| {
             ui.strong("Display preview");
@@ -2706,11 +2944,11 @@ impl Desktop {
                 }
             } else {
                 let hint = if self.ports.is_empty() {
-                    "Connect the bridge using a USB data cable, then choose Refresh devices. On Mac, unlock the session and approve the accessory if asked."
+                    "Set USB to ready and Room to sit in Virtual workstation, then choose Refresh devices."
                 } else if self.prefs.port.is_empty() || (self.prefs.port != "auto" && !self.ports.contains(&self.prefs.port)) {
                     "Choose the matching USB data port below or open setup to identify and validate a bridge."
                 } else {
-                    "Run setup to validate firmware and fresh radar reports. Opening setup pauses monitoring. You can start monitoring after validation."
+                    "Opening setup stops monitoring and releases the radar port. You can start monitoring again after validation."
                 };
                 muted(ui, hint);
             }
@@ -2772,10 +3010,10 @@ impl Desktop {
                     heading.scroll_to_me(Some(egui::Align::TOP));
                 }
             }
-            muted(ui, "Setup stops monitoring. Choose Validate bridge & radar to check live reports without entering BOOT.");
+            muted(ui, "Setup stops monitoring and releases the port. Validate bridge & radar skips BOOT.");
             muted(
                 ui,
-                "Connect a USB data cable. With a shared sensor, route USB to the active KVM host.",
+                "Use Virtual workstation to change USB, Bridge and Room. Leave real devices alone.",
             );
             if cfg!(target_os = "macos") {
                 muted(ui,"Unlock Apple silicon laptops to approve a new accessory. A powered board may have no serial data.");
@@ -2810,7 +3048,7 @@ impl Desktop {
                     (
                         "USB data",
                         if self.ports.is_empty() {
-                            "No supported data port. Check cable, accessory approval and KVM routing."
+                            "No virtual port. Check USB and Room in Virtual workstation."
                         } else {
                             "Espressif USB data port detected."
                         },
@@ -2823,7 +3061,14 @@ impl Desktop {
                             self.wizard.last_check()
                         },
                     ),
-                    self.doctor_display(),
+                    if cfg!(windows) && !self.input_demo && self.live.is_some() && !self.live_ids.is_empty()
+                        && !self.covers_displays(&self.live_ids) {
+                        ("Display · agent configuration", "Check the current display layout in Settings.")
+                    } else if cfg!(windows) && !self.input_demo && self.live.is_none()
+                        && matches!(self.profile.value("away_action"), "sleep" | "system_screensaver")
+                        && !self.all_displays_selected() {
+                        ("Display · editor draft", "Check the current display layout in Settings.")
+                    } else { self.doctor_display() },
                     (
                         "Firmware",
                         "In Radar setup, select Validate bridge & radar to check live firmware and reports without entering BOOT.",
@@ -2831,9 +3076,9 @@ impl Desktop {
                     (
                         "Login",
                         if self.login {
-                            "Per-user login launch is enabled."
+                            "Simulated login launch is enabled."
                         } else {
-                            "Per-user login launch is disabled."
+                            "Simulated login launch is disabled."
                         },
                     ),
                     (
@@ -2868,7 +3113,7 @@ impl Desktop {
             if self.channel != previous {
                         self.candidate = None;
             }
-            let folder_changed = ui.button("Choose feed manifest.json").clicked() && pick_file(&mut self.notice).is_some_and(|file| {
+            let folder_changed = pick_button(ui, "Choose feed manifest.json", &mut self.notice).is_some_and(|file| {
                 let path = Path::new(&file);
                 if path.file_name() == Some(std::ffi::OsStr::new("manifest.json")) {
                     if let Some(parent) = path.parent() {
@@ -2881,7 +3126,7 @@ impl Desktop {
             });
             ui.label(&self.feed);
             ui.label("Trusted Ed25519 public key");
-            let key_changed = ui.button("Choose trusted public key file").clicked() && pick_file(&mut self.notice).is_some_and(|file| {
+            let key_changed = pick_button(ui, "Choose trusted public key file", &mut self.notice).is_some_and(|file| {
                 let Some(bytes) = native::read(Path::new(&file), 128).ok().flatten() else {
                     self.notice = "Choose a public key file containing 64 hexadecimal characters.".into();
                     return false;
@@ -3163,11 +3408,11 @@ impl Desktop {
                 self.profile
                     .slider(ui, "absence_ms", "Absence delay (ms)", 1000..=3_600_000);
                 self.profile
-                    .slider(ui, "stale_ms", "Heartbeat timeout (ms)", 200..=10000);
+                    .slider(ui, "stale_ms", "Report timeout (ms)", 200..=10000);
                 let max_return = self.profile.number("stale_ms").saturating_sub(1).min(2000);
                 self.profile
                     .slider(ui, "return_ms", "Return debounce (ms)", 0..=max_return);
-                self.profile.slider(ui, "hysteresis", "Hysteresis", 0..=30);
+                self.profile.slider(ui, "hysteresis", "Hold sensitivity", 0..=30);
                 egui::CollapsingHeader::new("Radar thresholds").show(ui, |ui| {
                     muted(
                         ui,
@@ -3221,9 +3466,7 @@ impl Desktop {
                 ui.data_mut(|data| data.insert_temp(saver_status_id, result));
             }
             let saver_status = ui.data(|data| data.get_temp::<String>(saver_status_id));
-            let configured = saver_status.as_ref().is_some_and(|status|
-                status.lines().any(|line| line == "Screen saving enabled: yes") &&
-                status.lines().any(|line| line == "Configured saver path: yes"));
+            let configured = saver_status.as_deref().is_some_and(saver_configured);
             ui.add_enabled_ui(saver.automatic() && configured, |ui| {
                 ui.selectable_value(&mut policy, "system_screensaver".into(), "System Screensaver");
             });
@@ -3295,80 +3538,93 @@ impl Desktop {
                 }
                 muted(ui, "Select the Wayland output names from List displays. Direct power is off by default. Plasma handles OS idle when the protocol, session, or selected outputs cannot be verified.");
             }
-            muted(ui, "Use a direct host USB port for first setup. Recheck when moving to a hub or monitor KVM. An unverified route uses OS idle without shading.");
-            if !self.displays_checked && !self.prefs.overlay.is_empty() {
-                muted(ui, "Display selection retained. Use List displays to check its name and availability.");
-            } else {
-                choose(ui, "overlay-monitor", &mut self.prefs.overlay, &self.display_choices);
-            }
-            if !self.prefs.overlay.is_empty() && ui.button("Clear single display").clicked() {
-                self.prefs.overlay.clear();
-            }
-            if self.input_demo {
-                if ui.button("List displays").clicked() {
-                    self.displays_checked = true;
-                    self.display_choices = vec![("Desk display · simulated".into(), "simulation".into())];
-                }
-                return;
-            }
-            if ui
-                .add_enabled(
-                    platform::live_supported(),
-                    egui::Button::new("List displays"),
-                )
-                .clicked()
-            {
-                self.displays_checked = false;
-                self.display_choices.clear();
-                self.displays.clear();
-                match native::output(native::command(&self.paths.agent).arg("monitors")) {
-                    Ok(out) if out.status.success() => {
-                        let text = std::str::from_utf8(&out.stdout).unwrap_or_default();
-                        self.displays_checked = true;
-                        self.display_choices = if cfg!(windows) {
-                            inputs::monitors(text)
-                        } else { unix_displays(text, cfg!(target_os = "macos")) };
-                        if self.display_choices.is_empty() {
-                            self.displays = "No unambiguous supported outputs found. Check the display connection and session.".into();
-                        }
-                    }
-                    Ok(_) => self.displays = "Display discovery failed. Check the desktop session.".into(),
-                    Err(error) => self.notice = error,
-                }
-            }
-            ui.label("Display group manifest");
+            muted(ui, "Confirm only the simulated USB route here. An unverified route uses OS idle without shading.");
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Choose displays.conf").clicked() {
-                    if let Some(file) = pick_file(&mut self.notice) { self.prefs.groups = file; }
+                if ui.add_enabled(self.input_demo || platform::live_supported(), egui::Button::new("List displays")).clicked() {
+                    if self.input_demo {
+                        self.displays_checked = true;
+                        self.display_choices = vec![("Desk display · simulated".into(), "simulation".into())];
+                    } else {
+                        let profile = self.profile.0.clone();
+                        let result = self.scan_displays().and_then(|_| self.validate_group(&profile));
+                        self.display_feedback(result);
+                    }
                 }
-                if !self.prefs.groups.is_empty() {
-                    ui.label(Path::new(&self.prefs.groups).file_name().unwrap_or_default().to_string_lossy().as_ref());
-                    if ui.button("Clear group").clicked() { self.prefs.groups.clear(); }
+                if self.displays_checked {
+                    let count = self.display_choices.len();
+                    ui.strong(if count == 1 { "1 display found".into() } else { format!("{count} displays found") });
                 }
             });
-            muted(ui, "Choose either a single display or a group manifest. A manifest selects each display explicitly.");
-            if ui
-                .add_enabled(
-                    !self.prefs.groups.is_empty(),
-                    egui::Button::new("Validate group plan"),
-                )
-                .clicked()
-            {
-                let profile = &self.profile.0;
-                match native::with_profile(profile, |file| {
-                    native::output(
-                        native::command(&self.paths.agent)
-                            .arg("display-plan")
-                            .arg(file)
-                            .arg(&self.prefs.groups),
-                    )
-                }) {
-                    Ok(out) => self.displays = String::from_utf8_lossy(&out.stdout).into_owned(),
-                    Err(error) => self.notice = error,
+            if self.prefs.groups.is_empty() {
+                if !self.displays_checked && !self.prefs.overlay.is_empty() {
+                    muted(ui, "Display selection retained. Use List displays to check its name and availability.");
+                } else {
+                    ui.label("Single display");
+                    choose(ui, "overlay-monitor", &mut self.prefs.overlay, &self.display_choices);
+                }
+                if !self.prefs.overlay.is_empty() && ui.button("Clear single display").clicked() {
+                    self.prefs.overlay.clear();
+                }
+            } else {
+                if self.group_ids.is_empty() {
+                    ui.label("Display group · List displays to check coverage");
+                } else {
+                    let count = self.group_ids.len();
+                    ui.label(format!("Display group · {count} {}", if count == 1 { "target" } else { "targets" }));
+                }
+                if ui.button("Clear group").clicked() {
+                    self.prefs.groups.clear();
+                    self.group_ids.clear();
+                    self.displays.clear();
                 }
             }
-            if !self.displays.is_empty() {
-                ui.monospace(&self.displays);
+            if self.input_demo { return; }
+            if cfg!(windows) && self.display_choices.len() > 1 {
+                for (label, _) in &self.display_choices { ui.label(label); }
+                if ui.button("Use all detected displays").clicked() {
+                    self.notice = self.select_all_displays().err().unwrap_or_default();
+                }
+            }
+            if cfg!(windows) && matches!(policy.as_str(), "sleep" | "system_screensaver") {
+                let missing = self.selection_problem(self.selected_ids());
+                let effective = if !self.displays_checked {
+                    "Selection unchecked · List displays to check coverage"
+                } else if !self.prefs.groups.is_empty() && self.group_ids.is_empty() {
+                    "Group unchecked · validate the plan or clear the group"
+                } else if let Some(reason) = missing.as_deref() {
+                    reason
+                } else if !self.all_displays_selected() {
+                    "OS idle · select all active displays"
+                } else if policy == "system_screensaver" && !configured {
+                    "Check Windows screensaver to confirm availability"
+                } else { self.profile.display_policy(&self.prefs, true) };
+                ui.strong(format!("Before save · {effective}"));
+                if self.displays_checked { muted(ui, "Based on the last display check. Saving and starting check again."); }
+            }
+            ui.collapsing("Display identifiers", |ui| {
+                for (label, id) in &self.display_choices { ui.label(label); ui.monospace(id); }
+            });
+            ui.label("Advanced display group");
+            if let Some(file) = display_file(ui, &mut self.notice) {
+                let old = self.prefs.clone();
+                let previous = self.group_ids.clone();
+                self.prefs.groups = file;
+                self.prefs.overlay.clear();
+                let profile = self.profile.0.clone();
+                if let Err(error) = self.validate_group(&profile) {
+                    self.prefs = old;
+                    self.group_ids = previous;
+                    self.notice = error;
+                } else { self.display_feedback(Ok(())); }
+            }
+            if !self.prefs.groups.is_empty() {
+                ui.label(Path::new(&self.prefs.groups).file_name().unwrap_or_default().to_string_lossy().as_ref());
+                if ui.button("Validate group plan").clicked() {
+                    let profile = self.profile.0.clone();
+                    let result = self.scan_displays().and_then(|_| self.validate_group(&profile));
+                    self.display_feedback(result);
+                }
+                if !self.displays.is_empty() { ui.monospace(&self.displays); }
             }
         });
         card(ui, |ui| {
@@ -3435,6 +3691,7 @@ impl Desktop {
                     self.navigate(Page::Monitors);
                 }
                 muted(ui, "Leave an entry empty to disable it. Use combinations such as Ctrl+Alt+F9. Save settings to register shortcuts.");
+                let before = (!self.notice.is_empty()).then(|| self.shortcut_draft.clone());
                 for (index, (key, label)) in shortcuts::FEATURES.iter().enumerate() {
                     if !shortcuts::supported(index) {
                         continue;
@@ -3443,6 +3700,14 @@ impl Desktop {
                         ui.label(*label);
                         self.recorder.capture(ui, key, self.shortcut_draft.entry((*key).into()).or_default());
                     });
+                }
+                if let Some(previous) = before.filter(|keys| keys != &self.shortcut_draft) {
+                    // Only update an error produced by this draft. Registration and save errors stay visible.
+                    let validate = |keys| shortcuts::validate(&inputs::bindings(keys, &self.input_targets));
+                    if validate(&previous).err().as_deref() == Some(self.notice.as_str()) {
+                        self.notice = validate(&self.shortcut_draft).err().unwrap_or_default();
+                        ui.ctx().request_repaint();
+                    }
                 }
             } else {
                 muted(ui, "Global shortcuts are available on Windows and macOS.");
@@ -3474,23 +3739,23 @@ impl Desktop {
             } else if platform::SUPPORTED {
                 ui.checkbox(
                     &mut self.prefs.start_at_login,
-                    "Start monitoring on login launch",
+                    "Start monitoring on a virtual login launch",
                 );
                 let label = if self.login {
-                    "Disable launch at login"
+                    "Disable simulated login launch"
                 } else {
-                    "Enable launch at login"
+                    "Enable simulated login launch"
                 };
                 if ui.button(label).clicked() {
                     match platform::login(!self.login, &self.executable) {
                         Ok(()) => {
                             self.login = !self.login;
-                            self.notice = "Per-user login preference changed.".into();
+                            self.notice = "Virtual login preference changed. Windows startup is unchanged.".into();
                         }
                         Err(error) => self.notice = error,
                     }
                 }
-                muted(ui, "Login launch starts in your signed-in desktop session.");
+                muted(ui, "Virtual workstation only. This preference does not register a Windows startup entry.");
             } else {
                 muted(
                     ui,
@@ -3538,11 +3803,49 @@ impl Desktop {
         }
     }
 
+    fn display_feedback(&mut self, result: Result<(), String>) {
+        if let Err(error) = result {
+            self.notice = error;
+        } else if shortcuts::validate(&inputs::bindings(&self.shortcut_draft, &self.input_targets))
+            .err().as_deref() != Some(self.notice.as_str()) {
+            self.notice.clear();
+        }
+    }
+
+    fn reconcile_display_notice(&mut self) {
+        let prefix = "Settings not saved. ";
+        let rejected = self.notice.strip_prefix(prefix);
+        if !rejected.unwrap_or(&self.notice).starts_with(MISSING_DISPLAY) || !self.displays_checked {
+            return;
+        }
+        let problem = self.selection_problem(self.selected_ids());
+        if !matches!(self.profile.value("away_action"), "sleep" | "system_screensaver") || problem.is_none() {
+            self.notice.clear();
+        } else if let Some(reason) = problem {
+            self.notice = if rejected.is_some() { format!("{prefix}{reason}") } else { reason };
+        }
+    }
+
+    fn save_feedback(&self) -> bool {
+        matches!(self.notice.as_str(), "Radar settings saved." | "Profile saved on this computer."
+            | "Saved in temporary simulation only. Shortcuts are not registered.")
+    }
+
     fn navigate(&mut self, page: Page) {
         if self.page != page {
+            if self.save_feedback() { self.notice.clear(); }
+            self.show_verdict = false;
             self.shade_demo = false;
             self.sim_preview = None;
             self.tuning.stop();
+            // Opening Tune before Settings can leave an untouched editor on the old wake route.
+            if page == Page::Tune && !self.tuning.based_on(self.profile_source.as_deref())
+                && !self.tuning.dirty() && !self.tuning.setup.candidate_in_draft
+                && self.tuning.validation.frozen.is_none() && self.tuning.validation.review.is_none()
+                && self.tuning.validation.learned_review.is_none()
+                && (0..4).all(|i| self.tuning.setup.count(i) == 0) {
+                self.tuning = Tuning::default();
+            }
             self.preview.clear();
             self.recorder.cancel();
             self.playing = None;
@@ -3970,6 +4273,18 @@ pub(crate) fn run_window(
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     // Winit supplies a valid MSG pointer for this callback only.
                     let Some(message) = (unsafe { message.cast::<MSG>().as_ref() }) else { return false; };
+                    if message.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE {
+                        if let Some(state) = hook_slot.try_borrow().ok().and_then(|slot| slot.upgrade()) {
+                            if state.route.owns_window(message.hwnd) {
+                                state.run(|app| {
+                                    app.display_view = None;
+                                    app.displays_checked = false;
+                                    state.ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                });
+                            }
+                        }
+                        return false;
+                    }
                     if message.message != platform::TRAY_QUEUE_MESSAGE { return false; }
                     let Some(state) = hook_slot.try_borrow().ok().and_then(|slot| slot.upgrade()) else { return false; };
                     if !state.route.owns_window(message.hwnd) { return false; }
@@ -4105,14 +4420,16 @@ impl eframe::App for Desktop {
                             if cfg!(target_os = "linux") {
                                 "No eligible USB camera found. Reconnect it and check that KDE recognizes its video device.".into()
                             } else {
-                                "No cameras found. Check the camera connection, shutter and system privacy settings.".into()
+                                "No virtual camera found. Check Camera in Virtual workstation, then choose Find cameras.".into()
                             }
                         } else if !self.profile.value("camera_device").is_empty()
                             && !self.cameras.iter().any(|(id, _)| id == self.profile.value("camera_device"))
                         {
-                            "The saved camera is missing. Reconnect it or explicitly select and test a camera.".into()
+                            "The saved virtual camera is missing. Check Camera in Virtual workstation or select another camera.".into()
+                        } else if self.profile.value("camera_device").is_empty() {
+                            CAMERA_CHOICE.into()
                         } else {
-                            "Choose a camera, check camera permissions, and test it.".into()
+                            "Camera selected. Choose Test camera to check it.".into()
                         }
                     }
                 };
@@ -4194,8 +4511,19 @@ impl eframe::App for Desktop {
             self.recorder.cancel();
         }
         let view = self.sync_view(ctx);
+        self.refresh_display_view(view.focused && !view.hidden && !view.minimized && !view.closing);
         if self.page != Page::Tune || !view.focused || view.hidden || view.minimized || view.closing {
-            if self.sim_preview.take().is_some() || self.tuning.has_live() || self.tuning.validation.active() { self.tuning.stop(); }
+            if self.sim_preview.take().is_some() || self.tuning.has_live() || self.tuning.validation.active() {
+                let verifying = self.tuning.validation.active();
+                self.tuning.stop();
+                if self.page == Page::Tune {
+                    self.notice = if verifying {
+                        "Tune lost focus. Verification stopped. Reconnect preview and start a new verification."
+                    } else {
+                        "Tune lost focus. Preview disconnected. Completed captures are retained. Reconnect to continue or repeat all four for learned tuning."
+                    }.into();
+                }
+            }
         }
         if view.hidden || view.minimized {
             return;
@@ -4242,7 +4570,17 @@ impl Desktop {
             });
         }
         self.navigation(ctx, ctx.input(|input| input.screen_rect().width() < 760.));
-        if self.settings_changed() && matches!(self.notice.as_str(), "Profile saved on this computer." | "Saved in temporary simulation only. Shortcuts are not registered.") {
+        // Resolve the recorder before choosing the scroll area that owns the verdict.
+        if self.page == Page::Tune && self.tuning.validation.active() {
+            self.tuning.validation.poll(&self.paths.agent, self.tuning.baseline.as_ref());
+            self.show_verdict = !self.tuning.validation.active();
+        }
+        if self.notice == RESUME_WAIT && observation.link == Link::Tracking && observation.frame.is_some() {
+            self.notice.clear();
+        }
+        self.reconcile_display_notice();
+        if self.save_feedback() && (self.settings_changed()
+            || (self.notice == "Radar settings saved." && self.tuning.dirty())) {
             self.notice.clear();
         }
         if !self.notice.is_empty() {
@@ -4260,9 +4598,21 @@ impl Desktop {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(visual_palette(&ctx.style().visuals).back).inner_margin(22))
             .show(ctx, |ui| {
-                if self.page == Page::Tune { self.tuning_readout(ui, now); }
+                if self.page == Page::Tune && self.tuning.validation.active() {
+                    // A retry can collapse a long review. Keep recording independent of the editor's scroll offset.
+                    egui::ScrollArea::vertical().id_salt("verification-session").show(ui, |ui| {
+                        self.tuning_validation(ui, ctx);
+                    });
+                    return;
+                }
+                if self.page == Page::Tune {
+                    let height = (ui.available_height() * 0.40).min(218.);
+                    egui::ScrollArea::vertical().id_salt(("tuning-readout", self.tuning.validation.learned_review.is_some(), self.tuning.posture_preview.active())).max_height(height)
+                        .auto_shrink([false, false]).show(ui, |ui| self.tuning_readout(ui, now));
+                }
                 egui::ScrollArea::vertical()
                     .id_salt(self.page.label())
+                    .animated(!self.show_verdict)
                     .show(ui, |ui| match self.page {
                         Page::Live => self.overview(ui, ctx, active, observation),
                         Page::Tune => self.tune(ui, ctx),
@@ -4605,8 +4955,8 @@ mod profile_tests {
         app.profile.set("still", "0,0,37,40,0,0,0,0,0");
         app.profile.set("camera_master", "true");
         ui.click(&mut app, "Save settings");
-        for field in ["Remove it in Tune", "Absence delay", "Return debounce", "Heartbeat timeout",
-                      "Hysteresis", "Motion gate thresholds", "Still gate thresholds"] {
+        for field in ["Remove it in Tune", "Absence delay", "Return debounce", "Report timeout",
+                      "Hold sensitivity", "Motion gate thresholds", "Still gate thresholds"] {
             assert!(app.notice.contains(field), "missing {field}: {}", app.notice);
         }
         assert_eq!(persisted(), saved);
@@ -4881,6 +5231,9 @@ mod profile_tests {
         click_control(&ctx, "Fit and compare posture bands", |ui, _| app.posture_preview_card(ui));
         assert!(app.tuning.posture_preview.active());
         assert_eq!(app.tuning.posture_preview.separated_pairs, 63);
+        let mut view=Workspace {ctx:ctx.clone(),size:egui::vec2(480.,450.),time:0.};
+        app.page=Page::Tune;
+        assert!(view.visible(&mut app,"Posture fit ready"));
         assert!(!app.tuning.dirty() && !app.tuning.setup.candidate_in_draft);
         assert!(app.tuning.validation.frozen.is_none() && !app.tuning.validation.accepted);
         assert!(app.live.is_none() && app.camera_task.is_none() && !app.paths.profile.exists());
@@ -4888,8 +5241,50 @@ mod profile_tests {
         app.tuning.posture_preview.push(anchor + Duration::from_secs(60), [0; 18], &draft).unwrap();
         click_control(&ctx, "Fit and compare posture bands", |ui, _| app.posture_preview_card(ui));
         assert!(!app.tuning.posture_preview.active());
-        assert!(app.tuning.posture_preview.note.unwrap().contains("stream changed"));
+        assert!(app.tuning.posture_preview.note.is_none(), "Fit ran on old captures");
+        let mut ui = Workspace { ctx: ctx.clone(), size: egui::vec2(1060.,4900.), time: 0. };
+        app.page = Page::Tune;
+        assert!(ui.visible(&mut app, "Recapture all four"));
+        assert!(ui.visible(&mut app, "Cancel draft discards all posture samples"));
+        for label in ["Sit normally", "Lean back", "Step away", "Return to your seat"] {
+            assert!(ui.visible(&mut app, &format!("{label} · 16 reports · previous session")), "{label}");
+        }
+        let start = anchor + Duration::from_secs(70);
+        app.tuning.start_capture(0, start);
+        app.tuning.setup.cancel();
+        assert!(ui.visible(&mut app, "Sit normally · 16 reports · previous session"));
+        app.tuning.start_capture(0, start);
+        for frame in 0..16 {
+            let at = start + crate::calibration::PREPARE + Duration::from_millis(350 * frame);
+            let row = app.tuning.posture_preview.push(at, [30;18], &draft).unwrap();
+            app.tuning.setup.receive(at, crate::calibration::Energy([30;18]), Some(row));
+        }
+        app.tuning.setup.finish_continuous(start + crate::calibration::PREPARE + crate::calibration::CAPTURE);
+        assert!(!ui.visible(&mut app, "Sit normally · 16 reports · previous session"));
+        assert!(ui.visible(&mut app, "Lean back · 16 reports · previous session"));
+        assert!(ui.visible(&mut app, "Recapture all four"));
+        assert!(!app.tuning.validation.accepted);
         assert!(!app.tuning.dirty() && !app.paths.profile.exists());
+    }
+
+    #[test]
+    fn r4c_camera_selection_feedback() {
+        for notice in ["Choose a virtual camera, then select Test camera.", "Settings not saved. Write failed."] {
+            let tmp = tempfile::tempdir().unwrap();
+            let paths = Paths::new(tmp.path().join("absent"), tmp.path().join("profile"), true);
+            let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(1060.,4200.), time: 0. };
+            let mut app = Desktop::new(&ui.ctx, paths, PathBuf::new(), true, false);
+            app.page = Page::Settings;
+            app.cameras = vec![("0".repeat(64), "USB Webcam HD".into())];
+            app.notice = notice.into();
+            ui.click(&mut app, "Select a camera");
+            ui.click(&mut app, "USB Webcam HD");
+            assert_eq!(app.profile.value("camera_device"), "0".repeat(64));
+            assert_eq!(app.notice, if notice == "Choose a virtual camera, then select Test camera." { "" } else { notice });
+            assert!(!ui.visible(&mut app,"Select a camera from the list."));
+            assert!(!ui.visible(&mut app,"Open camera privacy settings"));
+            assert!(app.camera_task.is_none());
+        }
     }
 
     #[test]
@@ -4911,6 +5306,10 @@ mod profile_tests {
         click_control(&ctx, "Close setup", |ui, ctx| app.devices(ui, ctx));
         click_control(&ctx, "Find cameras", |ui, ctx| app.camera_settings(ui, ctx));
         assert_eq!(app.cameras.len(), 1);
+        let mut ui = Workspace { ctx: ctx.clone(), size: egui::vec2(1060.,4200.), time: 0. };
+        app.page = Page::Settings;
+        assert!(ui.visible(&mut app, "Select a camera from the list."));
+        assert!(!ui.visible(&mut app, "Choose Find cameras"));
         app.profile.set("camera_device", app.cameras[0].0.clone());
         click_control(&ctx, "Test camera", |ui, ctx| app.camera_settings(ui, ctx));
         assert!(app.notice.contains("Simulation"));
@@ -4991,10 +5390,15 @@ mod profile_tests {
                 visible
             };
             draw(&mut app, 0, None);
+            app.notice = "Presence monitoring resumed. Waiting for fresh radar data.".into();
             let fresh = draw(&mut app, 100, None);
+            assert!(app.notice.is_empty(), "fresh frame left waiting footer");
             assert!(fresh.iter().any(|(s, _)| s.contains("fresh · 100 ms ago")), "{fresh:?}");
             assert!(fresh.iter().any(|(s, _)| s.contains("Evidence: motion gate")));
+            app.notice = RESUME_WAIT.into();
             let stale = draw(&mut app, 400, None);
+            assert_eq!(app.notice, RESUME_WAIT);
+            app.notice.clear();
             assert!(stale.iter().any(|(s, _)| s == "Signal lost"));
             assert!(!stale.iter().any(|(s, _)| s.contains("Evidence: motion gate")));
             let (_, pos) = stale.iter().find(|(label, _)| label == "Tune").unwrap();
@@ -5072,6 +5476,8 @@ mod profile_tests {
             out.shapes.iter().filter_map(|shape| {
                 let egui::Shape::Text(text) = &shape.shape else { return None };
                 let point = text.pos + egui::vec2(5., text.galley.size().y.min(16.) / 2.);
+                if text.galley.text().len() == 1 && text.galley.text().as_bytes()[0].is_ascii_digit()
+                    && !shape.clip_rect.contains_rect(text.visual_bounding_rect()) { return None; }
                 shape.clip_rect.contains(point).then(|| (text.galley.text().to_owned(), point))
             }).collect()
         }
@@ -5141,7 +5547,7 @@ mod profile_tests {
             ui.scroll(&mut app, -1200.);
             ui.click(&mut app, "Reflash current firmware");
             assert!(!app.wizard.busy());
-            ui.click(&mut app, "I confirm a same-version recovery write to this board. The radar is disconnected and USB is secure.");
+            ui.click(&mut app, "I confirm a same-version recovery write to this virtual board only.");
             app.wizard.assert_recovery_armed();
             // Reset is hidden in demo. Exercise only the local reset in an empty
             // temporary profile, with no runtime, native agent or setup job.
@@ -5160,6 +5566,500 @@ mod profile_tests {
         }
     }
 
+
+    #[cfg(windows)]
+    #[cfg(windows)]
+    #[test]
+    fn closure3_duplicate_shortcut_clears_only_when_resolved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join("absent"), tmp.path().join("profile"), true);
+        let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(1060., 4200.), time: 0. };
+        let mut app = Desktop::new(&ui.ctx, paths.clone(), PathBuf::new(), true, false);
+        app.page = Page::Settings;
+        app.input_demo = false;
+        app.prefs.overlay = "Studio".into();
+        app.saved_prefs = app.prefs.clone();
+        app.profile_source = Some(app.profile.0.clone());
+        app.display_choices = vec![("Studio 39".into(), "Studio".into())];
+        app.displays_checked = true;
+        for key in ["pause", "keep_awake_display"] {
+            app.shortcut_draft.insert(key.into(), "Ctrl+Alt+K".into());
+        }
+        let mut prefs = app.prefs.clone();
+        prefs.shortcuts = app.shortcut_draft.clone();
+        let keys = inputs::bindings(&prefs.shortcuts, &app.input_targets);
+        let duplicate = "Toggle keep display awake conflicts with Pause / resume presence monitoring.";
+        assert_eq!(shortcuts::validate(&keys).unwrap_err(), duplicate);
+        let error = save_settings(&paths, &app.profile.0.clone(), None, &prefs, |_, _| Ok(()), |restore| {
+            assert!(!restore);
+            assert!(!app.replace_shortcuts(keys.clone(), app.input_epoch, &ui.ctx));
+            Err(app.notice.clone())
+        }).unwrap_err();
+        assert_eq!(error, duplicate);
+        assert!(ui.visible(&mut app, duplicate));
+        if let Some(agent) = std::env::var_os("R4_HELPER") {
+            app.paths.agent = agent.into();
+            assert_eq!(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(std::fs::read(&app.paths.agent).unwrap())),option_env!("LAB_AGENT_SHA").unwrap());
+            ui.click(&mut app, "List displays");
+            assert!(app.displays_checked && !app.display_choices.is_empty(), "{}",app.notice);
+            assert!(ui.visible(&mut app, duplicate), "List displays dropped the conflict");
+        }
+        ui.click(&mut app, "Clear single display");
+        assert!(app.prefs.overlay.is_empty());
+        assert!(ui.visible(&mut app, duplicate));
+        app.prefs.overlay = "Studio".into();
+        assert!(ui.visible(&mut app, duplicate));
+        ui.click(&mut app, "Clear");
+        assert_eq!(app.shortcut_draft["pause"], "");
+        assert_eq!(app.shortcut_draft["keep_awake_display"], "Ctrl+Alt+K");
+        assert!(app.settings_changed());
+        assert!(!ui.visible(&mut app, duplicate), "resolved duplicate survived clearing Pause");
+        ui.click(&mut app, "Clear");
+        assert!(!app.settings_changed());
+        assert!(app.notice.is_empty());
+        for warning in ["Settings not saved. Write failed.", "Toggle keep display awake: shortcut is already occupied."] {
+            app.shortcut_draft.insert("pause".into(), "Ctrl+Alt+K".into());
+            app.notice = warning.into();
+            ui.click(&mut app, "Clear");
+            assert_eq!(app.notice, warning);
+        }
+        assert!(app.active_keys.is_empty() && app.registered_keys.is_none());
+        assert!(!paths.prefs.exists() && !paths.profile.exists());
+    }
+
+    #[test]
+    fn closure2_missing_save_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join("absent"), tmp.path().join("profile"), true);
+        let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(1060., 2900.), time: 0. };
+        let mut app = Desktop::new(&ui.ctx, paths, PathBuf::new(), true, false);
+        app.input_demo = false;
+        app.page = Page::Settings;
+        app.profile.set("away_action", "system_screensaver");
+        app.prefs.groups = "Dual.groups".into();
+        app.group_ids = vec!["A".into(), "B".into()];
+        app.display_choices = vec![("Studio 39".into(), "A".into())];
+        app.display_names.insert("b".into(), "Office 27".into());
+        app.displays_checked = true;
+        let reason = app.selection_problem(app.selected_ids()).unwrap();
+        app.notice = format!("Settings not saved. {reason}");
+        app.navigate(Page::Live);
+        app.navigate(Page::Settings);
+        ui.draw(&mut app, vec![]);
+        assert!(app.notice.contains("Office 27"));
+        ui.click(&mut app, "Clear group");
+        app.prefs.overlay = "A".into();
+        ui.draw(&mut app, vec![]);
+        assert!(app.all_displays_selected());
+        assert!(app.notice.is_empty(), "{}", app.notice);
+        assert!(!reason.contains('→'));
+        assert!(reason.contains("OS idle"), "{reason}");
+        app.prefs.overlay.clear();
+        app.prefs.groups = "Dual.groups".into();
+        app.group_ids = vec!["A".into(), "B".into()];
+        app.notice = format!("Settings not saved. {reason}");
+        app.display_choices.push(("Office 27".into(), "B".into()));
+        ui.draw(&mut app, vec![]);
+        assert!(app.notice.is_empty(), "reconnected screen");
+        for error in ["Settings not saved. The screensaver is unavailable.", "Settings not saved. Write failed."] {
+            app.notice = error.into();
+            ui.draw(&mut app, vec![]);
+            assert_eq!(app.notice, error);
+        }
+    }
+
+    #[test]
+    #[ignore = "use a copied test binary in an isolated scratch Station"]
+    fn r5_tray_delivery() {
+        assert_eq!(crate::lab::root(),Path::new(&std::env::var_os("R5_PRIVATE_STATION").unwrap()));
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join("absent"),tmp.path().join("profile"),true);
+        let ctx = egui::Context::default();
+        let mut app = Desktop::new(&ctx,paths,PathBuf::new(),true,false);
+        platform::Tray::bind(&ctx,app.action_tx.clone(),app.window_route.clone());
+        app.tray=Some(platform::Tray::open().unwrap());
+        for i in 0..6 {
+            app.hidden=i%2==0;
+            app.closing=false;
+            crate::lab::set("menu",&format!("{i} pressense.quit"));
+            for _ in 0..100 {
+                std::thread::sleep(Duration::from_millis(10));
+                app.drain_tray(&ctx,false);
+                if app.closing { break; }
+            }
+            assert!(app.closing,"Quit was lost on trial {i}");
+        }
+    }
+
+    #[test]
+    fn r5c2_overview_focus() {
+        for width in [420., 960.] {
+            let tmp = tempfile::tempdir().unwrap();
+            let ctx = egui::Context::default();
+            let paths = Paths::new(tmp.path().join("absent"), tmp.path().join("profile"), true);
+            let mut app = Desktop::new(&ctx, paths, PathBuf::new(), true, false);
+            let draw = |app: &mut Desktop, view, link| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 960.))),
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.overview(ui, ctx, view, Observation { link, ..Default::default() });
+                    });
+                });
+                output.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                }).collect::<Vec<_>>().join("\n")
+            };
+            let cold = draw(&mut app, false, Link::default());
+            assert!(cold.contains("None") && cold.contains("Inactive"), "{cold}");
+            app.replay = Some(Replay { timeline: vec![], start: Instant::now(), cursor: 0,
+                sensor: Sensor::default(), stale: replay_timeout(false) });
+            let hidden = draw(&mut app, false, Link::default());
+            assert!(hidden.contains("Telemetry hidden") && hidden.matches("Hidden while unfocused").count() == 3, "{hidden}");
+            assert!(!hidden.contains("None") && !hidden.contains("List displays") && !hidden.contains("Simulation"));
+            let active = draw(&mut app, true, Link::Tracking);
+            assert!(active.contains("Synthetic replay") && active.contains("Simulation"), "{active}");
+            assert!(!active.contains("Hidden while unfocused"));
+        }
+    }
+
+    #[test]
+    fn r5c_tune_before_settings() {
+        let tmp=tempfile::tempdir().unwrap();
+        let mut ui=Workspace {ctx:Default::default(),size:egui::vec2(1060.,760.),time:0.};
+        let paths=Paths::new(tmp.path().join("absent"),tmp.path().join("profile"),true);
+        let mut app=Desktop::new(&ui.ctx,paths,PathBuf::new(),true,false);
+        app.navigate(Page::Tune);
+        ui.draw(&mut app,vec![]);
+        assert!(app.tuning.based_on(None) && app.tuning.draft.is_some());
+        if cfg!(windows) {assert!(app.learned_route_issue("COM42").unwrap().contains("Saved route: none"));}
+        app.navigate(Page::Settings);
+        app.prefs.port="COM42".into();
+        app.profile.set("wake_route_port","COM42");
+        app.profile.set("away_action","sleep");
+        let saved=app.profile.0.clone();
+        save_settings(&app.paths,&saved,None,&app.prefs,|_,_|Ok(()),|_|Ok(())).unwrap();
+        app.profile_source=Some(saved.clone());
+        app.saved_prefs=app.prefs.clone();
+        app.navigate(Page::Tune);
+        ui.draw(&mut app,vec![]);
+        assert!(app.tuning.based_on(Some(&saved)), "Tune still uses the pre-save profile without COM42");
+        assert!(app.learned_route_issue("COM42").is_none());
+        assert!(!app.tuning.validation.accepted && !app.tuning.validation.learned_confirmed());
+        let edited=app.tuning.draft.as_mut().unwrap();
+        edited.absence=12345;
+        app.navigate(Page::Settings);
+        app.profile.set("wake_route_port","COM43");
+        let changed=app.profile.0.clone();
+        save_settings(&app.paths,&changed,Some(&saved),&app.prefs,|_,_|Ok(()),|_|Ok(())).unwrap();
+        app.profile_source=Some(changed.clone());
+        app.navigate(Page::Tune);
+        ui.draw(&mut app,vec![]);
+        assert_eq!(app.tuning.draft.as_ref().unwrap().absence,12345);
+        assert!(!app.tuning.based_on(Some(&changed)));
+        assert!(app.learned_route_issue("COM42").unwrap().contains("Cancel draft"));
+        assert!(!app.tuning.validation.learned_confirmed());
+        app.tuning.load(&app.paths).unwrap();
+        assert!(app.learned_route_issue("COM43").is_none());
+        if cfg!(windows) {
+            let mismatch = app.learned_route_issue("COM42").unwrap();
+            assert!(mismatch.contains("COM42") && mismatch.contains("COM43"));
+        }
+        app.profile.set("wake_route_port","COM42");
+        assert!(app.learned_route_issue("COM42").unwrap().contains("unsaved"));
+        app.tuning.start_capture(0,Instant::now());
+        app.tuning.setup.cancel();
+        let start=Instant::now();
+        app.tuning.start_capture(0,start);
+        for i in 0..30 {
+            app.tuning.setup.sample(start+crate::calibration::PREPARE+Duration::from_millis(200*i),crate::calibration::Energy([30;18]));
+        }
+        app.tuning.setup.finish_continuous(start+Duration::from_secs(10));
+        app.navigate(Page::Settings);
+        save_settings(&app.paths,&saved,Some(&changed),&app.prefs,|_,_|Ok(()),|_|Ok(())).unwrap();
+        app.profile_source=Some(saved.clone());
+        app.navigate(Page::Tune);
+        ui.draw(&mut app,vec![]);
+        assert_eq!(app.tuning.setup.count(0),30);
+        assert!(app.learned_route_issue("COM42").unwrap().contains("Settings changed"));
+        assert!(!app.tuning.validation.learned_confirmed());
+    }
+
+    #[test]
+    fn r5c_packaged_wake_predicate() {
+        let agent=PathBuf::from(std::env::var_os("R4_HELPER").unwrap());
+        assert_eq!(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(std::fs::read(&agent).unwrap())),option_env!("LAB_AGENT_SHA").unwrap());
+        let groups=agent.parent().unwrap().parent().unwrap().join("Station/Files/Dual.groups");
+        let selection=native::LearnedDisplayRoute::Groups(groups.to_string_lossy().into_owned()).capture().unwrap();
+        let (model,_,draft)=crate::posture_holdout::tests::learned_profile_fixture();
+        let source=crate::validation::Source {port:"COM42".into(),verified:Some(("esp32s3".into(),"0.2.0-alpha.13".into()))};
+        for (route,port,expected) in [("","COM42",false),("COM42","COM42",true),("COM43","COM42",false),("COM42","COM43",false),("COM43","COM43",false)] {
+            let mut profile=Profile(DEFAULT_PROFILE.into());
+            profile.set("wake_route_port",route);
+            profile.set("away_action","sleep");
+            let candidate=model.write_profile(&profile.0,&draft,None,&source).unwrap();
+            let result=native::with_profile(&candidate,|file|native::learned_capability(&agent,file,port,&selection));
+            println!("model COM42 saved {route:?} selected {port} {result:?}");
+            assert_eq!(result.is_ok(),expected);
+            if !expected { let err=result.unwrap_err(); assert!(err.contains("wake route") && err.contains(port)); }
+        }
+    }
+
+    #[test]
+    fn r5_holdout_summary() {
+        for (width,height) in [(1060.,760.),(813.,641.),(480.,450.)] {
+            for passed in [true,false] {
+                let tmp = tempfile::tempdir().unwrap();
+                let paths = Paths::new(tmp.path().join("absent"), tmp.path().join("profile"), true);
+                let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(width,height), time: 0. };
+                let mut app = Desktop::new(&ui.ctx, paths, PathBuf::new(), true, false);
+                app.input_demo = false;
+                app.page = Page::Tune;
+                app.tuning.load(&app.paths).unwrap();
+                let (model,mut score,draft) = crate::posture_holdout::tests::learned_profile_fixture();
+                if !passed {score.returned.matching_ms=0;score.return_delay_ms=None;}
+                app.prefs.port="COM42".into();
+                app.wizard.fixture_verified_source("COM42","esp32s3","0.2.0-alpha.13");
+                let source=app.wizard.source("COM42");
+                app.tuning.draft=Some(draft.clone());
+                app.tuning.validation=crate::validation::Validation::fixture_learned_review(model,score,draft.clone(),source.clone(),false);
+                let title=if passed {"Learned holdout passed"} else {"Learned holdout did not pass"};
+                ui.draw(&mut app,vec![]);
+                assert!(ui.visible(&mut app,title),"{width}");
+                assert!(ui.visible(&mut app,"Preview stopped after verification"));
+                assert!(!ui.visible(&mut app,"Saved · Unknown"));
+                assert!(!app.tuning.validation.can_confirm_learned(&draft,&source));
+                ui.scroll(&mut app,-900.);
+                assert!(ui.visible(&mut app,title));
+                app.tuning.draft.as_mut().unwrap().hysteresis+=1;
+                assert!(!ui.visible(&mut app,title));
+                assert!(!app.tuning.validation.accepted);
+            }
+        }
+    }
+
+    #[test]
+    fn r5_display_count() {
+        for width in [480.,813.,1060.] {
+            let tmp = tempfile::tempdir().unwrap();
+            let paths = Paths::new(tmp.path().join("absent"), tmp.path().join("profile"), true);
+            let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(width,4200.), time: 0. };
+            let mut app = Desktop::new(&ui.ctx, paths, PathBuf::new(), true, false);
+            app.page=Page::Settings;
+            ui.click(&mut app,"List displays");
+            let items=ui.draw(&mut app,vec![]);
+            let y=|label:&str| items.iter().find(|(s,_)|s==label).unwrap_or_else(||panic!("missing {label}")).1.y;
+            assert!((y("1 display found")-y("List displays")).abs()<10.);
+            app.display_choices.push(("Office".into(),"office".into()));
+            assert!(ui.visible(&mut app,"2 displays found"));
+            app.displays_checked=false;
+            assert!(!ui.visible(&mut app,"2 displays found"));
+        }
+    }
+
+    #[test]
+    fn r4c_discard_row_layout() {
+        for (width,height) in [(1060.,760.),(813.,641.),(480.,450.)] {
+            for locked in [false,true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let paths = Paths::new(tmp.path().join("absent"), tmp.path().join("profile"), true);
+                let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(width,height), time: 0. };
+                let mut app = Desktop::new(&ui.ctx, paths, PathBuf::new(), true, false);
+                app.input_demo = false;
+                app.page = Page::Tune;
+                app.tuning.load(&app.paths).unwrap();
+                let start = Instant::now();
+                app.tuning.start_capture(0,start);
+                for i in 0..30 {
+                    app.tuning.setup.sample(start+crate::calibration::PREPARE+Duration::from_millis(200*i),crate::calibration::Energy([30;18]));
+                }
+                app.tuning.setup.finish_continuous(start+Duration::from_secs(10));
+                assert_eq!(app.tuning.setup.count(0),30);
+                app.tuning.setup.candidate_in_draft = locked;
+                let mut found = false;
+                for _ in 0..220 {
+                    ui.scroll(&mut app, if width < 760. { -15. } else { -90. });
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO,ui.size)),
+                        time: Some(ui.time+0.01), ..Default::default()
+                    };
+                    let out = ui.ctx.run(input, |ctx| app.draw_workspace(ctx, Instant::now(), false, Observation::default()));
+                    let bounds = |label: &str| out.shapes.iter().find_map(|shape| {
+                        let egui::Shape::Text(t) = &shape.shape else {return None;};
+                        let rect = t.visual_bounding_rect();
+                        (t.galley.text()==label && shape.clip_rect.contains_rect(rect)).then_some(rect)
+                    });
+                    if let (Some(reset),Some(warning),Some(cancel)) = (
+                        bounds("Reset draft to defaults"),
+                        bounds("Cancel draft discards all posture samples and verification results."),
+                        bounds("Cancel draft")) {
+                        println!("{width}x{height} locked={locked} reset={reset:?} warning={warning:?} cancel={cancel:?}");
+                        assert!(reset.bottom()<warning.top() && warning.bottom()<cancel.top());
+                        assert!((warning.left()-cancel.left()).abs()<14.);
+                        found = true;
+                        break;
+                    }
+                }
+                assert!(found, "discard section not fully visible at {width}x{height}");
+                assert!(!app.tuning.validation.accepted);
+                ui.click(&mut app,"Cancel draft");
+                assert_eq!(app.tuning.setup.count(0),0);
+                assert!(!app.tuning.validation.accepted);
+                assert!(!app.paths.profile.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn closure2_chart_and_capture() {
+        for h in [641., 610.] {
+            let tmp = tempfile::tempdir().unwrap();
+            let paths = Paths::new(tmp.path().join("absent"), tmp.path().join("profile"), true);
+            let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(813.,h), time: 0. };
+            let mut app = Desktop::new(&ui.ctx, paths, PathBuf::new(), true, false);
+            app.input_demo = false;
+            app.page = Page::Tune;
+            app.prefs.port = "COM42".into();
+            app.sim_preview = Some(Instant::now());
+            app.tuning.fixture_view = true;
+            let mut draft = Draft::load(DEFAULT_PROFILE);
+            draft.motion = [20;9]; draft.still = [0;9]; draft.absence = 1000;
+            app.tuning.baseline = Some(draft.clone());
+            app.tuning.draft = Some(draft.clone());
+            ui.draw(&mut app, vec![]);
+            let start = |labels: &[(String,egui::Pos2)]| labels.iter().find(|(s,_)| s=="Start capture").expect("capture visible").1;
+            let target = start(&ui.draw(&mut app, vec![]));
+            let now = Instant::now();
+            for (ms, energy) in [(0,40),(100,0),(400,0)] {
+                let frame = crate::telemetry::Frame { presence:Presence::Unknown, gate:None, display_ok:true,
+                    motion:[energy;9], still:[0;9] };
+                app.tuning.frame = Some(frame);
+                let stamp = now - Duration::from_millis(400-ms);
+                app.tuning.comparison.saved.update(&draft, Some((stamp,frame)), stamp);
+                app.tuning.comparison.draft.update(&draft, Some((stamp,frame)), stamp);
+                let labels = ui.draw(&mut app,vec![]);
+                assert_eq!(target, start(&labels));
+                if ms != 0 { assert!(labels.iter().any(|(s,_)|s.contains("Absence delay ·"))); }
+                for i in 0..9 { assert!(labels.iter().any(|(s,p)|s==&i.to_string() && p.y < target.y),"axis {i} missing at {h} ms {ms}"); }
+                println!("813x{h} ms {ms} capture {target:?} axis {:?}",labels.iter().find(|(s,_)|s=="8").unwrap().1);
+            }
+        }
+    }
+
+    #[test]
+    fn closure2_verdict_before_review() {
+        for passed in [false,true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let paths = Paths::new(tmp.path().join("absent"), tmp.path().join("profile"), true);
+            let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(813.,3300.), time: 0. };
+            let mut app = Desktop::new(&ui.ctx, paths, PathBuf::new(), true, false);
+            app.page = Page::Tune;
+            app.input_demo = false;
+            app.tuning.load(&app.paths).unwrap();
+            app.tuning.setup.candidate_in_draft = true;
+            ui.click(&mut app, "Advanced timing and gate thresholds");
+            ui.size.y = 641.;
+            ui.scroll(&mut app, -2200.);
+            app.tuning.validation.queue_test_review(passed);
+            let labels = ui.draw(&mut app,vec![]);
+            let verdict = if passed { "Verification passed" } else { "Verification did not pass" };
+            let point = labels.iter().find(|(s,_)|s.starts_with(verdict)).unwrap_or_else(||panic!("missing {verdict}"));
+            println!("{verdict} {:?}",point.1);
+            assert!(ui.visible(&mut app, verdict));
+            assert_eq!(ui.visible(&mut app,"Away did not pass."), !passed);
+            assert!(!labels.iter().any(|(s,_)|s.contains("I reviewed the fresh evidence")));
+            assert_eq!(app.tuning.validation.review.as_ref().unwrap().draft[2].matching,3500);
+            assert!(!app.tuning.validation.accepted);
+            let mut offered = false;
+            for _ in 0..12 {
+                ui.scroll(&mut app,-105.);
+                if ui.visible(&mut app,"I reviewed the fresh evidence") { offered = true; break; }
+            }
+            assert_eq!(offered,passed);
+            assert!(!app.tuning.validation.accepted);
+            assert!(!app.tuning.validation.approves(app.tuning.draft.as_ref().unwrap(), &app.wizard.source(&app.prefs.port)));
+        }
+    }
+
+    #[test]
+    fn closure_missing_target_guidance_and_singular() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join("absent"), tmp.path().join("profile"), true);
+        let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(980., 2500.), time: 0. };
+        let mut app = Desktop::new(&ui.ctx, paths, PathBuf::new(), true, false);
+        app.page = Page::Settings;
+        app.input_demo = false;
+        app.prefs.groups = "Dual.groups".into();
+        app.group_ids = vec!["A".into(), "B".into()];
+        app.display_choices = vec![("Studio 39".into(), "A".into())];
+        app.display_names.insert("b".into(), "Office 27".into());
+        app.displays_checked = true;
+        app.profile.set("away_action", "system_screensaver");
+        assert!(ui.visible(&mut app, "Missing display · Office 27"));
+        let reason = app.selection_problem(app.selected_ids()).unwrap();
+        assert!(reason.contains("Clear group") && reason.contains("Studio 39"));
+        app.group_ids.pop();
+        assert!(ui.visible(&mut app, "Display group · 1 target"));
+        assert!(!ui.visible(&mut app, "1 targets"));
+        assert!(app.all_displays_selected());
+    }
+
+    #[test]
+    fn closure_save_feedback_follows_its_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join("absent"), tmp.path().join("profile"), true);
+        let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(860., 640.), time: 0. };
+        let mut app = Desktop::new(&ui.ctx, paths, PathBuf::new(), true, false);
+        app.page = Page::Settings;
+        app.notice = "Profile saved on this computer.".into();
+        app.navigate(Page::Tune);
+        assert!(app.notice.is_empty());
+        app.notice = "Radar settings saved.".into();
+        app.tuning.baseline = Some(Draft::load(DEFAULT_PROFILE));
+        app.tuning.draft = app.tuning.baseline.clone();
+        app.profile_source = Some(app.profile.0.clone());
+        app.saved_prefs = app.prefs.clone();
+        assert!(!app.settings_changed());
+        assert!(ui.visible(&mut app, "Radar settings saved."));
+        let mut changed = Draft::load(DEFAULT_PROFILE);
+        changed.absence += 100;
+        app.tuning.draft = Some(changed);
+        assert!(!ui.visible(&mut app, "Radar settings saved."));
+        assert!(app.notice.is_empty());
+        app.notice = "Radar settings saved.".into();
+        app.navigate(Page::Live);
+        assert!(app.notice.is_empty());
+        app.notice = "Could not save profile.".into();
+        app.navigate(Page::Settings);
+        assert_eq!(app.notice, "Could not save profile.");
+    }
+
+    #[test]
+    fn incomplete_saver_and_outdated_feedback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join("absent"), tmp.path().join("profile"), true);
+        let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(1060., 3800.), time: 0. };
+        let mut app = Desktop::new(&ui.ctx, paths, PathBuf::new(), true, false);
+        app.page = Page::Settings;
+        app.input_demo = false;
+        app.profile.set("away_action", "system_screensaver");
+        app.display_choices = vec![("Studio".into(), "A".into()), ("Office".into(), "B".into())];
+        app.displays_checked = true;
+        app.prefs.overlay = "A".into();
+        app.notice = "Radar settings saved.".into();
+        assert!(ui.visible(&mut app, "OS idle · select all active displays"));
+        assert!(app.notice.is_empty());
+        ui.click(&mut app, "Use all detected displays");
+        assert!(app.prefs.overlay.is_empty());
+        let bytes = std::fs::read_to_string(&app.prefs.groups).unwrap();
+        assert_eq!(bytes, "display \"A\" \"-\" \"-\"\ndisplay \"B\" \"-\" \"-\"\n");
+        ui.ctx.data_mut(|data| data.insert_temp(egui::Id::new("system_screensaver_status"),
+            String::from("Screen saving enabled: yes\nConfigured saver path: yes")));
+        assert!(ui.visible(&mut app, "System Screensaver configured"));
+    }
     #[test]
     fn workspace_restart_and_unsaved_settings() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5253,7 +6153,7 @@ mod profile_tests {
             ui.click(&mut app, "Reflash current firmware");
             assert!(!app.wizard.busy());
             app.wizard.assert_recoveries(0);
-            ui.click(&mut app, "I confirm a same-version recovery write to this board. The radar is disconnected and USB is secure.");
+            ui.click(&mut app, "I confirm a same-version recovery write to this virtual board only.");
             app.wizard.assert_recovery_armed();
             ui.click(&mut app, "Reflash current firmware");
             assert!(app.wizard.busy());

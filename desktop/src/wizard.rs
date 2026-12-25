@@ -79,8 +79,8 @@ impl Wizard {
     pub fn last_check(&self) -> &'static str {
         match self.health {
             Some(true) => "Last setup check passed. The bridge sent a heartbeat and fresh radar reports.",
-            Some(false) if self.heartbeat_only => "Radar check failed. Bridge heartbeat received, zero fresh radar reports. Check radar power, common ground, crossed UART and engineering mode.",
-            Some(false) => "Last setup check failed. Check the bridge, wiring and radar mode before retrying.",
+            Some(false) if self.heartbeat_only => "Radar check failed. Bridge heartbeat received, zero fresh radar reports. Check Room and Bridge in Virtual workstation.",
+            Some(false) => "Last setup check failed. Check Bridge, USB and Room before retrying.",
             None if self.busy() => "Setup is in progress. See the current step above.",
             None => "Choose Validate bridge & radar in setup to check the live connection.",
         }
@@ -219,7 +219,7 @@ impl Wizard {
         self.health = None;
         self.confirmed = false;
         self.recovery_confirmed = false;
-        self.message = "Writing and verifying firmware. Keep the USB data cable connected.".into();
+        self.message = "Writing and verifying virtual firmware. Keep the workstation state steady.".into();
         let version = candidate.as_ref().map(|item| item.version.to_string())
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").into());
         self.log(&format!("Owner confirmed {} on {}. Expected readback {version}.",
@@ -251,7 +251,7 @@ impl Wizard {
                     error
                 }
                 Ok(ResultKind::Inspected(known)) => {
-                    let message = format!("ROM verified {} · 4 MiB · {}. ROM identification does not verify a running heartbeat. If BOOT is active, tap RESET without holding BOOT before Validate.", known.board.label(),
+                    let message = format!("ROM verified {} · 4 MiB · {}. ROM identification does not verify a running heartbeat. Choose Validate bridge & radar to check virtual reports.", known.board.label(),
                         match (known.state.as_str(), &known.version) {
                             ("pressense", Some(version)) => format!("installed PresSense {version}"),
                             ("blank", _) => "blank factory app".into(),
@@ -269,9 +269,9 @@ impl Wizard {
                     self.write_unresolved = false;
                     self.expected = Some((board, version.clone()));
                     if write.manual_reset {
-                        format!("Firmware {version} passed flash readback. Automatic restart failed. Tap RESET without holding BOOT, then validate the bridge and radar. No rewrite is needed.")
+                        format!("Firmware {version} passed flash readback. Automatic restart failed. Set Bridge to ready in Virtual workstation, then validate the bridge and radar. No rewrite is needed.")
                     } else {
-                        format!("Firmware {version} passed flash readback. If the board is still in BOOT mode, tap RESET. Reconnect the radar safely, then select Validate bridge & radar.")
+                        format!("Firmware {version} passed flash readback. Choose a reporting Room and select Validate bridge & radar.")
                     }
                 }
                 Ok(ResultKind::Health(observed)) => self.health_result(observed),
@@ -286,7 +286,7 @@ impl Wizard {
         let count = observed.reports.unwrap_or(0);
         let Some(target) = observed.target.as_deref().and_then(Board::from_target) else {
             self.health = Some(false);
-            return format!("No bridge heartbeat. Observed {count} valid radar reports. If the device is in BOOT mode, tap RESET. Check the USB data path and firmware version.");
+            return format!("No bridge heartbeat. Observed {count} valid radar reports. Check Bridge and USB in Virtual workstation.");
         };
         let Some(version) = observed.version.filter(|value| Version::parse(value).is_ok()) else {
             self.health = Some(false);
@@ -304,9 +304,9 @@ impl Wizard {
             format!("Verified {} firmware {version} and {count} fresh radar reports. Display settings were not exercised.", target.label())
         } else {
             let reason = if observed.radar_mode.as_deref() == Some("waiting") {
-                "The bridge is waiting for fresh engineering-mode data. Check radar power, shared ground and crossed UART connections."
+                "The bridge is waiting for fresh engineering-mode data. Check Room and Bridge in Virtual workstation."
             } else {
-                "Radar reports are missing or stale. Check radar power, data wiring and shared ground."
+                "Radar reports are missing or stale. Check Room and Report interval in Virtual workstation."
             };
             format!("Bridge heartbeat received · {} firmware {version}. Observed {count} fresh radar reports. {reason}", target.label())
         }
@@ -318,13 +318,7 @@ impl Wizard {
     ) -> Option<String> {
         if !self.open { return None; }
         let busy = self.busy();
-        ui.label(if cfg!(target_os = "macos") {
-            "Use a direct USB data cable and approve the accessory while your Mac is unlocked."
-        } else if cfg!(target_os = "linux") {
-            "Use a direct USB data cable. If access is denied, your account must already have permission to open the serial device."
-        } else {
-            "Use a direct USB data cable. Close other serial tools and check Windows recognizes the USB device."
-        });
+        ui.label("Virtual setup only. Use USB, Bridge and Room in Virtual workstation. No cables, buttons or downloads are needed.");
         ui.add_enabled_ui(!busy, |ui| {
             let previous = self.port.clone();
             let selected = ports.iter().position(|port| *port == self.port);
@@ -354,7 +348,7 @@ impl Wizard {
         });
         if !busy && self.known.is_none() && !self.write_unresolved && self.health.is_none() {
             if ports.is_empty() {
-                ui.strong("No compatible USB device found. Check the cable and refresh USB devices.");
+                ui.strong("No compatible USB device found. Check USB and Room in Virtual workstation and refresh USB devices.");
             } else {
                 ui.strong("Already running PresSense?");
                 ui.label("Validate the bridge and radar to check live reports without restarting the board.");
@@ -364,11 +358,11 @@ impl Wizard {
             ui.label("Identify and check board enters BOOT and pauses reports. Advanced firmware recovery appears only for a supported PresSense factory layout matching the bundled version. It requires separate confirmation. Missing radar data alone does not indicate a firmware fault.");
         }
         if self.manual_boot && !busy && self.known.is_none() {
-            ui.label("If automatic BOOT entry did not work, hold BOOT, tap RESET, release BOOT, then refresh and retry.");
+            ui.label("For manual entry on this virtual board, select Retry in BOOT mode.");
         }
         let selected = ports.contains(&self.port);
         if self.expected.is_some() && !busy {
-            ui.label("Unplug power before reconnecting radar wiring. Apply power after checking GPIO4 RX, GPIO5 TX, common ground and a stable 5 V radar supply. Tap RESET if the board stayed in BOOT mode.");
+            ui.label("Check Bridge and Room in Virtual workstation before validation.");
         }
         if self.write_unresolved && !busy {
             ui.label("The last write was not verified. Identify the board again before writing or testing the radar.");
@@ -423,9 +417,9 @@ impl Wizard {
             let recovery_available = known.recovery_eligible();
             if begun || signed_available {
                 ui.add_enabled(!busy, egui::Checkbox::new(&mut self.confirmed,
-                    "I confirm this board and firmware write. The radar is disconnected and the USB connection is secure."));
+                    "I confirm this firmware write to the selected virtual board only."));
             } else {
-                ui.label("The installed version is equal or newer. Tap RESET and validate without writing.");
+                ui.label("The installed version is equal or newer. Validate the virtual bridge without writing.");
             }
             if begun && ui.add_enabled(self.confirmed && selected && !busy,
                 egui::Button::new(format!("Write bundled {bundled}"))).clicked()
@@ -439,9 +433,9 @@ impl Wizard {
             }
             if recovery_available {
                 ui.collapsing("Advanced firmware recovery", |ui| {
-                    ui.label("Rewrites only the matching factory app. A working bridge with no fresh radar reports can still have a wiring or radar-mode problem.");
+                    ui.label("Rewrites only the matching factory app. A working bridge with no fresh radar reports can still have a missing or stale Room signal.");
                     ui.add_enabled(!busy, egui::Checkbox::new(&mut self.recovery_confirmed,
-                        "I confirm a same-version recovery write to this board. The radar is disconnected and USB is secure."));
+                        "I confirm a same-version recovery write to this virtual board only."));
                     if ui.add_enabled(self.recovery_confirmed && selected && !busy,
                         egui::Button::new("Reflash current firmware")).clicked() {
                         self.install(None, true, executable, root, ctx);
@@ -607,7 +601,7 @@ mod tests {
         wizard.advance();
         assert!(!wizard.write_unresolved && !wizard.bridge_missing && !wizard.confirmed);
         assert_eq!(wizard.expected, Some((Board::S3, "0.2.0-alpha.8".into())));
-        assert!(wizard.message.contains("Tap RESET"));
+        assert!(wizard.message.contains("Set Bridge to ready"));
         assert!(wizard.health.is_none());
     }
 

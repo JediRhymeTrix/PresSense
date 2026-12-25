@@ -80,7 +80,7 @@ impl Assets {
         if installed.is_file() &&
             crate::firmware::runtime_check(&installed, cancel).is_ok()
         {
-            report("App-managed CPython and esptool 4.9.0 are ready (cached).");
+            report("Virtual setup tools are ready (cached).");
             return Ok(installed);
         }
         if versioned.exists() {
@@ -91,14 +91,14 @@ impl Assets {
         let venv = stage.path().join("env");
         fs::create_dir(&venv).map_err(|_| "Could not stage setup tools.")?;
         for (step, ms) in [
-            ("Preparing pinned CPython 3.12.16 in the app profile.", 1700),
-            ("Checking pinned Python dependency hashes against PyPI.", 900),
-            ("Preparing Espressif esptool 4.9.0 from its hash-pinned upstream source.", 1300),
+            ("Preparing the simulated setup service.", 1700),
+            ("Simulating dependency checks. No network access is needed.", 900),
+            ("Preparing virtual board tools.", 1300),
         ] {
             report(step);
             delay(ms, cancel)?;
             if crate::lab::get("setup","normal") == "offline" {
-                return Err("Could not prepare CPython. The first setup needs access to official GitHub downloads.".into());
+                return Err("Virtual setup is offline. Set Setup service to normal and retry.".into());
             }
         }
         let python = venv.join("runtime.marker");
@@ -106,7 +106,7 @@ impl Assets {
         crate::firmware::runtime_check(&python, cancel)?;
         fs::rename(&venv, &versioned).map_err(|_| "Could not finalize setup tools. Close any other PresSense instance and retry.")?;
         crate::firmware::runtime_check(&installed, cancel)?;
-        report("Verified independent app-managed Python 3.12.16 and esptool 4.9.0.");
+        report("Virtual setup tools verified.");
         Ok(installed)
     }
 }

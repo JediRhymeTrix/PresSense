@@ -163,9 +163,20 @@ impl Setup {
         self.calibrated_windows.each_ref().map(Vec::as_slice)
     }
 
+    pub fn previous_session(&self, stage: usize, epoch: u64) -> bool {
+        let rows = self.previous.as_ref()
+            .filter(|_| self.active.is_some_and(|(index, _, _)| index == stage))
+            .map_or(&self.calibrated_windows[stage], |old| &old.rows);
+        rows.iter().any(|row| row.epoch != epoch)
+    }
+
+    pub fn captures_match(&self, epoch: u64) -> bool {
+        self.model_windows().iter().all(|rows| !rows.is_empty() && rows.iter().all(|row| row.epoch == epoch))
+    }
+
     pub fn fit_calibrated(&self, epoch: u64) -> Result<crate::calibrated_model::Fit, crate::calibrated_model::FitFailure> {
         use crate::calibrated_model::{CalibratedModel, FitFailure};
-        if self.calibrated_windows.iter().flatten().any(|frame| frame.epoch != epoch) {
+        if !self.captures_match(epoch) {
             return Err(FitFailure::SourceChanged);
         }
         CalibratedModel::fit(self.calibrated_windows.each_ref().map(|rows| rows.as_slice()))
