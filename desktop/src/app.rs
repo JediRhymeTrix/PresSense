@@ -5502,7 +5502,8 @@ mod profile_tests {
 
     impl Workspace {
         fn draw(&mut self, app: &mut Desktop, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
-            self.time += 0.1;
+            // Other harnesses may already have advanced this shared egui context.
+            self.time = self.time.max(self.ctx.input(|input| input.time)) + 0.1;
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
                 time: Some(self.time),
@@ -5586,7 +5587,10 @@ mod profile_tests {
             ui.scroll(&mut app, -1200.);
             ui.click(&mut app, "Reflash current firmware");
             assert!(!app.wizard.busy());
-            ui.click(&mut app, "I confirm a same-version recovery write to this board. The radar is disconnected and USB is secure.");
+            let consent = "I confirm a same-version recovery write to this board. The radar is disconnected and USB is secure.";
+            // The macOS accessory guidance can push the checkbox above the viewport.
+            if !ui.visible(&mut app, consent) { ui.scroll(&mut app, 160.); }
+            ui.click(&mut app, consent);
             app.wizard.assert_recovery_armed();
             // Reset is hidden in demo. Exercise only the local reset in an empty
             // temporary profile, with no runtime, native agent or setup job.
@@ -5606,7 +5610,6 @@ mod profile_tests {
     }
 
 
-    #[cfg(windows)]
     #[cfg(windows)]
     #[test]
     fn closure3_duplicate_shortcut_clears_only_when_resolved() {
@@ -5987,9 +5990,9 @@ mod profile_tests {
         app.display_names.insert("b".into(), "Office 27".into());
         app.displays_checked = true;
         app.profile.set("away_action", "system_screensaver");
-        assert!(ui.visible(&mut app, "Missing display · Office 27"));
+        assert_eq!(ui.visible(&mut app, "Missing display · Office 27"), cfg!(windows));
         let reason = app.selection_problem(app.selected_ids()).unwrap();
-        assert!(reason.contains("Clear group") && reason.contains("Studio 39"));
+        assert!(reason.contains("Office 27") && reason.contains("Clear group") && reason.contains("Studio 39"));
         app.group_ids.pop();
         assert!(ui.visible(&mut app, "Display group · 1 target"));
         assert!(!ui.visible(&mut app, "1 targets"));
@@ -6039,8 +6042,14 @@ mod profile_tests {
         app.displays_checked = true;
         app.prefs.overlay = "A".into();
         app.notice = "Radar settings saved.".into();
-        assert!(ui.visible(&mut app, "OS idle · select all active displays"));
+        assert_eq!(ui.visible(&mut app, "OS idle · select all active displays"), cfg!(windows));
         assert!(app.notice.is_empty());
+        if !cfg!(windows) {
+            assert!(!ui.visible(&mut app, "Use all detected displays"));
+            assert!(!ui.visible(&mut app, "System Screensaver configured"));
+            assert_eq!(app.prefs.overlay, "A");
+            return;
+        }
         ui.click(&mut app, "Use all detected displays");
         assert!(app.prefs.overlay.is_empty());
         let bytes = std::fs::read_to_string(&app.prefs.groups).unwrap();
