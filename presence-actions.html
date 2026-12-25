@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Presence actions · PresSense</title>
+<meta name="description" content="Local radar presence for desktop displays. Explore PresSense, try the replay and set up a USB bridge.">
+<link rel="icon" href="pressense-mark.svg">
+<link rel="stylesheet" href="style.css">
+<a class="skip" href="#content">Skip to content</a>
+<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
+<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
+<main id="content"><h1 id="presence-actions">Presence actions</h1>
+<p>Use <strong>Settings → Presence actions</strong> or set the global profile. Both keep-awake options default to false. A zero lock delay disables auto-lock.</p>
+<pre><code class="language-ini">keep_awake_display=true
+keep_awake_system=false
+auto_lock_ms=30000
+</code></pre>
+<p>The optional display request protects the desktop session from idle display sleep while presence is confirmed. The system request affects machine-wide idle sleep. These requests release on confirmed departure, unknown or stale data, loss of the session, pause and shutdown. The OS may turn the display off promptly after release if its idle timer is already expired. Keep-awake uses scoped native assertions and is independent of explicit <a href="display-controls.html">display sleep and wake</a>. <a href="https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-powersetrequest">Microsoft power requests</a> · <a href="https://developer.apple.com/documentation/iokit/1557134-iopmassertioncreatewithname">Apple IOPM assertions</a></p>
+<h2 id="auto-lock-and-return">Auto-lock and return</h2>
+<p>With a lock delay configured, qualifying return evidence, a stale or dropped link, or a held session cancels the deadline. An uninterrupted absence makes one lock request. When locking and display sleep are both eligible, the active lock grace period finishes first.</p>
+<ul>
+<li><strong>Windows</strong> uses <code>LockWorkStation</code> and handles native session lock events. Radar can request display wake while the workstation is still locked. Windows owns Windows Hello and sign-in. <a href="https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-lockworkstation">Microsoft LockWorkStation</a></li>
+<li><strong>macOS</strong> uses the documented Control–Command–Q Lock Screen shortcut through the Core Graphics event API. Enable it explicitly and grant the native <code>pressense</code> agent Accessibility access. The agent checks permission before posting the shortcut and skips the action without it. Native Touch ID, Apple Watch Auto Unlock and password sign-in remain under macOS control. Check the shortcut and permission on your macOS release before relying on auto-lock. <a href="https://support.apple.com/en-us/102650">Apple keyboard shortcuts</a> · <a href="https://developer.apple.com/documentation/coregraphics/cgevent/post(tap:)">Core Graphics event posting</a> · <a href="https://support.apple.com/102442">Apple Watch Auto Unlock</a></li>
+<li><strong>Linux</strong> can replay the policy without native actuation.</li>
+</ul>
+<p>BLEUnlock documents a BLE proximity workflow that stores a login password in Keychain and requires Accessibility for its unlock path. PresSense uses radar as a presence signal and leaves authentication to the OS. <a href="https://github.com/ts1/BLEUnlock">BLEUnlock documentation</a></p>
+<p>The ESP32-S3 or ESP32-C3 bridge runs through native USB CDC/JTAG. The app has no supported integration that starts Windows Hello or lets a radar event wake a host in S3 or full suspend. Compatible Windows Human Presence Sensors use a separate OS and driver integration. <a href="https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/sensors-presence-wake-on-approach">Microsoft wake on approach</a> · <a href="https://docs.espressif.com/projects/esp-idf/en/v5.4.4/esp32c3/api-guides/usb-serial-jtag-console.html">Espressif native USB</a></p>
+<h2 id="dry-run">Dry run</h2>
+<pre><code class="language-sh">pressense replay tests/fixtures/room.replay tests/fixtures/power.conf --trace-power
+pressense replay tests/fixtures/room.replay tests/fixtures/actions.conf --trace-actions
+</code></pre>
+<p>These traces use simulated display, keep-awake and lock callbacks. Test the native behavior with the <a href="validation.html#display-sleep-bench-sequence">bench sequence</a> before relying on it.</p>
+</main>
+<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</html>

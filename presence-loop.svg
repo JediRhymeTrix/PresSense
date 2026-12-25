@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 290" role="img" aria-labelledby="title">
+  <title id="title">Illustration of a configured display responding to presence</title>
+  <defs>
+    <linearGradient id="light" x2="1" y2="1">
+      <stop stop-color="#97f7cb"/><stop offset="1" stop-color="#389688"/>
+    </linearGradient>
+    <g id="monitor" stroke="#a2d5ca" stroke-width="5" stroke-linejoin="round">
+      <path d="M0 115v30m-36 0h72"/>
+      <rect x="-96" y="0" width="192" height="117" rx="10"/>
+    </g>
+    <path id="arrow" d="M-27 0h54m-14-14L27 0 13 14" stroke="#70c8b5" stroke-width="5" stroke-linecap="round" fill="none"/>
+  </defs>
+  <rect width="900" height="290" rx="24" fill="#11332f"/>
+  <g transform="translate(0 45)">
+    <use href="#monitor" x="150" fill="url(#light)"/>
+    <use href="#arrow" x="300" y="60"/>
+    <use href="#monitor" x="450" fill="#091d1b"/>
+    <circle cx="525" cy="100" r="4" fill="#ffcf70"/>
+    <use href="#arrow" x="600" y="60"/>
+    <use href="#monitor" x="750" fill="url(#light)"/>
+  </g>
+  <g font-family="system-ui,sans-serif" font-weight="600" font-size="32" text-anchor="middle" fill="#e3f5ef">
+    <text x="150" y="250">Present</text><text x="450" y="250">Away</text><text x="750" y="250">Return</text>
+  </g>
+</svg>

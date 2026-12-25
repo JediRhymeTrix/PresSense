@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PresSense portable preview · PresSense</title>
+<meta name="description" content="Local radar presence for desktop displays. Explore PresSense, try the replay and set up a USB bridge.">
+<link rel="icon" href="pressense-mark.svg">
+<link rel="stylesheet" href="style.css">
+<a class="skip" href="#content">Skip to content</a>
+<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
+<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
+<main id="content"><h1 id="pressense-portable-preview">PresSense portable preview</h1>
+<p>Extract the entire archive. Open <code>pressense-desktop.exe</code> on Windows or <code>PresSense.app</code> in Finder on macOS. To try the built-in demo, open a terminal in the unpacked folder.</p>
+<table>
+<thead>
+<tr>
+<th>Platform</th>
+<th>Try the built-in demo</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Windows x64 (PowerShell)</td>
+<td><code>.\pressense-desktop.exe --demo</code></td>
+</tr>
+<tr>
+<td>macOS Apple silicon</td>
+<td><code>./PresSense.app/Contents/MacOS/pressense-desktop --demo</code></td>
+</tr>
+<tr>
+<td>Linux x64</td>
+<td><code>./pressense-desktop --demo</code></td>
+</tr>
+</tbody>
+</table>
+<p>Both programs accept <code>--help</code> and <code>--version</code>. Use <code>pressense doctor [CONFIG]</code> for offline profile checks.</p>
+<p>No sensor is needed for the demo. For live setup, launch the desktop without the demo flag and choose <strong>Devices → Set up &amp; validate radar</strong>. Keep the complete setup folder beside the extracted desktop. See the <a href="compatibility.html">board matrix</a> and <a href="FIRMWARE-START-HERE.html">setup wizard guide</a>. Try <strong>Effects</strong> for animation previews. Open <strong>Tune presence</strong> from Overview. Use <strong>Monitors</strong> for manual input targets. In <strong>Settings</strong>, select your display and configure presence actions. <strong>Pause monitoring</strong> suspends actions and keeps the radar port open. Choose <strong>Tune → Stop monitoring</strong> to release the port. Linux also offers live radar on KDE Plasma Wayland.</p>
+<h2 id="find-a-feature">Find a feature</h2>
+<ul>
+<li><strong>Overview</strong> shows live reports. A single detected port can be selected automatically. To check an existing bridge, keep the radar connected and follow <a href="FIRMWARE-START-HERE.html">the validation guide</a>. Use the separate installation instructions for a blank board or firmware recovery.</li>
+<li><strong>Tune</strong> offers <a href="desktop-tuning.html">guided capture, comparison and independent verification</a>. Choose a threshold draft or, on Windows, learned posture bands.</li>
+<li>In <strong>Settings</strong>, use <strong>List displays</strong> to check your selection. For multiple Windows screens, choose <strong>Use all detected displays</strong> and review <strong>Before save</strong>. See <a href="display-groups.html">display groups</a> for multiple screens and <a href="display-controls.html">display controls</a> for sleep and screensavers. In <strong>Effects</strong>, choose <strong>Preview effect</strong> to see a transition.</li>
+<li>If monitoring is active, choose <strong>Pause monitoring</strong> before using <strong>Settings → Camera presence checks</strong>. Pause keeps the port open. Choose <strong>Find cameras</strong>, select one and use <strong>Test camera</strong>. See <a href="camera-presence.html">camera privacy and controls</a>.</li>
+<li>In <strong>Monitors</strong>, use <strong>Refresh monitors</strong>, choose one screen and select <strong>Scan inputs (read only)</strong>. Review <a href="monitor-inputs.html">monitor input controls</a> before saving a destination.</li>
+<li>In <strong>Settings</strong>, assign shortcuts and choose <strong>Save settings</strong>. Under <strong>Background &amp; login</strong>, enable the tray if you want monitoring to continue when you close the window. Use the tray menu to reopen or quit.</li>
+</ul>
+<p>Use <code>--portable ./profile</code> for a local settings folder and no OS login-launch changes. Otherwise, the app uses the current user's profile. Login launch and background operation are opt-in. Pressing the app window close button hides it only if you opted into background operation.</p>
+<p>For live sensing, open <strong>Devices</strong> first. Confirm the bridge offers a USB data port and produces a fresh heartbeat. An illuminated board only proves power. Disconnect any serial monitor that already owns the port. On Apple silicon, reconnect and approve the accessory from an unlocked session. A KVM can disconnect the data port when you switch inputs. Try a direct host USB connection to isolate a KVM problem. Start on a single-display, awake host with direct USB and animations off. Select the display, then confirm the USB wake route in Settings after checking that radar frames continue during OS display sleep. On Windows, use one presence-to-power policy at a time.</p>
+<p>Windows and Linux downloads are unsigned. The macOS app uses ad hoc signing without Developer ID or notarization. Use the <a href="https://github.com/JediRhymeTrix/PresSense/releases">release page</a> to verify checksums and the <a href="hardware.html">hardware guide</a> for firmware, wiring, and a first-use checklist.</p>
+<p>On macOS, CI archives that include <code>PresSense.app</code> support launching from Finder. For the demo, run <code>./PresSense.app/Contents/MacOS/pressense-desktop --demo</code>. Camera setup belongs in the signed-in app window. <a href="camera-presence.html">Camera and shortcut setup</a></p>
+<p>KDE Plasma Wayland users can run <code>./pressense linux-probe</code>, then select the stable Espressif bridge port in <strong>Devices</strong>. Direct KWin power is explicitly opt-in. To try the optional USB camera check, use <strong>Settings → Camera presence checks → Find cameras</strong>, select a device and choose <strong>Test camera</strong>. See the <a href="linux-plasma.html">Plasma guide</a> in the Linux archive.</p>
+</main>
+<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</html>

@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Native desktop · PresSense</title>
+<meta name="description" content="Local radar presence for desktop displays. Explore PresSense, try the replay and set up a USB bridge.">
+<link rel="icon" href="pressense-mark.svg">
+<link rel="stylesheet" href="style.css">
+<a class="skip" href="#content">Skip to content</a>
+<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
+<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
+<main id="content"><h1 id="native-desktop">Native desktop</h1>
+<p>PresSense desktop is a Rust app using egui with its OpenGL backend and AccessKit. It starts the existing C++ agent for actual monitoring. Preview and replay use short-lived native subprocesses. The standalone headless agent remains available.</p>
+<h2 id="build-and-start">Build and start</h2>
+<pre><code class="language-sh">cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+(cd desktop &amp;&amp; cargo build --locked --release)
+cmake -E copy build/pressense desktop/target/release/
+desktop/target/release/pressense-desktop --demo
+</code></pre>
+<p>Use the <code>.exe</code> suffix on Windows. The Visual Studio generator places the agent under <code>build/Release</code>. The desktop app finds the native executable without <code>--native</code> when both live in one directory. Rust 1.88.0 is pinned in the desktop directory. Use the same profile and correctly selected display for live tests.</p>
+<h2 id="operate">Operate</h2>
+<ul>
+<li><a href="camera-presence.html">Camera presence checks and keyboard shortcuts</a> cover optional confirmation, consent, and live pause. <a href="presence-adapters.html">Presence adapter contracts</a> document source integration.</li>
+<li><a href="desktop-tuning.html"><strong>Tune presence</strong></a> walks through practice, fitting, independent verification and applying a reviewed draft.</li>
+<li><strong>Overview</strong> shows presence, USB ownership, gate energies and the display status. Only its focused, visible view subscribes. Changing tabs, unfocusing, minimizing, hiding, or closing ends the stream. A new subscription receives a current link snapshot and waits for a fresh valid sample. The pipe carries no serial IDs or persistent samples.</li>
+<li><strong>Effects</strong> edits the local preset. Opacity, motion reduction, curves, and black point affect the optional pre-sleep SDR transition. New profiles use no transition. The overlay clears before sleep. Preview uses an artificial ramp and preserves display calibration. Distance mode adds near and far gate controls.</li>
+<li><strong>Devices</strong> discovers supported USB data ports, guides initial setup, and offers redacted local troubleshooting. The USB ID cannot establish the board variant or prove a firmware version. Match the COM number on Windows. <strong>Open setup to validate</strong> stops monitoring. For running firmware choose <strong>Validate bridge &amp; radar</strong> first. A heartbeat with zero fresh reports means the bridge replied but radar data is missing. Check radar power, common ground, crossed UART and engineering mode. ROM identification is a separate step. First installation follows the <a href="FIRMWARE-START-HERE.html">firmware guide</a>. Establish a fresh radar heartbeat before enabling display sleep.</li>
+<li><strong>Settings</strong> manages <a href="presence-actions.html">presence actions</a>, sensor thresholds, one monitor, all detected Windows displays or a <a href="display-groups.html">display group manifest</a>, and optional native tray or menu-bar monitoring. <strong>Pause monitoring</strong> suspends actions while keeping the agent available to resume. It can leave a dark screen asleep. To release the port use <strong>Stop monitoring</strong> in Tune. Neither action guarantees illumination or saver dismissal. Use ordinary input and follow OS sign-in prompts. See <a href="display-controls.html#setup-and-migration">display sleep and migration</a>. Login launch is a per-user desktop launch, controlled separately from tray behavior. On Windows it uses HKCU Run. On macOS it uses an Aqua LaunchAgent. Portable mode <code>--portable DIR</code> uses that folder and disables OS login changes.</li>
+<li>With Apple silicon accessory approval, an ESP32 LED can light while the serial data port remains unavailable. Approve an accessory after unlocking. PresSense waits for a current report after lock, KVM switch, or re-enumeration. <a href="https://support.apple.com/102282">Apple accessory guidance</a></li>
+</ul>
+<p>Host sensing continues while its dashboard is hidden. The bridge still uses radar engineering reports because the automation itself needs separate energies per gate. Basic reports lack these values. The dashboard stores one volatile sample, with no history, background chart timers or awaited network checks. See <a href="https://github.com/ncmreynolds/ld2410/blob/main/docs/HLK-LD2410C_protocol.md">Hi-Link data modes</a> and <a href="protocol.html">the telemetry wire</a>.</p>
+<p>In <strong>Monitors</strong>, Windows and macOS can save labeled input targets with optional shortcuts. The tray/menu-bar submenu acts on the same saved targets. See <a href="monitor-inputs.html">monitor input setup and AW3926QW Dolby Vision controls</a>.</p>
+<h2 id="signed-local-updates">Signed local updates</h2>
+<p>Supply a trusted Ed25519 public key separately from the feed. Each channel folder contains the exact <code>manifest.json</code> bytes, <code>manifest.sig</code> with their hex Ed25519 signature, and the artifact. A schema 1 manifest declares channel <code>app</code> or <code>firmware</code>, semantic version, target, basename, byte size, and SHA-256. Desktop targets use OS-architecture strings such as <code>macos-aarch64</code>. Firmware accepts <code>esp32s3</code> and <code>esp32c3</code> with <code>&quot;board&quot;: &quot;supermini-4m&quot;</code>. The signed firmware asset is app-only and its ESP image chip, project name and embedded version must agree with the manifest.</p>
+<p>App packages can be staged after verification. For a signed firmware candidate, verify the feed in <strong>Devices</strong>, then use <strong>Radar setup</strong> to identify the board and explicitly select <strong>Apply verified signed update</strong>. Setup checks the same physical chip, an older installed version and the existing PresSense factory layout before writing only the app. GitHub prerelease downloads are checksummed separately from signed local feeds. <a href="FIRMWARE-START-HERE.html">In-app setup and recovery</a></p>
+<h2 id="verify">Verify</h2>
+<p>Run CTest, the Rust tests, and the companion self-test:</p>
+<pre><code class="language-sh">ctest --test-dir build --output-on-failure
+(cd desktop &amp;&amp; cargo test --locked)
+desktop/target/release/pressense-desktop --native &quot;$PWD/build/pressense&quot; \
+  --portable &quot;$PWD/build/unused-profile&quot; --self-test \
+  --pipe-fixture &quot;$PWD/build/pressense_desktop_pipe_fixture&quot;
+</code></pre>
+<p>The fixture exercises the actual pipe, silence with no subscriber, a current snapshot after resubscribe, and helper exit on client loss. Measure real idle CPU, RSS, wakeups, USB power and wake latency on the physical hosts before specifying runtime budgets. Report replay checks, cross-builds and hardware validation separately.</p>
+</main>
+<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</html>

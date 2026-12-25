@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Builds and releases · PresSense</title>
+<meta name="description" content="Local radar presence for desktop displays. Explore PresSense, try the replay and set up a USB bridge.">
+<link rel="icon" href="pressense-mark.svg">
+<link rel="stylesheet" href="style.css">
+<a class="skip" href="#content">Skip to content</a>
+<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
+<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
+<main id="content"><h1 id="builds-and-releases">Builds and releases</h1>
+<p><a href="https://github.com/JediRhymeTrix/PresSense/releases">View experimental downloads</a>.</p>
+<table>
+<thead>
+<tr>
+<th>Asset suffix</th>
+<th>Contents</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>windows-x64.zip</code></td>
+<td>Windows desktop and native agent</td>
+</tr>
+<tr>
+<td><code>macos-arm64.tar.gz</code></td>
+<td>Apple silicon desktop and native agent</td>
+</tr>
+<tr>
+<td><code>linux-x64.tar.gz</code></td>
+<td>Linux desktop and native agent with live radar and optional USB camera checks on KDE Plasma Wayland</td>
+</tr>
+<tr>
+<td><code>esp32s3-super-mini.zip</code></td>
+<td>Recommended S3 USB build, target manifest, generated flash plan and guarded installer</td>
+</tr>
+<tr>
+<td><code>esp32c3-super-mini.zip</code></td>
+<td>Separate legacy C3 USB build with its own manifest and images</td>
+</tr>
+<tr>
+<td><code>SHA256SUMS</code></td>
+<td>SHA-256 for the packages and build record</td>
+</tr>
+<tr>
+<td><code>BUILDINFO.txt</code></td>
+<td>Exact Git commit, hosted workflow run and attempt, targets and signing status</td>
+</tr>
+</tbody>
+</table>
+<p>Keep both desktop executables together and follow the included <a href="START-HERE.html">START-HERE</a>. The <a href="FIRMWARE-START-HERE.html">firmware guide</a> covers explicit device identification and flashing. Downloads use ad hoc signing on macOS without Developer ID or notarization. Windows and Linux archives are unsigned and separate from the app’s signed local-feed staging mechanism. Remote updates and physical hardware qualification are pending.</p>
+<h2 id="verify-a-download">Verify a download</h2>
+<p>Use the checksum file from the same release. On Windows compare the printed hash to the line for your exact filename.</p>
+<pre><code class="language-powershell">Get-FileHash -Algorithm SHA256 .\PresSense-v0.2.0-alpha.13-windows-x64.zip
+</code></pre>
+<p>On macOS or Linux, substitute the file you downloaded or verify all files if you saved them together.</p>
+<pre><code class="language-sh">grep ' PresSense-v0.2.0-alpha.13-macos-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c -
+</code></pre>
+<h2 id="cut-an-experimental-release">Cut an experimental release</h2>
+<ol>
+<li>Update the desktop version and lockfile, plus the embedded firmware version in <code>firmware/CMakeLists.txt</code>. Add a matching <code>## vX.Y.Z-alpha.N</code> entry to <a href="https://github.com/JediRhymeTrix/PresSense/blob/1bec169189914acdc8c7337f1293d2a106edb6bc/CHANGELOG.md">CHANGELOG.md</a>. The workflow also accepts beta and rc suffixes.</li>
+<li>Check that <code>main</code> contains the intended source in the canonical PresSense repository. In <a href="https://github.com/JediRhymeTrix/PresSense/actions/workflows/release.yml">Actions → Release</a>, use <strong>Run workflow</strong>, choose <code>main</code>, and enter the version tag. Leave <strong>publish</strong> off for a read-only rehearsal. Only after reviewing the results, dispatch again on the same commit with <strong>publish</strong> enabled. This builds fresh artifacts. A plain Git push runs CI without publishing.</li>
+<li>The release work reuses read-only CI for all targets. CI builds and then extracts and smoke-tests the actual archives, including the desktop’s native replay and pipe fixture. It inspects and re-extracts both S3 and C3 firmware ZIPs with native target images and matching manifest hashes. The write-scoped job checks the repository and main branch again, uploads to a draft, verifies server-side hashes and publishes only the prerelease.</li>
+<li>Check the tag, build record, GitHub run, visible Experimental preview label and all seven uploaded assets. Retries require identical hashes for every existing asset, including build metadata. A new run or attempt changes the build record. On mismatch, stop and inspect the draft. Use a new version for different bytes. A later commit with the same version can recover an empty draft created by the workflow. After assets are attached, use a new version for a changed commit. A complete published prerelease is retained. If a differing tag or release exists, resolve it deliberately without moving a published build.</li>
+</ol>
+<p>The workflow uses GitHub's job token. GitHub Releases and temporary Actions artifacts are the only distribution channels. Public repository access does not grant a license to redistribute PresSense.</p>
+</main>
+<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</html>

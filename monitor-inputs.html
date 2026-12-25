@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Monitor inputs and AW3926QW Dolby Vision · PresSense</title>
+<meta name="description" content="Local radar presence for desktop displays. Explore PresSense, try the replay and set up a USB bridge.">
+<link rel="icon" href="pressense-mark.svg">
+<link rel="stylesheet" href="style.css">
+<a class="skip" href="#content">Skip to content</a>
+<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
+<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
+<main id="content"><h1 id="monitor-inputs-and-aw3926qw-dolby-vision">Monitor inputs and AW3926QW Dolby Vision</h1>
+<p>PresSense can save up to six named input targets on each host. Each target is one monitor and one destination. These actions run only when you select a saved target or press its assigned shortcut. Display groups and radar events do not invoke them.</p>
+<table>
+<thead>
+<tr>
+<th>Platform</th>
+<th>Input backend</th>
+<th>What the result means</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Windows x64</td>
+<td>Native DDC/CI on one exact active monitor, with advertised MCCS VCP <code>0x60</code> values</td>
+<td>Current input read back, new input read back, or request sent without confirmation</td>
+</tr>
+<tr>
+<td>macOS Apple silicon</td>
+<td>A user-configured BetterDisplay <strong>Input Source</strong> action in macOS Shortcuts</td>
+<td>The action completed. Check the selected input on the monitor.</td>
+</tr>
+<tr>
+<td>KDE Plasma Wayland</td>
+<td>Input switching unavailable in this build</td>
+<td>KWin DPMS controls display power. It does not select physical video connectors.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="configure-pressense">Configure PresSense</h2>
+<p>With no saved targets, choose <strong>Switch monitor input &gt; Set up monitor inputs...</strong> in the tray or menu bar. Only saved, labeled targets provide switch actions. No shortcut is required.</p>
+<p>Windows reports the full <a href="https://learn.microsoft.com/en-us/windows/win32/api/lowlevelmonitorconfigurationapi/nf-lowlevelmonitorconfigurationapi-getvcpfeatureandvcpfeaturereply">VCP input value</a>. For input selection only, PresSense also recognizes doubled bytes for 0F, 11, 12 and 1B when two reads agree exactly and the monitor advertises that code. For example, a stable 0x0F0F appears as 0F with the raw reading alongside it. Select only a two-digit destination. The reading does not prove which physical socket a code selects.</p>
+<p>Missing, zero, unadvertised, conflicting or unsupported wide readings block switching. Check the active input on the monitor and scan again. Use the joystick if the problem persists. A switch sends at most one ordinary two-digit code. If the result is unconfirmed, check the monitor before trying again.</p>
+<ol>
+<li>In <strong>Monitors</strong>, choose a target slot. On Windows select <strong>Refresh monitors</strong>, choose your monitor, then <strong>Scan inputs (read only)</strong>. On macOS select <strong>Refresh Shortcuts</strong>.</li>
+<li>Choose a destination. Verify the suggested label against the physical connection and edit it if needed. Existing custom labels are preserved.</li>
+<li>Optionally select <strong>Record shortcut</strong>, press a combination and check the draft. Esc cancels. Shift+Tab and modified punctuation such as Ctrl+Backtick are available where the platform can register them. A saved Shift+Tab acts globally. Windows resolves punctuation using the active layout when registering. Restart PresSense after changing layouts to resolve the bindings again. macOS punctuation uses ANSI key positions. Save reports unsupported, reserved, or occupied bindings before writing settings.</li>
+<li>Select <strong>Save input targets</strong>. Test <strong>Switch to saved input</strong> first. With the tray or menu bar enabled, you can then select the same label under <strong>Switch monitor input</strong>. Clearing the label and saving removes the target and its binding.</li>
+</ol>
+<h3 id="cycle-inputs-on-windows">Cycle inputs on Windows</h3>
+<p>Under <strong>Settings &gt; Keyboard Shortcuts</strong>, select <strong>Configure monitor input shortcuts</strong> to reach <strong>Monitor inputs</strong>. Give at least two labeled targets the same detected monitor and distinct verified input codes. Use target numbers to set the order. Record <strong>Cycle inputs (global shortcut)</strong> on one of them, review the order shown and select <strong>Save input targets</strong>. This shortcut is shared across all labeled targets on that monitor. Clear it and save to disable cycling. Recheck the shortcut after removing or moving a target.</p>
+<p>Each press advances one step, wrapping from the last target to the first. PresSense checks every code against the current capabilities and requires two matching current readings within the saved order. If the host loses the display after a switch, it cannot cycle back through an unavailable route. Use the monitor controls in that case. Presses during an active request or within 700 ms of the previous request are ignored. Physical handoff time depends on the monitor and source. macOS supports direct actions only because the Shortcuts backend cannot confirm the current input.</p>
+<p>The configuration lives in <code>monitor-inputs.json</code> beside each host's desktop profile, including portable mode. A tray or hotkey action always uses the saved target. PresSense does not watch inputs in the background and does not automatically retry a switch.</p>
+<h3 id="windows-via-ddcci">Windows via DDC/CI</h3>
+<p>On the AW3926QW, check <strong>OSD → Others → DDC/CI</strong>. Select <strong>Refresh monitors</strong>, choose the display by model and Windows display number, then select <strong>Scan inputs (read only)</strong> to read the current value and the advertised two-digit hex values. PresSense requires an active, unambiguous, non-cloned route to one physical monitor. If the GPU, dock, cable, firmware or display fails this check, use the joystick. A standard VCP number does not guarantee an AW3926QW port mapping.</p>
+<p>Labels are suggestions from advertised codes. USB-C (1B) is a vendor convention. A list can still be available while switching is blocked. No monitor or destination is chosen automatically.</p>
+<p>Determine the mapping by selecting each already connected input manually on the monitor, then reading that input from the host currently driving it. Verify the value is advertised from the source route PresSense will use too. Record the monitor firmware, active input, host/adapter and value. Avoid trying a series of guessed codes.</p>
+<p>The packaged native agent exposes these same guarded commands. The first command is read-only. The other commands can change inputs. Use them only with verified codes when you intend to switch.</p>
+<pre><code class="language-powershell">.\pressense.exe monitor-inputs 'MONITOR_PATH'
+.\pressense.exe monitor-input 'MONITOR_PATH' 'VERIFIED_HEX'
+.\pressense.exe monitor-cycle 'MONITOR_PATH' 'FIRST_HEX,SECOND_HEX'
+</code></pre>
+<p>The agent reads the current input before sending one write. If the active connection disappears or readback disagrees, the app says the request was sent without confirmation. Keep the joystick available. <a href="https://learn.microsoft.com/en-us/windows/win32/api/lowlevelmonitorconfigurationapi/">Microsoft monitor configuration APIs</a></p>
+<h3 id="macos-via-betterdisplay">macOS via BetterDisplay</h3>
+<p>In macOS <strong>Shortcuts</strong>, create one shortcut containing only a BetterDisplay <strong>Input Source</strong> action. Select the exact connected monitor, controller and previously verified input. Use a unique name such as <strong>AW3926QW to DP</strong>. Test the action manually in Shortcuts while you can reach the monitor joystick, then select its name in PresSense. BetterDisplay must be running and the route must support its selected controller. Follow any standard BetterDisplay or Shortcuts consent prompts during this setup.</p>
+<p>PresSense uses Apple's local <code>shortcuts list</code> and <code>shortcuts run</code> commands. It checks for one exact name before invoking it. The read-only check verifies the name. The monitor and input are established by the action in Shortcuts. Review both if you edit or recreate that action. PresSense does not install BetterDisplay or require a local HTTP server. <a href="https://betterdisplay.pro/guide/integration/shortcuts/">BetterDisplay Input Source actions</a> · <a href="https://betterdisplay.pro/guide/tutorials/switch-mac-and-pc-inputs/">BetterDisplay switching between Mac and PC</a> · <a href="https://support.apple.com/guide/shortcuts-mac/run-shortcuts-from-the-command-line-apd455c82f02/mac">Apple Shortcuts CLI</a></p>
+<h2 id="aw3926qw-kvm-bench-checklist">AW3926QW KVM bench checklist</h2>
+<ol>
+<li>Confirm you can recover with <strong>joystick → Input Source</strong>. Connect the awake Mac to <strong>USB-C 90W</strong> and the awake Windows PC/eGPU to <strong>DP</strong>. Add HDMI only if a live source is attached. Leave PIP/PBP disabled for this check and verify the KVM upstream assignment for each input.</li>
+<li>Start with presence monitoring paused and validate the DDC/CI or BetterDisplay route read-only from each host. Confirm the target directly on the monitor while using the app's button, then the tray/menu-bar item, then the global shortcut.</li>
+<li>Test both directions from the currently active host. The previous host can immediately lose video control and KVM USB data. If PresSense cannot confirm an input after handoff, check the monitor before issuing another request. Switch from the new host or use the joystick if necessary.</li>
+<li>Resume monitoring and repeat with the real USB route. Verify that the original host releases local presence/display ownership when it loses the device or display and the new host waits for fresh radar data. Repeat with another display connected, check that it remains on its original input, and check manual recovery with the radar unplugged. See <a href="host-handoff.html">host handoff</a>. Physical AW3926QW, eGPU, and dock behavior require bench validation.</li>
+</ol>
+<h2 id="dolby-vision">Dolby Vision</h2>
+<p>For the monitor itself, use <strong>joystick → Display → Dolby Vision</strong>. Dell documents this option as enabled by default. On Windows, Dell also documents <strong>Alienware Command Center → Dolby → Launch</strong> to open Dolby Settings. On a certified Windows display the OS separately offers <strong>Settings → System → Display → HDR → Use Dolby Vision mode</strong>, when available. Use the joystick if you want to change the monitor directly.</p>
+<p>Dell documents those user-facing controls. We did not find a public programmable toggle for the AW3926QW or a supported OS API for that specific setting. PresSense exposes no Dolby Vision menu action or shortcut. Windows <strong>Use HDR</strong>, BetterDisplay <strong>Toggle HDR Mode</strong>, AlienVision and Smart HDR presets are separate controls.</p>
+<p><a href="https://assets.tlecdn.net/SAFETY_WARNING_NOTES/5/1950895/1950895_manual.pdf#page=55">AW3926QW user guide, p. 55</a> · <a href="https://assets.tlecdn.net/SAFETY_WARNING_NOTES/5/1950895/1950895_manual.pdf#page=79">Dell Dolby Settings instructions, p. 79</a> · <a href="https://support.microsoft.com/en-us/windows/hardware/display-graphics/hdr-settings-in-windows">Microsoft Dolby Vision settings</a></p>
+</main>
+<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</html>

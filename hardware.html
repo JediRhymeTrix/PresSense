@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PresSense hardware · PresSense</title>
+<meta name="description" content="Local radar presence for desktop displays. Explore PresSense, try the replay and set up a USB bridge.">
+<link rel="icon" href="pressense-mark.svg">
+<link rel="stylesheet" href="style.css">
+<a class="skip" href="#content">Skip to content</a>
+<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
+<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
+<main id="content"><h1 id="pressense-hardware">PresSense hardware</h1>
+<table>
+<thead>
+<tr>
+<th>Component</th>
+<th>Prototype reference</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>USB bridge</td>
+<td>ESP32-S3 Super Mini recommended. ESP32-C3 Super Mini supported. Both require native USB Serial/JTAG and 4 MiB of physical flash.</td>
+</tr>
+<tr>
+<td>Radar</td>
+<td>Hi-Link HLK-LD2410C on 3.3 V UART signals, with stable 5 V radar power and shared ground</td>
+</tr>
+<tr>
+<td>Reference display</td>
+<td>Dell Alienware AW3926QW, with pre-sleep effects limited to supported SDR outputs</td>
+</tr>
+<tr>
+<td>Enclosure</td>
+<td>Separate S3 and C3 bodies. Start with the S3 fit coupon and check connectors, cable clearance and adhesive contact on the actual AW3926QW.</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><a href="compatibility.html">Versioned board, pinout, wiring and enclosure matrix</a></li>
+<li><a href="https://github.com/JediRhymeTrix/PresSense/releases">Firmware images and checksums</a></li>
+<li><a href="https://github.com/JediRhymeTrix/PresSense/blob/1bec169189914acdc8c7337f1293d2a106edb6bc/docs/getting-started.md#firmware">Wiring, Bluetooth commissioning and build instructions</a></li>
+<li><a href="FIRMWARE-START-HERE.html">Safely flash the default bridge</a></li>
+<li><a href="host-handoff.html">Host ownership and KVM setup</a> · <a href="validation.html">Physical bring-up checklist</a></li>
+</ul>
+<p>Release packages are available from GitHub Releases. The default bridge leaves both ESP32 variants’ radios unused. Commission the radar’s own Bluetooth separately if it was shipped enabled.</p>
+<p>For initial testing, connect the bridge to a data-capable USB port on the active computer. The Dell monitor can route its downstream USB data to the host assigned to the current video input. A powered bridge LED can remain on after its data moves to the other host. Validate direct USB, then KVM re-enumeration and wake behavior before relying on cross-host automation.</p>
+</main>
+<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</html>

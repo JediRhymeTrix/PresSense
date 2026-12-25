@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KDE Plasma on Wayland · PresSense</title>
+<meta name="description" content="Local radar presence for desktop displays. Explore PresSense, try the replay and set up a USB bridge.">
+<link rel="icon" href="pressense-mark.svg">
+<link rel="stylesheet" href="style.css">
+<a class="skip" href="#content">Skip to content</a>
+<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
+<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
+<main id="content"><h1 id="kde-plasma-on-wayland">KDE Plasma on Wayland</h1>
+<p>PresSense alpha.5 supports live USB radar on x64 KDE Plasma Wayland with systemd-logind and udev. Its native agent uses KWin's Wayland socket and PowerDevil's user D-Bus API. Direct display power is experimental and off by default. Replay and preview remain available on Linux without a Plasma session.</p>
+<h2 id="start-with-radar-and-os-idle">Start with radar and OS idle</h2>
+<ol>
+<li>Sign in to Plasma on Wayland. Connect the ESP32-S3 or ESP32-C3 to the PC with a data-capable USB cable. The existing PresSense USB firmware and LD2410 reporting protocol work here.</li>
+<li>Extract the archive and run <code>./pressense-desktop</code>. Open <strong>Devices &amp; updates</strong>, refresh, and choose your stable port. <strong>Follow one Espressif bridge</strong> works if exactly one verified Espressif USB Serial/JTAG device is attached. Start monitoring and confirm fresh samples in Live telemetry.</li>
+<li>Run <code>./pressense linux-probe</code> to check session, tty discovery, permissions and KWin capabilities. <code>./pressense serial-ports</code> lists stable <code>/dev/serial/by-id/</code> paths. The probe opens no tty and issues no display commands.</li>
+<li>If the tty is busy, close other serial readers. If access is denied, use your distro's existing device ACL or serial-group procedure, often <code>dialout</code> or <code>uucp</code>. Sign out and back in if group membership changed. The agent runs as your desktop user.</li>
+</ol>
+<pre><code class="language-bash">./pressense linux-probe
+./pressense serial-ports
+./pressense live auto ./config.example.conf
+</code></pre>
+<p>On an already-configured Plasma system, the agent uses the desktop's <code>libwayland-client.so.0</code>, <code>libsystemd.so.0</code>, and <code>libudev.so.1</code>. The portable Rust desktop also needs working OpenGL and the system's usual Wayland graphics libraries. A native development build uses the corresponding headers, <code>wayland-scanner</code>, and KDE's <code>plasma-wayland-protocols</code> package. For Debian/Ubuntu package names see the Linux build step in <code>.github/workflows/ci.yml</code>.</p>
+<h2 id="keep-awake-and-experimental-display-power">Keep awake and experimental display power</h2>
+<p><strong>Keep display awake while present</strong> requests PowerDevil's screen-idle inhibition. PowerDevil also ties that request to its automatic suspend policy. <strong>Keep system awake while present</strong> alone requests only the desktop's automatic-suspend inhibition. It does not request OS-wide suspension blocking. Both leases end on confirmed departure, pause, source loss, session hold or process exit. The desktop retains control of user-initiated power actions, screen lock and sign-in. <a href="https://github.com/KDE/powerdevil/blob/master/daemon/powerdevilpolicyagent.cpp">PowerDevil policy implementation</a></p>
+<p>Direct sleep requires <strong>Enable experimental KWin display power</strong>, <strong>Sleep &amp; wake</strong>, an exact selected <code>/dev/serial/by-id/</code> route marked as verified during display standby, and every active named Wayland output selected. Use <strong>List displays</strong> or <code>./pressense monitors</code> for connector names. Re-select after a cable or output layout change. An <code>auto</code> USB route can monitor radar but cannot certify a wake route. Start with a directly attached USB sensor and verify its standby behavior before putting the sensor behind a monitor hub or KVM.</p>
+<pre><code class="language-bash">./pressense live /dev/serial/by-id/YOUR-VERIFIED-PORT ./config.local.conf --display DP-1
+</code></pre>
+<p>The backend checks for a local active session, KWin protocol v1, named outputs, advertised per-output support and an initial on-state. It requests display-only off and waits for the compositor's readback. Missing readback, unsupported outputs, a mixed set or an absent opt-in leave screen timing to KDE. Only PresSense-owned outputs are restored on return, pause, disconnect, topology change or exit. If seat ownership has already moved away, PresSense defers restoration until that same session is active again. Ordinary keyboard and mouse wake remain controlled by the compositor. <a href="https://wayland.app/protocols/kde-dpms">KWin DPMS protocol</a></p>
+<p>The Linux alpha leaves system suspend, automatic lock and manual display wake to the desktop. Tray integration, global shortcuts and SDR overlays are outside its scope. Display power uses native KWin Wayland. Direct DPMS remains off by default even when a nested compositor test passes. Verify physical output readback, manual wake, session and KVM transfer, serial re-enumeration and idle behavior on your own hardware.</p>
+<h2 id="usb-camera-verification">USB camera verification</h2>
+<p>Open <strong>Settings → Camera presence checks</strong>, choose <strong>Find cameras</strong>, select your USB camera, and run <strong>Test camera</strong> in an unlocked local Plasma Wayland session. After checking normal seating and lighting, enable <strong>Use camera for presence checks</strong> and the desired sleep or wake checks. These checks apply only to display power PresSense owns. They preserve the verified radar wake route and all KWin display guards.</p>
+<p>The native helper uses V4L2 capture with a USB camera that offers single-planar YUYV streaming. The device access check uses the desktop user's existing video ACL or distribution video group. The app requests no privileges and changes no permissions. Keep the extracted <code>camera</code> directory beside the agent. The worker additionally needs the system's OpenSSL 3 <code>libcrypto.so.3</code>. Portal, PipeWire-only, sandboxed, non-USB and MJPEG-only cameras are outside this alpha. See the <a href="camera-presence.html">camera setup and outcomes</a> for recovery and build instructions.</p>
+<h2 id="validation">Validation</h2>
+<p>The portable package runs desktop replay and native pipe smoke tests. A protocol fixture tests selection, off/on readback, external compositor wake and rollback when one output ignores a request. The hosted Debian KWin job separately launches a real, virtual Plasma 6 compositor and reads its Wayland registry and output state. Where that backend advertises per-output power, it exercises off/on in the isolated virtual session. Virtual validation does not measure physical standby, input latency or USB routing.</p>
+</main>
+<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</html>

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Presence adapters · PresSense</title>
+<meta name="description" content="Local radar presence for desktop displays. Explore PresSense, try the replay and set up a USB bridge.">
+<link rel="icon" href="pressense-mark.svg">
+<link rel="stylesheet" href="style.css">
+<a class="skip" href="#content">Skip to content</a>
+<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
+<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
+<main id="content"><h1 id="presence-adapters">Presence adapters</h1>
+<p>PresSense has two independent contracts. A <strong>presence source</strong> delivers locally owned observations to the presence timers. An <strong>on-demand verifier</strong> checks for a human only when display policy asks. The policy combines the verdicts and owns all display, assertion and lock decisions.</p>
+<h2 id="presence-sources">Presence sources</h2>
+<p>The statically selected LD2410 adapter implements the existing USB serial decoder and gate thresholds. Profiles, replay files, the PS2 wire format and subscription behavior retain their current shape. The OS transport owns connection, permission and opening the selected port. It passes the selected identity to the session for local use and relinquishes ownership on disconnect or handoff.</p>
+<p>A built-in adapter exposes <code>SourceCapabilities</code> with a stable adapter name and flags for gates, distance and confidence. It connects through <code>SensorSession</code>, passes the returned generation with each observation and disconnects when its transport goes away. The session rejects obsolete generations and out-of-order timestamps for event sources. Timestamp deliveries with the receiver's monotonic clock. Discard data the transport knows is old. Policy ages a source out according to the existing <code>stale_ms</code> profile.</p>
+<p>Send a <code>PresenceReading</code> with the gate fields for a gate-based radar, or an occupied, absent or unknown verdict for a presence-only sensor. Unknown clears freshness immediately. Optional distance and confidence are annotated metadata for future source-specific UX and are not treated as gate energy or confidence of a human identity. A new event source can call <code>SensorSession::accept</code> directly. A serial source may expose a bounded byte parser with <code>push</code> and <code>reset</code>. The fake binary source in the display tests exercises the same debounce, camera veto and stale-session behavior without a serial device.</p>
+<p>UWB ranging can provide tag proximity or distance. A tag does not verify that a human is in view. Any future UWB adapter must declare that distinction before its readings can drive a presence policy.</p>
+<h2 id="on-demand-human-verifiers">On-demand human verifiers</h2>
+<p><code>CameraProbe</code> advertises its backend, permission route, per-device selection and readiness. The host selects a built-in implementation, lists devices through the native setup path, and passes the selected opaque token to <code>start</code>. The host receives a completion signal and calls <code>take_result</code>, or calls <code>cancel</code> on timeout, disconnect, stale state, manual wake or policy change. No verifier starts a capture during capability or device discovery. No API in the contract grants login or authorization.</p>
+<p>On Windows, the isolated worker owns Media Foundation enumeration and capture, hands bounded in-memory pixels to the MediaPipe detector, and returns only a verdict. On macOS, the isolated worker owns AVFoundation capture and hands bounded frames to Vision. The app sends a coarse verdict and elapsed time through an active view subscription. Images, inference scores and device identifiers stay out of that stream.</p>
+<p>New adapters are explicitly wired at build time. PresSense does not discover or load third-party sensor binaries. Keep transport ownership and device permissions outside the display policy. Exercise any new adapter through the same session and fake display tests before supporting a new physical device.</p>
+</main>
+<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</html>

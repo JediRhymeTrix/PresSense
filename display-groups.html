@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Display groups · PresSense</title>
+<meta name="description" content="Local radar presence for desktop displays. Explore PresSense, try the replay and set up a USB bridge.">
+<link rel="icon" href="pressense-mark.svg">
+<link rel="stylesheet" href="style.css">
+<a class="skip" href="#content">Skip to content</a>
+<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
+<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
+<main id="content"><h1 id="display-groups">Display groups</h1>
+<p>Start in dry run. On Windows or macOS, use <code>pressense monitors</code> or <strong>Settings → List displays</strong> to find the exact monitor device path or Core Graphics display UUID. Groups opt in each physical display individually. Use one desktop profile per host, including setups that share a sensor through a USB switch.</p>
+<h2 id="select-all-windows-screens">Select all Windows screens</h2>
+<p>In <strong>Settings → Display</strong>, choose <strong>List displays</strong>. For one screen, use <strong>Single display</strong>. For two to sixteen screens, choose <strong>Use all detected displays</strong>. This replaces the single selection and creates a local group using your current profile. <strong>Clear group</strong> restores the single selector.</p>
+<p>For a saver, choose <strong>Check Windows screensaver</strong>, then <strong>System Screensaver</strong>. Review <strong>Before save</strong> and choose <strong>Save settings</strong>. The saver runs once for the Windows session across all active screens. An incomplete selection blocks saving a saver or starting it. The policy describes the last display check. PresSense rechecks a selected layout when you return to Settings or Overview and before saving or starting. You can also choose <strong>List displays</strong> after a screen changes.</p>
+<p>If a group still includes a disconnected screen, reconnect it or choose <strong>Clear group</strong>. Select the remaining screen under <strong>Single display</strong>, or choose <strong>Use all detected displays</strong> for several screens, then review and save again. A missing screen may appear by ID if PresSense has not seen its name this session. Choose <strong>OS idle</strong> to leave power management to Windows.</p>
+<h2 id="define-a-group">Define a group</h2>
+<p>For different settings per display, expand <strong>Display identifiers</strong> after listing displays. Copy each exact ID into the file below. Use <strong>Choose displays.groups</strong> to open it and <strong>Validate group plan</strong> to check the result. A valid file can still omit a screen. Check coverage before saving.</p>
+<p>Write a local <code>displays.groups</code> file with one assignment per line:</p>
+<pre><code class="language-text">group &quot;Desk&quot; &quot;desk.conf&quot;
+display &quot;FIRST-DISPLAY-ID&quot; &quot;Desk&quot; &quot;primary.conf&quot;
+display &quot;SECOND-DISPLAY-ID&quot; &quot;Desk&quot; &quot;-&quot;
+display &quot;INDEPENDENT-ID&quot; &quot;-&quot; &quot;reference.conf&quot;
+</code></pre>
+<p>Copy identifiers inside double quotes, including literal Windows backslashes. The final two fields in a display row select its group and override file. A dash skips that layer. Group names are case-sensitive and must be declared before use. A physical ID may appear once, regardless of case. The parser rejects unknown groups, duplicate IDs and empty target lists. Every path resolves relative to this manifest unless absolute.</p>
+<p>Settings apply in this order: global profile, group profile, individual profile, then the OS reduced-motion requirement. Each included profile is a partial file containing ordinary PresSense settings. Keep every layer valid. Leave nonparticipating monitors out of the file. Each target gets its own absence timer and optional SDR transition. Display power and lock settings belong in the global profile.</p>
+<p>For example, <code>desk.conf</code> can contain <code>opacity=55</code> and <code>fade_ms=1200</code>. In <code>primary.conf</code> use <code>opacity=35</code> and <code>animation=spiral</code>. The second monitor inherits the desk defaults.</p>
+<h2 id="apply-a-group-in-settings">Apply a group in Settings</h2>
+<p>Choose <strong>List displays</strong>, then <strong>Choose displays.groups</strong>. Opening a valid group replaces the single selection automatically. Choose <strong>Validate group plan</strong>, check <strong>Before save</strong>, then <strong>Save settings</strong>. You do not need to clear a separate ID field or restart the desktop app.</p>
+<p>If a selected screen is missing, display power falls back to OS idle. PresSense blocks a new saver or sleep plan with incomplete coverage. Reconnect the screen or clear the group and select the screens still connected. Save the corrected selection to replace the old plan.</p>
+<h2 id="standalone-command-line">Standalone command line</h2>
+<pre><code class="language-sh">pressense display-plan presence.conf displays.groups
+pressense live /dev/cu.usbmodem101 presence.conf --display-groups displays.groups
+</code></pre>
+<p>Use the exact port from your host. Automatic macOS sensor selection is available with OS idle fallback. On Windows supply the selected <code>COMn</code> data port. The older <code>--overlay</code> flag remains an alias for <code>--display</code>. Restart the standalone agent after changing group assignments.</p>
+<p>The agent matches live outputs by Windows display target path or macOS display UUID. A missing, cloned, mirrored or ambiguously identified monitor is skipped. PresSense never substitutes a display index or name. A monitor with incomplete EDID can participate only if the OS still exposes a unique persistent target. Recheck IDs when changing a cable, dock or KVM. Treat an unstable identity as unavailable.</p>
+<p>PresSense waits for the global profile and every selected display’s policy to confirm absence. If the selection omits an active output or the platform cannot prove the complete set, it uses OS idle and skips animation. With a complete set, an HDR output skips its transition while the other eligible outputs can still animate. All overlays clear before the session-wide sleep request. An output change or return evidence cancels a pending transition. PresSense does not send per-monitor DDC power or brightness commands.</p>
+</main>
+<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</html>

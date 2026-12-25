@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PresSense compatibility · PresSense</title>
+<meta name="description" content="Local radar presence for desktop displays. Explore PresSense, try the replay and set up a USB bridge.">
+<link rel="icon" href="pressense-mark.svg">
+<link rel="stylesheet" href="style.css">
+<a class="skip" href="#content">Skip to content</a>
+<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
+<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
+<main id="content"><h1 id="pressense-compatibility">PresSense compatibility</h1>
+<p>Use the <strong>ESP32-S3 Super Mini</strong> for a new build. A working ESP32-C3 setup can keep its hardware and profile. Both report the same radar data to the desktop. The board label, connector and USB ID are clues. Use the ROM result to choose the firmware.</p>
+<p><a href="https://github.com/JediRhymeTrix/PresSense/releases">Downloads</a> · <a href="releases.html#verify-a-download">Verify downloads</a> · <a href="FIRMWARE-START-HERE.html">Identify and install firmware</a> · <a href="validation.html">Bench checks</a></p>
+<h2 id="choose-your-board">Choose your board</h2>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>ESP32-S3 Super Mini · recommended</th>
+<th>ESP32-C3 Super Mini · legacy</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Firmware package suffix</td>
+<td><code>esp32s3-super-mini.zip</code></td>
+<td><code>esp32c3-super-mini.zip</code></td>
+</tr>
+<tr>
+<td>Bridge and memory</td>
+<td>S3 ROM, native USB Serial/JTAG, 4 MiB physical SPI flash, 4 MiB DIO image at 40 MHz. PSRAM is optional and unused.</td>
+<td>C3 ROM, native USB Serial/JTAG, 4 MiB physical SPI flash. The image retains the earlier 2 MiB logical setting.</td>
+</tr>
+<tr>
+<td>LD2410C UART1</td>
+<td>GPIO4 receives radar TX. GPIO5 sends to radar RX.</td>
+<td>Same signals on GPIO4 and GPIO5. Check the C3 silkscreen positions.</td>
+</tr>
+<tr>
+<td>Reserved pins</td>
+<td>USB GPIO19/20. Boot straps GPIO0/3/45/46. Leave flash/PSRAM pins and UART0 RX/TX alone.</td>
+<td>USB GPIO18/19. Boot straps GPIO2/8/9. Leave flash pins and UART0 RX/TX alone.</td>
+</tr>
+<tr>
+<td>Factory layout</td>
+<td>Bootloader at <code>0x0</code>, partition table at <code>0x8000</code>, app at <code>0x10000</code>. Header and capacities must match S3.</td>
+<td>Same offsets. The C3 package has separate bootloader, app and header validation.</td>
+</tr>
+<tr>
+<td>Nominal board</td>
+<td>18 edge positions on the candidate, approximately 23.5 × 18.0 mm in the S3 CAD.</td>
+<td>Common reference around 22.5 × 18.0 mm, typically 16 edge positions.</td>
+</tr>
+<tr>
+<td>Housing</td>
+<td>S3 adhesive mount <strong>66 × 27 × 23.8 mm</strong> with slim lid or <strong>66 × 27 × 29.8 mm</strong> with raised lid. CAD USB-C opening <strong>14.70 mm</strong>.</td>
+<td>Original C3 mount <strong>64 × 26 × 23.6 mm</strong>. Use the original C3 body.</td>
+</tr>
+<tr>
+<td>Verification</td>
+<td>Hosted firmware build, image checks and ROM fixtures. The QIQIAZI unit and its physical fit still need bench validation.</td>
+<td>Hosted firmware build and legacy protocol coverage. The package geometry and individual clones still need bench validation.</td>
+</tr>
+</tbody>
+</table>
+<p>A QIQIAZI board marked <strong>Super Mini ESP32-S3</strong> with the reported 18 edge positions is a plausible S3. The red component marked C3 may be an antenna or other component marking. Confirm the main IC and read the ROM with the radar disconnected. Generic Super Mini outlines, component heights, power routing and USB implementation vary. This release supports native <strong>USB Serial/JTAG</strong>. Alternate USB-OTG CDC, external UART bridges, octal flash, non-4 MiB geometry and protected flash are outside its guarded installer. <a href="https://docs.espressif.com/projects/esp-idf/en/v5.4.4/esp32s3/api-reference/peripherals/gpio.html">Espressif S3 GPIO and straps</a> · <a href="https://docs.espressif.com/projects/esp-idf/en/v5.4.4/esp32s3/api-guides/usb-serial-jtag-console.html">ESP32-S3 native USB</a> · <a href="https://docs.espressif.com/projects/esp-idf/en/v5.4.4/esp32c3/api-guides/usb-serial-jtag-console.html">ESP32-C3 native USB</a></p>
+<h2 id="wire-and-power-the-radar">Wire and power the radar</h2>
+<table>
+<thead>
+<tr>
+<th>LD2410C pin</th>
+<th>Connection on either supported board</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>TX</code></td>
+<td>ESP GPIO4, UART1 receive</td>
+</tr>
+<tr>
+<td><code>RX</code></td>
+<td>ESP GPIO5, UART1 transmit</td>
+</tr>
+<tr>
+<td><code>GND</code></td>
+<td>ESP GND and external 5 V supply ground</td>
+</tr>
+<tr>
+<td><code>VCC</code></td>
+<td>A stable, regulated 5 V supply rated above 200 mA</td>
+</tr>
+<tr>
+<td><code>OUT</code></td>
+<td>Leave disconnected for the USB bridge</td>
+</tr>
+</tbody>
+</table>
+<p>Wire with power disconnected. This is <strong>3.3 V UART</strong>, 256000 baud, 8N1. Keep 5 V off the GPIO and 3V3 pins. During first bring-up, feed only the radar from the separate 5 V supply and use USB for the ESP. Join grounds and avoid tying the supply's 5 V into the host USB rail. Before using a board's 5 V pad to power the radar, verify its routing, available current and backfeed protection on that exact revision. Check the pin order at both ends of any supplied cable. <a href="https://device.report/m/64582bca6f55d0c09d5d7b3ffc549558f6f93b66dc7d68162837f7949c335a87">Hi-Link LD2410C manual</a></p>
+<h2 id="choose-the-desktop-package">Choose the desktop package</h2>
+<table>
+<thead>
+<tr>
+<th>System</th>
+<th>Install and initial connection</th>
+<th>Current scope</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Windows x64</td>
+<td>Extract the ZIP fully and run <code>pressense-desktop.exe</code>. Select the COM port, with a direct USB data route first.</td>
+<td>Live radar, local camera checks on Windows 11 x64, tray and delayed lock. Display control remains experimental.</td>
+</tr>
+<tr>
+<td>macOS Apple silicon</td>
+<td>Extract the archive, open <code>PresSense.app</code> from Finder and approve the USB accessory while unlocked if prompted.</td>
+<td>Live radar, local camera checks, menu bar and opt-in lock. Experimental build lacks Developer ID notarization.</td>
+</tr>
+<tr>
+<td>Linux x64 · KDE Plasma Wayland</td>
+<td>Extract, run <code>./pressense-desktop</code>, and choose the stable port. Use <code>./pressense linux-probe</code> to check udev, session and permissions.</td>
+<td>Live radar, PowerDevil, optional V4L2 YUYV USB camera checks. Direct KWin power is separately opt-in.</td>
+</tr>
+<tr>
+<td>Other desktops and hardware</td>
+<td>Use supported packages for demo/replay where applicable.</td>
+<td>Full-system suspend wake, cross-desktop Linux display automation, and simultaneous USB ownership by two hosts are outside the preview.</td>
+</tr>
+</tbody>
+</table>
+<p>For a working bridge, keep the radar connected and choose <strong>Devices → Set up &amp; validate radar → Validate bridge &amp; radar</strong>. For installation or ROM inspection, power down, disconnect the radar, then connect just the board directly by USB. Selecting <strong>Identify and check board</strong> attempts automatic BOOT entry, identifies the actual ROM chip and selects the bundled 4 MiB board profile. Read the confirmation before flashing. After readback, check wiring with power disconnected, then reconnect and validate the bridge and fresh radar reports from the same screen. Keep display control in OS-idle mode during initial validation. <a href="FIRMWARE-START-HERE.html">Wizard and platform caveats</a> · <a href="host-handoff.html">KVM routing</a></p>
+<h2 id="choose-and-check-an-enclosure">Choose and check an enclosure</h2>
+<p>Print the <strong>S3 fit coupon</strong> first and check the actual PCB, fitted headers, radar lead and USB-C shell. The S3 files passed four watertight mesh and dimension checks and eight nominal interference checks. Those CAD checks do not establish print tolerance, connector clearance, thermal behavior, or fit against the actual AW3926QW. The original C3 prints remain a separate option. Third-party kit cases and attached plug-on harnesses have no verified fit here.</p>
+<p>Leave room for cable bend and strain relief. For a later AW3926QW KVM trial, use a short USB data cable from the rear USB-A #9 where suitable and mechanically support the cable and adhesive mount. Start by proving the bridge on direct host USB. A monitor port can retain power while transferring its USB data to a different upstream host. Use the slicer profile for your printer and material.</p>
+<p>Enclosure designs are separate from the firmware and desktop downloads. Find firmware and desktop archives under GitHub Releases.</p>
+</main>
+<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</html>

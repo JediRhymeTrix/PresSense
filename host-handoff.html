@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Windows and macOS handoff · PresSense</title>
+<meta name="description" content="Local radar presence for desktop displays. Explore PresSense, try the replay and set up a USB bridge.">
+<link rel="icon" href="pressense-mark.svg">
+<link rel="stylesheet" href="style.css">
+<a class="skip" href="#content">Skip to content</a>
+<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
+<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
+<main id="content"><h1 id="windows-and-macos-handoff">Windows and macOS handoff</h1>
+<p>Install and configure each host separately. Keep each profile in its own user directory, such as <code>%LOCALAPPDATA%\PresSense</code> on Windows and <code>~/Library/Application Support/PresSense</code> on macOS. Profiles, radar gate settings, selected display, and the reduced-motion preference stay local. The agents do not communicate with one another, exchange occupancy data, or require a cloud service, shared drive, or always-on bridge.</p>
+<h2 id="choose-the-usb-route">Choose the USB route</h2>
+<table>
+<thead>
+<tr>
+<th>Setup</th>
+<th>Behavior</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Single host</td>
+<td>Connect the ESP32 bridge directly to that host or its dedicated USB hub. This is the simplest baseline for dry-run and hardware debugging. It cannot move the sensor between two computers.</td>
+</tr>
+<tr>
+<td>AW3926QW linked KVM</td>
+<td>For a shared single-input display, put the ESP32 bridge on a monitor downstream USB port and configure the USB upstream paired with each video input. Switch video and USB together. The Dell manual describes these assignments. Host-side re-enumeration and USB power continuity are bench checks.</td>
+</tr>
+<tr>
+<td>External KVM</td>
+<td>A KVM that switches both the selected display input and USB to exactly one host can use the same architecture. Confirm that it switches the data path and preserves the intended monitor mode. A USB-only switch is suitable for the prototype only when the selected monitor input and USB ownership stay aligned.</td>
+</tr>
+<tr>
+<td>PIP/PBP or a split USB path</td>
+<td>The prototype requires one visible host. These modes need separate validation and explicit ownership before use. A native ESP32 USB Serial/JTAG endpoint does not serve two hosts concurrently.</td>
+</tr>
+</tbody>
+</table>
+<p><a href="https://dl.dell.com/content/manual37488095-alienware-39-5k-oled-gaming-monitor-aw3926qw-user-s-guide.pdf?language=en-us#page=58">Alienware AW3926QW USB and KVM assignment</a> · <a href="https://docs.espressif.com/projects/esp-idf/en/v5.4.4/esp32c3/api-guides/usb-serial-jtag-console.html">Espressif native USB Serial/JTAG behavior</a></p>
+<p>Standby is a display power state. A normal KVM switch detaches the old host's USB data path and enumerates it on the new host, even when peripheral power remains steady. A powered USB LED does not indicate ownership. If the KVM drops bus power, sensor restart time is part of handoff latency.</p>
+<h2 id="ownership-and-restoring-brightness">Ownership and restoring brightness</h2>
+<p>Each process can consume radar reports only after an exclusive local serial open. It flushes queued serial input on acquisition and resets its frame parser, presence timers, and active animation. Frames are associated with that local connection generation. The new host accepts fresh reports as soon as its own port becomes usable. It does not wait for the other computer or inherit its old away timer.</p>
+<p>A port-removal notification or read failure clears the old host’s transition and requests wake if PresSense put its own session to sleep, before releasing the local handle. Loss of fresh bytes is the fallback if a driver misses a removal notification. A KVM that switches the visible input along with USB prevents an old host's temporary compositor state from affecting the newly visible host. PresSense makes no shared hardware brightness or monitor power writes. Use OS idle for a KVM route until you have separately confirmed that display sleep keeps USB telemetry available. Revoking simultaneous display access across two independently visible inputs would require a separate ownership mechanism.</p>
+<p>Windows waits on COM arrival notifications and retries the named COM port. If Windows assigns another COM number, select it explicitly. macOS watches the I/O Registry and can rediscover one Espressif native USB Serial/JTAG endpoint with <code>auto</code>. If several match, specify its exact callout path. Both hosts require fresh presence followed by confirmed departure before requesting new display sleep. Auto-selected macOS ports stay in OS idle fallback. No physical hot-plug, HDR mode switch, monitor audio, or KVM latency has been verified in this workspace.</p>
+</main>
+<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</html>
