@@ -23,8 +23,8 @@ impl Share {
         let data = serde_json::to_vec(&serde_json::json!({
             "schema": 1, "camera_test":camera, "transport":transport
         }))?;
-        let base = directories::BaseDirs::new().ok_or(io::ErrorKind::NotFound)?;
-        Self::open(base.data_local_dir(), &data, Duration::from_secs(60))
+        let base = crate::lab::root();
+        Self::open(base, &data, Duration::from_secs(60))
     }
 
     fn open(base: &std::path::Path, data: &[u8], ttl: Duration) -> io::Result<Self> {

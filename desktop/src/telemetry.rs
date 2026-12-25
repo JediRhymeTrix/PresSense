@@ -211,6 +211,8 @@ pub enum Link {
 
 #[derive(Default)]
 pub struct Sensor {
+    had_report: bool,
+    lost_stream: bool,
     link: Link,
     latest: Option<(Instant, Frame)>,
     pub camera: Option<CameraCheck>,
@@ -222,6 +224,7 @@ pub struct Sensor {
 
 #[derive(Clone, Copy, Default)]
 pub struct Observation {
+    pub interrupted: bool,
     pub link: Link,
     pub frame: Option<Frame>,
     pub expires: Option<Instant>,
@@ -242,6 +245,8 @@ impl Sensor {
         let (link, frame, expires) = self.view(now, stale);
         Observation {
             link, frame, expires,
+            interrupted: self.lost_stream || (self.had_report && link == Link::Validating
+                && self.last_link_receipt.is_some_and(|at| now.saturating_duration_since(at) >= stale)),
             age: self.latest.map(|(at, _)| now.saturating_duration_since(at)),
             detail: self.detail.filter(|_| link == Link::Tracking),
             calibration: self.calibration.filter(|(at, _)| link == Link::Tracking &&
@@ -267,14 +272,18 @@ impl Sensor {
                 self.link = Link::Validating;
             }
             Event::Held => {
+                self.had_report = false;
+                self.lost_stream = false;
                 self.latest = None;
                 self.camera = None;
                 self.detail = None;
                 self.calibration = None;
                 self.link = Link::Held;
             }
-            Event::Lost => *self = Self { generation: self.generation, ..Self::default() },
+            Event::Lost => *self = Self { generation: self.generation, had_report: self.had_report, lost_stream: self.had_report, ..Self::default() },
             Event::Sample(value) if matches!(self.link, Link::Validating | Link::Tracking) => {
+                self.had_report = true;
+                self.lost_stream = false;
                 self.link = Link::Tracking;
                 self.latest = Some((now, value));
                 self.detail = None;
@@ -440,7 +449,7 @@ impl Inbox {
         }
         self.active = active;
         self.trace.clear();
-        self.sensor = Sensor::default();
+        self.sensor = Sensor { had_report: self.sensor.had_report, ..Sensor::default() };
         self.calibration_floor = None;
         self.calibration_frame = None;
         if active {
@@ -629,6 +638,29 @@ mod tests {
     }
 
     #[test]
+    fn lost_after_refocus_remembers_only_prior_activity() {
+        let now = Instant::now();
+        let stale = Duration::from_millis(900);
+        let mut inbox = Inbox::default();
+        inbox.set_view(true);
+        inbox.accept(1, now, Event::Lost);
+        assert!(!inbox.sensor.observation(now, stale).interrupted);
+        inbox.accept(1, now, Event::Attached);
+        inbox.accept(1, now, sample());
+        inbox.set_view(false);
+        inbox.set_view(true);
+        assert!(inbox.sensor.observation(now, stale).frame.is_none());
+        inbox.accept(2, now, Event::Attached);
+        assert!(!inbox.sensor.observation(now, stale).interrupted);
+        assert!(inbox.sensor.observation(now + stale, stale).interrupted);
+        inbox.accept(2, now, Event::Lost);
+        assert!(inbox.sensor.observation(now, stale).interrupted);
+        inbox.accept(2, now, Event::Attached);
+        inbox.accept(2, now, sample());
+        assert!(!inbox.sensor.observation(now, stale).interrupted);
+    }
+
+    #[test]
     fn power_only_and_locked_return_require_current_valid_frame() {
         let mut sensor = Sensor::default();
         let now = Instant::now();
@@ -648,6 +680,12 @@ mod tests {
         assert_eq!(sensor.view(now, stale).0, Link::Tracking);
         sensor.accept(now, Event::Lost);
         assert_eq!(sensor.view(now, stale).0, Link::Waiting);
+        assert!(sensor.observation(now, stale).interrupted);
+        sensor.accept(now, Event::Attached);
+        assert!(sensor.observation(now, stale).interrupted);
+        assert!(sensor.observation(now, stale).frame.is_none());
+        sensor.accept(now, sample());
+        assert!(!sensor.observation(now, stale).interrupted);
     }
 
     #[test]

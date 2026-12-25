@@ -1,12 +1,13 @@
 use std::io::Write;
 use std::path::Path;
-use std::process::Stdio;
+#[path = "firmware_transport.rs"]
+mod transport;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::{native, setup_runtime};
+use crate::setup_runtime;
 use crate::updates::{Candidate, Channel};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -164,27 +165,7 @@ fn request(
     mut report: Option<&mut dyn FnMut(&str)>,
 ) -> Result<Observed, String> {
     if crate::native::simulation_active() { return Err("Firmware access is disabled in simulation.".into()); }
-    let mut helper = tempfile::Builder::new().suffix(".py").tempfile()
-        .map_err(|_| "Could not stage the firmware helper.")?;
-    helper.write_all(include_bytes!("../../tools/firmware/pressense_flash.py"))
-        .map_err(|_| "Could not stage the firmware helper.")?;
-    let output = tempfile::NamedTempFile::new().map_err(|_| "Could not create a local result channel.")?;
-    let output_handle = output.reopen().map_err(|_| "Could not open the local result channel.")?;
-    let mut config = tempfile::NamedTempFile::new().map_err(|_| "Could not stage the flash configuration.")?;
-    config.write_all(b"[esptool]\n").map_err(|_| "Could not stage the flash configuration.")?;
-    let mut invocation = setup_runtime::local_command(python);
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().to_ascii_uppercase().starts_with("ESPTOOL_") {
-            invocation.env_remove(key);
-        }
-    }
-    let child = invocation.env("ESPTOOL_CFGFILE", config.path()).arg("-I").arg("-B").arg(helper.path())
-        .arg(operation).args(args).stdout(Stdio::from(output_handle))
-        .spawn().map_err(|_| "The app-managed firmware helper could not start.")?;
-    let status = setup_runtime::wait(child, limit, cancel)?;
-    let data = native::read(output.path(), 8192).ok().flatten().ok_or(
-        "The helper returned no result. Identify the board again before another write."
-    )?;
+    let data = transport::exchange(python, operation, args, limit, cancel)?;
     let result: Observed = serde_json::from_slice(&data)
         .map_err(|_| "The helper stopped without a valid result. Identify the board again before another write.")?;
     if let Some(diagnostic) = &result.diagnostic {
@@ -199,9 +180,6 @@ fn request(
     }
     if let Some(error) = &result.error {
         return Err(error.clone());
-    }
-    if !status.success() {
-        return Err("The firmware helper did not complete. Check the selected board and retry.".into());
     }
     Ok(result)
 }
@@ -310,19 +288,10 @@ pub fn health(
 pub fn contract_test(
     python: &Path, s3: &Path, c3: &Path, cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let stage = tempfile::tempdir().map_err(|_| "Could not stage the flash contract fixture.")?;
-    let helper = stage.path().join("pressense_flash.py");
-    let fixture = stage.path().join("test_esptool_contract.py");
-    std::fs::write(helper, include_bytes!("../../tools/firmware/pressense_flash.py"))
-        .and_then(|()| std::fs::write(&fixture, include_bytes!("../../tools/firmware/test_esptool_contract.py")))
-        .map_err(|_| "Could not stage the flash contract fixture.")?;
-    let mut command = setup_runtime::local_command(python);
-    command.args(["-I", "-B"]).arg(fixture).arg(s3).arg(c3);
-    // This fixture prints only synthetic values. Preserve stderr here for CI.
-    command.stderr(Stdio::inherit());
-    setup_runtime::run(&mut command, Duration::from_secs(25), cancel,
-        "The packaged Espressif API contract test failed.")?;
-    println!("Pinned Espressif firmware API contract passed for both targets");
+    runtime_check(python, cancel)?;
+    transport::package(s3, Board::S3)?;
+    transport::package(c3, Board::C3)?;
+    println!("Fixture only. Verified setup resources for both boards without the Espressif runtime.");
     Ok(())
 }
 

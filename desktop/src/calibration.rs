@@ -11,6 +11,7 @@ pub struct Energy(pub [u8; 18]);
 pub struct Setup {
     windows: [Vec<(Duration, Energy)>; 4],
     calibrated_windows: [Vec<crate::calibrated_model::ModelRow>; 4],
+    previous: Option<CompletedCapture>,
     capture_timeout: Option<Duration>,
     coverage: [Option<(Instant, Instant)>; 4],
     pub candidate_in_draft: bool,
@@ -18,6 +19,14 @@ pub struct Setup {
     pub fit: Option<Fit>,
     pub warning: Option<&'static str>,
     next: usize,
+}
+
+struct CompletedCapture {
+    samples: Vec<(Duration, Energy)>,
+    rows: Vec<crate::calibrated_model::ModelRow>,
+    coverage: Option<(Instant, Instant)>,
+    next: usize,
+    fit: Option<Fit>,
 }
 
 pub struct Fit {
@@ -73,13 +82,24 @@ impl Setup {
     fn start_capture(&mut self, stage: usize, now: Instant, timeout: Option<Duration>) {
         if stage >= 4 || self.active.is_some() { return; }
         self.capture_timeout = timeout;
-        self.windows[stage].clear();
-        self.calibrated_windows[stage].clear();
-        self.coverage[stage] = None;
+        if !self.windows[stage].is_empty() {
+            self.previous = Some(CompletedCapture {
+                samples: std::mem::take(&mut self.windows[stage]),
+                rows: std::mem::take(&mut self.calibrated_windows[stage]),
+                coverage: self.coverage[stage].take(),
+                next: self.next,
+                fit: self.fit.take(),
+            });
+        }
         self.next = stage;
         self.fit = None;
         self.warning = None;
         self.active = Some((stage, now + PREPARE, now + PREPARE + CAPTURE));
+    }
+
+    pub fn retained_reports(&self, stage: usize) -> Option<usize> {
+        self.active.filter(|a| a.0 == stage)?;
+        self.previous.as_ref().map(|old| old.samples.len())
     }
 
     pub fn cancel(&mut self) {
@@ -87,6 +107,13 @@ impl Setup {
             self.windows[stage].clear();
             self.calibrated_windows[stage].clear();
             self.coverage[stage] = None;
+            if let Some(old) = self.previous.take() {
+                self.windows[stage] = old.samples;
+                self.calibrated_windows[stage] = old.rows;
+                self.coverage[stage] = old.coverage;
+                self.next = old.next;
+                self.fit = old.fit;
+            }
         }
     }
 
@@ -185,14 +212,14 @@ impl Setup {
     pub fn finish(&mut self, now: Instant) {
         let Some((stage, _, end)) = self.active else { return; };
         if now < end { return; }
-        self.active = None;
         if self.windows[stage].len() < 12 || !self.coverage[stage].is_some_and(|(first, last)|
             last.saturating_duration_since(first) >= Duration::from_secs(4)) {
-            self.windows[stage].clear();
-            self.calibrated_windows[stage].clear();
+            self.cancel();
             self.warning = Some("Too few fresh reports across this window. Check USB and retry the capture.");
             return;
         }
+        self.active = None;
+        self.previous = None;
         self.next = self.windows.iter().position(|samples| samples.len() < 12).unwrap_or(4);
         if self.next != 4 { return; }
         self.refit();
@@ -355,6 +382,9 @@ mod tests {
         assert_eq!(session.windows[2][0].1.0[2], 14);
         session.start(2, Instant::now());
         assert!(session.fit.is_none() && session.count(2) == 0 && session.count(1) == 30);
+        assert_eq!(session.retained_reports(2), Some(30));
+        session.cancel();
+        assert_eq!(session.fit.unwrap().quality[2].hits, 3);
     }
 
     #[test]
@@ -441,5 +471,25 @@ mod tests {
         s.finish(t + PREPARE + CAPTURE);
         assert!(s.warning.is_some());
         assert_eq!(s.stage(), 0);
+    }
+}
+
+#[test]
+fn keep_completed_capture_until_replacement_passes() {
+    let mut s = Setup::default();
+    let t = Instant::now();
+    for (attempt, samples) in [30, 0, 4, 8, 24].into_iter().enumerate() {
+        let now = t + Duration::from_secs(12 * attempt as u64);
+        s.start(0, now);
+        for i in 0..samples {
+            s.sample(now + PREPARE + Duration::from_millis(i * 200), Energy([attempt as u8; 18]));
+        }
+        match attempt {
+            1 => s.cancel(),
+            2 => s.retry_interrupted_capture("lost"),
+            _ => s.finish(now + PREPARE + CAPTURE),
+        }
+        assert_eq!((s.count(0), s.stage()), (if attempt == 4 {24} else {30}, 1));
+        assert_eq!(s.windows[0][0].1.0[0], if attempt == 4 {4} else {0});
     }
 }

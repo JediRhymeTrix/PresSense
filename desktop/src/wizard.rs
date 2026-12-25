@@ -484,7 +484,7 @@ pub fn packaged_smoke(executable: &Path, root: &Path) -> Result<(), String> {
     let python = assets.python(root, &cancel, &mut |note| println!("{note}"))?;
     firmware::runtime_check(&python, &cancel)?;
     firmware::contract_test(&python, s3.path(), c3.path(), &cancel)?;
-    println!("Packaged setup verified both firmware targets, its runtime and the Espressif flash contract");
+    println!("Fixture setup verified both firmware targets. Hardware and installer subprocesses disabled.");
     Ok(())
 }
 

@@ -1,5 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod lab;
+mod picker;
 mod app;
 mod brand;
 mod diagnostics;
@@ -353,20 +355,29 @@ fn pipe_test(path: &Path) -> Result<(), String> {
 
 fn run(args: Args) -> Result<(), String> {
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    let agent = args.agent.unwrap_or_else(|| {
-        executable.with_file_name(format!("pressense{}", std::env::consts::EXE_SUFFIX))
-    });
-    // Keep the directory alive for exactly this run, including profile reloads.
+    let agent=executable.with_file_name("pressense.exe");
+    if args.agent.is_some() || args.fixture.is_some() || !lab::check_helper(&agent) {
+        return Err("This isolated build requires its matching companion.".into());
+    }
+    let base=lab::root();
+    std::fs::create_dir_all(base).map_err(|e|e.to_string())?;
+    let scratch=base.join("Temp");
+    std::fs::create_dir_all(&scratch).map_err(|e|e.to_string())?;
+    if args.recording.as_ref().is_some_and(|p|!lab::allowed(p)) {return Err("Choose a recording from the isolated computer.".into())}
     if args.demo { native::isolate_simulation(); }
     let sandbox = args.demo.then(tempfile::tempdir).transpose().map_err(|e| e.to_string())?;
     let portable = sandbox.is_some() || args.portable.is_some();
-    let root = match sandbox.as_ref().map(|dir| dir.path().to_owned()).or(args.portable) {
-        Some(path) => path,
-        None => directories::ProjectDirs::from("", "", "PresSense")
-            .ok_or("Could not find the per-user profile directory")?
-            .config_dir()
-            .to_path_buf(),
+    let root = if let Some(dir)=sandbox.as_ref() {
+        dir.path().to_owned()
+    } else {
+        let mut root=base.join(if args.test {"SelfTest"} else if args.setup_test {"SetupTest"} else if args.portable.is_some() {"Portable"} else {"Profile"});
+        if let Some(name)=&args.portable {
+            use sha2::{Digest,Sha256};
+            root.push(hex::encode(Sha256::digest(name.as_os_str().as_encoded_bytes())));
+        }
+        root
     };
+    lab::log("session started");
     let paths = native::Paths::new(agent, root, portable);
     if args.test {
         return smoke(&paths, args.fixture.as_deref());
@@ -381,7 +392,7 @@ fn run(args: Args) -> Result<(), String> {
         let bytes = native::read_recording(file)?;
         native::recorded_replay(&paths.agent, &bytes, native::DEFAULT_PROFILE)
     }).transpose()?;
-    let title = format!("PresSense · {}", app::build_label());
+    let title = format!("PresSense · Virtual devices · {}", app::build_label());
     let icon = egui::IconData { rgba: brand::render(32, [151, 239, 193], false, true), width: 32, height: 32 };
     let window = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -438,6 +449,13 @@ fn inspect_replay() -> Result<String, ()> {
 }
 
 fn main() {
+    let temp=lab::root().join("Temp");
+    if std::fs::create_dir_all(&temp).is_err(){std::process::exit(1);}
+    std::env::set_var("TEMP",&temp);
+    std::env::set_var("TMP",&temp);
+    for key in ["APPDATA","LOCALAPPDATA"] {std::env::set_var(key,lab::root());}
+    if std::env::args_os().nth(1).is_some_and(|v| v=="--calibration-check") {std::process::exit(2);}
+
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     if arguments.first().is_some_and(|arg| arg == "--calibration-check") {
         if arguments.len() != 3 {

@@ -52,6 +52,7 @@ fn embed_icon() {
     bytes.extend(masks);
     fs::write(&icon, bytes).expect("write the generated PresSense icon");
     let path = icon.to_string_lossy().replace('\\', "/");
-    fs::write(&source, format!("1 ICON \"{path}\"\n")).expect("write Windows icon resource");
+    println!("cargo:rerun-if-changed=picker.rc");
+    fs::write(&source, format!("1 ICON \"{path}\"\n{}", include_str!("picker.rc"))).expect("write Windows icon resource");
     embed_resource::compile(&source, embed_resource::NONE).manifest_required().expect("embed the PresSense launcher icon");
 }

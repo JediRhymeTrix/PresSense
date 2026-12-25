@@ -52,6 +52,10 @@ impl Paths {
 }
 
 pub fn command(exe: &Path) -> Command {
+    #[cfg(not(test))]
+    if !crate::lab::check_helper(exe) {
+        return Command::new("");
+    }
     let mut command = Command::new(exe);
     #[cfg(windows)]
     {
@@ -232,7 +236,7 @@ impl LearnedDisplayRoute {
         match (prefs.overlay.is_empty(), prefs.groups.is_empty()) {
             (false, true) => Ok(Self::Display(prefs.overlay.clone())),
             (true, false) => Ok(Self::Groups(prefs.groups.clone())),
-            _ => Err("Select one display route or a display group in Devices before checking learned mode."),
+            _ => Err("Select one display route or a display group in Settings before checking learned mode."),
         }
     }
 
@@ -269,7 +273,7 @@ fn learned_denial(bytes: &[u8]) -> Option<&'static str> {
         "platform" => Some("Learned monitoring is not supported by this native platform build."),
         "profile" => Some("The native monitor rejected the learned profile or its timing."),
         "wake-route" => Some("Use the matching verified wake route for this bridge before applying."),
-        "display-selection" => Some("Select a supported display route or display group in Devices."),
+        "display-selection" => Some("Select a supported display route or display group in Settings."),
         "display-plan" => Some("The selected display group has a missing or unsupported override."),
         "display-policy" => Some("The chosen display action is not supported with learned monitoring."),
         "camera" => Some("The configured camera policy is not supported with learned monitoring."),
@@ -484,19 +488,14 @@ pub fn discover(agent: &Path) -> Result<Vec<String>, String> {
 #[cfg(not(target_os = "linux"))]
 pub fn discover(_: &Path) -> Result<Vec<String>, String> {
     if simulation_active() { return Err("Device discovery is disabled in simulation.".into()); }
-    let mut list: Vec<_> = serialport::available_ports()
-        .map_err(|error| format!("USB discovery failed ({:?})", error.kind))?
-        .into_iter()
-        .filter_map(|port| match port.port_type {
-            serialport::SerialPortType::UsbPort(usb)
-                if (usb.vid, usb.pid) == (0x303a, 0x1001)
-                    && (!cfg!(target_os = "macos") || port.port_name.starts_with("/dev/cu.")) =>
-            {
-                Some(port.port_name)
-            }
-            _ => None,
-        })
-        .collect();
+    let usb=crate::lab::get("usb","ready");
+    if crate::lab::get("radar","sit")=="unplugged" { return Ok(vec![]); }
+    let mut list:Vec<String>=match usb.as_str(){
+        "absent"|"unplugged" => vec![],
+        "multiple"=>vec!["COM42".into(),"COM43".into()],
+        "invalid"=>return Err("USB discovery failed (InvalidData)".into()),
+        _=>vec!["COM42".into()],
+    };
     list.sort();
     list.dedup();
     Ok(list)

@@ -1,7 +1,7 @@
 #include "camera_windows.hpp"
 
 #include <filesystem>
-#include <shellapi.h>
+#include "lab.hpp"
 #include <iostream>
 #include <string>
 
@@ -117,9 +117,8 @@ int camera_self_test() {
 int camera_status() { return packaged_camera() ? 0 : 1; }
 
 int camera_permission() {
-    const auto result = ShellExecuteW(nullptr, L"open", L"ms-settings:privacy-webcam",
-                                     nullptr, nullptr, SW_SHOWNORMAL);
-    return reinterpret_cast<INT_PTR>(result) > 32 ? 0 : 1;
+    lab::log("camera.permission");
+    return lab::get("effect","normal") == "failed" ? 1 : 0;
 }
 
 CameraResult camera_test(std::string_view device, unsigned sensitivity, unsigned wake) {

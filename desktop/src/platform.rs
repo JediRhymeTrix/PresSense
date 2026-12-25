@@ -242,39 +242,19 @@ impl MonitoringMenu {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub struct Tray {
-    native: tray_icon::TrayIcon,
-    status: std::cell::Cell<TrayStatus>,
-    monitoring_label: tray_icon::menu::MenuItem,
-    pause: tray_icon::menu::MenuItem,
-    camera: tray_icon::menu::CheckMenuItem,
-    inputs: tray_icon::menu::Submenu,
-    feedback: std::cell::Cell<bool>,
-    configured_rate: std::cell::RefCell<String>,
+    status:std::cell::Cell<TrayStatus>,
+    feedback:std::cell::Cell<bool>,
 }
-#[cfg(not(any(windows, target_os = "macos")))]
-pub struct Tray;
-
+impl Drop for Tray {fn drop(&mut self){crate::lab::set("tray","off");}}
 impl Tray {
-    #[cfg(any(windows, target_os = "macos"))]
-    pub fn bind(ctx: &egui::Context, send: Sender<Action>, route: WindowRoute) {
-        let repaint = ctx.clone();
-        #[cfg(windows)]
-        {
-            use tray_icon::{MouseButton, TrayIconEvent};
-            let dispatch = send.clone();
-            let root = route.clone();
-            let context = repaint.clone();
-            TrayIconEvent::set_event_handler(Some(move |event| {
-                if matches!(event, TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }) {
-                    root.dispatch(&context, &dispatch, Action::Open);
-                }
-            }));
-        }
-        tray_icon::menu::MenuEvent::set_event_handler(Some(
-            move |event: tray_icon::menu::MenuEvent| {
-                let action = match event.id.0.as_str() {
+    pub fn bind(ctx:&egui::Context, send:Sender<Action>,route:WindowRoute){
+        let repaint=ctx.clone();
+        crate::lab::set("tray","off");
+        static DISPATCH:std::sync::OnceLock<crate::lab::Listener>=std::sync::OnceLock::new();
+        DISPATCH.get_or_init(||crate::lab::listen("menu",move |event|{
+            if crate::lab::get("tray","off")!="on" { return; }
+                let action = match event {
                     "pressense.open" => Action::Open,
                     "pressense.pause" => Action::Restore,
                     "pressense.camera" => Action::Shortcut(1),
@@ -286,90 +266,36 @@ impl Tray {
                         None => return,
                     },
                 };
-                route.dispatch(&repaint, &send, action);
 
-            },
-        ));
+            route.dispatch(&repaint,&send,action);
+        }));
     }
-
-    #[cfg(not(any(windows, target_os = "macos")))]
-    pub fn bind(_: &egui::Context, _: Sender<Action>, _: WindowRoute) {}
-
-    #[cfg(any(windows, target_os = "macos"))]
-    pub fn open() -> Result<Self, String> {
-        use tray_icon::{
-            menu::{CheckMenuItem, Menu, MenuItem, Submenu},
-            TrayIconBuilder,
-        };
-        let menu = Menu::new();
-        let monitoring_label = MenuItem::new(MonitoringMenu::Stopped.status(), false, None);
-        let pause = MenuItem::with_id("pressense.pause", MonitoringMenu::Stopped.action(), true, None);
-        let camera = CheckMenuItem::with_id(
-            "pressense.camera",
-            "Use camera for presence checks",
-            true,
-            false,
-            None,
-        );
-        let inputs = Submenu::new("Switch monitor input", false);
-        menu.append_items(&[
-            &MenuItem::with_id("pressense.open", "Open PresSense", true, None),
-            &monitoring_label,
-            &pause,
-            &camera,
-            &MenuItem::with_id("pressense.camera.settings", "Camera settings…", true, None),
-            &inputs,
-            &MenuItem::with_id("pressense.quit", "Quit PresSense", true, None),
-        ])
-        .map_err(|error| error.to_string())?;
-        let status = TrayStatus::default();
-        let icon = Self::icon(status)?;
-        TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(!cfg!(windows))
-            .with_icon(icon)
-            .with_tooltip("PresSense · Monitoring inactive")
-            .with_icon_as_template(false)
-            .build()
-            .map(|native| Self {
-                native,
-                status: std::cell::Cell::new(status),
-                monitoring_label,
-                pause,
-                camera,
-                inputs,
-                feedback: std::cell::Cell::new(false),
-                configured_rate: std::cell::RefCell::new(String::new()),
-            })
-            .map_err(|error| error.to_string())
+    pub fn open()->Result<Self,String>{
+        if crate::lab::get("tray_error","off")=="on"{return Err("System tray unavailable.".into());}
+        crate::lab::set("tray","on");
+        Ok(Self{status:Default::default(),feedback:Default::default()})
     }
-
-    #[cfg(any(windows, target_os = "macos"))]
     pub fn set_inputs(&self, epoch: u64, routes: &crate::inputs::Targets,
         keys: &std::collections::BTreeMap<String, String>, discovery: &crate::inputs::Discovery,
     ) -> Result<(), String> {
         use crate::{inputs, shortcuts::action_label};
-        use tray_icon::menu::MenuItem;
-        for index in (0..self.inputs.items().len()).rev() {
-            self.inputs.remove_at(index);
-        }
+        let mut items=vec![];
         for (slot, route) in routes.iter().enumerate().filter(|(_, route)| route.active()) {
-            self.inputs.append(&MenuItem::with_id(
+            items.push((
                 format!("pressense.input.{epoch}.{slot}"),
                 action_label(route.label.trim(), keys, inputs::BINDINGS[slot].0).replace('&', "&&"),
                 !discovery.blocks_switch(route.monitor.trim()),
-                None,
-            )).map_err(|error| error.to_string())?;
+            ));
         }
         if cfg!(windows) {
             for (slot, route) in routes.iter().enumerate().filter(|(slot, _)| inputs::cycle_owner(routes, *slot) == Some(*slot)) {
                 if let Some(label) = inputs::cycle_label(routes, slot) {
                     let id = inputs::SLOTS + slot;
-                    self.inputs.append(&MenuItem::with_id(
+                    items.push((
                         format!("pressense.cycle.{epoch}.{slot}"),
                         action_label(&label, keys, inputs::BINDINGS[id].0).replace('&', "&&"),
-                        !discovery.blocks_switch(route.monitor.trim()), None,
-                    )).map_err(|error| error.to_string())?;
+                        !discovery.blocks_switch(route.monitor.trim()),
+                    ));
                 }
             }
         }
@@ -378,130 +304,28 @@ impl Tray {
         } else {
             "Set up monitor inputs..."
         };
-        self.inputs.append(&MenuItem::with_id("pressense.inputs.settings", setup, true, None))
-            .map_err(|error| error.to_string())?;
-        self.inputs.set_enabled(true);
+        items.push(("pressense.inputs.settings".to_string(),setup.to_string(),true));
+        crate::lab::set("tray_inputs",&serde_json::to_string(&items).unwrap());
         Ok(())
     }
 
-    #[cfg(not(any(windows, target_os = "macos")))]
-    pub fn set_inputs(&self, _: u64, _: &crate::inputs::Targets,
-        _: &std::collections::BTreeMap<String, String>, _: &crate::inputs::Discovery,
-    ) -> Result<(), String> {
-        Ok(())
-    }
 
-    #[cfg(any(windows, target_os = "macos"))]
-    fn icon(status: TrayStatus) -> Result<tray_icon::Icon, String> {
-        tray_icon::Icon::from_rgba(status.pixels(), 16, 16).map_err(|error| error.to_string())
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    fn set_status_icon(&self, status: TrayStatus) {
-        if status != self.status.get() {
-            if let Ok(icon) = Self::icon(status) {
-                if self.native.set_icon(Some(icon)).is_ok() {
-                    self.status.set(status);
-                }
-            }
-        }
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    pub fn feedback(&self, active: bool) {
-        self.feedback.set(active);
-        self.update_tooltip(self.status.get());
-    }
-
-    #[cfg(not(any(windows, target_os = "macos")))]
-    pub fn feedback(&self, _: bool) {}
-
-    #[cfg(any(windows, target_os = "macos"))]
-    pub fn status(&self, monitoring: MonitoringMenu, can_start: bool, camera: bool, configured: &str,
-        keys: &std::collections::BTreeMap<String, String>,
-    ) {
+    pub fn feedback(&self, active:bool){ self.feedback.set(active); crate::lab::set("feedback",if active{"on"}else{"off"}); }
+    pub fn status(&self,monitoring:MonitoringMenu,can_start:bool,camera:bool,configured:&str,keys:&std::collections::BTreeMap<String,String>){
         use crate::shortcuts::action_label;
-        let mut lines = configured.lines();
-        let single = lines.next().filter(|_| lines.next().is_none());
-        if let Ok(mut rate) = self.configured_rate.try_borrow_mut() {
-            *rate = single.and_then(|line| line.split_once(" | "))
-                .map(|(_, timing)| timing).filter(|timing| timing.len() <= 58)
-                .unwrap_or_default().to_string();
-        }
-        self.monitoring_label.set_text(monitoring.status());
-        self.pause.set_enabled(can_start || monitoring != MonitoringMenu::Stopped);
-        self.camera.set_text(action_label("Use camera for presence checks", keys, "camera_master"));
-        self.camera.set_checked(camera);
-        let status = TrayStatus {
-            monitoring: monitoring == MonitoringMenu::Running,
-            camera_enabled: camera,
-        };
-        self.set_status_icon(status);
-        self.pause.set_text(action_label(monitoring.action(), keys, "pause"));
-        self.update_tooltip(status);
+        let status=TrayStatus{monitoring:monitoring==MonitoringMenu::Running,camera_enabled:camera};
+        self.status.set(status);
+        let msg=serde_json::json!([monitoring.status(),action_label(monitoring.action(),keys,"pause"),can_start||monitoring!=MonitoringMenu::Stopped,action_label("Use camera for presence checks",keys,"camera_master"),camera,configured,status.pixels()]);
+        crate::lab::set("tray_status",&msg.to_string());
     }
-
-    #[cfg(all(windows, debug_assertions))]
-    pub fn probe_status(&self) -> (bool, bool) {
-        let status = self.status.get();
-        (status.monitoring, status.camera_enabled)
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    fn update_tooltip(&self, status: TrayStatus) {
-        let suffix = if self.feedback.get() { " · Setting changed" } else { "" };
-        let rate = self.configured_rate.try_borrow().ok()
-            .filter(|rate| !rate.is_empty()).map(|rate| format!(" · {rate}")).unwrap_or_default();
-        let _ = self.native.set_tooltip(Some(format!("PresSense · {}{rate}{suffix}", status.description()).chars().take(127).collect::<String>()));
-    }
-
-    #[cfg(not(any(windows, target_os = "macos")))]
-    pub fn status(&self, _: MonitoringMenu, _: bool, _: bool, _: &str,
-        _: &std::collections::BTreeMap<String, String>,
-    ) {}
-
-    #[cfg(not(any(windows, target_os = "macos")))]
-    pub fn open() -> Result<Self, String> {
-        Err("The system tray integration is available on Windows and macOS.".into())
-    }
+    #[cfg(debug_assertions)]
+    pub fn probe_status(&self)->(bool,bool){let s=self.status.get();(s.monitoring,s.camera_enabled)}
 }
-
-#[cfg(windows)]
-const LOGIN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-
-#[cfg(windows)]
-pub fn login_enabled() -> bool {
-    crate::native::command(Path::new("reg.exe"))
-        .args(["query", LOGIN_KEY, "/v", "PresSenseDesktop"])
-        .output()
-        .is_ok_and(|out| out.status.success())
+pub fn login_enabled()->bool{crate::lab::get("login","off")=="on"}
+pub fn login(enable:bool,_:&Path)->Result<(),String>{
+    if crate::lab::get("login_error","off")=="on"{return Err("Windows could not change the per-user Run entry.".into());}
+    crate::lab::set("login",if enable{"on"}else{"off"}); Ok(())
 }
-
-#[cfg(windows)]
-pub fn login(enable: bool, path: &Path) -> Result<(), String> {
-    let mut command = crate::native::command(Path::new("reg.exe"));
-    if enable {
-        let quoted = format!("\"{}\" --background", path.display());
-        command.args([
-            "add",
-            LOGIN_KEY,
-            "/v",
-            "PresSenseDesktop",
-            "/t",
-            "REG_SZ",
-            "/d",
-            &quoted,
-            "/f",
-        ]);
-    } else {
-        command.args(["delete", LOGIN_KEY, "/v", "PresSenseDesktop", "/f"]);
-    }
-    if command.status().is_ok_and(|status| status.success()) {
-        return Ok(());
-    }
-    Err("Windows could not change the per-user Run entry.".into())
-}
-
 #[cfg(target_os = "macos")]
 fn plist() -> Option<std::path::PathBuf> {
     Some(

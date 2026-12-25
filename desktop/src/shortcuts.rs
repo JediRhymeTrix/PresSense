@@ -301,49 +301,14 @@ mod native {
 #[cfg(windows)]
 mod native {
     use super::{action_item, windows_layout_mapping, Chord, PUNCTUATION};
-    use std::{ffi::c_void, ptr, sync::mpsc, thread};
-
-    #[repr(C)]
-    struct Message {
-        window: *mut c_void,
-        message: u32,
-        wparam: usize,
-        lparam: isize,
-        time: u32,
-        point: [i32; 2],
-        private: u32,
-    }
-    const QUIT: u32 = 0x0012;
-    const HOTKEY: u32 = 0x0312;
     #[link(name = "user32")]
     extern "system" {
         fn GetKeyboardLayout(thread: u32) -> isize;
         fn VkKeyScanExW(ch: u16, layout: isize) -> i16;
-        fn RegisterHotKey(window: *mut c_void, id: i32, mods: u32, key: u32) -> i32;
-        fn UnregisterHotKey(window: *mut c_void, id: i32) -> i32;
-        fn PeekMessageW(
-            msg: *mut Message,
-            window: *mut c_void,
-            low: u32,
-            high: u32,
-            remove: u32,
-        ) -> i32;
-        fn GetMessageW(msg: *mut Message, window: *mut c_void, low: u32, high: u32) -> i32;
-        fn PostThreadMessageW(id: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
     }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetCurrentThreadId() -> u32;
-        fn GetLastError() -> u32;
-    }
-
-    pub struct Registered(u32, Option<thread::JoinHandle<()>>);
+    pub struct Registered(crate::lab::Listener);
     impl Registered {
-        pub fn new(
-            bindings: &[(usize, Chord)],
-            publish: impl Fn(usize) + Send + 'static,
-        ) -> Result<Self, String> {
-            let (send, receive) = mpsc::sync_channel(1);
+        pub fn new(bindings: &[(usize, Chord)],publish: impl Fn(usize)+Send+'static)->Result<Self,String>{
             let layout = unsafe { GetKeyboardLayout(0) };
             let mut mapped = Vec::new();
             for &(index, chord) in bindings {
@@ -363,59 +328,16 @@ mod native {
                 }
                 mapped.push((index, binding));
             }
-            let thread = thread::Builder::new()
-                .name("pressense-hotkeys".into())
-                .spawn(move || unsafe {
-                    let window = ptr::null_mut();
-                    let mut msg: Message = std::mem::zeroed();
-                    PeekMessageW(&mut msg, window, 0, 0, 0);
-                    let mut registered = Vec::new();
-                    for (index, (mods, key)) in mapped {
-                        if RegisterHotKey(
-                            window,
-                            index as i32,
-                            mods | 0x4000,
-                            key,
-                        ) == 0
-                        {
-                            let error = GetLastError();
-                            let title = action_item(index).1;
-                            let message = if error == 1409 {
-                                format!("{title}: shortcut is already occupied.")
-                            } else {
-                                format!("{title}: Windows refused registration (error {error}).")
-                            };
-                            let _ = send.send(Err(message));
-                            for id in registered {
-                                UnregisterHotKey(window, id);
-                            }
-                            return;
-                        }
-                        registered.push(index as i32);
-                    }
-                    if send.send(Ok(GetCurrentThreadId())).is_ok() {
-                        while GetMessageW(&mut msg, window, 0, 0) > 0 {
-                            if msg.message == HOTKEY && registered.contains(&(msg.wparam as i32)) {
-                                publish(msg.wparam);
-                            }
-                        }
-                    }
-                    for id in registered {
-                        UnregisterHotKey(window, id);
-                    }
-                })
-                .map_err(|error| error.to_string())?;
-            let id = receive.recv().map_err(|error| error.to_string())??;
-            Ok(Self(id, Some(thread)))
-        }
-    }
 
-    impl Drop for Registered {
-        fn drop(&mut self) {
-            unsafe { PostThreadMessageW(self.0, QUIT, 0, 0) };
-            if let Some(thread) = self.1.take() {
-                let _ = thread.join();
+            if let Ok(reserved)=Chord::parse(&crate::lab::get("reserved","")) {
+                if let Some((id,_))=bindings.iter().find(|(_,c)|*c==reserved){return Err(format!("{}: shortcut is already occupied.",action_item(*id).1));}
             }
+            let active=bindings.to_vec();
+            Ok(Self(crate::lab::listen("press",move|s|{
+                if let Ok(chord)=Chord::parse(s) {
+                    if let Some((id,_))=active.iter().find(|(_,c)|*c==chord){publish(*id);}
+                }
+            })))
         }
     }
 }
