@@ -2,7 +2,7 @@
 
 Use the **ESP32-S3 Super Mini** for a new build. A working ESP32-C3 setup can keep its hardware and profile. Both report the same radar data to the desktop. The board label, connector and USB ID are clues. Use the ROM result to choose the firmware.
 
-[Private downloads](https://github.com/JediRhymeTrix/PresSense/releases) · [Verify downloads](releases.md#verify-a-download) · [Identify and install firmware](FIRMWARE-START-HERE.md) · [Bench checks](validation.md)
+[Downloads](https://github.com/JediRhymeTrix/PresSense/releases) · [Verify downloads](releases.md#verify-a-download) · [Identify and install firmware](FIRMWARE-START-HERE.md) · [Bench checks](validation.md)
 
 ## Choose your board
 
@@ -48,4 +48,4 @@ Print the **S3 fit coupon** first and check the actual PCB, fitted headers, rada
 
 Leave room for cable bend and strain relief. For a later AW3926QW KVM trial, use a short USB data cable from the rear USB-A #9 where suitable and mechanically support the cable and adhesive mount. Start by proving the bridge on direct host USB. A monitor port can retain power while transferring its USB data to a different upstream host. Use the slicer profile for your printer and material.
 
-Enclosure designs are separate from the firmware and desktop downloads. Firmware and desktop archives require access to the private GitHub repository.
+Enclosure designs are separate from the firmware and desktop downloads. Find firmware and desktop archives under GitHub Releases.

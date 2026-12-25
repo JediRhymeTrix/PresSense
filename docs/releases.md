@@ -1,6 +1,6 @@
-# Private builds and releases
+# Builds and releases
 
-[View experimental downloads](https://github.com/JediRhymeTrix/PresSense/releases). Sign in with an account that has access to the private repository.
+[View experimental downloads](https://github.com/JediRhymeTrix/PresSense/releases).
 
 | Asset suffix | Contents |
 | --- | --- |
@@ -16,7 +16,7 @@ Keep both desktop executables together and follow the included [START-HERE](STAR
 
 ## Verify a download
 
-Use the checksum file from the same private release. On Windows compare the printed hash to the line for your exact filename.
+Use the checksum file from the same release. On Windows compare the printed hash to the line for your exact filename.
 
 ```powershell
 Get-FileHash -Algorithm SHA256 .\PresSense-v0.2.0-alpha.13-windows-x64.zip
@@ -31,8 +31,8 @@ grep ' PresSense-v0.2.0-alpha.13-macos-arm64.tar.gz$' SHA256SUMS | shasum -a 256
 ## Cut an experimental release
 
 1. Update the desktop version and lockfile, plus the embedded firmware version in `firmware/CMakeLists.txt`. Add a matching `## vX.Y.Z-alpha.N` entry to [CHANGELOG.md](../CHANGELOG.md). The workflow also accepts beta and rc suffixes.
-2. Check that `main` contains the intended source and the repository remains private. In [Actions → Release](https://github.com/JediRhymeTrix/PresSense/actions/workflows/release.yml), use **Run workflow**, choose `main`, and enter the version tag. Leave **publish** off for a read-only rehearsal. Only after reviewing the results, dispatch again on the same commit with **publish** enabled. This builds fresh artifacts. A plain Git push runs CI without publishing.
-3. The release work reuses read-only CI for all targets. CI builds and then extracts and smoke-tests the actual archives, including the desktop’s native replay and pipe fixture. It inspects and re-extracts both S3 and C3 firmware ZIPs with native target images and matching manifest hashes. The write-scoped job checks repository privacy again, uploads to a draft, verifies server-side hashes and publishes only the prerelease.
+2. Check that `main` contains the intended source in the canonical PresSense repository. In [Actions → Release](https://github.com/JediRhymeTrix/PresSense/actions/workflows/release.yml), use **Run workflow**, choose `main`, and enter the version tag. Leave **publish** off for a read-only rehearsal. Only after reviewing the results, dispatch again on the same commit with **publish** enabled. This builds fresh artifacts. A plain Git push runs CI without publishing.
+3. The release work reuses read-only CI for all targets. CI builds and then extracts and smoke-tests the actual archives, including the desktop’s native replay and pipe fixture. It inspects and re-extracts both S3 and C3 firmware ZIPs with native target images and matching manifest hashes. The write-scoped job checks the repository and main branch again, uploads to a draft, verifies server-side hashes and publishes only the prerelease.
 4. Check the tag, build record, GitHub run, visible Experimental preview label and all seven uploaded assets. Retries require identical hashes for every existing asset, including build metadata. A new run or attempt changes the build record. On mismatch, stop and inspect the draft. Use a new version for different bytes. A later commit with the same version can recover an empty draft created by the workflow. After assets are attached, use a new version for a changed commit. A complete published prerelease is retained. If a differing tag or release exists, resolve it deliberately without moving a published build.
 
-The workflow uses GitHub's job token. GitHub Releases and temporary Actions artifacts are the only distribution channels. The owner controls repository access and any future licensing decision.
+The workflow uses GitHub's job token. GitHub Releases and temporary Actions artifacts are the only distribution channels. Public repository access does not grant a license to redistribute PresSense.

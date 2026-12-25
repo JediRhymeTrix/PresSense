@@ -5,8 +5,8 @@ repo="$GITHUB_REPOSITORY"
 tag="$RELEASE_TAG"
 source_sha="$GITHUB_SHA"
 if [[ "$repo" != "JediRhymeTrix/PresSense" || "$GITHUB_REF" != "refs/heads/main" ]] ||
-   [[ "$(gh api "repos/$repo" --jq '.private and .visibility == "private"')" != true ]]; then
-  echo "A release requires the private PresSense repository and its main branch" >&2
+   [[ "$(gh api "repos/$repo" --jq '.full_name == "JediRhymeTrix/PresSense" and (.visibility == "private" or .visibility == "public") and .default_branch == "main"')" != true ]]; then
+  echo "A release requires JediRhymeTrix/PresSense and its default main branch" >&2
   exit 1
 fi
 

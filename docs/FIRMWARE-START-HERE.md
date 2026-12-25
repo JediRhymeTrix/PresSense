@@ -1,6 +1,6 @@
 # Set up a radar bridge in PresSense
 
-Use the complete portable desktop archive for your platform. It includes both factory firmware packages and a verified setup launcher. Use a native-USB **ESP32-S3 Super Mini** on new builds, or the **ESP32-C3 Super Mini** for an existing C3 setup. Both require 4 MiB of physical SPI flash. Check [board wiring and fit](compatibility.md) and [private release checksums](releases.md#verify-a-download).
+Use the complete portable desktop archive for your platform. It includes both factory firmware packages and a verified setup launcher. Use a native-USB **ESP32-S3 Super Mini** on new builds, or the **ESP32-C3 Super Mini** for an existing C3 setup. Both require 4 MiB of physical SPI flash. Check [board wiring and fit](compatibility.md) and [release checksums](releases.md#verify-a-download).
 
 ## Check an installed bridge
 
@@ -26,7 +26,7 @@ Keep the radar connected. Open **Devices → Set up & validate radar**, select t
 | Firmware verified, no bridge heartbeat | Select the correct USB data port and tap RESET if needed. Older bridge firmware may forward radar reports without the wizard heartbeat. |
 | Bridge responds, radar reports missing | Check radar power and common ground. Power down before reseating leads, then inspect GPIO4 RX, GPIO5 TX and the crossed UART. Recheck the engineering-mode status. |
 
-The private archives are checksummed and unsigned. For a separately supplied signed firmware update, use [the trusted local feed](desktop.md#signed-local-updates), verify it first, then use **Apply verified signed update** in the same wizard. The standalone helper's caller-supplied SHA-256 checks image integrity against that supplied value; it does not by itself verify the publisher. The desktop's trusted signed-feed checks are separate. Live monitor control on Linux remains scoped to KDE Plasma Wayland. Physical flash, KVM, USB consent and wiring still need bench verification.
+The firmware archives are checksummed and unsigned. For a separately supplied signed firmware update, use [the trusted local feed](desktop.md#signed-local-updates), verify it first, then use **Apply verified signed update** in the same wizard. The standalone helper's caller-supplied SHA-256 checks image integrity against that supplied value; it does not by itself verify the publisher. The desktop's trusted signed-feed checks are separate. Live monitor control on Linux remains scoped to KDE Plasma Wayland. Physical flash, KVM, USB consent and wiring still need bench verification.
 
 ## Same-version recovery
 

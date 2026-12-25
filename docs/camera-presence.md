@@ -50,7 +50,7 @@ The global pause, tray or menu-bar action and desktop buttons cancel ongoing cam
 
 ## Windows detector provenance and build
 
-`stage-windows-camera.ps1` fetches and SHA-256 checks ONNX Runtime 1.32.0 from NuGet and OpenCV Zoo's MediaPipe Person Detector float export from revision `39a1451d`. The Apache 2.0 detector license, MIT runtime license, and upstream runtime notices travel with private CI archives. The worker verifies the model again before loading it. The int8 block-quantized upstream export was tried locally and ONNX Runtime rejected its quantization parameters during inference. The supported float export is 11,990,159 bytes and loads only in a one-shot process. The runtime is CPU-only, configured for one thread per operator, and uses local files at runtime. [OpenCV Zoo model](https://github.com/opencv/opencv_zoo/tree/main/models/person_detection_mediapipe) · [ONNX Runtime package](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.32.0)
+`stage-windows-camera.ps1` fetches and SHA-256 checks ONNX Runtime 1.32.0 from NuGet and OpenCV Zoo's MediaPipe Person Detector float export from revision `39a1451d`. The Apache 2.0 detector license, MIT runtime license, and upstream runtime notices travel with CI archives. The worker verifies the model again before loading it. The int8 block-quantized upstream export was tried locally and ONNX Runtime rejected its quantization parameters during inference. The supported float export is 11,990,159 bytes and loads only in a one-shot process. The runtime is CPU-only, configured for one thread per operator, and uses local files at runtime. [OpenCV Zoo model](https://github.com/opencv/opencv_zoo/tree/main/models/person_detection_mediapipe) · [ONNX Runtime package](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.32.0)
 
 ```powershell
 ./.github/scripts/stage-windows-camera.ps1 build/camera-deps
@@ -63,7 +63,7 @@ The self-test loads the packaged runtime and pinned model, runs real CPU inferen
 
 ## Linux detector package and build
 
-The private Linux x64 archive includes the pinned model, its Apache 2.0 license, the ONNX Runtime CPU library under MIT and the upstream notices. The agent waits for the one-shot process through a Linux pidfd. The worker verifies the model, discards the startup sample, reads at most three more bounded frames, closes the camera, classifies the resulting tensors on one CPU thread, then exits. It discards the results if the action is canceled. There is no camera process, inference model, capture handle, or camera timer while idle. The documented wake and sleep fallback continues to apply.
+The Linux x64 archive includes the pinned model, its Apache 2.0 license, the ONNX Runtime CPU library under MIT and the upstream notices. The agent waits for the one-shot process through a Linux pidfd. The worker verifies the model, discards the startup sample, reads at most three more bounded frames, closes the camera, classifies the resulting tensors on one CPU thread, then exits. It discards the results if the action is canceled. There is no camera process, inference model, capture handle, or camera timer while idle. The documented wake and sleep fallback continues to apply.
 
 Install the native Wayland build dependencies from the [Plasma guide](linux-plasma.md) and the OpenSSL 3 development headers, then run these commands from the checkout.
 
