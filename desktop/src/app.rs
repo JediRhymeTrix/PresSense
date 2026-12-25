@@ -1875,7 +1875,8 @@ impl Desktop {
         let expected_agent = self.executable.with_file_name(format!("pressense{}", std::env::consts::EXE_SUFFIX));
         let packaged = !self.input_demo && expected_agent.canonicalize().ok().is_some_and(|expected|
             self.paths.agent.canonicalize().ok() == Some(expected));
-        let can_record = packaged && self.tuning.learned_capture_bound(&source)
+        let capture_bound = self.tuning.learned_capture_bound(&source);
+        let can_record = packaged && capture_bound
             && self.tuning.ready_to_freeze() && self.live.is_none() && !self.wizard.open
             && self.camera_task.is_none() && !self.tuning.validation.active()
             && crate::validation::freeze_budget_error(draft).is_none();
@@ -1963,7 +1964,7 @@ impl Desktop {
                 muted(ui, "In Devices, validate the current bridge and select Use this bridge before a new learned holdout.");
             } else if !packaged {
                 muted(ui, "A learned holdout needs the bundled native recorder beside PresSense.");
-            } else if !self.tuning.learned_capture_bound(&source) {
+            } else if !capture_bound {
                 muted(ui, "Connect a bridge-verified preview and capture the four postures again for learned tuning.");
             } else if let Some(error) = crate::validation::freeze_budget_error(draft) {
                 muted(ui, &error);
