@@ -35,6 +35,25 @@ Config system_motion(Config config, bool force) {
     return config;
 }
 
+bool radar_compatible(const Config& shared, const Config& output) {
+    return shared.motion == output.motion && shared.still == output.still &&
+        shared.absence_ms == output.absence_ms && shared.return_ms == output.return_ms &&
+        shared.stale_ms == output.stale_ms && shared.hysteresis == output.hysteresis;
+}
+
+bool immediate_sleep(const Config& config) {
+    return config.reduced_motion || config.animation == Animation::instant || !config.fade_ms;
+}
+
+std::string_view learned_policy_refusal(const Config& config, bool saver_supported, bool lock_supported,
+                                       bool outputs_compatible) {
+    if (config.away_action == AwayAction::system_screensaver && !saver_supported) return "unsupported";
+    if (!outputs_compatible) return "display-plan";
+    if (config.power.lock_ms && (!lock_supported || config.away_action == AwayAction::software_shade))
+        return "display-policy";
+    return {};
+}
+
 } // namespace
 
 std::vector<DisplayBinding> read_display_groups(const std::filesystem::path& path) {
@@ -105,6 +124,49 @@ Config display_config(const DisplayBinding& binding, Config config, bool force_r
     return system_motion(config, force_reduced_motion);
 }
 
+int validate_learned_command(std::span<char*> args, LearnedHostPlatform platform,
+                             std::ostream& out, std::ostream& error) {
+    const auto denied = [&](std::string_view reason) {
+        error << "PS-CALIBRATION-V1 denied " << reason << '\n';
+        return 2;
+    };
+    if (platform == LearnedHostPlatform::unsupported) return denied("platform");
+    if (args.size() != 4) return denied("display-selection");
+    const std::string_view selection = args[2], selected = args[3];
+    if ((selection != "--display" && selection != "--display-groups") || selected.empty() || selected == "-" ||
+        std::ranges::any_of(selected, [](unsigned char c) { return c < 32 || c == 127; }))
+        return denied("display-selection");
+    Config config;
+    try { config = read_config(args[0]); } catch (const std::exception&) { return denied("profile"); }
+    if (!config.calibration.candidate) return denied("profile");
+    const std::string_view port = args[1];
+    if (port.empty() || port == "auto" || config.wake_route_port != port ||
+        config.calibration.candidate->port != port) return denied("wake-route");
+    if (platform == LearnedHostPlatform::windows &&
+        (port.size() <= 3 || identity_key(std::string(port.substr(0, 3))) != "com" ||
+         !std::ranges::all_of(port.substr(3), [](char c) { return c >= '0' && c <= '9'; })))
+        return denied("wake-route");
+    if (platform == LearnedHostPlatform::linux_kde && !port.starts_with("/dev/"))
+        return denied("wake-route");
+    if (platform == LearnedHostPlatform::linux_kde && !config.linux_experimental_dpms)
+        return denied("display-policy");
+    const auto& profile = *config.calibration.candidate;
+    if (!calibrated::RadarHealthProbe::supports_route({profile.port, port, profile.board, profile.firmware, 1}))
+        return denied("unsupported");
+    bool all_compatible = true;
+    if (selection == "--display-groups") {
+        try {
+            for (const auto& binding : read_display_groups(args[3]))
+                all_compatible &= radar_compatible(config, display_config(binding, config, false));
+        } catch (const std::exception&) { return denied("display-plan"); }
+    }
+    if (const auto reason = learned_policy_refusal(config, platform == LearnedHostPlatform::windows,
+                                                   platform == LearnedHostPlatform::windows, all_compatible);
+        !reason.empty()) return denied(reason);
+    out << "PS-CALIBRATION-V1 ready\n";
+    return 0;
+}
+
 bool all_outputs_selected(std::span<const std::string> active, std::span<const std::string> selected) {
     if (active.empty() || active.size() != selected.size()) return false;
     std::unordered_set<std::string> remaining;
@@ -121,8 +183,13 @@ DisplayFleet::DisplayFleet(Config defaults, Display& primary, std::vector<Displa
                            DisplayPower* power, const char* primary_id, CameraProbe* camera,
                            CameraGate::Report camera_report)
     : primary_(system_motion(defaults, force_reduced_motion), primary, power != nullptr),
-      actions_(actions), power_(power), defaults_(defaults), camera_(camera, std::move(camera_report)) {
+      actions_(actions), power_(power), defaults_(defaults), camera_(camera, std::move(camera_report)), learned_(camera) {
     if (primary_id) selected_.emplace_back(primary_id);
+    if (actions_ && defaults.away_action == AwayAction::software_shade) {
+        auto policy = defaults.power;
+        policy.lock_ms = 0;
+        actions_->configure(policy);
+    }
     outputs_.reserve(bindings.size());
     for (auto& binding : bindings) {
         selected_.push_back(binding.id);
@@ -130,16 +197,18 @@ DisplayFleet::DisplayFleet(Config defaults, Display& primary, std::vector<Displa
         auto display = open(binding.id.c_str());
         if (!display) throw std::runtime_error("display factory returned no display");
         auto engine = Agent(config, *display, power != nullptr);
-        outputs_.push_back({std::move(binding), std::move(display), std::move(engine)});
+        outputs_.push_back({std::move(binding), std::move(display), std::move(engine),
+                            radar_compatible(defaults, config), immediate_sleep(config)});
     }
 }
 
 DisplayFleet::~DisplayFleet() {
     camera_.cancel();
+    if (software_shading()) stop_effect(0);
     wake();
 }
 
-void DisplayFleet::display_woke() {
+void DisplayFleet::relinquish_sleep() {
     if (!sleeping_) return;
     camera_.cancel();
     sleeping_ = false;
@@ -147,24 +216,39 @@ void DisplayFleet::display_woke() {
 }
 
 void DisplayFleet::manual_pause(Millis now, bool value) {
-    if (value) display_woke(); // Leave an already dark screen to ordinary OS input.
+    if (value) relinquish_sleep(); // Leave an already dark screen to ordinary OS input.
     pause(now, value);
 }
 
 void DisplayFleet::controls(Millis now, const Config& config) {
+    if (defaults_.camera != config.camera || defaults_.power != config.power ||
+        defaults_.away_action != config.away_action) invalidate_learned();
+    cancel_saver_candidate();
+    cancel_dark_candidate();
     if (defaults_.camera != config.camera) {
+        if (software_shading()) dismiss_software_shade(now);
         camera_.cancel();
         wake_vetoed_ = false;
     }
-    if (defaults_.power != config.power && actions_) actions_->configure(config.power);
+    if (actions_ && (defaults_.power != config.power || defaults_.away_action != config.away_action)) {
+        auto policy = config.power;
+        if (config.away_action == AwayAction::software_shade) policy.lock_ms = 0;
+        actions_->configure(policy);
+    }
     if (defaults_.away_action != config.away_action) {
+        saver_start_attempted_ = saver_return_attempted_ = false;
         camera_.cancel();
         stop_effect(now);
-        if (config.away_action == AwayAction::os_idle) display_woke();
+        relinquish_sleep(); // Switching policy relinquishes a previous sleep without waking.
     }
     defaults_.camera = config.camera;
     defaults_.power = config.power;
     defaults_.away_action = config.away_action;
+    if (!learned_supported() && !sleeping_ && !pre_sleep_ && !shade_until_ &&
+        (session_display_ == SessionDisplay::on || session_display_ == SessionDisplay::dim)) {
+        learned_.release(true);
+        clear_approved_render(now);
+    }
 }
 
 void DisplayFleet::reconfigure(Millis now, Config defaults, bool force_reduced_motion) {
@@ -176,11 +260,232 @@ void DisplayFleet::reconfigure(Millis now, Config defaults, bool force_reduced_m
     reset(now, Reason::reloaded);
     defaults_ = defaults;
     fallback_ = backend_failed_;
-    if (actions_) actions_->configure(defaults.power);
+    if (actions_) {
+        auto policy = defaults.power;
+        if (defaults.away_action == AwayAction::software_shade) policy.lock_ms = 0;
+        actions_->configure(policy);
+    }
     primary_.reconfigure(now, system_motion(defaults, force_reduced_motion));
     for (std::size_t index = 0; index < outputs_.size(); ++index) {
-        outputs_[index].engine.reconfigure(now, profiles[index]);
+        auto& output = outputs_[index];
+        output.radar_compatible = radar_compatible(defaults_, profiles[index]);
+        output.immediate_sleep = immediate_sleep(profiles[index]);
+        output.engine.reconfigure(now, profiles[index]);
     }
+    if (!learned_supported() && !sleeping_ && !pre_sleep_ && !shade_until_ &&
+        (session_display_ == SessionDisplay::on || session_display_ == SessionDisplay::dim)) {
+        // An explicit unsupported/removed learned profile returns to legacy
+        // only from visibly lit, unowned state. The fresh frame will seed it.
+        learned_.release(true);
+    }
+}
+
+bool DisplayFleet::learned_supported() const {
+    if (!power_ || !defaults_.calibration.candidate || selected_.empty() ||
+        defaults_.wake_route_port.empty() || defaults_.wake_route_port != defaults_.calibration.candidate->port)
+        return false;
+    const auto& profile = *defaults_.calibration.candidate;
+    if (!calibrated::RadarHealthProbe::supports_route(
+            {profile.port, defaults_.wake_route_port, profile.board, profile.firmware, 1})) return false;
+    return learned_policy_refusal(defaults_, power_->supports_learned_saver(), actions_ && actions_->supports_lock(),
+        std::ranges::all_of(outputs_, [](const auto& output) { return output.radar_compatible; })).empty();
+}
+
+bool DisplayFleet::bind_learned(Millis now, std::uint64_t epoch, bool recover_stale) {
+    if (!learned_supported()) return false;
+    const bool retain_owner = learned_.owns_policy();
+    const bool owned_dark = retain_owner && (sleeping_ || software_shading());
+    if (retain_owner && (owned_dark || pre_sleep_) && (!recover_stale || !owned_dark)) return false;
+    if (!learned_.bind_attested(*defaults_.calibration.candidate, epoch, defaults_.camera,
+            retain_owner && learned_.mode() == calibrated::LearnedController::Mode::frozen,
+            owned_dark)) return false;
+    learned_recovering_dark_ = owned_dark;
+    if (retain_owner && !owned_dark) clear_approved_render(now);
+    return true;
+}
+
+bool DisplayFleet::learned_scope() const {
+    return power_ && power_->healthy() && !paused() && !backend_failed_ &&
+           !selected_.empty() && power_->supports_wake(selected_);
+}
+
+void DisplayFleet::render_learned(Millis now, State approved) {
+    learned_render_ = approved;
+    primary_.approved_render_state(now, approved);
+    for (auto& output : outputs_) output.engine.approved_render_state(now, approved);
+}
+
+void DisplayFleet::observe_verified(Millis now, const Sample& sample, std::uint64_t epoch) {
+    if (!learned_.owns_policy() && presence().deadline() && now >= *presence().deadline() &&
+        learned_.mode() != calibrated::LearnedController::Mode::synchronizing) reset(now, Reason::stale);
+    primary_.observe(now, sample);
+    for (auto& output : outputs_) output.engine.observe(now, sample);
+    const bool was_active = learned_.mode() == calibrated::LearnedController::Mode::active;
+    learned_.external_return(learned_external_return(now));
+    // No wake or departure on promotion, or while an older policy owns effects.
+    const bool visibly_lit = session_display_ == SessionDisplay::on || session_display_ == SessionDisplay::dim;
+    const bool recovering_owned = learned_recovering_dark_ && (sleeping_ || software_shading());
+    const bool safe_present = learned_.mode() == calibrated::LearnedController::Mode::synchronizing &&
+        !camera_.active() && learned_scope() && (recovering_owned ||
+        ((visibly_lit || presence().state() == State::present) && !sleeping_ && !pre_sleep_ &&
+        !locked_ && session_display_ != SessionDisplay::off && !wake_sent_ && !power_->saver_running()));
+    learned_.frame(epoch, now, sample, safe_present, defaults_.camera,
+        [&](auto) { return learned_scope(); },
+        [&](auto direction) { return dispatch_learned(now, direction); },
+        [&] { return !locked_ && power_ && power_->camera_session_unlocked(); });
+    if (!was_active && learned_.mode() == calibrated::LearnedController::Mode::active) {
+        cancel_dark_candidate();
+        cancel_saver_candidate();
+        camera_.cancel();
+        render_learned(now, recovering_owned ? State::away : State::present);
+        learned_recovering_dark_ = false;
+    }
+    update_power(now, update_actions(now), true);
+}
+
+bool DisplayFleet::learned_external_return(Millis now) {
+    if (learned_.mode() != calibrated::LearnedController::Mode::active || !power_) return false;
+    if (session_display_ == SessionDisplay::off && !wake_sent_) return true;
+    if (locked_ || defaults_.away_action != AwayAction::system_screensaver) return false;
+    if (!saver_sample_at_ || (now >= *saver_sample_at_ && now - *saver_sample_at_ >= 250)) {
+        saver_sample_at_ = now;
+        saver_cached_running_ = power_->saver_running();
+        if (!saver_cached_running_) saver_return_attempted_ = false;
+    }
+    return !saver_return_attempted_ && saver_cached_running_;
+}
+
+void DisplayFleet::clear_approved_render(Millis now) {
+    primary_.approved_render_state(now, std::nullopt);
+    for (auto& output : outputs_) output.engine.approved_render_state(now, std::nullopt);
+}
+
+bool DisplayFleet::learned_clear_away() const {
+    const auto& live = learned_.evidence();
+    return learned_.mode() == calibrated::LearnedController::Mode::active &&
+        live.match.pose == calibrated::Pose::away && !live.match.overlap;
+}
+
+bool DisplayFleet::learned_sleep_animated() const {
+    return outputs_.empty() ? !immediate_sleep(defaults_) :
+        !std::ranges::all_of(outputs_, [](const auto& output) { return output.immediate_sleep; });
+}
+
+void DisplayFleet::advance_learned_sleep(Millis now, bool just_locked, bool fresh_report) {
+    if (!pending_learned_sleep_) return;
+    if (just_locked || locked_ || session_display_ == SessionDisplay::off) {
+        stop_effect(now);
+        return; // OS lock/off owns the output now.
+    }
+    if (!learned_clear_away() || !power_ || !power_->healthy() || paused() || backend_failed_ || selected_.empty()) {
+        stop_effect(now);
+        if (learned_.mode() == calibrated::LearnedController::Mode::active) {
+            learned_.abandon_unperformed_departure();
+            render_learned(now, State::present);
+        }
+        return;
+    }
+    if (!fresh_report || (actions_ && actions_->deadline())) return;
+    if (!pre_sleep_ && learned_sleep_animated()) {
+        if (!learned_scope()) {
+            stop_effect(now);
+            learned_.abandon_unperformed_departure();
+            render_learned(now, State::present);
+            return;
+        }
+        pre_sleep_ = true;
+        if (outputs_.empty()) primary_.pre_sleep(now, true);
+        for (auto& output : outputs_) output.engine.pre_sleep(now, true);
+    }
+    if (!primary_.display_ok() || std::ranges::any_of(outputs_, [](const auto& output) {
+        return !output.engine.display_ok();
+    })) {
+        stop_effect(now);
+        fallback_ = true;
+        return;
+    }
+    if (primary_.animating() || std::ranges::any_of(outputs_, [](const auto& output) {
+        return output.engine.animating();
+    })) return;
+    stop_effect(now);
+    // Current proof + a fresh clear Away frame, not the initial logical
+    // reservation nor the animation clock, qualify this downstream request.
+    if (!learned_scope() || !sleep_eligible() || !power_->sleep_displays()) { fallback_ = true; return; }
+    sleeping_ = true;
+    wake_sent_ = false;
+}
+
+bool DisplayFleet::dispatch_learned(Millis now, calibrated::LearnedDirection direction) {
+    if (!learned_scope()) return false;
+    using calibrated::LearnedDirection;
+    if (direction == LearnedDirection::away) {
+        if (locked_) return false;
+        if (session_display_ != SessionDisplay::off) {
+            if (defaults_.away_action == AwayAction::sleep) {
+                if (!sleep_eligible()) return false;
+                if (defaults_.power.lock_ms || learned_sleep_animated()) pending_learned_sleep_ = true;
+                else {
+                    if (!power_->sleep_displays()) return false;
+                    sleeping_ = true;
+                    wake_sent_ = false;
+                }
+            } else if (defaults_.away_action == AwayAction::system_screensaver) {
+                if (!power_->saver_running()) {
+                    saver_return_attempted_ = false;
+                    if (!power_->request_system_saver_start(selected_)) return false;
+                }
+            } else if (defaults_.away_action == AwayAction::software_shade) {
+                if (!power_->supports_software_shade() || now > UINT64_MAX - 300000) return false;
+                render_learned(now, State::away);
+                pre_sleep_ = true;
+                shade_until_ = now + 300000;
+                if (outputs_.empty()) primary_.pre_sleep(now, true);
+                for (auto& output : outputs_) output.engine.pre_sleep(now, true);
+                if (!primary_.display_ok() || std::any_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
+                    return !output.engine.display_ok();
+                })) {
+                    stop_effect(now);
+                    render_learned(now, State::present);
+                    return false;
+                }
+            }
+        }
+        render_learned(now, State::away);
+        return true; // OS idle/already off does not claim a physical command.
+    }
+
+    pending_learned_sleep_ = false;
+    const bool request_wake = session_display_ == SessionDisplay::off ||
+        ((sleeping_ || software_shading()) && session_display_ != SessionDisplay::on &&
+         session_display_ != SessionDisplay::dim);
+    const bool had_overlay = software_shading();
+    if (had_overlay && !request_wake) custom_wake_ = CustomWake::already_on;
+    if (had_overlay) stop_effect(now); // accepted logical Return always releases our own overlay
+    bool wake_accepted = false;
+    if (request_wake && !wake_sent_) {
+        wake_sent_ = true; // one scoped attempt for this off episode
+        wake_accepted = power_->wake_displays();
+        wake_basis_ = session_display_;
+        wake_cause_ = WakeCause::return_confirmed;
+        if (!wake_accepted) fallback_ = true;
+        if (had_overlay) custom_wake_ = wake_accepted ? CustomWake::requested : CustomWake::failed;
+    }
+    // Display wake and a cooperative saver close are independent requests.
+    // A denied wake must neither suppress the first eligible close nor turn
+    // a successful close/overlay dismissal into a claim of illumination.
+    const bool running = defaults_.away_action == AwayAction::system_screensaver && power_->saver_running();
+    if (!running) saver_return_attempted_ = false;
+    bool close_accepted = false;
+    if (running && !locked_ && !saver_return_attempted_) {
+        saver_return_attempted_ = true;
+        close_accepted = power_->request_system_saver_close(selected_);
+        if (close_accepted) saver_cached_running_ = false;
+    }
+    if ((request_wake || running) && !wake_accepted && !close_accepted && !had_overlay) return false;
+    stop_effect(now);
+    if (!request_wake || wake_accepted) sleeping_ = false;
+    render_learned(now, State::present);
+    return true;
 }
 
 void DisplayFleet::observe(Millis now, const Sample& sample) {
@@ -188,29 +493,42 @@ void DisplayFleet::observe(Millis now, const Sample& sample) {
     if (presence().deadline() && now >= *presence().deadline()) reset(now, Reason::stale);
     primary_.observe(now, sample);
     for (auto& output : outputs_) output.engine.observe(now, sample);
-    update_power(now, update_actions(now));
+    update_power(now, update_actions(now), true);
 }
 
 void DisplayFleet::observe_reading(Millis now, const PresenceReading& reading) {
     if (presence().deadline() && now >= *presence().deadline()) reset(now, Reason::stale);
     primary_.observe_reading(now, reading);
     for (auto& output : outputs_) output.engine.observe_reading(now, reading);
-    update_power(now, update_actions(now));
+    update_power(now, update_actions(now), true);
 }
 
 void DisplayFleet::tick(Millis now) {
     primary_.tick(now);
     for (auto& output : outputs_) output.engine.tick(now);
+    learned_.external_return(learned_external_return(now));
+    learned_.tick(now, defaults_.camera, [&](auto) { return learned_scope(); },
+        [&](auto direction) { return dispatch_learned(now, direction); },
+        [&] { return !locked_ && power_ && power_->camera_session_unlocked(); });
+    if (learned_.owns_policy() && shade_until_ && now >= *shade_until_) dismiss_software_shade(now);
     update_power(now, update_actions(now));
 }
 
 void DisplayFleet::reset(Millis now, Reason reason) {
+    invalidate_learned();
+    if (learned_.owns_policy() && software_shading()) dismiss_software_shade(now);
+    clear_approved_render(now);
+    cancel_saver_candidate();
     primary_.reset(now, reason);
     for (auto& output : outputs_) output.engine.reset(now, reason);
     update_power(now, update_actions(now));
 }
 
 void DisplayFleet::pause(Millis now, bool value) {
+    invalidate_learned();
+    if (learned_.owns_policy() && software_shading()) dismiss_software_shade(now);
+    clear_approved_render(now);
+    cancel_saver_candidate();
     primary_.pause(now, value);
     for (auto& output : outputs_) output.engine.pause(now, value);
     update_power(now, update_actions(now));
@@ -222,14 +540,22 @@ void DisplayFleet::session_locked(Millis now, bool value) {
         reset(now, Reason::resumed);
         return;
     }
-    if (!sleeping_) camera_.cancel();
+    camera_.cancel();
+    cancel_dark_candidate();
     stop_effect(now);
     armed_ = false;
     update_actions(now);
 }
 
 bool DisplayFleet::update_actions(Millis now) {
-    return actions_ && actions_->update(now, locked_ ? State::unknown : presence().state(), has_return_evidence(), !sleeping_);
+    if (!actions_) return false;
+    const bool owns = learned_.owns_policy();
+    const auto due = actions_->deadline();
+    const bool stop_lock = owns && (!learned_clear_away() || (due && now >= *due && !learned_scope()));
+    return actions_->update(now,
+        locked_ || (owns && learned_.mode() != calibrated::LearnedController::Mode::active) ? State::unknown :
+            owns ? learned_render_ : presence().state(),
+        owns ? stop_lock : has_return_evidence(), !sleeping_);
 }
 
 bool DisplayFleet::has_return_evidence() const {
@@ -239,16 +565,27 @@ bool DisplayFleet::has_return_evidence() const {
 }
 
 void DisplayFleet::stop_effect(Millis now) {
+    pending_learned_sleep_ = false;
+    shade_until_.reset();
     if (!pre_sleep_) return;
     pre_sleep_ = false;
     primary_.pre_sleep(now, false);
     for (auto& output : outputs_) output.engine.pre_sleep(now, false);
 }
 
-void DisplayFleet::wake() {
+void DisplayFleet::wake(WakeCause cause) {
     if (!sleeping_) return;
     sleeping_ = false;
     wake_vetoed_ = false;
+    wake_blocked_ = !power_->supports_wake(selected_);
+    if (wake_blocked_) {
+        wake_cause_ = WakeCause::none;
+        wake_basis_.reset();
+        return; // Retire ownership. Never retry on a different console or topology.
+    }
+    wake_sent_ = true;
+    wake_cause_ = cause;
+    wake_basis_ = session_display_;
     if (!power_->wake_displays()) fallback_ = backend_failed_ = true;
 }
 
@@ -257,8 +594,44 @@ bool DisplayFleet::sleep_eligible() const {
            !defaults_.wake_route_port.empty() && !selected_.empty() && power_->supports_sleep(selected_);
 }
 
-void DisplayFleet::update_power(Millis now, bool just_locked) {
+void DisplayFleet::cancel_dark_candidate() {
+    if (verifying_dark_) camera_.cancel();
+    verifying_dark_ = false;
+    dark_positive_.reset();
+}
+
+void DisplayFleet::cancel_saver_candidate() {
+    if (saver_positive_) camera_.cancel();
+    saver_positive_.reset();
+    saver_camera_checked_ = false;
+}
+
+void DisplayFleet::session_power_events(SessionPowerEvents& events, bool subscribed) {
+    if (subscribed && events.take_new_off()) {
+        cancel_dark_candidate();
+        wake_sent_ = false;
+        if (!sleeping_ && !software_shading()) wake_vetoed_ = false;
+    }
+    session_display(events.latest(subscribed));
+}
+
+void DisplayFleet::session_display(SessionDisplay status) {
+    if (status == session_display_) return;
+    cancel_dark_candidate();
+    cancel_saver_candidate();
+    session_display_ = status;
+    if (status == SessionDisplay::on) {
+        wake_sent_ = false;
+        if (!software_shading()) wake_vetoed_ = false;
+    }
+}
+
+void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
     if (!power_) return;
+    if (learned_.owns_policy()) {
+        advance_learned_sleep(now, just_locked, report);
+        return;
+    }
     if (just_locked) suppress_effect_ = true;
     if (!power_->healthy()) {
         camera_.cancel();
@@ -271,24 +644,197 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
         return output.engine.presence().state() == State::away;
     });
     const bool return_evidence = has_return_evidence();
-    if (sleeping_ && defaults_.camera.master && defaults_.camera.before_wake && state != State::unknown) {
-        const bool confirmed = state == State::present || std::any_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
-            return output.engine.presence().state() == State::present;
-        });
-        if (!confirmed) {
-            camera_.cancel();
-            if (all_away && !return_evidence) wake_vetoed_ = false;
+    const bool confirmed = state == State::present || std::any_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
+        return output.engine.presence().state() == State::present;
+    });
+    const bool quiet = all_away && !return_evidence;
+    // Off is a session observation, independent of the overlay and sleep request.
+    // Only fresh sensor reports accrue confirmation time. A tick can finish an
+    // already-qualified verifier but cannot promote a cached Present reading.
+    const bool dark = session_display_ == SessionDisplay::off;
+    const bool system_saver = defaults_.away_action == AwayAction::system_screensaver;
+    const bool saver_running = system_saver && power_->saver_running();
+    if (system_saver && !saver_running) saver_return_attempted_ = false;
+    const auto close_saver = [&] {
+        if (system_saver && !locked_ && !just_locked && !saver_return_attempted_ &&
+            power_->supports_wake(selected_) && saver_running) {
+            saver_return_attempted_ = true;
+            power_->close_system_saver(selected_);
+        }
+    };
+    if (!dark || wake_sent_ || sleeping_ || software_shading() || paused() ||
+        state == State::unknown || !power_->healthy() || selected_.empty()) {
+        cancel_dark_candidate();
+    } else {
+        if (quiet) wake_vetoed_ = false;
+        if (!confirmed && !return_evidence) cancel_dark_candidate();
+        if (report && (confirmed || return_evidence) && !dark_positive_) dark_positive_ = now;
+        if (!confirmed && verifying_dark_) cancel_dark_candidate();
+        if (confirmed && dark_positive_ &&
+            (verifying_dark_ || (report && now - *dark_positive_ >= defaults_.return_ms))) {
+            if (!verifying_dark_) {
+                camera_.cancel(); // Discard a superseded departure check.
+                verifying_dark_ = true;
+            }
+            if (!camera_allows_return(now, true, false)) return;
+            cancel_dark_candidate();
+            stop_effect(now);
+            wake_sent_ = true; // No retry on a failed request or a changed selection.
+            wake_blocked_ = !power_->supports_wake(selected_);
+            if (!wake_blocked_) {
+                wake_cause_ = WakeCause::return_confirmed;
+                wake_basis_ = session_display_;
+                fallback_ = !power_->wake_displays();
+            } else fallback_ = true;
+            close_saver();
+            armed_ = !locked_;
+            attempted_ = false;
             return;
         }
-        if (wake_vetoed_) return;
-        const auto decision = camera_.check(now, CameraPhase::wake, defaults_.camera);
-        if (decision == CameraDecision::veto_wake) wake_vetoed_ = true;
-        if (decision != CameraDecision::proceed) return;
+        if (defaults_.away_action == AwayAction::sleep && !confirmed) {
+            camera_.cancel();
+            stop_effect(now);
+            return; // Do not issue redundant standby to an already dark console.
+        }
     }
+    if (system_saver) {
+        if ((!confirmed && !return_evidence) || paused() || locked_ || just_locked || backend_failed_)
+            cancel_saver_candidate();
+        if (paused() || locked_ || just_locked || state == State::unknown || backend_failed_) {
+            if (!verifying_dark_) camera_.cancel();
+            return;
+        }
+        if (quiet) {
+            cancel_saver_candidate();
+            wake_vetoed_ = false;
+            if (!dark && !saver_start_attempted_ && power_->supports_wake(selected_)) {
+                const auto decision = check_departure(now);
+                if (decision != CameraDecision::waiting && decision != CameraDecision::hold) {
+                    saver_start_attempted_ = true;
+                    if (decision == CameraDecision::proceed) power_->start_system_saver(selected_);
+                }
+            }
+        } else if (confirmed || return_evidence) {
+            if (confirmed) saver_start_attempted_ = false;
+            if (!dark && saver_running && !saver_return_attempted_) {
+                if (report && !saver_positive_) saver_positive_ = now;
+                if (confirmed && saver_positive_ && now - *saver_positive_ >= defaults_.return_ms &&
+                    (report || camera_.active())) {
+                    if (wake_vetoed_ || !power_->supports_wake(selected_)) {
+                        cancel_saver_candidate();
+                        return;
+                    }
+                    // Only the lit-saver case needs this extra eligibility check.
+                    // Cache a refusal until the running episode ends, and a positive
+                    // only during this candidate. Neither authorizes dispatch.
+                    if (defaults_.camera.master && defaults_.camera.before_wake && !saver_camera_checked_) {
+                        if (!power_->saver_close_eligible(selected_)) {
+                            saver_return_attempted_ = true;
+                            cancel_saver_candidate();
+                            return;
+                        }
+                        saver_camera_checked_ = true;
+                    }
+                    if (camera_allows_return(now, true, false)) {
+                        close_saver();
+                        cancel_saver_candidate();
+                    }
+                }
+            } else {
+                cancel_saver_candidate();
+            }
+        } else if (!verifying_dark_) {
+            camera_.cancel();
+        }
+        return;
+    }
+    if (defaults_.away_action == AwayAction::software_shade) {
+        const auto valid = [&] {
+            return primary_.display_ok() && std::all_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
+                return output.engine.display_ok();
+            });
+        };
+        if (backend_failed_ || locked_ || state == State::unknown || !valid()) {
+            camera_.cancel();
+            stop_effect(now);
+            armed_ = wake_vetoed_ = false;
+            if (!valid()) fallback_ = true;
+            return;
+        }
+        if (shade_until_) {
+            if (now >= *shade_until_) {
+                dismiss_software_shade(now);
+                return;
+            }
+            if (!camera_allows_return(now, confirmed, quiet)) return;
+            restore_custom(now, WakeCause::return_confirmed);
+        }
+        if (!quiet) {
+            camera_.cancel();
+            if (confirmed) {
+                armed_ = true;
+                attempted_ = false;
+            }
+            return;
+        }
+        if (!armed_ || attempted_ || selected_.empty()) return;
+        if (!power_->supports_software_shade()) {
+            camera_.cancel();
+            fallback_ = attempted_ = true;
+            return;
+        }
+        const auto decision = check_departure(now);
+        if (decision == CameraDecision::waiting || decision == CameraDecision::hold) return;
+        attempted_ = true;
+        if (decision != CameraDecision::proceed) {
+            fallback_ = true;
+            return;
+        }
+        custom_wake_ = CustomWake::none;
+        fallback_ = wake_vetoed_ = false;
+        pre_sleep_ = true;
+        shade_until_ = now + 300000;
+        if (outputs_.empty()) primary_.pre_sleep(now, true);
+        for (auto& output : outputs_) output.engine.pre_sleep(now, true);
+        if (!valid()) {
+            dismiss_software_shade(now);
+            fallback_ = true;
+        }
+        return;
+    }
+    // A UART outage on the same handle isn't evidence of a return.
+    // Preserve only ownership, not a presence verdict. Explicit disconnect,
+    // pause and other lifecycle resets retain their own fail-safe policy.
+    if (sleeping_ && state == State::unknown && presence().reason() == Reason::stale) {
+        camera_.cancel();
+        stale_sleep_ = true;
+        recovery_positive_.reset();
+        wake_vetoed_ = false;
+        armed_ = false;
+        return;
+    }
+    if (sleeping_ && stale_sleep_ && state != State::unknown) {
+        if (!confirmed && !return_evidence) {
+            recovery_positive_.reset();
+            camera_.cancel();
+            return;
+        }
+        if (report && !recovery_positive_) recovery_positive_ = now;
+        if (!confirmed || !report || !recovery_positive_ || now - *recovery_positive_ < defaults_.return_ms) return;
+        stale_sleep_ = false;
+        recovery_positive_.reset();
+    }
+    if (sleeping_ && dark && state != State::unknown && !confirmed) {
+        camera_allows_return(now, false, quiet);
+        return;
+    }
+    if (sleeping_ && defaults_.camera.master && defaults_.camera.before_wake && state != State::unknown &&
+        !camera_allows_return(now, confirmed, quiet)) return;
     if (!all_away || return_evidence) {
         camera_.cancel();
         stop_effect(now);
-        wake();
+        wake(state == State::unknown ? WakeCause::recovery :
+             confirmed ? WakeCause::return_confirmed : WakeCause::early_evidence);
         update_actions(now);
         if (state == State::unknown || state == State::present) {
             armed_ = state == State::present && !locked_;
@@ -298,7 +844,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
         }
         return;
     }
-    if (locked_ || sleeping_ || !armed_ || (attempted_ && !pre_sleep_)) return;
+    if (dark || locked_ || sleeping_ || !armed_ || (attempted_ && !pre_sleep_)) return;
 
     if (!pre_sleep_) {
         // Let an opted-in lock finish its grace period before display sleep.
@@ -308,8 +854,8 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
             fallback_ = defaults_.away_action == AwayAction::sleep;
             return;
         }
-        const auto camera = camera_.check(now, CameraPhase::sleep, defaults_.camera);
-        if (camera == CameraDecision::waiting) return;
+        const auto camera = check_departure(now);
+        if (camera == CameraDecision::waiting || camera == CameraDecision::hold) return;
         attempted_ = true;
         if (camera == CameraDecision::os_idle) {
             fallback_ = true;
@@ -330,6 +876,10 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
         fallback_ = true;
         return;
     }
+    wake_blocked_ = false;
+    wake_sent_ = false;
+    stale_sleep_ = false;
+    recovery_positive_.reset();
     sleeping_ = true;
     if (!power_->sleep_displays()) {
         fallback_ = backend_failed_ = true;
@@ -337,9 +887,92 @@ void DisplayFleet::update_power(Millis now, bool just_locked) {
     }
 }
 
+CameraDecision DisplayFleet::check_departure(Millis now) {
+    const bool clear = !presence().borderline_gates() &&
+        std::none_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
+            return output.engine.presence().borderline_gates();
+        });
+    return camera_.check(now, CameraPhase::sleep, defaults_.camera, clear);
+}
+
+bool DisplayFleet::camera_allows_return(Millis now, bool confirmed, bool quiet) {
+    if (!confirmed) {
+        camera_.cancel();
+        if (quiet) wake_vetoed_ = false;
+        return false;
+    }
+    if (wake_vetoed_) return false;
+    const auto clear = [](const Presence& radar) {
+        return radar.state() == State::present && !radar.borderline_gates();
+    };
+    const bool strong = clear(presence()) || std::any_of(outputs_.begin(), outputs_.end(), [&](const auto& output) {
+        return clear(output.engine.presence());
+    });
+    if (defaults_.camera.master && defaults_.camera.before_wake) {
+        // Recheck before starting or consuming a verifier, not just at power dispatch.
+        if (!power_->supports_wake(selected_)) {
+            camera_.cancel();
+            cancel_dark_candidate();
+            relinquish_sleep();
+            if (software_shading()) {
+                dismiss_software_shade(now);
+                custom_wake_ = CustomWake::suppressed;
+            }
+            wake_blocked_ = true;
+            if (session_display_ == SessionDisplay::off) wake_sent_ = true;
+            return false;
+        }
+        if (locked_ || !power_->camera_session_unlocked()) {
+            camera_.cancel();
+            return strong; // No verdict. Clear radar can wake to OS sign-in.
+        }
+    }
+    const auto result = camera_.check(now, CameraPhase::wake, defaults_.camera, strong);
+    if (result == CameraDecision::veto_wake) wake_vetoed_ = true;
+    return result == CameraDecision::proceed;
+}
+
+void DisplayFleet::restore_custom(Millis now, WakeCause cause) {
+    if (!software_shading()) {
+        if (cause == WakeCause::manual && defaults_.away_action == AwayAction::software_shade &&
+            camera_.active()) {
+            camera_.cancel();
+            armed_ = false;
+            attempted_ = true;
+        }
+        return;
+    }
+    const bool expired = now >= *shade_until_ || !presence().deadline() || now >= *presence().deadline();
+    dismiss_software_shade(now); // Consume ownership before any fallible native request.
+    if (session_display_ == SessionDisplay::on || session_display_ == SessionDisplay::dim) {
+        custom_wake_ = CustomWake::already_on;
+    } else if (expired || locked_ || paused() || (wake_sent_ && session_display_ == SessionDisplay::off) || !power_->healthy() ||
+               !power_->supports_software_shade() || !power_->supports_sleep(selected_)) {
+        // Session-wide power requires the same active-console/all-output scope as sleep.
+        custom_wake_ = CustomWake::suppressed;
+    } else {
+        wake_cause_ = cause;
+        wake_basis_ = session_display_;
+        wake_sent_ = true;
+        custom_wake_ = power_->wake_displays() ? CustomWake::requested : CustomWake::failed;
+        if (custom_wake_ == CustomWake::failed) fallback_ = true;
+    }
+}
+
+void DisplayFleet::dismiss_software_shade(Millis now) {
+    if (!software_shading()) return;
+    camera_.cancel();
+    wake_vetoed_ = false;
+    stop_effect(now);
+    armed_ = false;
+    attempted_ = true;
+}
+
 std::optional<Millis> DisplayFleet::deadline() const {
     auto result = primary_.deadline();
+    if (shade_until_ && (!result || *shade_until_ < *result)) result = shade_until_;
     if (const auto next = camera_.deadline(); next && (!result || *next < *result)) result = next;
+    if (const auto next = learned_.camera_deadline(); next && (!result || *next < *result)) result = next;
     if (actions_) {
         const auto next = actions_->deadline();
         if (next && (!result || *next < *result)) result = next;

@@ -103,6 +103,7 @@ fn phase_title(phase: &str) -> &'static str {
         "rom_manual" => "Synchronize with ROM in manual BOOT mode",
         "chip_flash" => "Check chip, security and flash geometry",
         "physical_identity" => "Recheck physical chip identity",
+        "factory_recheck" => "Recheck the inspected factory image before writing",
         "factory_read" => "Read factory firmware and partitions",
         "ram_loader" => "Start the RAM loader",
         "flash_preflight" => "Validate the pending flash command",
@@ -140,6 +141,15 @@ pub struct Inspect {
 }
 
 impl Inspect {
+    pub(crate) fn simulated() -> Self {
+        Self { board: Board::S3, state: "pressense".into(), version: Some(env!("CARGO_PKG_VERSION").into()),
+            device: String::new(), usb: String::new(), auto_boot: false }
+    }
+
+    pub fn recovery_eligible(&self) -> bool {
+        self.state == "pressense" && self.version.as_deref() == Some(env!("CARGO_PKG_VERSION"))
+    }
+
     pub fn installed(&self) -> Option<semver::Version> {
         self.version.as_deref().and_then(|value| semver::Version::parse(value.trim_start_matches('v')).ok())
     }
@@ -153,6 +163,7 @@ fn request(
     cancel: &AtomicBool,
     mut report: Option<&mut dyn FnMut(&str)>,
 ) -> Result<Observed, String> {
+    if crate::native::simulation_active() { return Err("Firmware access is disabled in simulation.".into()); }
     let mut helper = tempfile::Builder::new().suffix(".py").tempfile()
         .map_err(|_| "Could not stage the firmware helper.")?;
     helper.write_all(include_bytes!("../../tools/firmware/pressense_flash.py"))
@@ -238,6 +249,7 @@ pub fn program(
     known: &Inspect,
     package: &Path,
     signed: Option<&Candidate>,
+    recovery: bool,
     cancel: &AtomicBool,
     report: &mut dyn FnMut(&str),
 ) -> Result<VerifiedWrite, String> {
@@ -248,6 +260,9 @@ pub fn program(
     }
     if let Some(installed) = &known.version {
         args.extend(["--expected-version", installed]);
+    }
+    if recovery && (!known.recovery_eligible() || signed.is_some()) {
+        return Err("Recovery needs the identified same-version PresSense board and its bundled image.".into());
     }
     let image;
     let checksum;
@@ -273,9 +288,10 @@ pub fn program(
         if known.state != "pressense" {
             args.push("--initial-install");
         }
-        operation = "provision";
+        operation = if recovery { "recover" } else { "provision" };
     }
-    let result = request(python, operation, &args, Duration::from_secs(175), cancel, Some(report))?;
+    let timeout = Duration::from_secs(if recovery { 240 } else { 175 });
+    let result = request(python, operation, &args, timeout, cancel, Some(report))?;
     if result.version.as_deref() != Some(version.as_str())
         || result.target.as_deref() != Some(known.board.target()) || result.flash_mib != Some(4)
     {
@@ -308,4 +324,50 @@ pub fn contract_test(
         "The packaged Espressif API contract test failed.")?;
     println!("Pinned Espressif firmware API contract passed for both targets");
     Ok(())
+}
+
+#[cfg(test)]
+impl Inspect {
+    // Synthetic output of a successful factory inspection. These opaque bindings
+    // represent the chip + partition map and the selected USB interface.
+    pub(crate) fn bound_fixture(board: Board) -> Self {
+        Self {
+            board,
+            device: format!("fixture-{}-factory", board.target()),
+            usb: format!("fixture-{}-usb", board.target()),
+            auto_boot: true,
+            ..Self::simulated()
+        }
+    }
+
+    pub(crate) fn assert_fixture_binding(&self, board: Board) {
+        assert_eq!(self.board, board);
+        assert_eq!(self.device, format!("fixture-{}-factory", board.target()));
+        assert_eq!(self.usb, format!("fixture-{}-usb", board.target()));
+        assert!(self.auto_boot);
+        assert_eq!(self.state, "pressense");
+        assert_eq!(self.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_requires_the_exact_bundled_presense_version() {
+        let mut inspected = Inspect {
+            board: Board::S3, state: "pressense".into(),
+            version: Some(env!("CARGO_PKG_VERSION").into()), device: String::new(),
+            usb: String::new(), auto_boot: true,
+        };
+        assert!(inspected.recovery_eligible());
+        inspected.version = Some(format!("v{}", env!("CARGO_PKG_VERSION")));
+        assert!(!inspected.recovery_eligible());
+        inspected.version = Some(env!("CARGO_PKG_VERSION").into());
+        for state in ["blank", "foreign"] {
+            inspected.state = state.into();
+            assert!(!inspected.recovery_eligible());
+        }
+    }
 }

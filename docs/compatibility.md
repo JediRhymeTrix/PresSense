@@ -1,8 +1,8 @@
-# PresSense compatibility · v0.2.0-alpha.12
+# PresSense compatibility
 
 Use the **ESP32-S3 Super Mini** for a new build. A working ESP32-C3 setup can keep its hardware and profile. Both report the same radar data to the desktop. The board label, connector and USB ID are clues. Use the ROM result to choose the firmware.
 
-[Private downloads](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.12) · [Verify downloads](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.12/docs/releases.md#verify-a-download) · [Identify and install firmware](FIRMWARE-START-HERE.md) · [Bench checks](https://github.com/JediRhymeTrix/PresSense/blob/v0.2.0-alpha.12/docs/validation.md)
+[Private downloads](https://github.com/JediRhymeTrix/PresSense/releases) · [Verify downloads](releases.md#verify-a-download) · [Identify and install firmware](FIRMWARE-START-HERE.md) · [Bench checks](validation.md)
 
 ## Choose your board
 
@@ -40,7 +40,7 @@ Wire with power disconnected. This is **3.3 V UART**, 256000 baud, 8N1. Keep 5 V
 | Linux x64 · KDE Plasma Wayland | Extract, run `./pressense-desktop`, and choose the stable port. Use `./pressense linux-probe` to check udev, session and permissions. | Live radar, PowerDevil, optional V4L2 YUYV USB camera checks. Direct KWin power is separately opt-in. |
 | Other desktops and hardware | Use supported packages for demo/replay where applicable. | Full-system suspend wake, cross-desktop Linux display automation, and simultaneous USB ownership by two hosts are outside the preview. |
 
-Start with **Devices & updates → Set up & validate radar**. Connect the board directly by USB and leave the radar disconnected until instructed. Selecting **Identify and check board** attempts automatic BOOT entry, identifies the actual ROM chip and selects the bundled 4 MiB board profile. Read the confirmation before flashing. After readback, check wiring with power disconnected, then reconnect and validate the bridge and fresh radar reports from the same screen. Keep display control in OS-idle mode during initial validation. [Wizard and platform caveats](FIRMWARE-START-HERE.md) · [KVM routing](host-handoff.md)
+For a working bridge, keep the radar connected and choose **Devices → Set up & validate radar → Validate bridge & radar**. For installation or ROM inspection, power down, disconnect the radar, then connect just the board directly by USB. Selecting **Identify and check board** attempts automatic BOOT entry, identifies the actual ROM chip and selects the bundled 4 MiB board profile. Read the confirmation before flashing. After readback, check wiring with power disconnected, then reconnect and validate the bridge and fresh radar reports from the same screen. Keep display control in OS-idle mode during initial validation. [Wizard and platform caveats](FIRMWARE-START-HERE.md) · [KVM routing](host-handoff.md)
 
 ## Choose and check an enclosure
 
@@ -48,10 +48,4 @@ Print the **S3 fit coupon** first and check the actual PCB, fitted headers, rada
 
 Leave room for cable bend and strain relief. For a later AW3926QW KVM trial, use a short USB data cable from the rear USB-A #9 where suitable and mechanically support the cable and adhesive mount. Start by proving the bridge on direct host USB. A monitor port can retain power while transferring its USB data to a different upstream host. Use the slicer profile for your printer and material.
 
-- [S3 print package](https://chatgpt.com/api/library/files/libfile_fde3_f-adafbea7dfd881918819c07cf1d292af_6b004ffc25308191be1e740c87ecd7d8/download)
-- [S3 fit coupon](https://chatgpt.com/api/library/files/libfile_fde3_f-82ebf8a7a73881918e5985adbf9c38e3_6b004ffc25308191be1e740c87ecd7d8/download)
-- [S3 CAD source](https://chatgpt.com/api/library/files/libfile_fde3_f-09803865079081918985cfa7f083e673_6b004ffc25308191be1e740c87ecd7d8/download)
-- [S3 enclosure compatibility guide](https://chatgpt.com/api/library/files/libfile_fde3_f-1174fd52d0a8819191ec8fc9cf18d8a3_6b004ffc25308191be1e740c87ecd7d8/download)
-- [Original C3 print package](https://chatgpt.com/api/library/files/libfile_fde3_f-726abfb484548191bf27ab9d5e7f476c_6b004ffc25308191be1e740c87ecd7d8/download)
-
-Enclosure files require the owner's Library access. Firmware and desktop archives require access to the private GitHub repository.
+Enclosure designs are separate from the firmware and desktop downloads. Firmware and desktop archives require access to the private GitHub repository.

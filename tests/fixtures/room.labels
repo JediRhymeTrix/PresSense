@@ -1,0 +1,8 @@
+# Synthetic operator labels for room.replay. Times are on the replay clock.
+0 sit
+200 lean
+300 away
+1510 blip
+1600 return
+1800 away
+3400 return

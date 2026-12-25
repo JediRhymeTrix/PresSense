@@ -9,6 +9,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "firmware"))
+sys.path.insert(0, str(ROOT / "tools"))
+from guides import guides
 from pressense_flash import FILES, FLASH_BYTES, TARGETS, image_identity, read_package
 
 
@@ -36,16 +38,18 @@ def main(build: Path, archive: Path, target: str) -> None:
     read_package(build, target)
     entries = {name: build / name for name in [*FILES.values(), "firmware.json",
                                                     "flasher_args.json", "flash_project_args"]}
-    entries["FIRMWARE-START-HERE.md"] = ROOT / "docs" / "FIRMWARE-START-HERE.md"
-    entries["compatibility.md"] = ROOT / "docs" / "compatibility.md"
+    pages = guides()
     entries["pressense_flash.py"] = ROOT / "tools" / "firmware" / "pressense_flash.py"
     with ZipFile(archive, "x", ZIP_DEFLATED) as output:
+        for name, text in pages.items():
+            output.writestr(name, text.encode())
         for name, path in entries.items():
             if not path.stat().st_size:
                 raise ValueError(f"Empty archive member: {name}")
             output.write(path, name)
     with ZipFile(archive) as output:
-        if set(output.namelist()) != set(entries) or output.testzip() is not None:
+        if (sorted(output.namelist()) != sorted([*entries, *pages]) or output.testzip() is not None
+                or any(output.read(k) != v.encode() for k, v in pages.items())):
             raise ValueError("The firmware archive is incomplete or corrupt")
 
 

@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <iostream>
+#include <string_view>
 #include <poll.h>
 #include <unistd.h>
 
@@ -63,6 +64,18 @@ int main() {
     check(data.status == ReadStatus::data && data.bytes == bytes.size() &&
           bytes == engineering_prefix, "read serial data verbatim");
     check(read_serial(reader.value, bytes).status == ReadStatus::retry, "empty input is retryable");
+
+    constexpr std::array<char, 14> request{'P','S','H','?',' ','a','1','b','2','c','3','d','4','\n'};
+    check(!try_write_health_request(master.value, request), "refuse writes on a blocking descriptor");
+    check(try_write_health_request(reader.value, request), "send the bounded request on the already-open descriptor");
+    pollfd master_event{master.value, POLLIN, 0};
+    check(poll(&master_event, 1, 1000) == 1, "wait for the synthetic bridge to receive the request");
+    std::array<char, 14> query{};
+    check(::read(master.value, query.data(), query.size()) == static_cast<ssize_t>(query.size()) &&
+          query == request, "deliver exact challenge bytes without touching line settings");
+    const auto nonce = native_health_nonce();
+    check(nonce && std::string_view(nonce->data(), nonce->size()).find_first_not_of("0123456789abcdef") ==
+          std::string_view::npos, "use a fixed hexadecimal nonce");
 
     close(master.value);
     master.value = -1;

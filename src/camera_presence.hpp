@@ -13,7 +13,8 @@ using Millis = std::uint64_t;
 
 enum class CameraPhase { sleep, wake };
 enum class CameraResult { person, clear, dark, uncertain, denied, busy, missing, timeout, unavailable, limited };
-enum class CameraDecision { waiting, proceed, os_idle, veto_wake };
+enum class CameraDecision { waiting, proceed, os_idle, veto_wake, hold };
+CameraDecision camera_decision(CameraPhase phase, CameraResult result, bool clear_radar);
 
 struct CameraSettings {
     std::string device;
@@ -60,13 +61,14 @@ public:
     CameraGate(const CameraGate&) = delete;
     CameraGate& operator=(const CameraGate&) = delete;
 
-    CameraDecision check(Millis now, CameraPhase phase, const CameraSettings& settings);
+    CameraDecision check(Millis now, CameraPhase phase, const CameraSettings& settings, bool clear_radar = true);
     void cancel();
     std::optional<Millis> deadline() const { return deadline_; }
     bool active() const { return phase_.has_value(); }
+    std::optional<CameraPhase> capturing_phase() const { return capturing_ ? phase_ : std::nullopt; }
 
 private:
-    CameraDecision finish(Millis now, CameraResult result);
+    CameraDecision finish(Millis now, CameraResult result, bool clear_radar);
 
     CameraProbe* probe_;
     Report report_;
@@ -76,6 +78,7 @@ private:
     Millis started_ = 0;
     unsigned attempts_ = 0;
     bool capturing_ = false;
+    bool held_ = false;
 };
 
 } // namespace pressense

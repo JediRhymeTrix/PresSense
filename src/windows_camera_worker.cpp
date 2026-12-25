@@ -1,4 +1,5 @@
 #include "human_detector.hpp"
+#include "camera_exposure.hpp"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -231,7 +232,12 @@ struct FrameLock {
     ~FrameLock() { buffer->Unlock2D(); }
 };
 
-std::vector<float> convert_frame(IMFSample& sample, Dimensions size, LONG default_stride) {
+struct SampleFrame {
+    Exposure exposure{};
+    std::vector<float> tensor;
+};
+
+SampleFrame convert_frame(IMFSample& sample, Dimensions size, LONG default_stride) {
     ComPtr<IMFMediaBuffer> buffer;
     required(sample.ConvertToContiguousBuffer(&buffer));
     const auto width = static_cast<int>(size.width);
@@ -246,7 +252,19 @@ std::vector<float> convert_frame(IMFSample& sample, Dimensions size, LONG defaul
             offset + std::max<std::int64_t>(0, delta) + row_size > length)
             throw std::runtime_error("Invalid webcam buffer");
         const BgraFrame frame{top, stride, width, height};
-        return sufficiently_lit(frame) ? person_input(frame) : std::vector<float>{};
+        unsigned total = 0, low = 255, high = 0, above_noise = 0;
+        for (int y = 1; y <= 8; ++y) {
+            for (int x = 1; x <= 8; ++x) {
+                const auto* bgr = frame.top + (y * height / 9) * stride + (x * width / 9) * 4;
+                const auto luma = (29u * bgr[0] + 150u * bgr[1] + 77u * bgr[2]) / 256;
+                total += luma;
+                low = std::min(low, luma);
+                high = std::max(high, luma);
+                above_noise += luma >= 12;
+            }
+        }
+        const Exposure exposure{total / 64, high - low, above_noise};
+        return SampleFrame{exposure, exposure.quality() ? person_input(frame) : std::vector<float>{}};
     };
 
     ComPtr<IMF2DBuffer2> surface;
@@ -273,6 +291,7 @@ struct Burst {
 
 struct TestProgress {
     HANDLE ready;
+    HANDLE sampled;
     ULONGLONG start = GetTickCount64();
     void mark(const char* phase) const {
         if (ready) std::cout << "stage " << phase << ' ' << (GetTickCount64() - start) << std::endl;
@@ -315,8 +334,12 @@ Burst capture(std::string_view selected, const Hash& hash, const TestProgress& p
 
     progress.mark("first-frame");
     Burst burst;
-    unsigned samples = 0;
-    for (unsigned read = 0; read < 8 && samples < 4; ++read) {
+    ExposureBurst exposure;
+    ULONGLONG first_frame = 0;
+    const bool manual = progress.ready != nullptr;
+    const auto allowance = manual ? 750u : 350u;
+    for (unsigned read = 0; read < (manual ? 24u : 12u) && burst.frames.size() < 3; ++read) {
+        if (first_frame && GetTickCount64() - first_frame >= allowance) break;
         DWORD flags = 0;
         ComPtr<IMFSample> sample;
         required(reader->ReadSample(video_stream, 0, nullptr, &flags, nullptr, &sample));
@@ -324,14 +347,26 @@ Burst capture(std::string_view selected, const Hash& hash, const TestProgress& p
         if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) return {CameraResult::uncertain, {}};
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
         if (!sample) continue;
-        if (++samples == 1) {
+        if (!first_frame) {
+            first_frame = GetTickCount64();
             progress.mark("sampling");
-            continue;
+            if (progress.sampled && !SetEvent(progress.sampled)) return {CameraResult::unavailable, {}};
         }
+        if (GetTickCount64() - first_frame >= allowance) break;
         auto frame = convert_frame(*sample.Get(), size, stride);
-        if (!frame.empty()) burst.frames.push_back(std::move(frame));
+        const auto stable = exposure.record(frame.exposure);
+        if (stable < 2) burst.frames.clear();
+        if (stable) burst.frames.push_back(std::move(frame.tensor));
     }
-    if (burst.frames.empty()) burst.status = samples >= 3 ? CameraResult::dark : CameraResult::uncertain;
+    if (burst.frames.size() < 2) {
+        burst.frames.clear();
+        if (exposure.reported >= 3 && exposure.dark == exposure.reported) burst.status = CameraResult::dark;
+    }
+    if (manual) {
+        std::cout << "exposure " << exposure.reported << ' ' << exposure.dark << ' '
+                  << exposure.dim << ' ' << burst.frames.size() << std::endl;
+    }
+    progress.mark("release");
     return burst;
 }
 
@@ -390,18 +425,20 @@ int main(int argc, char** argv) {
             std::cout << "Packaged ONNX Runtime and pinned MediaPipe detector passed CPU inference\n";
             return 0;
         }
-        if ((argc == 4 || argc == 6) && std::string_view(argv[1]) == "snapshot") {
+        if ((argc == 4 || argc == 7) && std::string_view(argv[1]) == "snapshot") {
             if (const auto sensitivity = camera_sensitivity(argv[2], argv[3])) {
-                const auto wake = camera_sensitivity(argv[2], argc == 6 ? argv[5] : argv[3]);
+                const auto wake = camera_sensitivity(argv[2], argc == 7 ? argv[5] : argv[3]);
                 if (!wake) return 2;
                 std::uintptr_t signal = 0;
-                if (argc == 6) {
-                    const std::string_view token(argv[4]);
+                std::uintptr_t sampled = 0;
+                const auto parse_event = [](std::string_view token, std::uintptr_t& handle) {
                     const auto end = token.data() + token.size();
-                    const auto parsed = std::from_chars(token.data(), end, signal);
-                    if (!signal || parsed.ec != std::errc{} || parsed.ptr != end) return 2;
-                }
-                const TestProgress progress{reinterpret_cast<HANDLE>(signal)};
+                    const auto parsed = std::from_chars(token.data(), end, handle);
+                    return handle && parsed.ec == std::errc{} && parsed.ptr == end;
+                };
+                if (argc == 7 && (!parse_event(argv[4], signal) || !parse_event(argv[6], sampled) ||
+                                  signal == sampled)) return 2;
+                const TestProgress progress{reinterpret_cast<HANDLE>(signal), reinterpret_cast<HANDLE>(sampled)};
                 const Hash hash;
                 return camera_exit_code(verify(argv[2], *sensitivity, hash, progress, *wake));
             }

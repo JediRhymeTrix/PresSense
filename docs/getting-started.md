@@ -24,7 +24,7 @@ Build the host as in the README and use its executable from PowerShell. Start in
 
 ```powershell
 Copy-Item config.example.conf config.local.conf
-.\build\Release\pressense.exe live COM7 config.local.conf
+.\build\Release\pressense.exe live COMn config.local.conf
 .\build\Release\pressense.exe monitors
 ```
 

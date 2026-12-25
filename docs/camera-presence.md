@@ -1,6 +1,10 @@
 # Camera presence checks
 
-Camera checks are opt-in on **Windows 11 x64**, **macOS**, and **KDE Plasma Wayland x64**. Each check starts an isolated worker. The camera stays closed between checks. The worker discards the startup sample and uses up to three low-resolution frames. Automated checks have a 1.8 second deadline including launch. On Windows, a manual Test camera allows up to 1.2 seconds for worker and detector startup, then up to 1.8 seconds for device discovery, capture, release and inference. A timeout ends the worker without retrying. Windows uses Media Foundation and the OpenCV Zoo MediaPipe Person Detector on CPU. macOS uses AVFoundation and Apple Vision. Plasma uses V4L2 USB capture and the same CPU detector as Windows. PresSense retains no frames after the check and collects no recordings, faces, identities, or audio.
+**Return checks and privacy.** The Windows agent checks the active console and complete display selection before a wake camera check. A clone, ambiguous route or missing output blocks the check and session-wide wake. A local Custom shade can still clear. Locking cancels pending capture. While locked, clear radar evidence alone can request an authorized wake to Windows sign-in. Borderline radar without a verdict holds. Presence never authenticates a session.
+
+**Lit Windows saver.** A running saver alone cannot initiate a Return camera check. When dismissal is the only purpose, PresSense first checks the current configured provider, unique trusted saver window, session, policy and output scope. A refusal leaves ordinary input available. An eligible candidate still requires fresh native checks at dispatch. If Windows reports the displays Off, a separate authorized display wake may use your opted-in Return check even when the saver cannot be dismissed.
+
+Camera checks are opt-in on **Windows 11 x64**, **macOS**, and **KDE Plasma Wayland x64**. Each check starts an isolated worker. The camera stays closed between checks. The worker discards the startup sample and uses up to three low-resolution frames. Automated checks have a 1.8 second deadline including launch. On Windows, a manual Test camera allows up to 1.2 seconds for worker and detector startup, then up to 2.5 seconds for device setup and the first discarded sample, then 1.5 seconds for remaining samples, shutdown and inference. These are parent wait limits. Stage timestamps start in the worker. A timeout ends the worker without retrying. Windows uses Media Foundation and the OpenCV Zoo MediaPipe Person Detector on CPU. macOS uses AVFoundation and Apple Vision. Plasma uses V4L2 USB capture and the same CPU detector as Windows. PresSense retains no frames after the check and collects no recordings, faces, identities, or audio.
 
 ## Setup
 
@@ -22,7 +26,7 @@ For Plasma, **Find cameras** reads udev's USB capture metadata without opening a
 | --- | --- | --- |
 | Person | Veto this sleep. With continuing fresh radar absence, try once more after 15 seconds. A second person result hands timing to OS idle. | Wake immediately on the confirmed radar return. |
 | No person | Proceed with configured display sleep. | Veto radar wake until a fresh confirmed absence and return. Ordinary input can wake immediately. |
-| Dark, uncertain, denied, busy, missing, timeout, unavailable or rate limited | Leave display timing to OS idle. | Fall back to confirmed radar return. |
+| Dark, uncertain, denied, busy, missing, timeout, unavailable or rate limited | Leave display timing to the qualified radar policy. | Fall back to confirmed radar return. |
 
 OS idle uses your configured display timeout. PresSense does not hold a camera-based idle assertion after a veto. A failed or unusable check applies a 20-second camera backoff. Checks are ordinarily separated by at least three seconds. A changed radar decision, an obsolete session, USB handoff, pause and external display wake cancel pending work. Continued radar presence and momentary gaps never clear a no-person wake veto. The display keep-awake request is deferred while PresSense owns a sleeping display, so it cannot bypass verification. Ordinary keyboard and mouse wake continue to work. Auto-lock and sign-in remain independent.
 
@@ -72,3 +76,7 @@ cmake --build build --parallel
 ```
 
 The synthetic self-test exercises padded YUYV frames through real inference and verifies dark-frame rejection, exact device selection, and distinct errors without opening a camera. The process test checks cancellation, a fresh run after cancellation and absence of a resident child descriptor at idle. The physical camera indicator, busy access, exposure behavior and cold-start latency still require on-device testing.
+
+## Verification availability
+
+An unavailable, inconclusive, denied, busy, timed-out or unusable camera check yields to the existing qualified radar action. Display-route, session and output safeguards still apply. A valid person can defer sleep. A valid clear result can veto a radar-triggered wake. A manual camera test only diagnoses. Windows manual diagnostics can report redacted counts in the order reports received, dark reports, usable dim reports and accepted stable reports. Images and device names are excluded. A finding of persistently dark video can indicate a closed shutter or a dark scene.

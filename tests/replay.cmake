@@ -14,6 +14,20 @@ foreach(case room distance crt)
   endif()
 endforeach()
 
+function(check_replay_links case expected)
+  execute_process(
+    COMMAND "${APP}" replay "${FIXTURES}/${case}.replay" "${FIXTURES}/fast.conf" --telemetry
+    RESULT_VARIABLE status OUTPUT_VARIABLE actual ERROR_VARIABLE stderr)
+  string(REGEX MATCHALL "PS2 1 [0-9]+ (attached|lost)" links "${actual}")
+  if(NOT status EQUAL 0 OR NOT "${links}" STREQUAL "${expected}")
+    message(FATAL_ERROR "${case} replay link events diverged: ${status} ${stderr}\nExpected: ${expected}\nActual: ${links}")
+  endif()
+endfunction()
+
+check_replay_links(room "PS2 1 0 attached;PS2 1 3720 lost")
+check_replay_links(link-lifecycle
+  "PS2 1 0 attached;PS2 1 10 lost;PS2 1 20 attached;PS2 1 20 lost;PS2 1 20 attached;PS2 1 20 lost;PS2 1 30 attached;PS2 1 31 lost")
+
 execute_process(
   COMMAND "${APP}" replay "${FIXTURES}/room.replay" "${FIXTURES}/invalid.conf"
   RESULT_VARIABLE status OUTPUT_VARIABLE actual ERROR_VARIABLE stderr)

@@ -109,7 +109,13 @@ void setting(Config& config, std::string_view key, std::string_view value) {
         value = trim(value);
         if (value == "sleep") config.away_action = AwayAction::sleep;
         else if (value == "os_idle") config.away_action = AwayAction::os_idle;
-        else throw std::runtime_error("away_action must be sleep or os_idle");
+        else if (value == "software_shade") config.away_action = AwayAction::software_shade;
+        else if (value == "system_screensaver") config.away_action = AwayAction::system_screensaver;
+        else throw std::runtime_error("unknown away_action");
+    } else if (key == "shade_dismiss_input" || key == "shade_blank") {
+        value = trim(value);
+        if (value != "true" && value != "false") throw std::runtime_error("shade setting must be true or false");
+        (key == "shade_blank" ? config.shade_blank : config.shade_dismiss_input) = value == "true";
     } else if (key == "camera_device") {
         value = trim(value);
         if (!value.empty() && (value.size() != 64 || std::any_of(value.begin(), value.end(), [](char c) {
@@ -151,10 +157,12 @@ void setting(Config& config, std::string_view key, std::string_view value) {
 
 } // namespace
 
+static Config read_config_impl(const std::filesystem::path& path, Config config, bool global);
+
 Config read_config(const std::filesystem::path& path) {
     Config defaults;
     defaults.away_action = AwayAction::os_idle;
-    return read_config(path, defaults);
+    return read_config_impl(path, defaults, true);
 }
 
 Config bind_wake_route(Config config, std::string_view current_port) {
@@ -163,12 +171,18 @@ Config bind_wake_route(Config config, std::string_view current_port) {
 }
 
 Config read_config(const std::filesystem::path& path, Config config) {
+    return read_config_impl(path, std::move(config), false);
+}
+
+static Config read_config_impl(const std::filesystem::path& path, Config config, bool global) {
     if (!std::filesystem::is_regular_file(path)) throw std::runtime_error("config must be a regular file");
     std::ifstream file(path);
     if (!file) {
         throw std::runtime_error("cannot open config");
     }
     std::unordered_set<std::string> seen;
+    calibrated::ModelFieldValues model_values{};
+    calibrated::ApprovalFields approval{};
     std::array<char, 257> line{};
     int line_number = 0;
     while (file.getline(line.data(), line.size())) {
@@ -183,7 +197,19 @@ Config read_config(const std::filesystem::path& path, Config config) {
             if (equals == text.npos || !seen.emplace(key).second) {
                 throw std::runtime_error("expected a single assignment per setting");
             }
-            setting(config, key, text.substr(equals + 1));
+            if (calibrated::recognized_calibration_key(key)) {
+                if (!global) throw std::runtime_error("calibrated model settings belong to the global profile");
+                const auto value = trim(text.substr(equals + 1));
+                const auto model = std::ranges::find(calibrated::native_model_keys, key);
+                if (model != calibrated::native_model_keys.end())
+                    model_values[static_cast<std::size_t>(model - calibrated::native_model_keys.begin())] = value;
+                else {
+                    const auto field = std::ranges::find(calibrated::approval_keys, key);
+                    approval[static_cast<std::size_t>(field - calibrated::approval_keys.begin())] = value;
+                }
+            } else {
+                setting(config, key, text.substr(equals + 1));
+            }
         } catch (const std::runtime_error& error) {
             throw std::runtime_error("config line " + std::to_string(line_number) + ": " + error.what());
         }
@@ -203,6 +229,14 @@ Config read_config(const std::filesystem::path& path, Config config) {
     }
     if (config.target == Target::distance && config.distance_opacity > config.opacity) {
         throw std::runtime_error("distance_opacity must not exceed the away opacity");
+    }
+    if (global) {
+        config.calibration = calibrated::read_profile_approval(model_values, approval,
+            {config.absence_ms, config.return_ms, 250, config.stale_ms, 1500});
+        if (config.calibration.status == calibrated::ProfileStatus::incomplete)
+            throw std::runtime_error("incomplete or invalid learned calibration settings");
+    } else {
+        config.calibration = {};
     }
     return config;
 }
@@ -251,6 +285,7 @@ void Presence::observe_reading(Millis now, const PresenceReading& reading) {
 void Presence::observe_evidence(Millis now, Evidence evidence) {
     last_ = now;
     margin_ = evidence.margin;
+    gate_evidence_ = evidence.kind == Reason::motion || evidence.kind == Reason::still;
     gate_ = evidence.gate;
 
     if (margin_ >= 0) {
@@ -288,6 +323,7 @@ void Presence::reset(Reason reason) {
     state_ = State::unknown;
     reason_ = reason;
     margin_ = -100;
+    gate_evidence_ = false;
     gate_.reset();
     last_.reset();
     absent_since_.reset();
@@ -306,6 +342,12 @@ std::optional<Millis> Presence::deadline() const {
 
 void Agent::pre_sleep(Millis now, bool enabled) {
     pre_sleep_ = enabled;
+    render(now);
+}
+
+void Agent::approved_render_state(Millis now, std::optional<State> state) {
+    if (!transition_only_ || approved_render_state_ == state) return;
+    approved_render_state_ = state;
     render(now);
 }
 
@@ -391,13 +433,19 @@ void Agent::reset_distance() {
 }
 
 void Agent::render(Millis now) {
-    const auto state = presence_.state();
+    const auto state = approved_render_state_.value_or(presence_.state());
     if (state == State::unknown) reset_distance();
     int target = state == State::away ? config_.opacity : distance_target_;
     if (transition_only_) {
-        const bool play = pre_sleep_ && state == State::away && !presence_.has_return_evidence() &&
+        const bool play = pre_sleep_ && state == State::away &&
+                          (approved_render_state_.has_value() || !presence_.has_return_evidence()) &&
                           !config_.reduced_motion && config_.animation != Animation::instant && config_.fade_ms;
-        target = play ? (config_.target == Target::distance && distance_target_ > 0 ? distance_target_ : config_.opacity) : 0;
+        const bool shade = config_.away_action == AwayAction::software_shade;
+        // Custom is owned by DisplayFleet until a qualified return, escape or cleanup.
+        // A provisional radar hit must not expose the desktop during verification.
+        const bool away = pre_sleep_ && state != State::unknown;
+        const int intensity = config_.target == Target::distance && distance_target_ > 0 ? distance_target_ : config_.opacity;
+        target = shade ? (away ? (config_.shade_blank ? 100 : intensity) : 0) : (play ? intensity : 0);
     }
     if (target == 0 || !display_ok_) {
         requested_ = 0;
@@ -430,7 +478,7 @@ void Agent::render(Millis now) {
     const auto elapsed = now - fade_start_;
     if (elapsed >= duration_) {
         next_step_.reset();
-        apply({transition_only_ ? 0 : target});
+        apply({transition_only_ && config_.away_action != AwayAction::software_shade ? 0 : target});
         return;
     }
     const Millis interval = has_pattern(effect_) && config_.effect_intensity > 0 ? 16 : 50;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "camera_presence.hpp"
+#include "calibrated_profile.hpp"
 #include "effects.hpp"
 #include "presence_source.hpp"
 
@@ -17,7 +18,7 @@ namespace pressense {
 using Thresholds = std::array<int, gate_count>;
 
 enum class Target { fixed, distance };
-enum class AwayAction { sleep, os_idle };
+enum class AwayAction { sleep, os_idle, software_shade, system_screensaver };
 
 struct PowerPolicy {
     bool display = false;
@@ -49,8 +50,11 @@ struct Config {
     PowerPolicy power;
     bool linux_experimental_dpms = false;
     AwayAction away_action = AwayAction::sleep;
+    bool shade_dismiss_input = true;
+    bool shade_blank = false;
     std::string wake_route_port;
     CameraSettings camera;
+    calibrated::ProfileApprovalResult calibration;
 };
 
 enum class State { unknown, present, pending, away };
@@ -84,11 +88,24 @@ public:
     void reconfigure(Config config);
     std::optional<Millis> deadline() const;
 
+    Millis stale_ms() const { return config_.stale_ms; }
     State state() const { return state_; }
     Reason reason() const { return reason_; }
     int margin() const { return margin_; }
+    bool borderline_gates() const { return gate_evidence_ && margin_ >= -2 && margin_ <= 2; }
     std::optional<int> gate() const { return gate_; }
     bool has_return_evidence() const { return return_since_.has_value(); }
+    std::string_view pending_transition() const {
+        if (return_since_) return "return";
+        return state_ == State::pending && absent_since_ ? "away" : "none";
+    }
+    Millis transition_remaining(Millis now) const {
+        const auto remaining = [now](Millis began, Millis delay) {
+            return now >= began + delay ? 0 : began + delay - now;
+        };
+        if (return_since_) return remaining(*return_since_, config_.return_ms);
+        return state_ == State::pending && absent_since_ ? remaining(*absent_since_, config_.absence_ms) : 0;
+    }
 
 private:
     void observe_evidence(Millis now, Evidence evidence);
@@ -96,6 +113,7 @@ private:
     State state_ = State::unknown;
     Reason reason_ = Reason::startup;
     int margin_ = -100;
+    bool gate_evidence_ = false;
     std::optional<int> gate_;
     std::optional<Millis> last_;
     std::optional<Millis> absent_since_;
@@ -114,6 +132,8 @@ public:
         : presence_(config), config_(config), display_(display), transition_only_(transition_only) {}
 
     void pre_sleep(Millis now, bool enabled);
+    // The policy owner supplies only a previously accepted state, never a tentative match.
+    void approved_render_state(Millis now, std::optional<State> state);
     bool animating() const { return next_step_.has_value(); }
 
     void observe(Millis now, const Sample& sample);
@@ -152,6 +172,7 @@ private:
     bool paused_ = false;
     bool display_ok_ = true;
     bool transition_only_;
+    std::optional<State> approved_render_state_;
     bool pre_sleep_ = false;
 };
 

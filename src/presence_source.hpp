@@ -30,7 +30,8 @@ public:
     static constexpr SourceCapabilities capabilities() { return {"ld2410-usb", true, false, false}; }
     void reset() { parser_.reset(); }
     std::optional<Sample> push(std::uint8_t byte) {
-        if (const auto report = parser_.push(byte)) return report->sample;
+        const auto decoded = parser_.push_decode(byte);
+        if (decoded.engineering) return decoded.engineering->sample;
         return std::nullopt;
     }
 private:

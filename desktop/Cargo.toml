@@ -1,6 +1,6 @@
 [package]
 name = "pressense-desktop"
-version = "0.2.0-alpha.12"
+version = "0.2.0-alpha.13"
 edition = "2021"
 rust-version = "1.88"
 publish = false
@@ -20,6 +20,20 @@ tempfile = "3"
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = { version = "=0.20.1", default-features = false }
 
+[build-dependencies]
+cc = "=1.12.0"
+
 [profile.release]
 lto = "thin"
 strip = "symbols"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "=0.6.2"
+winit = { version = "=0.30.13", default-features = false }
+windows-sys = { version = "=0.61.2", features = ["Win32_UI_Controls_Dialogs", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "=3.0.12"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.6", features = ["fs", "process"] }

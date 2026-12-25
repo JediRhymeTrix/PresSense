@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <vector>
 #include <charconv>
 #include <cctype>
 #include <cstdint>
@@ -91,7 +93,7 @@ inline InputCodes advertised_inputs(std::string_view raw) {
                 auto end = start;
                 while (end < values.size() && !space(values[end])) ++end;
                 const auto value = input_code(values.substr(start, end - start));
-                if (!value) return {};
+                if (!value || codes[*value]) return {};
                 codes[*value] = true;
                 start = end;
             }
@@ -102,6 +104,24 @@ inline InputCodes advertised_inputs(std::string_view raw) {
 inline std::optional<unsigned> current_input(unsigned value) {
     if (value == 0 || value > 255) return std::nullopt;
     return value;
+}
+
+// VCP 60 only. A duplicated selector must repeat exactly on this same handle.
+// Never mask arbitrary high bits or use the raw word as a write value.
+template<class Sample>
+std::optional<unsigned> read_current_input(const InputCodes& advertised,
+                                           std::optional<unsigned>& raw, Sample sample) {
+    raw = sample();
+    if (!raw) return {};
+    auto code = current_input(*raw);
+    if (!code) {
+        const unsigned low = *raw & 0xffu;
+        if (*raw != low * 0x101u || !advertised[low] ||
+            (low != 0x0f && low != 0x11 && low != 0x12 && low != 0x1b)) return {};
+        if (sample() != raw) return {};
+        code = low;
+    }
+    return advertised[*code] ? code : std::nullopt;
 }
 
 enum class InputSwitch { unavailable, unchanged, confirmed, sent, failed };
@@ -115,6 +135,46 @@ InputSwitch switch_input(const InputCodes& advertised, std::uint8_t input, Read 
     if (!write(input)) return InputSwitch::failed;
     const auto after = read();
     return after && *after == input ? InputSwitch::confirmed : InputSwitch::sent;
+}
+
+using InputOrder = std::vector<std::uint8_t>;
+
+inline InputOrder input_order(std::string_view list) {
+    InputOrder order;
+    for (;;) {
+        const auto comma = list.find(',');
+        const auto code = input_code(list.substr(0, comma));
+        if (!code || order.size() >= 6 || std::find(order.begin(), order.end(), *code) != order.end())
+            throw std::runtime_error("use two to six distinct comma-separated hexadecimal input codes");
+        order.push_back(*code);
+        if (comma == list.npos) break;
+        list.remove_prefix(comma + 1);
+    }
+    if (order.size() < 2) throw std::runtime_error("cycle needs at least two inputs");
+    return order;
+}
+
+template<class Read, class Write>
+InputSwitch cycle_input(const InputCodes& advertised, const InputOrder& order, Read read, Write write) {
+    if (order.size() < 2 || order.size() > 6) return InputSwitch::unavailable;
+    InputCodes seen{};
+    for (auto code : order) {
+        if (!code || seen[code] || !advertised[code]) return InputSwitch::unavailable;
+        seen[code] = true;
+    }
+    const auto current = read();
+    if (!current) return InputSwitch::unavailable;
+    auto position = std::find(order.begin(), order.end(), *current);
+    if (position == order.end()) return InputSwitch::unavailable;
+    const auto next = ++position == order.end() ? order.front() : *position;
+    // Recheck ownership immediately before the guarded write. Never predict the next press.
+    const auto stable_read = [&, first = true]() mutable -> std::optional<unsigned> {
+        const auto value = read();
+        if (first && value != current) return std::nullopt;
+        first = false;
+        return value;
+    };
+    return switch_input(advertised, next, stable_read, write);
 }
 
 } // namespace pressense

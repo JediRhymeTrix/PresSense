@@ -12,33 +12,44 @@ PresSense can save up to six named input targets on each host. Each target is on
 
 With no saved targets, choose **Switch monitor input > Set up monitor inputs...** in the tray or menu bar. Only saved, labeled targets provide switch actions. No shortcut is required.
 
-If the current VCP value is unavailable, zero or wider than one byte, PresSense reports the advertised codes but blocks the switch. For example, a raw `0x0F0F` does not establish that the current input is `0F`. Do not truncate it or assume a connector mapping.
+Windows reports the full [VCP input value](https://learn.microsoft.com/en-us/windows/win32/api/lowlevelmonitorconfigurationapi/nf-lowlevelmonitorconfigurationapi-getvcpfeatureandvcpfeaturereply). For input selection only, PresSense also recognizes doubled bytes for 0F, 11, 12 and 1B when two reads agree exactly and the monitor advertises that code. For example, a stable 0x0F0F appears as 0F with the raw reading alongside it. Select only a two-digit destination. The reading does not prove which physical socket a code selects.
 
-1. In **Settings → Monitor inputs**, choose a target slot and give it a label such as **AW3926QW → USB-C Mac**, **AW3926QW → DP Windows** or **AW3926QW → HDMI 1**.
-2. Set the platform-specific target below. **Check DDC/CI inputs** and **Check Shortcut exists** are read-only.
-3. Enter an optional global key combination in that target's **Global shortcut** field. There are no default bindings. If a combination conflicts with another PresSense action or is rejected by the OS, correct it and save again.
+Missing, zero, unadvertised, conflicting or unsupported wide readings block switching. Check the active input on the monitor and scan again. Use the joystick if the problem persists. A switch sends at most one ordinary two-digit code. If the result is unconfirmed, check the monitor before trying again.
+
+1. In **Monitors**, choose a target slot. On Windows select **Refresh monitors**, choose your monitor, then **Scan inputs (read only)**. On macOS select **Refresh Shortcuts**.
+2. Choose a destination. Verify the suggested label against the physical connection and edit it if needed. Existing custom labels are preserved.
+3. Optionally select **Record shortcut**, press a combination and check the draft. Esc cancels. Shift+Tab and modified punctuation such as Ctrl+Backtick are available where the platform can register them. A saved Shift+Tab acts globally. Windows resolves punctuation using the active layout when registering. Restart PresSense after changing layouts to resolve the bindings again. macOS punctuation uses ANSI key positions. Save reports unsupported, reserved, or occupied bindings before writing settings.
 4. Select **Save input targets**. Test **Switch to saved input** first. With the tray or menu bar enabled, you can then select the same label under **Switch monitor input**. Clearing the label and saving removes the target and its binding.
+
+### Cycle inputs on Windows
+
+Under **Settings > Keyboard Shortcuts**, select **Configure monitor input shortcuts** to reach **Monitor inputs**. Give at least two labeled targets the same detected monitor and distinct verified input codes. Use target numbers to set the order. Record **Cycle inputs (global shortcut)** on one of them, review the order shown and select **Save input targets**. This shortcut is shared across all labeled targets on that monitor. Clear it and save to disable cycling. Recheck the shortcut after removing or moving a target.
+
+Each press advances one step, wrapping from the last target to the first. PresSense checks every code against the current capabilities and requires two matching current readings within the saved order. If the host loses the display after a switch, it cannot cycle back through an unavailable route. Use the monitor controls in that case. Presses during an active request or within 700 ms of the previous request are ignored. Physical handoff time depends on the monitor and source. macOS supports direct actions only because the Shortcuts backend cannot confirm the current input.
 
 The configuration lives in `monitor-inputs.json` beside each host's desktop profile, including portable mode. A tray or hotkey action always uses the saved target. PresSense does not watch inputs in the background and does not automatically retry a switch.
 
 ### Windows via DDC/CI
 
-On the AW3926QW, check **OSD → Others → DDC/CI**. Open **List active displays** and copy the exact monitor path into your target. Select **Check DDC/CI inputs** to read the current value and the advertised two-digit hex values. PresSense requires an active, unambiguous, non-cloned route to one physical monitor. If the GPU, dock, cable, firmware or display fails this check, use the joystick. A standard VCP number does not guarantee an AW3926QW port mapping.
+On the AW3926QW, check **OSD → Others → DDC/CI**. Select **Refresh monitors**, choose the display by model and Windows display number, then select **Scan inputs (read only)** to read the current value and the advertised two-digit hex values. PresSense requires an active, unambiguous, non-cloned route to one physical monitor. If the GPU, dock, cable, firmware or display fails this check, use the joystick. A standard VCP number does not guarantee an AW3926QW port mapping.
+
+Labels are suggestions from advertised codes. USB-C (1B) is a vendor convention. A list can still be available while switching is blocked. No monitor or destination is chosen automatically.
 
 Determine the mapping by selecting each already connected input manually on the monitor, then reading that input from the host currently driving it. Verify the value is advertised from the source route PresSense will use too. Record the monitor firmware, active input, host/adapter and value. Avoid trying a series of guessed codes.
 
-The packaged native agent exposes these same guarded commands. The first command is read-only. The second sends a switch and should be run only when you intend to change inputs.
+The packaged native agent exposes these same guarded commands. The first command is read-only. The other commands can change inputs. Use them only with verified codes when you intend to switch.
 
 ```powershell
 .\pressense.exe monitor-inputs 'MONITOR_PATH'
 .\pressense.exe monitor-input 'MONITOR_PATH' 'VERIFIED_HEX'
+.\pressense.exe monitor-cycle 'MONITOR_PATH' 'FIRST_HEX,SECOND_HEX'
 ```
 
 The agent reads the current input before sending one write. If the active connection disappears or readback disagrees, the app says the request was sent without confirmation. Keep the joystick available. [Microsoft monitor configuration APIs](https://learn.microsoft.com/en-us/windows/win32/api/lowlevelmonitorconfigurationapi/)
 
 ### macOS via BetterDisplay
 
-In macOS **Shortcuts**, create one shortcut containing only a BetterDisplay **Input Source** action. Select the exact connected monitor, controller and previously verified input. Use a unique name such as **AW3926QW to DP**. Test the action manually in Shortcuts while you can reach the monitor joystick, then enter its exact name in PresSense. BetterDisplay must be running and the route must support its selected controller. Follow any standard BetterDisplay or Shortcuts consent prompts during this setup.
+In macOS **Shortcuts**, create one shortcut containing only a BetterDisplay **Input Source** action. Select the exact connected monitor, controller and previously verified input. Use a unique name such as **AW3926QW to DP**. Test the action manually in Shortcuts while you can reach the monitor joystick, then select its name in PresSense. BetterDisplay must be running and the route must support its selected controller. Follow any standard BetterDisplay or Shortcuts consent prompts during this setup.
 
 PresSense uses Apple's local `shortcuts list` and `shortcuts run` commands. It checks for one exact name before invoking it. The read-only check verifies the name. The monitor and input are established by the action in Shortcuts. Review both if you edit or recreate that action. PresSense does not install BetterDisplay or require a local HTTP server. [BetterDisplay Input Source actions](https://betterdisplay.pro/guide/integration/shortcuts/) · [BetterDisplay switching between Mac and PC](https://betterdisplay.pro/guide/tutorials/switch-mac-and-pc-inputs/) · [Apple Shortcuts CLI](https://support.apple.com/guide/shortcuts-mac/run-shortcuts-from-the-command-line-apd455c82f02/mac)
 

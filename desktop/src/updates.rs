@@ -123,6 +123,47 @@ pub fn verify(
     })
 }
 
+// The distributed desktop stages only. No executable or restart command comes
+// from the feed. A failed receiver leaves a verified package for manual retry.
+pub fn stage_app(candidate: &Candidate, root: &Path) -> Result<(), String> {
+    stage_with(candidate, root, |_| Ok(()))
+}
+
+fn stage_with(candidate: &Candidate, root: &Path,
+    receive: impl FnOnce(&mut fs::File) -> std::io::Result<()>) -> Result<(), String> {
+    use std::io::{Read, Seek};
+    if candidate.channel != Channel::App { return Err("Select an app update.".into()); }
+    let mut dir = root.to_owned();
+    fs::create_dir_all(root).map_err(|_| "Cannot create the profile folder.")?;
+    for name in ["staged".to_owned(), candidate.version.to_string()] {
+        dir.push(name);
+        match fs::create_dir(&dir) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(_) => return Err("Cannot create the update folder. Check write access.".into()),
+        }
+        let meta = fs::symlink_metadata(&dir).map_err(|_| "Cannot inspect update folder.")?;
+        if !meta.is_dir() || meta.is_symlink() { return Err("Use an ordinary local update folder.".into()); }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 { return Err("Redirected update folders are unsupported.".into()); }
+        }
+    }
+    let path = dir.join(&candidate.asset);
+    native::save_file(&path, &candidate.bytes)?;
+    let mut file = fs::File::open(&path).map_err(|_| "Cannot reopen the staged update.")?;
+    let check = || "Staged package verification failed. Check the signed feed and retry.".to_string();
+    let mut digest = Sha256::new();
+    let count = std::io::copy(&mut (&mut file).take(candidate.bytes.len() as u64 + 1), &mut digest)
+        .map_err(|_| check())?;
+    if count != candidate.bytes.len() as u64 || digest.finalize()[..] != Sha256::digest(&candidate.bytes)[..] {
+        return Err(check());
+    }
+    file.rewind().map_err(|_| check())?;
+    receive(&mut file).map_err(|_| "Update handoff failed. The running app is unchanged. Retry from the verified package.".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +187,33 @@ mod tests {
         .unwrap();
         fs::write(dir.path().join("item.bin"), bytes).unwrap();
         (dir, hex::encode(signer.verifying_key().to_bytes()))
+    }
+
+    #[test]
+    fn failed_handoff_keeps_the_running_install_and_allows_retry() {
+        use std::io::Read;
+        let target = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+        let (feed, key) = feed(Channel::App, &target, b"signed fixture");
+        let candidate = verify(feed.path(), &key, Channel::App, Some(&Version::new(2,0,0))).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let working = root.path().join("running-app");
+        fs::write(&working, b"working").unwrap();
+        let mut calls = 0;
+        let error = stage_with(&candidate, root.path(), |file| {
+            calls += 1;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            assert_eq!(bytes, b"signed fixture");
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }).unwrap_err();
+        assert!(error.contains("unchanged") && error.contains("Retry"));
+        assert_eq!(calls, 1);
+        assert_eq!(fs::read(&working).unwrap(), b"working");
+        assert_eq!(fs::read(root.path().join("staged/3.1.4/item.bin")).unwrap(), b"signed fixture");
+        stage_app(&candidate, root.path()).unwrap();
+        let bad = tempfile::tempdir().unwrap();
+        fs::write(bad.path().join("staged"), b"unrelated").unwrap();
+        assert!(stage_with(&candidate, bad.path(), |_| panic!("must not hand off")).is_err());
     }
 
     #[test]

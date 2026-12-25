@@ -7,6 +7,7 @@
 #include "linux_session.hpp"
 #include "posix_serial.hpp"
 #include "session.hpp"
+#include "recording_posix.hpp"
 
 #include <systemd/sd-bus.h>
 #include <poll.h>
@@ -165,6 +166,8 @@ public:
             power_.tick(now);
             camera_.reap_canceled();
             agent_.tick(now);
+            learned_probe_.tick(now);
+            trace_learned();
             trace();
             wait();
         }
@@ -178,13 +181,25 @@ private:
     void disconnect(Reason reason) {
         if (serial_.value < 0) return;
         sensor_.disconnect(linux_now(), reason);
+        learned_probe_.detach();
+        learned_frames_epoch_.reset();
+        recover_learned_stale_ = false;
+        learned_status_ = {};
         serial_.reset();
         serial_id_.clear();
         publish_link();
     }
 
-    void flush_samples() {
+    void flush_samples(bool retain_verified_transport = false) {
         sensor_.flush();
+        learned_frames_epoch_.reset();
+        recover_learned_stale_ = false;
+        if (!retain_verified_transport) {
+            if (!learned_probe_.status().empty() && defaults_.calibration.candidate)
+                std::cerr << "PresSense calibration: bridge check cleared; rechecks on the next USB attach.\n";
+            learned_probe_.detach();
+            learned_status_ = {};
+        }
         if (serial_.value >= 0 && tcflush(serial_.value, TCIFLUSH) != 0) disconnect(Reason::disconnected);
     }
 
@@ -222,6 +237,15 @@ private:
         serial_id_ = chosen->stable.empty() ? chosen->node : chosen->stable;
         device_number_ = chosen->device_number;
         generation_ = sensor_.connect(linux_now(), serial_id_);
+        if (learned_policy_epoch_ != UINT64_MAX) ++learned_policy_epoch_;
+        if (defaults_.calibration.candidate && !agent_.learned_supported())
+            std::cerr << "PresSense calibration: this display policy or selected route requires legacy detection.\n";
+        if (agent_.learned_supported()) learned_probe_.attach(defaults_.calibration, port_ == "auto" ? port_ : serial_id_,
+                              generation_, linux_now(), native_health_nonce,
+                              [this](std::span<const char, 14> request) {
+                                  return try_write_health_request(serial_.value, request);
+                              });
+        trace_learned();
         bridge_.event(linux_now(), Link::attached);
         reported_device_ = false;
     }
@@ -244,13 +268,18 @@ private:
         const bool active = session_.active();
         const bool desired = !active || manual_ || session_.locked() || session_.sleeping();
         if (!scope_initialized_ || active != active_ || desired != held_) {
+            const bool profile_boundary = std::exchange(keep_proof_for_reload_, false);
+            const bool retain = active && active_ && !session_.locked() && !session_.sleeping() &&
+                ((scope_initialized_ && desired != held_) || profile_boundary) &&
+                learned_probe_.matches_verified_source(defaults_.calibration, serial_id_, generation_);
             scope_initialized_ = true;
             active_ = active;
             held_ = desired;
             const bool compositor_session = session_.owns_compositor(power_.compositor());
             power_.scope(compositor_session, !held_, defaults_.linux_experimental_dpms);
             agent_.pause(linux_now(), held_);
-            flush_samples();
+            if (retain && !held_ && learned_policy_epoch_ != UINT64_MAX) ++learned_policy_epoch_;
+            flush_samples(retain);
             if (!active_) disconnect(Reason::paused);
             if (!held_) acquire();
             publish_link();
@@ -266,6 +295,7 @@ private:
             auto next = bind_wake_route(read_config(profile_), port_);
             if (!next.linux_experimental_dpms || next.wake_route_port.empty() || next.away_action == AwayAction::os_idle)
                 (void)power_.wake_displays();
+            keep_proof_for_reload_ = learned_probe_.matches_verified_source(next.calibration, serial_id_, generation_);
             agent_.reconfigure(linux_now(), next, true);
             defaults_ = std::move(next);
             scope_initialized_ = false;
@@ -282,13 +312,44 @@ private:
             disconnect(Reason::disconnected);
             return;
         }
-        for (auto byte : std::span(buffer).first(reading.bytes)) {
+        if (!sensor_.begin_batch(generation_, linux_now())) return;
+        const auto bytes = std::span(buffer).first(reading.bytes);
+        if (agent_.take_learned_stale_rebind() && learned_frames_epoch_) {
+            learned_frames_epoch_.reset();
+            if (learned_policy_epoch_ != UINT64_MAX) ++learned_policy_epoch_;
+            recover_learned_stale_ = true;
+        }
+        const auto attested = learned_frames_epoch_;
+        const auto previously_proven = learned_probe_.attested_epoch();
+        learned_probe_.observe(generation_, linux_now(), bytes);
+        if (!attested && learned_policy_epoch_ != UINT64_MAX &&
+            learned_probe_.matches_verified_source(defaults_.calibration, serial_id_, generation_)) {
+            if (agent_.bind_learned(linux_now(), learned_policy_epoch_, recover_learned_stale_)) {
+                sensor_.flush();
+                learned_frames_epoch_ = learned_policy_epoch_;
+                recover_learned_stale_ = false;
+                return;
+            }
+            if (!previously_proven) sensor_.flush();
+        }
+        for (auto byte : bytes) {
             if (const auto sample = sensor_.decode(generation_, byte)) {
                 const auto now = linux_now();
-                agent_.observe(now, *sample);
-                bridge_.frame(now, agent_, *sample);
+                if (attested) agent_.observe_verified(now, *sample, *attested);
+                else agent_.observe(now, *sample);
+                bridge_.frame(now, agent_, *sample,
+                    defaults_.calibration.status != calibrated::ProfileStatus::absent ||
+                    agent_.learned_mode() != calibrated::LearnedController::Mode::legacy);
             }
         }
+    }
+
+    void trace_learned() {
+        const auto status = learned_probe_.status();
+        if (status == learned_status_) return;
+        learned_status_ = status;
+        if (!status.empty())
+            std::cerr << "PresSense calibration: " << status << '.' << '\n';
     }
 
     void trace() {
@@ -306,6 +367,7 @@ private:
         }};
         auto next = agent_.deadline();
         earlier(next, power_.deadline());
+        earlier(next, learned_probe_.deadline());
         const auto buses = session_.buses();
         for (std::size_t index = 0; index < buses.size(); ++index) {
             auto& fd = fds[6 + index];
@@ -356,17 +418,23 @@ private:
     LinuxCameraProbe camera_;
     DisplayFleet agent_;
     SensorSession<DisplayFleet> sensor_;
+    calibrated::NativeLearnedAttach learned_probe_;
+    std::optional<std::uint64_t> learned_frames_epoch_;
+    bool recover_learned_stale_ = false;
+    std::string_view learned_status_;
     Descriptor serial_;
     Descriptor signal_;
     std::shared_ptr<Controls> controls_ = std::make_shared<Controls>();
     std::string serial_id_;
     dev_t device_number_ = 0;
     std::uint64_t generation_ = 0;
+    std::uint64_t learned_policy_epoch_ = 0;
     State previous_ = State::unknown;
     bool manual_ = false;
     bool held_ = true;
     bool active_ = false;
     bool scope_initialized_ = false;
+    bool keep_proof_for_reload_ = false;
     bool exiting_ = false;
     bool reported_device_ = false;
 };
@@ -423,4 +491,24 @@ int live(const char* port, const char* config, const char* display, const char* 
     if (!pressense::kde_wayland_environment())
         throw std::runtime_error("Linux live monitoring requires a native KDE Plasma Wayland user session. Run linux-probe.");
     return pressense::LinuxHost(port, config, display, groups, bridge).run();
+}
+
+int record_serial(const char* port) {
+    using namespace pressense;
+    if (!stable_linux_radar_route(port))
+        throw std::runtime_error("Choose the explicit radar /dev/serial/by-id/ path from serial-ports.");
+    LinuxRadarDiscovery discovery;
+    return record_posix([&] {
+        for (const auto& device : discovery.devices()) {
+            if (device.stable != port) continue;
+            const int fd = open_serial(port);
+            if (fd < 0) return -1;
+            struct stat identity{};
+            if (fstat(fd, &identity) == 0 && S_ISCHR(identity.st_mode) &&
+                identity.st_rdev == device.device_number) return fd;
+            close(fd);
+            return -1;
+        }
+        return -1;
+    });
 }

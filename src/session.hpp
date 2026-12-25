@@ -12,7 +12,7 @@ public:
     explicit SensorSession(Engine& agent) : agent_(agent) {}
 
     std::uint64_t connect(Millis now, std::string_view identity = {}) {
-        source_.reset();
+        flush();
         active_ = true;
         identity_ = identity;
         last_delivery_.reset();
@@ -28,7 +28,17 @@ public:
         agent_.reset(now, reason);
     }
 
-    void flush() { source_.reset(); }
+    void flush() { source_.reset(); partial_since_.reset(); }
+
+    // One monotonic host timestamp per read. Never join a pre-gap prefix to
+    // a later suffix, even if neither read contained a complete report.
+    bool begin_batch(std::uint64_t generation, Millis now) {
+        if (!active_ || generation != generation_ || (last_delivery_ && now < *last_delivery_)) return false;
+        if (partial_since_ && now - *partial_since_ >= agent_.presence().stale_ms()) flush();
+        if (!partial_since_) partial_since_ = now;
+        last_delivery_ = now;
+        return true;
+    }
 
     std::string_view device_identity() const { return identity_; }
 
@@ -44,14 +54,18 @@ public:
 
     std::optional<Sample> decode(std::uint64_t generation, std::uint8_t byte) {
         if (!active_ || generation != generation_) return std::nullopt;
-        return source_.push(byte);
+        if (auto sample = source_.push(byte)) {
+            partial_since_ = last_delivery_;
+            return sample;
+        }
+        return std::nullopt;
     }
 
 private:
     Engine& agent_;
     Source source_;
     std::string identity_;
-    std::optional<Millis> last_delivery_;
+    std::optional<Millis> last_delivery_, partial_since_;
     std::uint64_t generation_ = 0;
     bool active_ = false;
 };

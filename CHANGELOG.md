@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.0-alpha.13
+
+- Capture four postures, review the fit and verify it on a separate recording. Windows learned mode also checks the saved USB wake route.
+- Distinguish signal loss from startup, preserve completed samples on retry and show which recordings need repeating after reconnect.
+- Review coverage before saving multiple displays. The overview hides live values when unfocused.
+- Recognize stable, advertised repeated-byte input reports on Windows while keeping writes limited to one canonical code. Check the physical input mapping before switching.
+- Keep the full setup folder with the app. Back up the local profile before changing versions. Hardware behavior depends on the connected display and USB route.
+
 ## v0.2.0-alpha.12
 
 - Open monitor input setup directly from an empty tray submenu. Report invalid DDC/CI readbacks alongside advertised codes and keep switching blocked.
@@ -83,4 +91,4 @@ First private experimental preview of radar-driven display dimming and presence 
 - The default ESP32-C3 Super Mini USB bridge package includes the generated flash plan. The separate Bluetooth commissioning variant is built in CI.
 - Assets include SHA-256 checksums and a source and build record. Builds are unsigned. Physical display, firmware flashing and KVM behavior remain pending on actual hardware.
 
-See the [platform and hardware scope](https://github.com/JediRhymeTrix/PresSense#platforms-and-hardware), [setup guide](https://github.com/JediRhymeTrix/PresSense/blob/main/docs/hardware.md) and [security reporting instructions](https://github.com/JediRhymeTrix/PresSense/blob/main/SECURITY.md).
+See the [platform and hardware scope](README.md#platforms-and-hardware), [setup guide](docs/hardware.md) and [security reporting instructions](SECURITY.md).

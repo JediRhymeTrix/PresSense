@@ -6,8 +6,26 @@ app="$package/PresSense.app"
 mkdir -p "$app/Contents/MacOS"
 mv "$package/pressense" "$package/pressense-desktop" "$app/Contents/MacOS/"
 cp desktop/resources/Info.plist "$app/Contents/Info.plist"
+icon_temp="$(mktemp -d)"
+trap 'rm -rf "$icon_temp"' EXIT
+mkdir -p "$icon_temp/PresSense.iconset" "$app/Contents/Resources"
+for size in 16 32 128 256 512; do
+    for scale in 1 2; do
+        pixels=$((size * scale))
+        suffix=""
+        if [[ "$scale" = "2" ]]; then suffix="@2x"; fi
+        sips -z "$pixels" "$pixels" desktop/resources/pressense.png \
+            --out "$icon_temp/PresSense.iconset/icon_${size}x${size}${suffix}.png" >/dev/null
+    done
+done
+iconutil -c icns "$icon_temp/PresSense.iconset" -o "$app/Contents/Resources/PresSense.icns"
+test -s "$app/Contents/Resources/PresSense.icns"
 plutil -lint "$app/Contents/Info.plist" src/CameraUsage.plist
 codesign --force --sign - --identifier local.pressense.agent "$app/Contents/MacOS/pressense"
+if [[ -f "$package/pressense-tune" ]]; then
+    mv "$package/pressense-tune" "$app/Contents/MacOS/"
+    codesign --force --sign - --identifier local.pressense.tuning "$app/Contents/MacOS/pressense-tune"
+fi
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 echo "Verified signatures for the macOS app and helper"

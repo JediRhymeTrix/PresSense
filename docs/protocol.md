@@ -8,7 +8,7 @@ The target state byte and summary distances do not drive PresSense policy. For e
 
 ## Setup heartbeat
 
-During an explicit local setup check the host can send `PSH? <8 lowercase hex digits>\n` over USB to a running bridge. A supported default firmware replies `PSH1 <same digits> <esp32s3|esp32c3> <version> <ready|waiting>\n`. A ready bridge has configured radar engineering mode. It can still have a broken or silent UART, so setup also requires fresh valid radar reports. The USB receive task blocks between requests and does not emit periodic messages. Existing monitoring continues using the same engineering reports.
+During an explicit local setup check the host can send `PSH? <8 lowercase hex digits>\n` over USB to a running bridge. A supported default firmware replies `PSH1 <same digits> <esp32s3|esp32c3> <version> <ready|waiting>\n`. A ready bridge has completed the engineering handshake and recently received a valid engineering report on its radar UART. This does not prove the host received it, so setup also requires fresh valid radar reports over USB. If valid reports stop for about 2.5 seconds, the bridge reports waiting and retries the volatile engineering-mode handshake with a delay between attempts. After a previously healthy stream, fresh valid reports that resume during that delay can restore readiness without requiring another handshake. This does not reset the radar, write its stored settings, or affect an uninterrupted radar stream when the USB client reconnects. Older bridge firmware may report ready from the prior handshake alone. The USB receive task blocks between requests and does not emit periodic messages. Existing monitoring continues using the same engineering reports.
 
 ## Replay
 

@@ -126,24 +126,31 @@ CameraResult camera_test(std::string_view device, unsigned sensitivity, unsigned
     // Manual checks alone give the verified model a separate, bounded cold start.
     // The live probe never enters this path.
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
-    const auto ready = CreateEventW(&security, TRUE, FALSE, nullptr);
-    if (!ready) return CameraResult::unavailable;
-    struct CloseEvent {
+    struct Event {
         HANDLE handle;
-        ~CloseEvent() { CloseHandle(handle); }
-    } cleanup{ready};
+        ~Event() { if (handle) CloseHandle(handle); }
+    };
+    Event ready{CreateEventW(&security, TRUE, FALSE, nullptr)};
+    Event sampled{CreateEventW(&security, TRUE, FALSE, nullptr)};
+    if (!ready.handle || !sampled.handle) return CameraResult::unavailable;
     CameraChild child;
     const auto args = snapshot_arguments(device, sensitivity) + L" " +
-        std::to_wstring(reinterpret_cast<std::uintptr_t>(ready)) + L" " + std::to_wstring(wake);
+        std::to_wstring(reinterpret_cast<std::uintptr_t>(ready.handle)) + L" " + std::to_wstring(wake) +
+        L" " + std::to_wstring(reinterpret_cast<std::uintptr_t>(sampled.handle));
     if (!child.launch(args, true)) return CameraResult::unavailable;
-    const HANDLE signals[] = {child.process, ready};
-    switch (WaitForMultipleObjects(2, signals, FALSE, 1200)) {
-        case WAIT_OBJECT_0: return camera_result_from_exit(child.wait(0));
-        case WAIT_OBJECT_0 + 1:
-            return camera_result_from_exit(child.wait(static_cast<DWORD>(camera_capture_limit)));
-        case WAIT_TIMEOUT: return CameraResult::timeout;
-        default: return CameraResult::unavailable;
-    }
+    // Distinct one-shot milestones cannot be coalesced or refresh a deadline.
+    const auto phase = [&](HANDLE event, DWORD budget) -> std::optional<CameraResult> {
+        const HANDLE signals[] = {child.process, event};
+        switch (WaitForMultipleObjects(2, signals, FALSE, budget)) {
+            case WAIT_OBJECT_0: return camera_result_from_exit(child.wait(0));
+            case WAIT_OBJECT_0 + 1: return std::nullopt;
+            case WAIT_TIMEOUT: return CameraResult::timeout;
+            default: return CameraResult::unavailable;
+        }
+    };
+    if (auto result = phase(ready.handle, 1200)) return *result;
+    if (auto result = phase(sampled.handle, 2500)) return *result;
+    return camera_result_from_exit(child.wait(2200));
 }
 
 } // namespace pressense

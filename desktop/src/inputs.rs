@@ -4,13 +4,19 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub const SLOTS: usize = 6;
-pub const BINDINGS: [(&str, &str); SLOTS] = [
+pub const BINDINGS: [(&str, &str); SLOTS * 2] = [
     ("input_1", "Switch monitor input 1"),
     ("input_2", "Switch monitor input 2"),
     ("input_3", "Switch monitor input 3"),
     ("input_4", "Switch monitor input 4"),
     ("input_5", "Switch monitor input 5"),
     ("input_6", "Switch monitor input 6"),
+    ("input_cycle_1", "Cycle inputs for target 1"),
+    ("input_cycle_2", "Cycle inputs for target 2"),
+    ("input_cycle_3", "Cycle inputs for target 3"),
+    ("input_cycle_4", "Cycle inputs for target 4"),
+    ("input_cycle_5", "Cycle inputs for target 5"),
+    ("input_cycle_6", "Cycle inputs for target 6"),
 ];
 
 #[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -20,6 +26,8 @@ pub struct Target {
     pub monitor: String,
     pub destination: String,
     pub shortcut: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cycle_shortcut: String,
 }
 
 impl Target {
@@ -31,7 +39,7 @@ impl Target {
         if self.label.trim().len() > 120 || self.label.chars().any(char::is_control) {
             return Err("Use a single-line menu label up to 120 bytes.".into());
         }
-        for value in [&self.monitor, &self.destination, &self.shortcut] {
+        for value in [&self.monitor, &self.destination, &self.shortcut, &self.cycle_shortcut] {
             if value.len() > 512 || value.chars().any(char::is_control) {
                 return Err("Input settings must be single-line and at most 512 bytes.".into());
             }
@@ -41,15 +49,15 @@ impl Target {
         }
         if cfg!(windows) {
             if self.monitor.trim().is_empty() || !self.monitor.is_ascii() {
-                return Err("Copy the exact monitor path from List active displays.".into());
+                return Err("Select an active monitor.".into());
             }
             let code = self.destination.trim();
             if code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_hexdigit()) || code == "00" {
-                return Err("Enter an advertised two-digit hexadecimal input value.".into());
+                return Err("Scan inputs and select an advertised destination.".into());
             }
         }
         if cfg!(target_os = "macos") && !shortcut_name(self.destination.trim()) {
-            return Err("Enter the exact name of a BetterDisplay input action in Shortcuts.".into());
+            return Err("Select a unique BetterDisplay action from Shortcuts.".into());
         }
         Ok(())
     }
@@ -57,18 +65,62 @@ impl Target {
 
 pub type Targets = [Target; SLOTS];
 
+pub fn group(targets: &Targets, slot: usize) -> Vec<usize> {
+    let path = targets[slot].monitor.trim();
+    targets.iter().enumerate().filter_map(|(index, target)| {
+        (target.active() && !path.is_empty() && path.eq_ignore_ascii_case(target.monitor.trim()))
+            .then_some(index)
+    }).collect()
+}
+
+fn cycle_order(targets: &Targets, slot: usize) -> Result<String, String> {
+    let members = group(targets, slot);
+    if !members.contains(&slot) || members.len() < 2 {
+        return Err("Cycle inputs needs two labeled targets on the same monitor.".into());
+    }
+    let mut codes = Vec::new();
+    for index in members {
+        let target = &targets[index];
+        if index != slot && !target.cycle_shortcut.trim().is_empty() {
+            return Err("Use only one cycle shortcut per monitor.".into());
+        }
+        let code = target.destination.trim().to_ascii_uppercase();
+        if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_hexdigit()) || code == "00" || codes.contains(&code) {
+            return Err("Each input in a cycle needs a distinct two-digit input code.".into());
+        }
+        codes.push(code);
+    }
+    Ok(codes.join(","))
+}
+
+pub fn validate_targets(targets: &Targets) -> Result<(), String> {
+    for (slot, target) in targets.iter().enumerate() {
+        target.validate()?;
+        if !target.cycle_shortcut.trim().is_empty() {
+            cycle_order(targets, slot)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn perform_cycle(agent: &Path, targets: &Targets, slot: usize) -> Result<String, String> {
+    let order = cycle_order(targets, slot)?;
+    let output = command(agent, &["monitor-cycle", targets[slot].monitor.trim(), &order], true)?;
+    windows_result(&output)
+}
+
 pub fn load(path: &Path) -> Result<Targets, String> {
     let Some(contents) = crate::native::read(path, 24 * 1024)? else {
         return Ok(Targets::default());
     };
     let targets: Targets = serde_json::from_slice(&contents).map_err(|error| error.to_string())?;
-    for target in &targets {
-        target.validate()?;
-    }
+    validate_targets(&targets)?;
     Ok(targets)
 }
 
 pub fn save(path: &Path, targets: &Targets) -> Result<(), String> {
+    validate_targets(targets)?;
     let contents = serde_json::to_vec_pretty(targets).map_err(|error| error.to_string())?;
     crate::native::save_file(path, &contents)
 }
@@ -81,7 +133,32 @@ pub fn bindings(base: &BTreeMap<String, String>, targets: &Targets) -> BTreeMap<
             combined.insert((*key).into(), target.shortcut.clone());
         }
     }
+    for ((key, _), target) in BINDINGS[SLOTS..].iter().zip(targets) {
+        combined.remove(*key);
+        if cfg!(windows) && target.active() && !target.cycle_shortcut.trim().is_empty() {
+            combined.insert((*key).into(), target.cycle_shortcut.clone());
+        }
+    }
     combined
+}
+
+pub fn cycle_owner(targets: &Targets, slot: usize) -> Option<usize> {
+    let members = group(targets, slot);
+    let owner = members.iter().copied().find(|&i| !targets[i].cycle_shortcut.trim().is_empty())
+        .or_else(|| if members.len() == 2 { members.first().copied() } else { None })?;
+    cycle_order(targets, owner).ok()?;
+    Some(owner)
+}
+
+pub fn cycle_label(targets: &Targets, owner: usize) -> Option<String> {
+    let _ = cycle_order(targets, owner).ok()?;
+    let members = group(targets, owner);
+    let labels: Vec<_> = members.iter().map(|&i| targets[i].label.trim()).collect();
+    Some(if let [first, second] = labels.as_slice() {
+        format!("Quick switch: {first} ↔ {second}")
+    } else {
+        format!("Cycle inputs: {}", labels.join(" → "))
+    })
 }
 
 pub fn selected(targets: &Targets, epoch: u64, event_epoch: u64, slot: usize) -> Option<&Target> {
@@ -93,9 +170,16 @@ pub fn selected(targets: &Targets, epoch: u64, event_epoch: u64, slot: usize) ->
 
 #[cfg(any(windows, target_os = "macos", test))]
 pub fn menu_action(id: &str) -> Option<(u64, usize)> {
-    let (epoch, slot) = id.strip_prefix("pressense.input.")?.split_once('.')?;
+    let (route, offset) = if let Some(route) = id.strip_prefix("pressense.input.") {
+        (route, 0)
+    } else if cfg!(windows) {
+        (id.strip_prefix("pressense.cycle.")?, SLOTS)
+    } else {
+        return None;
+    };
+    let (epoch, slot) = route.split_once('.')?;
     let slot: usize = slot.parse().ok()?;
-    (slot < SLOTS).then_some((epoch.parse().ok()?, slot))
+    (slot < SLOTS).then_some((epoch.parse().ok()?, slot + offset))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -112,6 +196,7 @@ fn command(exe: &Path, args: &[&str], write: bool) -> Result<String, String> {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
+    if crate::native::simulation_active() { return Err("Display control is disabled in simulation.".into()); }
     // Keep process output bounded at read time and avoid pipe backpressure while awaiting exit.
     let stdout = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
     let stderr = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
@@ -173,7 +258,7 @@ pub fn availability(agent: &Path, target: &Target) -> Result<String, String> {
     {
         let path = target.monitor.trim();
         if path.is_empty() || !path.is_ascii() {
-            return Err("Copy the exact monitor path from List active displays.".into());
+            return Err("Select an active monitor.".into());
         }
         command(agent, &["monitor-inputs", path], false)
     }
@@ -182,7 +267,7 @@ pub fn availability(agent: &Path, target: &Target) -> Result<String, String> {
         let _ = agent;
         let name = target.destination.trim();
         if !shortcut_name(name) {
-            return Err("Enter the exact name of a BetterDisplay input action in Shortcuts.".into());
+            return Err("Select a unique BetterDisplay action from Shortcuts.".into());
         }
         let list = command(Path::new("/usr/bin/shortcuts"), &["list"], false)?;
         if unique_shortcut(&list, name) {
@@ -198,12 +283,168 @@ pub fn availability(agent: &Path, target: &Target) -> Result<String, String> {
     }
 }
 
+#[derive(Default)]
+pub struct Discovery {
+    pub monitors: Vec<(String, String)>,
+    pub scanned: String,
+    pub switch_blocked: bool,
+    pub choices: Vec<(String, String)>,
+    pub pending: Option<String>,
+    monitor_result: Option<Result<(), String>>,
+}
+
+impl Discovery {
+    pub fn finish_monitors(&mut self, result: Result<String, String>) {
+        self.monitors.clear();
+        self.monitor_result = Some(result.map(|listing| {
+            self.monitors = monitors(&listing);
+        }));
+    }
+
+    pub fn blocks_switch(&self, path: &str) -> bool {
+        self.switch_blocked && self.scanned.eq_ignore_ascii_case(path)
+    }
+
+    pub fn has_monitor(&self, path: &str) -> bool {
+        self.monitors.iter().any(|(_, key)| key == path)
+    }
+
+    pub fn monitor_hint(&self, selected: &str) -> String {
+        if self.pending.as_deref() == Some("") {
+            return "Looking for active monitors…".into();
+        }
+        match &self.monitor_result {
+            None => "Refresh monitors to find connected displays.".into(),
+            Some(Err(error)) => format!("Could not list monitors. {error}"),
+            Some(Ok(())) if self.monitors.is_empty() =>
+                "No unique, active, non-cloned monitors found. Check the connection and refresh.".into(),
+            Some(Ok(())) => {
+                let count = self.monitors.len();
+                let next = if self.has_monitor(selected) {
+                    if self.scanned != selected {
+                        "Scan inputs for the selected monitor."
+                    } else if self.choices.is_empty() {
+                        "Review the scan result below."
+                    } else {
+                        "Choose an advertised input below."
+                    }
+                } else if selected.is_empty() {
+                    "Choose one below to enable Scan inputs."
+                } else {
+                    "The saved monitor is unavailable. Choose a connected monitor to scan."
+                };
+                let noun = if count == 1 { "monitor" } else { "monitors" };
+                format!("Found {count} {noun}. {next}")
+            }
+        }
+    }
+}
+
+#[test]
+fn monitor_refresh_reports_each_result_and_requires_selection() {
+    let mut discovery = Discovery::default();
+    let path = r"\\?\DISPLAY#FIXTURE";
+    let listing = r"Office  \\.\DISPLAY1  SDR  \\?\DISPLAY#FIXTURE";
+    assert!(!discovery.has_monitor(""));
+    assert!(discovery.monitor_hint("").contains("Refresh monitors"));
+
+    discovery.pending = Some(String::new());
+    assert_eq!(discovery.monitor_hint(""), "Looking for active monitors…");
+    discovery.pending = None;
+    discovery.finish_monitors(Ok(listing.into()));
+    assert_eq!(discovery.monitor_hint(""), "Found 1 monitor. Choose one below to enable Scan inputs.");
+    assert!(!discovery.has_monitor(""));
+    assert!(discovery.monitor_hint(r"\\?\DISPLAY#OLD").contains("saved monitor is unavailable"));
+    assert!(discovery.has_monitor(path));
+    assert_eq!(discovery.monitor_hint(path), "Found 1 monitor. Scan inputs for the selected monitor.");
+
+    discovery = Discovery::default();
+    discovery.finish_monitors(Ok(String::new()));
+    assert!(discovery.monitor_hint("").contains("No unique, active, non-cloned monitors"));
+    assert!(!discovery.has_monitor(path));
+
+    discovery.finish_monitors(Ok(listing.into()));
+    discovery.finish_monitors(Err("Read-only input check timed out.".into()));
+    assert!(discovery.monitor_hint("").contains("Could not list monitors. Read-only input check timed out."));
+    assert!(!discovery.has_monitor(path));
+}
+
+pub fn monitors(text: &str) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let Some((name, path)) = line.rsplit_once("  ") else { continue };
+        if !path.starts_with(r"\\?\DISPLAY#") || !path.is_ascii() || name.ends_with("  cloned") { continue; }
+        let label = name.replace(r"\\.\DISPLAY", "Display ");
+        rows.push((label, path.to_owned()));
+    }
+    let mut seen = std::collections::HashSet::new();
+    if rows.iter().any(|(_, path)| !seen.insert(path.to_ascii_lowercase())) { return vec![]; }
+    rows
+}
+
+pub fn choices(text: &str, windows: bool) -> Vec<(String, String)> {
+    if !windows {
+        let mut names = std::collections::HashSet::new();
+        let mut duplicates = std::collections::HashSet::new();
+        for name in text.lines() {
+            if !names.insert(name) { duplicates.insert(name); }
+        }
+        let mut rows: Vec<(String, String)> = names.into_iter()
+            .filter(|s| shortcut_name(s) && s.trim() == *s && !duplicates.contains(s) && !s.chars().any(char::is_control))
+            .map(|s| (s.into(), s.into())).collect();
+        rows.sort();
+        return rows;
+    }
+    let mut lines = text.lines().filter_map(|s| s.strip_prefix("Advertised VCP 0x60 values:"));
+    let Some(list) = lines.next() else { return vec![] };
+    if lines.next().is_some() { return vec![]; }
+    let mut rows = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for token in list.split_whitespace() {
+        let code = token.to_ascii_uppercase();
+        if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_hexdigit()) || code == "00" || !seen.insert(code.clone()) {
+            return vec![];
+        }
+        let label = match code.as_str() {
+            "0F" => "DisplayPort 1",
+            "10" => "DisplayPort 2",
+            "11" => "HDMI 1",
+            "12" => "HDMI 2",
+            "1B" => "Possible USB-C",
+            _ => "Unidentified input",
+        };
+        rows.push((format!("{label} ({code})"), code));
+    }
+    rows
+}
+
+#[test]
+fn discovery_keeps_identity_and_distinguishes_hints_from_readback() {
+    let row = r"AW3926QW  \\.\DISPLAY13  SDR  \\?\DISPLAY#A";
+    assert_eq!(monitors(row)[0].1, r"\\?\DISPLAY#A");
+    assert!(monitors(&format!("{row}\n{row}")).is_empty());
+    assert!(monitors(&row.replace("SDR", "SDR  cloned")).is_empty());
+    let report = "Switch blocked. Invalid current input 0x0F0F. Use the monitor controls to switch inputs. When available, compare read-only scans on separate inputs.\nAdvertised VCP 0x60 values: 0f 11 12 1b";
+    let matched = "Current input: 0f (raw 0x0F0F, matched twice)\nAdvertised VCP 0x60 values: 0f 11 12 1b";
+    assert_eq!(choices(matched, true), choices(report, true));
+    assert_eq!(choices(matched, true)[0].1, "0F");
+    assert_eq!(choices(report, true)[3].0, "Possible USB-C (1B)");
+    assert!(choices(&format!("{report} 0F"), true).is_empty());
+    assert!(choices(&format!("{report} 0f0f"), true).is_empty());
+    assert_eq!(choices("Mac\nMac\nDP\n-bad", false), vec![("DP".to_owned(), "DP".to_owned())]);
+}
+
 pub fn list_displays(agent: &Path) -> Result<String, String> {
     #[cfg(windows)]
     {
         command(agent, &["monitors"], false)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = agent;
+        command(Path::new("/usr/bin/shortcuts"), &["list"], false)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = agent;
         Err("Active display paths are listed here on Windows.".into())
@@ -254,6 +495,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cycle_filters_by_monitor_and_rejects_ambiguity() {
+        let mut routes = Targets::default();
+        for (i, path, code) in [(0, "A", "11"), (1, "B", "12"), (3, "a", "0f")] {
+            routes[i].label = code.into();
+            routes[i].monitor = path.into();
+            routes[i].destination = code.into();
+        }
+        routes[2].monitor = "A".into();
+        routes[0].cycle_shortcut = "Ctrl+Alt+F8".into();
+        assert_eq!(cycle_order(&routes, 0).unwrap(), "11,0F");
+        assert!(validate_targets(&routes).is_ok());
+        let keys = bindings(&BTreeMap::new(), &routes);
+        assert_eq!(keys.contains_key("input_cycle_1"), cfg!(windows));
+        assert!(bindings(&keys, &Targets::default()).is_empty());
+        routes[3].cycle_shortcut = "Ctrl+Alt+F7".into();
+        assert!(validate_targets(&routes).is_err());
+        routes[3].cycle_shortcut.clear();
+        routes[3].destination = "11".into();
+        assert!(validate_targets(&routes).is_err());
+        routes[3].label.clear();
+        assert!(validate_targets(&routes).is_err());
+    }
+
+    #[test]
     fn disabled_and_stale_actions_cannot_select_a_target() {
         let mut routes = Targets::default();
         routes[0].label = "Mac USB-C".into();
@@ -268,6 +533,8 @@ mod tests {
         assert!(!combined.contains_key("input_2"));
         assert_eq!(menu_action("pressense.input.3.0"), Some((3, 0)));
         assert_eq!(menu_action("pressense.input.3.7"), None);
+        assert_eq!(menu_action("pressense.cycle.3.1"), cfg!(windows).then_some((3, SLOTS + 1)));
+        assert_eq!(menu_action("pressense.cycle.3.7"), None);
     }
 
     #[test]
@@ -280,4 +547,35 @@ mod tests {
         assert!(!unique_shortcut("USB-C to DP backup", "USB-C to DP"));
         assert!(!shortcut_name("--help"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn quick_switch_needs_two_distinct_saved_inputs_on_one_monitor() {
+    let mut targets = Targets::default();
+    targets[0] = Target { label: "PC".into(), monitor: "desk".into(), destination: "0F".into(), ..Default::default() };
+    assert_eq!(cycle_owner(&targets, 0), None);
+    targets[1] = Target { label: "Mac".into(), monitor: "desk".into(), destination: "1B".into(), ..Default::default() };
+    assert_eq!(cycle_owner(&targets, 1), Some(0));
+    assert_eq!(cycle_label(&targets, 0).as_deref(), Some("Quick switch: PC ↔ Mac"));
+    targets[1].cycle_shortcut = "Ctrl+F8".into();
+    assert_eq!(cycle_owner(&targets, 0), Some(1));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("monitor-inputs.json");
+    targets[0].shortcut = "Ctrl+F7".into();
+    save(&path, &targets).unwrap();
+    targets[0].shortcut = "Ctrl+F6".into();
+    save(&path, &targets).unwrap();
+    let reloaded = load(&path).unwrap();
+    let registered = bindings(&BTreeMap::new(), &reloaded);
+    assert_eq!(crate::shortcuts::action_label("PC", &registered, BINDINGS[0].0), "PC · Ctrl+F6");
+    assert_eq!(reloaded[1].cycle_shortcut, "Ctrl+F8");
+    targets[1].destination = "0F".into();
+    assert_eq!(cycle_owner(&targets, 0), None);
+
+    let mut scan = Discovery::default();
+    scan.scanned = "desk".into();
+    scan.switch_blocked = true;
+    assert!(scan.blocks_switch("DESK"));
+    assert!(!scan.blocks_switch("other"));
 }

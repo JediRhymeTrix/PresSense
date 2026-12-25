@@ -1,4 +1,5 @@
 #include "session.hpp"
+#include "recording.hpp"
 #include "desktop_bridge.hpp"
 #include "display_groups.hpp"
 #ifdef __APPLE__
@@ -20,10 +21,13 @@
 #if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
 int live(const char* port, const char* config, const char* monitor, const char* groups, pressense::DesktopBridge& bridge);
 int monitors();
+int monitor_timings();
 #endif
 #ifdef _WIN32
+int screensaver_status();
+int record_serial_verified(const char* port, const char* board, const char* firmware, pressense::DesktopBridge* preview);
 int probe_monitor(const char* monitor);
-int monitor_input(const char* monitor, const char* requested);
+int monitor_input(const char* monitor, const char* requested, bool cycle = false);
 #endif
 
 int preview_preset(const char* profile);
@@ -66,6 +70,7 @@ public:
     bool supports_sleep(std::span<const std::string> selected) const override {
         return selected.size() == 1 && selected.front() == "replay";
     }
+    bool supports_software_shade() const override { return true; }
     bool sleep_displays() override {
         std::cout << now_ << " simulated-display-sleep\n";
         return true;
@@ -101,8 +106,11 @@ int replay(const char* path, Config config, bool record_steps, bool desktop, boo
     SensorSession sensor(agent);
     auto generation = sensor.connect(0);
     DesktopBridge bridge(desktop);
+    Link last_link = Link::lost;
     const auto emit = [&](Millis now, Link event) {
-        if (!desktop) return;
+        // EOF and repeated disconnect records can report the same loss.
+        if (!desktop || (event == Link::lost && last_link == Link::lost)) return;
+        last_link = event;
         bridge.event(now, event);
         bridge.drain(std::cout);
     };
@@ -153,6 +161,7 @@ int replay(const char* path, Config config, bool record_steps, bool desktop, boo
             emit(time, event == "pause" ? Link::hold : Link::resumed);
         } else {
             if (event.empty() || event.size() % 2 != 0) throw malformed();
+            sensor.begin_batch(generation, time); // replay timestamps are checked above and decode rejects disconnected handles
             for (std::size_t i = 0; i < event.size(); i += 2) {
                 unsigned byte = 0;
                 const auto end = event.data() + i + 2;
@@ -189,16 +198,25 @@ void usage() {
         "  pressense --version\n"
         "  pressense doctor [CONFIG]  (offline checks only)\n"
         "  pressense validate CONFIG\n"
+#if defined(_WIN32) || defined(__linux__)
+        "  pressense validate-learned CONFIG PORT --display ID | --display-groups FILE (offline)\n"
+#endif
         "  pressense preview-strip CONFIG\n"
         "  pressense replay FILE [CONFIG] [--trace-power | --trace-actions | --trace-fade | --telemetry]\n"
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
+        "  pressense record PORT  (explicit local export via stdout, type stop to finish)\n"
+#endif
         "  pressense presets CONFIG [NEW_CONFIG]\n"
         "  pressense preview CONFIG\n"
         "  pressense display-plan CONFIG GROUPS\n"
 #ifdef _WIN32
         "  pressense monitors\n"
+        "  pressense monitor-timings (read-only configured target refresh)\n"
+        "  pressense screensaver-status (read-only Windows settings)\n"
         "  pressense probe MONITOR_PATH\n"
         "  pressense monitor-inputs MONITOR_PATH\n"
         "  pressense monitor-input MONITOR_PATH HEX_CODE\n"
+        "  pressense monitor-cycle MONITOR_PATH HEX,HEX[,HEX...]\n"
         "  pressense live COMn CONFIG [--display MONITOR_PATH | --display-groups FILE]\n"
 #elif defined(__APPLE__)
         "  pressense monitors\n"
@@ -218,7 +236,7 @@ void usage() {
 #endif
 #endif
         "  pressense --help\n"
-        "Replay, previews and doctor never control displays. Live and monitor-input can affect hardware.\n";
+        "Replay, previews and doctor never control displays. Live, monitor-input and monitor-cycle can affect hardware.\n";
 }
 
 } // namespace
@@ -280,6 +298,17 @@ int main(int argc, char** argv) {
 #endif
         if (argc == 3 && argv[1] == "preview"sv) return preview_preset(argv[2]);
         if (argc == 3 && argv[1] == "preview-strip"sv) return preview_strip(argv[2]);
+        if (argc >= 2 && argv[1] == "validate-learned"sv) {
+#if defined(_WIN32)
+            constexpr auto platform = LearnedHostPlatform::windows;
+#elif defined(__linux__)
+            constexpr auto platform = LearnedHostPlatform::linux_kde;
+#else
+            constexpr auto platform = LearnedHostPlatform::unsupported;
+#endif
+            return validate_learned_command(std::span(argv + 2, static_cast<std::size_t>(argc - 2)),
+                                             platform, std::cout, std::cerr);
+        }
         if (argc == 3 && argv[1] == "validate"sv) { (void)read_config(argv[2]); return 0; }
         if (argc == 4 && argv[1] == "display-plan"sv) {
             const auto defaults = read_config(argv[2]);
@@ -310,6 +339,7 @@ int main(int argc, char** argv) {
         }
 #ifdef _WIN32
         if (argc == 3 && argv[1] == "monitor-inputs"sv) return monitor_input(argv[2], nullptr);
+        if (argc == 4 && argv[1] == "monitor-cycle"sv) return monitor_input(argv[2], argv[3], true);
         if (argc == 4 && argv[1] == "monitor-input"sv) return monitor_input(argv[2], argv[3]);
         if (argc == 3 && argv[1] == "probe"sv) return probe_monitor(argv[2]);
 #endif
@@ -318,6 +348,17 @@ int main(int argc, char** argv) {
         if (argc == 2 && argv[1] == "serial-ports"sv) return pressense::linux_ports();
 #endif
 #if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
+#ifdef _WIN32
+        if (argc == 2 && argv[1] == "monitor-timings"sv) return monitor_timings();
+        if (argc == 2 && argv[1] == "screensaver-status"sv) return screensaver_status();
+        if ((argc == 5 || (argc == 6 && argv[5] == "--telemetry"sv)) && argv[1] == "record-verified"sv) {
+            if (argc == 5) return record_serial_verified(argv[2], argv[3], argv[4], nullptr);
+            auto bridge = std::make_shared<DesktopBridge>(true);
+            start_desktop_io(bridge);
+            return record_serial_verified(argv[2], argv[3], argv[4], bridge.get());
+        }
+#endif
+        if (argc == 3 && argv[1] == "record"sv) return record_serial(argv[2]);
         if (argc == 2 && argv[1] == "monitors"sv) return monitors();
         if (argc >= 4 && argv[1] == "live"sv) {
             const bool desktop = argv[argc - 1] == "--telemetry"sv;
