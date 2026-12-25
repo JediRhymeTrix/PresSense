@@ -1,6 +1,7 @@
 """Offline checks for guide rendering, archive parity and release collection."""
 from html.parser import HTMLParser
 from pathlib import Path
+import os
 import re
 import runpy
 import subprocess
@@ -47,6 +48,18 @@ class Delivery(unittest.TestCase):
                 headings = re.findall("^#+ (.*)$", target.read_text(encoding="utf8"), re.M)
                 self.assertIn(fragment, [re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-")
                                          for h in headings], url)
+
+    def test_container_guides_without_git(self):
+        command = [sys.executable, str(ROOT / "tools/guides.py"), "stage", self.path]
+        env = dict(os.environ, GITHUB_ACTIONS="true", GITHUB_SHA="a" * 40, PATH="")
+        result = subprocess.run(command, env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("/blob/" + "a" * 40 + "/CHANGELOG.md",
+                      (self.path / "releases.md").read_text(encoding="utf8"))
+        env["GITHUB_SHA"] = "main"
+        result = subprocess.run(command, env=env, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Invalid source commit", result.stderr)
 
     def test_guides(self):
         def run(mode, out):

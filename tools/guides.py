@@ -1,6 +1,7 @@
 """Build the portable guide set and optional static site from the same Markdown."""
 import argparse
 import html
+import os
 import re
 import shutil
 import subprocess
@@ -17,7 +18,13 @@ LINK = re.compile(r"\]\(([^)\s]+)\)")
 
 
 def guides():
-    revision = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], cwd=ROOT, text=True).strip()
+    # The IDF container runs under a different owner from the Actions checkout.
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        revision = os.environ.get("GITHUB_SHA", "")
+    else:
+        revision = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], cwd=ROOT, text=True).strip()
+    if not re.fullmatch("[0-9a-f]{40}", revision):
+        raise ValueError("Invalid source commit")
     pages = {}
     for name in GUIDES:
         text = (DOCS / (name + ".md")).read_text(encoding="utf8")
