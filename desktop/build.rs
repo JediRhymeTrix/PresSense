@@ -18,6 +18,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/oled_windows.cpp");
         println!("cargo:rerun-if-changed=../src/windows_outputs.hpp");
         println!("cargo:rustc-link-lib=dxva2");
+        println!("cargo:rustc-link-lib=dwmapi");
         println!("cargo:rustc-link-lib=gdi32");
         println!("cargo:rustc-link-lib=user32");
         println!("cargo:rustc-link-lib=wtsapi32");

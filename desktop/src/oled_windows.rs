@@ -55,7 +55,8 @@ extern "C" {
     fn ps_oled_sample(cursor: *mut Point, focus: *mut Rect, tick: *mut u32, need: bool) -> bool;
     fn ps_oled_read(id: *const i8, route: *const Route, level: *mut Level) -> bool;
     fn ps_oled_change(id: *const i8, route: *const Route, level: Level, value: u32) -> bool;
-    fn ps_oled_cover(id: *const i8, route: *const Route, opacity: u8) -> usize;
+    fn ps_oled_cover(route: *const Route, opacity: u8) -> usize;
+    fn ps_oled_show(window: usize, route: *const Route) -> bool;
     fn ps_oled_raise(window: usize) -> bool;
     fn ps_oled_close(window: usize);
     fn ps_oled_foreground(name: *mut u16) -> bool;
@@ -68,11 +69,62 @@ extern "C" {
 fn active() -> bool {
     !cfg!(test) && unsafe { ps_oled_desktop() }
 }
+// Driver calls can outlive their caller. Never park the thread that owns a cover
+// in a topology or brightness API. A single worker retains the read gate until
+// the native call actually finishes. Requests that expired in the queue are inert.
+fn driver<T: Send + 'static>(read: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
+    type Job = Box<dyn FnOnce() + Send>;
+    static JOBS: std::sync::OnceLock<mpsc::SyncSender<Job>> = std::sync::OnceLock::new();
+    let queue = JOBS.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Job>(1);
+        std::thread::spawn(move || {
+            for job in rx {
+                job();
+            }
+        });
+        tx
+    });
+    // Only one call may be outstanding, including across a worker restart.
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering;
+    struct Reservation;
+    impl Drop for Reservation {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::Release);
+        }
+    }
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let permit = Reservation;
+    let until = Instant::now() + Duration::from_millis(500);
+    let (tx, rx) = mpsc::sync_channel(1);
+    queue
+        .try_send(Box::new(move || {
+            let result = {
+                let _permit = permit;
+                let Ok(_gate) = crate::owner::DISPLAY_READ.try_lock() else {
+                    return;
+                };
+                if Instant::now() >= until {
+                    return;
+                }
+                read()
+            };
+            let _ = tx.send(result);
+        }))
+        .ok()?;
+    rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+        .ok()
+        .flatten()
+}
+
 fn route(id: &str) -> Option<Route> {
-    let _gate = crate::owner::DISPLAY_READ.try_lock().ok()?;
     let id = CString::new(id).ok()?;
-    let mut r = Route::default();
-    (active() && unsafe { ps_oled_route(id.as_ptr(), &mut r) }).then_some(r)
+    driver(move || {
+        let mut r = Route::default();
+        (active() && unsafe { ps_oled_route(id.as_ptr(), &mut r) }).then_some(r)
+    })
 }
 fn sample(need: bool) -> Option<Sample> {
     let mut s = Sample::default();
@@ -80,23 +132,35 @@ fn sample(need: bool) -> Option<Sample> {
         .then_some(s)
 }
 fn cover(id: &str, r: &Route, opacity: u8) -> usize {
-    let Ok(_gate) = crate::owner::DISPLAY_READ.try_lock() else {return 0};
-    std::ffi::CString::new(id).map_or(0, |id| unsafe { ps_oled_cover(id.as_ptr(), r, opacity) })
+    if route(id).as_ref() != Some(r) {
+        return 0;
+    }
+    let window = unsafe { ps_oled_cover(r, opacity) };
+    if window != 0 && (route(id).as_ref() != Some(r) || !unsafe { ps_oled_show(window, r) }) {
+        unsafe { ps_oled_close(window) };
+        return 0;
+    }
+    window
 }
 fn read(id: &str, r: &Route) -> Option<Level> {
-    let _gate = crate::owner::DISPLAY_READ.try_lock().ok()?;
-    let id = std::ffi::CString::new(id).ok()?;
-    let mut l = Level {
-        low: 0,
-        value: 0,
-        high: 0,
-    };
-    (active() && unsafe { ps_oled_read(id.as_ptr(), r, &mut l) }).then_some(l)
+    let id = CString::new(id).ok()?;
+    let r = *r;
+    driver(move || {
+        let mut l = Level {
+            low: 0,
+            value: 0,
+            high: 0,
+        };
+        (active() && unsafe { ps_oled_read(id.as_ptr(), &r, &mut l) }).then_some(l)
+    })
 }
 fn write(id: &str, r: &Route, expected: Level, value: u32) -> bool {
-    let Ok(_gate) = crate::owner::DISPLAY_READ.try_lock() else {return false};
-    CString::new(id)
-        .is_ok_and(|id| active() && unsafe { ps_oled_change(id.as_ptr(), r, expected, value) })
+    let Ok(id) = CString::new(id) else {
+        return false;
+    };
+    let r = *r;
+    driver(move || Some(active() && unsafe { ps_oled_change(id.as_ptr(), &r, expected, value) }))
+        .unwrap_or(false)
 }
 fn foreground() -> Option<String> {
     let mut name = [0u16; 260];
@@ -214,6 +278,9 @@ struct Applied {
     failed: bool,
 }
 impl Applied {
+    fn retry_due(&self, now: u64) -> bool {
+        self.failed && self.cover.is_none() && now >= self.next_raise
+    }
     // Windows can reorder visible covers. Follow OLED Sleeper's one-second cadence
     // only while the existing idle and session checks still want this cover.
     fn maintain(&mut self, now: u64, raise: impl FnOnce(usize) -> bool) {
@@ -227,6 +294,7 @@ impl Applied {
 }
 
 struct Engine {
+    verified_at: u64,
     running: Option<BTreeSet<String>>,
     next_apps: u64,
     idle: Idle,
@@ -285,18 +353,11 @@ impl Engine {
             return;
         }
         let follow = settings.mode == Mode::Follow;
-        let need = settings.screens.iter().any(|s| s.focus)
-            || (follow
-                && settings.apps.iter().any(|r| {
-                    r.overrides
-                        .values()
-                        .any(|o| o.activity.is_some_and(|a| a.focus))
-                }));
-        let Some(input) = sample(need) else {
+        if !active() {
             self.clear();
             state.pause_reason = Some("Paused. Waiting for the local desktop.");
             return;
-        };
+        }
         let active = if follow && (refresh || settings.apps.iter().any(|r| r.foreground)) {
             foreground()
         } else {
@@ -329,9 +390,21 @@ impl Engine {
             *cache = Some((hits, next));
         }
         let settings = &cache.as_ref().unwrap().1;
+        let need = settings.screens.iter().any(|s| s.enabled && s.focus);
+        let Some(input) = sample(need) else {
+            self.clear();
+            state.pause_reason = Some("Paused. Waiting for the local desktop.");
+            return;
+        };
         let changed =
             rules_changed || refresh || (self.routes.is_empty() && self.idle.sample.is_none());
-        if changed {
+        // A short concurrent discovery is not evidence that a display vanished.
+        // Allow one refresh interval of grace, then fail closed.
+        let busy = crate::owner::DISPLAY_READ.try_lock().is_err();
+        if changed && (!busy || rules_changed || now.saturating_sub(self.verified_at) >= 4000) {
+            if !busy {
+                self.verified_at = now;
+            }
             let routes: BTreeMap<_, _> = settings
                 .screens
                 .iter()
@@ -343,7 +416,8 @@ impl Engine {
                 })
                 .collect();
             if routes != self.routes {
-                if !rules_changed
+                if refresh
+                    || !rules_changed
                     || self
                         .routes
                         .iter()
@@ -387,25 +461,35 @@ impl Engine {
         }
         for i in desired {
             let s = &settings.screens[i];
-            if let Some(applied) = self.applied.get_mut(&s.id) {
-                applied.maintain(now, |window| unsafe { ps_oled_raise(window) });
-                continue;
-            }
+            let retry = if let Some(applied) = self.applied.get_mut(&s.id) {
+                if !applied.retry_due(now) {
+                    applied.maintain(now, |window| unsafe { ps_oled_raise(window) });
+                    continue;
+                }
+                Some(applied.fallback)
+            } else {
+                None
+            };
             let r = &self.routes[&s.id];
             if route(&s.id).as_ref() != Some(r) {
                 self.clear();
                 break;
             }
-            let fallback = s
-                .brightness
-                .is_some_and(|percent| !self.recovery.dim(&s.id, r, percent));
+            let fallback = retry.unwrap_or_else(|| {
+                s.brightness
+                    .is_some_and(|percent| !self.recovery.dim(&s.id, r, percent))
+            });
             let Some(current) = sample(need) else {
                 self.recovery.restore(&s.id);
                 self.clear();
                 break;
             };
-            if r.rect.activity(&current).matches(s, current.tick != input.tick) {
+            if r.rect
+                .activity(&current)
+                .matches(s, current.tick != input.tick)
+            {
                 self.recovery.restore(&s.id);
+                self.applied.remove(&s.id);
                 self.idle.last.insert(s.id.clone(), now);
                 continue;
             }
@@ -479,6 +563,7 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
         .spawn(move || {
             let _lock = (lock, owner);
             let mut engine = Engine {
+                verified_at: 0,
                 running: None,
                 next_apps: 0,
                 idle: Idle::default(),
@@ -728,8 +813,32 @@ mod tests {
         assert!(!applied.failed);
         applied.cover = None;
         applied.maintain(3000, |_| panic!("no window"));
+        assert!(!applied.retry_due(3000));
+        applied.failed = true;
+        assert!(!applied.retry_due(2999));
+        assert!(applied.retry_due(3000));
     }
 
+    #[test]
+    fn wedged_native_probe_has_a_deadline_and_no_overlap() {
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        assert_eq!(
+            driver(move || rx.recv_timeout(Duration::from_secs(5)).ok()),
+            None
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            driver(|| -> Option<u8> { panic!("overlapping native probe") }),
+            None
+        );
+        tx.send(1).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        while driver(|| Some(42)) != Some(42) {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+    }
     #[test]
     fn slow_adapter_drains_off_the_ui_thread() {
         let (release, work) = mpsc::channel();
@@ -894,7 +1003,7 @@ impl Controller {
             ui.label("For the same screen, In front wins, then the first matching Running rule. Rules use app names, never window titles.");
             let mut remove=None;
             for (i,r) in next.apps.iter_mut().enumerate(){
-                ui.push_id(&r.exe.clone(),|ui|{
+                ui.push_id(i,|ui|{
                     ui.horizontal_wrapped(|ui|{
                         ui.strong(&r.exe);
                         ui.selectable_value(&mut r.foreground,true,"In front");

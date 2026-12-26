@@ -70,7 +70,7 @@ The console reads the installed build's registry. Check the supported, class and
 | Monitoring, radar trace, displays, inputs, alerts and camera tests | Paired desktop with controls described below | Use desktop |
 | Guided capture, comparison, verification, Apply and group selection | Desktop handoff | Use desktop where supported |
 | Board identification, installation and recovery | Setup handoff with separate consent | Use Devices where supported |
-| [OLED protection](oled.md) | `oled status`, `oled options`, reviewed `oled edit --change JSON`, `oled setup`, `oled enable`, `oled disable` | Unavailable |
+| [OLED protection](oled.md) | `oled status`, `oled options`, reviewed `oled edit --change JSON` for policy, apps, individual screen overrides and shortcuts, `oled setup`, `oled enable`, `oled disable` | Unavailable |
 | MCP | Read-only or optional timing, display-list and OLED proposals | Read-only |
 
 ### Guided actions and plans

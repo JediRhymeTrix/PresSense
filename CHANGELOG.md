@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.0-alpha.17
+
+- Set OLED protection on or off by default, customize individual screens by app, or force protection on or off across apps. Desktop, CLI and MCP use the same saved rules and display safeguards.
+- Restore each screen only for its selected activity. If you need a way back from every cover, assign the global toggle before testing.
+- Check Windows displays in the background on navigation and refresh. A stalled check times out and waits for a manual retry.
+
 ## v0.2.0-alpha.16
 
 - Protect individual Windows screens with per-screen timers, optional brightness control, app rules, a tray toggle and reviewed CLI and MCP edits. Protection is off by default.

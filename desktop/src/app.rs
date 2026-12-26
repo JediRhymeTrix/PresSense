@@ -393,6 +393,8 @@ pub struct Desktop {
     #[cfg(windows)]
     display_scan: Option<display_scan::Scan>,
     #[cfg(windows)]
+    display_save: Option<display_scan::Save>,
+    #[cfg(windows)]
     display_retry_required: bool,
     show_verdict: bool,
     saved_prefs: Preferences,
@@ -1020,6 +1022,8 @@ impl Desktop {
             display_view: None,
             #[cfg(windows)]
             display_scan: None,
+            #[cfg(windows)]
+            display_save: None,
             #[cfg(windows)]
             display_retry_required: false,
             show_verdict: false,
@@ -1926,10 +1930,18 @@ impl Desktop {
     }
 
     fn save(&mut self, ctx: &egui::Context) {
+        self.save_ready(ctx, #[cfg(windows)] None);
+    }
+
+    fn save_ready(&mut self, ctx: &egui::Context, #[cfg(windows)] proof: Option<&prepared::Prepared>) {
+        #[cfg(windows)]
+        let checked = proof.is_some();
+        #[cfg(not(windows))]
+        let checked = false;
         let route = self.prefs.overlay != self.saved_prefs.overlay || self.prefs.groups != self.saved_prefs.groups;
         let profile_changed = self.profile.0 != self.profile_source.as_deref().unwrap_or(DEFAULT_PROFILE);
         let restart = route || profile_changed;
-        if let Err(reason) = if restart { self.check_display_policy(&self.profile.clone()) } else { Ok(()) } {
+        if let Err(reason) = if restart && !checked { self.check_display_policy(&self.profile.clone()) } else { Ok(()) } {
             self.notice = format!("Settings not saved. {reason}");
             return;
         }
@@ -1950,6 +1962,8 @@ impl Desktop {
         let result = save_settings(
             &paths, edit, &prefs,
             |file, groups| {
+                #[cfg(windows)]
+                if let Some(ready) = proof {return ready.check_draft(file,groups)}
                 native::output(&mut profile_check(&paths.agent, file, if demo { "" } else { groups })).map(|_| ())
             },
             |restore| {
@@ -1993,7 +2007,13 @@ impl Desktop {
                         self.refresh_tray();
                         return;
                     }
-                    self.start(ctx);
+                    if checked {
+                        let result=if local_profile(&self.paths.profile).ok().as_ref()==self.profile_source.as_ref()
+                            && !self.wizard.open && !self.tuning.validation.active() && !self.radar_port().is_empty() {
+                            self.launch_monitor(ctx)
+                        } else { Err("Check the saved profile and bridge before restarting monitoring.".into()) };
+                        self.attach_monitor(result);
+                    } else { self.start(ctx); }
                     if self.live.is_none() {
                         return;
                     }
@@ -2009,6 +2029,17 @@ impl Desktop {
 
     fn flush_edits(&mut self, ctx: &egui::Context) {
         self.autosave.due = None;
+        #[cfg(windows)]
+        if self.autosave.settings {
+            self.display_save=None;
+            let route=self.prefs.overlay!=self.saved_prefs.overlay || self.prefs.groups!=self.saved_prefs.groups;
+            let profile=self.profile.0!=self.profile_source.as_deref().unwrap_or(DEFAULT_PROFILE);
+            if !self.input_demo && (route || profile) && (self.profile.requires_coverage(&self.prefs) || !self.prefs.groups.is_empty()){
+                self.autosave.settings=false;
+                self.begin_display_save(ctx);
+                return;
+            }
+        }
         if std::mem::take(&mut self.autosave.settings) {
             if self.notice.starts_with("Some changes could not be saved.") { self.notice.clear(); }
             if self.settings_changed() || self.prefs.port != self.saved_prefs.port {
@@ -2040,6 +2071,13 @@ impl Desktop {
 
     fn can_close_after_edits(&mut self, ctx: &egui::Context) -> bool {
         self.flush_edits(ctx);
+        #[cfg(windows)]
+        if let Some(pending)=&mut self.display_save {
+            pending.close=true;
+            self.closing=false;
+            self.notice="Checking displays before saving…".into();
+            return false;
+        }
         let reason = if !self.autosave.error.is_empty() {
             &self.autosave.error
         } else if self.input_targets != self.input_draft {
@@ -3958,13 +3996,13 @@ impl Desktop {
                         self.display_choices = vec![("Desk display · simulated".into(), "simulation".into())];
                     } else {
                         #[cfg(windows)]
-                    self.request_displays(ctx,true);
-                    #[cfg(not(windows))]
-                    {
-                        let profile = self.profile.0.clone();
-                        let result = self.scan_displays().and_then(|_| self.validate_group(&profile));
-                        self.display_feedback(result);
-                    }
+                        self.request_displays(ctx,true);
+                        #[cfg(not(windows))]
+                        {
+                            let profile = self.profile.0.clone();
+                            let result = self.scan_displays().and_then(|_| self.validate_group(&profile));
+                            self.display_feedback(result);
+                        }
                     }
                 }
                 if self.displays_checked {
@@ -4363,7 +4401,11 @@ impl Desktop {
                 }
             }
         }
-        if self.autosave.due.is_some() {
+        #[cfg(windows)]
+        let preparing=self.display_save.is_some();
+        #[cfg(not(windows))]
+        let preparing=false;
+        if preparing || self.autosave.due.is_some() {
             ui.weak("Saving…");
         } else if !self.autosave.error.is_empty() {
             ui.colored_label(colors(ui).amber, "Changes not saved").on_hover_text(&self.autosave.error);
@@ -4778,6 +4820,8 @@ impl Drop for Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.poll_display_save(ctx);
         #[cfg(windows)]
         self.service_control(ctx);
         #[cfg(windows)]
