@@ -180,7 +180,7 @@ fn paired_transport_fixture() {
     app.input_demo = false;
     if std::env::var_os("PRESSENSE_TEST_OLED_FULL").is_some() {
         app.oled.settings.apps = (0..32).map(|i| crate::oled::Rule {
-            exe: format!("private{i}.exe"), foreground: true, pause: true,
+            exe: format!("private{i}.exe"), foreground: true, action:crate::oled::Action::Off,overrides:Default::default(),
         }).collect();
     }
     let log = root.path().join("sink");

@@ -1,6 +1,53 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Follow,
+    ForceOn,
+    ForceOff,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Inherit,
+    On,
+    Off,
+    Only,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sources {
+    pub pointer: bool,
+    pub focus: bool,
+    pub input: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Method {
+    Blackout,
+    Minimum,
+    Dim(u8),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Overrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<Sources>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<Method>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OledChange {
@@ -27,6 +74,25 @@ pub enum OledChange {
         foreground: bool,
         pause: bool,
     },
+    Policy {
+        enabled: bool,
+        mode: Mode,
+    },
+    App {
+        exe: String,
+        foreground: bool,
+        action: Action,
+    },
+    AppMode {
+        target: String,
+        foreground: bool,
+        action: Action,
+    },
+    Override {
+        target: String,
+        screen: String,
+        settings: Overrides,
+    },
     RemoveRule {
         target: String,
     },
@@ -38,13 +104,18 @@ impl OledChange {
     pub fn valid_shape(&self) -> bool {
         use OledChange::*;
         match self {
-            Screen { target, .. }
+            Policy { .. } => true,
+            Override { target, screen, .. } => [target, screen]
+                .iter()
+                .all(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())),
+            AppMode { target, .. }
+            | Screen { target, .. }
             | RemoveScreen { target }
             | UpdateRule { target, .. }
             | RemoveRule { target } => {
                 target.len() == 32 && target.bytes().all(|b| b.is_ascii_hexdigit())
             }
-            Rule { exe, .. } => {
+            App { exe, .. } | Rule { exe, .. } => {
                 exe.len() <= 255
                     && exe.len() > 4
                     && exe.trim() == exe
@@ -65,6 +136,13 @@ impl OledChange {
         let target = json!({"type":"string","pattern":"^[0-9a-fA-F]{32}$"});
         let flag = json!({"type":"boolean"});
         let rule = json!({"foreground":flag,"pause":flag});
+        let action = json!({"type":"string","enum":["inherit","on","off","only"]});
+        let exe = json!({"type":"string","minLength":5,"maxLength":255,"pattern":r"^[A-Za-z0-9 ._()+-]+\.[Ee][Xx][Ee]$"});
+        let settings = json!({"type":"object","additionalProperties":false,"properties":{
+            "enabled":flag,"seconds":{"type":"integer","minimum":1,"maximum":86400},
+            "activity":{"type":"object","additionalProperties":false,"required":["pointer","focus","input"],"properties":{"pointer":flag,"focus":flag,"input":flag}},
+            "method":{"oneOf":[{"enum":["blackout","minimum"]},{"type":"object","required":["dim"],"additionalProperties":false,"properties":{"dim":{"type":"integer","minimum":1,"maximum":99}}}]}
+        }});
         let mut variants = vec![];
         for (op, mut fields) in [
             (
@@ -79,6 +157,19 @@ impl OledChange {
                 json!({"exe":{"type":"string","minLength":5,"maxLength":255,"pattern":r"^[A-Za-z0-9 ._()+-]+\.[Ee][Xx][Ee]$"}}),
             ),
             ("update_rule", json!({"target":target})),
+            (
+                "policy",
+                json!({"enabled":flag,"mode":{"type":"string","enum":["follow","force_on","force_off"]}}),
+            ),
+            ("app", json!({"exe":exe,"action":action,"foreground":flag})),
+            (
+                "app_mode",
+                json!({"target":target,"action":action,"foreground":flag}),
+            ),
+            (
+                "override",
+                json!({"target":target,"screen":target,"settings":settings}),
+            ),
             ("remove_rule", json!({"target":target})),
             (
                 "shortcut",

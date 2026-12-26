@@ -201,7 +201,7 @@ fn usage(scope: &[String]) -> Result<(), Fault> {
             Release => " --lease ID",
             ConfigDiff | ConfigPlan | ConfigApply => " --absence-ms 1000..3600000",
             AlertPlan | AlertApply => " --lead-seconds 1..3600",
-            OledEdit => " --change JSON (screen, remove_screen, rule, update_rule, remove_rule or shortcut; see oled options and oled.md)",
+            OledEdit => " --change JSON (screen, remove_screen, rule, update_rule, remove_rule, policy, app, app_mode, override or shortcut; see oled options and oled.md)",
             InputPlan | Scan | Switch | Cycle => " --slot 1..6",
             ConfigRollback => " --revision NUMBER",
             Decision => " --request ID",
