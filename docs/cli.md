@@ -16,7 +16,7 @@ Doctor reports the desktop and helper files separately from `firmware_setup`. A 
 
 ## Windows monitor controls
 
-Open the matching desktop normally as a regular user in the same unlocked local console session. Use one desktop per extracted folder. Demo, replay and custom helper sessions do not provide control. Start monitoring in Overview. A status query never starts it.
+Open the matching desktop normally as a regular user in the same unlocked local console session. Use one desktop per extracted folder. Demo, replay and custom helper sessions do not provide control. Start monitoring in Overview. A status query never starts it. A single detected port is a temporary suggestion. Reviewing an OLED change does not save the port. If the detected port changes during review, request the action again.
 
 ```powershell
 .\pressensectl.exe monitor status --json

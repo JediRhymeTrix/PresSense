@@ -1054,13 +1054,26 @@ impl Desktop {
             return;
         }
         match native::discover(&self.paths.agent) {
-            Ok(ports) => {
-                if self.live.is_none() && self.prefs.port.is_empty() && ports.len() == 1 {
-                    self.prefs.port = ports[0].clone();
-                }
-                self.ports = ports;
+            Ok(ports) => self.ports = ports,
+            Err(error) => {
+                self.ports.clear();
+                self.notice = error;
             }
-            Err(error) => self.notice = error,
+        }
+    }
+
+    // Discovery is a suggestion, never a preferences edit. Keep a running
+    // session bound to its launch route even if the device list changes.
+    fn radar_port(&self) -> &str {
+        if !self.prefs.port.is_empty() || self.input_demo {
+            return &self.prefs.port;
+        }
+        if let Some(live) = &self.live {
+            return &live.launch_route().port;
+        }
+        match self.ports.as_slice() {
+            [only] => only,
+            _ => "",
         }
     }
 
@@ -1254,7 +1267,7 @@ impl Desktop {
     }
 
     fn can_start_from_menu(&self) -> bool {
-        !self.wizard.open && !self.prefs.port.is_empty() && platform::live_supported() && !self.input_demo
+        !self.wizard.open && !self.radar_port().is_empty() && platform::live_supported() && !self.input_demo
     }
 
     fn refresh_tray_inputs(&mut self) {
@@ -1680,7 +1693,7 @@ impl Desktop {
             if !platform::live_supported() {
                 return Err("Live monitoring on Linux requires KDE Plasma on Wayland.".into());
             }
-            if self.prefs.port.is_empty() {
+            if self.radar_port().is_empty() {
                 return Err("Select a USB serial data port in Devices first.".into());
             }
             let active = if self.paths.profile.is_file() { Profile(local_profile(&self.paths.profile)?) } else { self.profile.clone() };
@@ -1701,11 +1714,13 @@ impl Desktop {
             let actual = Profile(local_profile(&self.paths.profile)?);
             let stale = Duration::from_millis(actual.number("stale_ms").clamp(200, 10000));
             self.save_preferences()?;
+            let mut launch = self.prefs.clone();
+            launch.port = self.radar_port().to_owned();
             Live::start(
                 &self.paths,
-                &self.prefs,
+                &launch,
                 stale,
-                actual.display_policy(&self.prefs, cfg!(windows)),
+                actual.display_policy(&launch, cfg!(windows)),
                 ctx,
             )
     }
@@ -1958,7 +1973,14 @@ impl Desktop {
                         }
                     }
                 }
-                if restart && !self.closing && self.live.take().is_some() {
+                if restart && !self.closing && self.live.is_some() {
+                    let previous = self.radar_port().to_owned();
+                    self.live.take();
+                    if self.radar_port() != previous {
+                        self.notice = "Settings saved. Monitoring stopped because the detected bridge changed. Choose a port in Devices.".into();
+                        self.refresh_tray();
+                        return;
+                    }
                     self.start(ctx);
                     if self.live.is_none() {
                         return;
@@ -2126,7 +2148,12 @@ impl Desktop {
         let demo = self.replay.is_some();
         let detail = detail.filter(|_| view && (demo || !self.prefs.paused));
         let calibration = calibration.filter(|_| show_native_calibration(view, demo, self.live.is_some(), self.prefs.paused));
-        let selected = format!("Selected radar port · {}", self.prefs.port);
+        let port = self.radar_port();
+        let selected = if self.prefs.port.is_empty() {
+            format!("Detected radar port · {port}")
+        } else {
+            format!("Selected radar port · {port}")
+        };
         let paused = self.prefs.paused && self.live.is_some();
         let hidden = !view && !paused && (self.live.is_some() || demo);
         let (title, reason, next) = match (link, reading.map(|r| r.presence)) {
@@ -2152,10 +2179,10 @@ impl Desktop {
                  "Check the bridge, USB data cable and port in Devices if reports do not arrive."),
             _ if self.prefs.port == "auto" =>
                 ("Monitoring off", "Automatic bridge selection.", "Choose a specific port in Devices to validate it."),
-            _ if !self.prefs.port.is_empty() =>
-                ("Monitoring off", selected.as_str(), if !self.ports.contains(&self.prefs.port) {
+            _ if !port.is_empty() =>
+                ("Monitoring off", selected.as_str(), if !self.ports.iter().any(|p|p==port) {
                     "Port not listed. Refresh Devices and check USB."
-                } else if self.wizard.source(&self.prefs.port).verified.is_some() {
+                } else if self.wizard.source(self.radar_port()).verified.is_some() {
                     "Last setup check passed this session. Start monitoring when ready."
                 } else {
                     "Unchecked this session. Use Validate bridge & radar in Devices."
@@ -2245,7 +2272,7 @@ impl Desktop {
                         if action(ui, &label) { self.toggle_presence(ctx); }
                     } else if demo {
                         if ui.button("Stop demo").clicked() { self.restore(); }
-                    } else if self.prefs.port.is_empty() {
+                    } else if self.radar_port().is_empty() {
                         if action(ui, "Set up radar") { self.navigate(Page::Devices); }
                     } else if !self.input_demo && platform::live_supported() && action(ui, &self.shortcut_label("Start monitoring", "pause")) {
                         self.toggle_presence(ctx);
@@ -2335,7 +2362,7 @@ impl Desktop {
     }
 
     fn saved_learned_readout(&self, now: Instant) -> crate::saved_posture_preview::SavedReadout {
-        let source = self.wizard.source(&self.prefs.port);
+        let source = self.wizard.source(self.radar_port());
         self.tuning.saved_posture_readout(now, &source,
             self.input_demo || self.sim_preview.is_some() || self.replay.is_some(),
             self.tuning.based_on(self.profile_source.as_deref()))
@@ -2385,7 +2412,7 @@ impl Desktop {
                     muted(ui, &format!("Engineering sample · {} ms ago", age.as_millis()));
                 }
                 if self.tuning.setup.candidate_in_draft {
-                    let accepted = self.tuning.draft.as_ref().is_some_and(|draft| self.tuning.validation.approves(draft, &self.wizard.source(&self.prefs.port)));
+                    let accepted = self.tuning.draft.as_ref().is_some_and(|draft| self.tuning.validation.approves(draft, &self.wizard.source(self.radar_port())));
                     muted(ui, if accepted { "Fitted draft · verification accepted" } else { "Fitted draft loaded · Apply locked" });
                 }
             });
@@ -2435,7 +2462,7 @@ impl Desktop {
         };
         let Some(draft) = self.tuning.draft.as_ref() else { return; };
         let reference_title = if self.tuning.saved_learned() { "Legacy reference" } else { "Saved" };
-        let source = self.wizard.source(&self.prefs.port);
+        let source = self.wizard.source(self.radar_port());
         let expected_agent = self.executable.with_file_name(format!("pressense{}", std::env::consts::EXE_SUFFIX));
         let packaged = !self.input_demo && expected_agent.canonicalize().ok().is_some_and(|expected|
             self.paths.agent.canonicalize().ok() == Some(expected));
@@ -2685,7 +2712,7 @@ impl Desktop {
                 let expected_agent = self.executable.with_file_name(format!("pressense{}", std::env::consts::EXE_SUFFIX));
                 let packaged = expected_agent.canonicalize().ok().is_some_and(|expected|
                     self.paths.agent.canonicalize().ok() == Some(expected));
-                let explicit = self.wizard.source(&self.prefs.port).concrete();
+                let explicit = self.wizard.source(self.radar_port()).concrete();
                 if !explicit { muted(ui, "Select a specific radar port in Devices to verify this draft."); }
                 let budget_error = self.tuning.draft.as_ref().and_then(crate::validation::freeze_budget_error);
                 if let Some(error) = &budget_error { muted(ui, error); }
@@ -2695,7 +2722,7 @@ impl Desktop {
                 if ui.add_enabled(can_start, egui::Button::new("Freeze draft & start seated")).clicked() && self.tuning.ready_to_freeze() {
                     if let Some(draft) = self.tuning.draft.clone() {
                         self.tuning.stop();
-                        if let Err(error) = self.tuning.validation.start(&self.paths.agent, self.wizard.source(&self.prefs.port), draft) {
+                        if let Err(error) = self.tuning.validation.start(&self.paths.agent, self.wizard.source(self.radar_port()), draft) {
                             self.tuning.validation.message = error;
                         }
                     }
@@ -2743,7 +2770,7 @@ impl Desktop {
         } else { None };
         let quiet = quiet_blocker.is_none();
         let route = native::LearnedDisplayRoute::from_preferences(&self.prefs);
-        let source = self.wizard.source(&self.prefs.port);
+        let source = self.wizard.source(self.radar_port());
         let eligible = self.tuning.draft.as_ref().is_some_and(|draft|
             self.tuning.validation.can_confirm_learned(draft, &source));
         let route_issue = self.learned_route_issue(&source.port);
@@ -2874,7 +2901,7 @@ impl Desktop {
                 else if !platform::live_supported() { Some("Live radar preview is unavailable in this desktop session.") }
                 else if self.tuning.validation.active() { Some("Finish or cancel independent verification before reconnecting preview.") }
                 else if self.wizard.open { Some("Close the setup wizard in Devices before opening preview.") }
-                else if self.prefs.port.is_empty() { Some("Select your radar bridge in Devices.") }
+                else if self.radar_port().is_empty() { Some("Select your radar bridge in Devices.") }
                 else if self.live.is_some() { Some("Stop monitoring to release the radar port.") }
                 else if self.camera_task.is_some() { Some("Wait for the camera check to finish.") }
                 else if !ctx.input(|i| i.viewport().focused.unwrap_or(i.focused)) { Some("Focus this window to start capture.") }
@@ -2890,7 +2917,7 @@ impl Desktop {
                         ctx.request_repaint();
                     }
                 } else {
-                    let source = self.wizard.source(&self.prefs.port);
+                    let source = self.wizard.source(self.radar_port());
                     let verified_capture = cfg!(windows) && source.concrete() && source.verified.is_some();
                     let label = if verified_capture { "Connect verified preview" } else { "Connect preview" };
                     let ready = blocker.is_none() && !self.tuning.has_live();
@@ -2899,16 +2926,16 @@ impl Desktop {
                         let result = if verified_capture {
                             self.tuning.start_verified(&self.paths, &source, ctx)
                         } else {
-                            self.tuning.start(&self.paths, &self.prefs.port, ctx)
+                            self.tuning.start(&self.paths, &source.port, ctx)
                         };
                         self.notice = result.err().unwrap_or_default();
                     }
                     if verified_capture && ui.add_enabled(ready && !self.tuning.has_live(), egui::Button::new("Connect legacy preview")).clicked() {
                         self.replay = None;
-                        self.notice = self.tuning.start(&self.paths, &self.prefs.port, ctx).err().unwrap_or_default();
+                        self.notice = self.tuning.start(&self.paths, &source.port, ctx).err().unwrap_or_default();
                     }
                 }
-                if self.wizard.open || self.prefs.port.is_empty() {
+                if self.wizard.open || self.radar_port().is_empty() {
                     if ui.button("Open Devices").clicked() { self.navigate(Page::Devices); }
                 }
                 if self.live.is_some() && ui.button("Stop monitoring").clicked() { self.restore(); }
@@ -3027,7 +3054,7 @@ impl Desktop {
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                let verified = self.tuning.draft.as_ref().is_some_and(|draft| self.tuning.validation.approves(draft, &self.wizard.source(&self.prefs.port)));
+                let verified = self.tuning.draft.as_ref().is_some_and(|draft| self.tuning.validation.approves(draft, &self.wizard.source(self.radar_port())));
                 if self.input_demo { muted(ui, "Practice only · Apply requires fresh independent radar verification."); } else if self.tuning.setup.candidate_in_draft && !verified {
                     muted(ui, "Apply is locked until you accept fresh verification for this draft.");
                 }
@@ -3038,7 +3065,7 @@ impl Desktop {
                     let old = self.tuning.baseline.clone();
                     let edit = self.tuning.draft.clone();
                     let current = self.tuning.based_on(self.profile_source.as_deref());
-                    self.notice = match self.tuning.apply(&self.paths, &self.wizard.source(&self.prefs.port)) {
+                    self.notice = match self.tuning.apply(&self.paths, &self.wizard.source(self.radar_port())) {
                         Ok(committed) => {
                             if current { self.profile_source = Some(committed); }
                             if let Some(edit) = edit {
@@ -3304,7 +3331,9 @@ impl Desktop {
         card(ui, |ui| {
             ui.strong("Radar bridge");
             ui.horizontal_wrapped(|ui| {
-                let label = if self.prefs.port == "auto" {
+                let label = if self.prefs.port.is_empty() && !self.radar_port().is_empty() {
+                    format!("Detected · {}", port_label(self.radar_port(), 0))
+                } else if self.prefs.port == "auto" {
                     "Follow one Espressif bridge".into()
                 } else {
                     self.ports
@@ -3871,6 +3900,9 @@ impl Desktop {
                 muted(ui, "Select every active display for OS sleep and wake. An unselected or ambiguous output uses OS idle.");
             }
             let explicit_port = !self.prefs.port.is_empty() && self.prefs.port != "auto";
+            if away && !explicit_port && !self.radar_port().is_empty() {
+                muted(ui, "Choose a specific port in Devices before confirming USB wake.");
+            }
             let mut verified =
                 explicit_port && self.profile.value("wake_route_port") == self.prefs.port;
             if ui
@@ -4828,7 +4860,7 @@ impl eframe::App for Desktop {
         }
         self.wizard.advance();
         if !self.input_demo && self.tuning.validation.frozen.is_some() {
-            self.tuning.validation.check_source(&self.wizard.source(&self.prefs.port));
+            self.tuning.validation.check_source(&self.wizard.source(self.radar_port()));
         }
         let close = ctx.input(|input| input.viewport().close_requested());
         #[cfg(all(windows, debug_assertions))]
@@ -4959,7 +4991,7 @@ impl eframe::App for Desktop {
             }
             if let Some(due) = self.sim_preview { ctx.request_repaint_after(due.saturating_duration_since(now)); }
         }
-        let source = self.wizard.source(&self.prefs.port);
+        let source = self.wizard.source(self.radar_port());
         if let Err(error) = self.tuning.poll(ctx, now, &source) { self.notice = error.into(); }
         let observation = if view.active() {
             if let Some(replay) = &mut self.replay {

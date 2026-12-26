@@ -50,6 +50,7 @@ struct Snapshot {
     oled: crate::oled::Settings,
     profile: Option<String>,
     prefs: Preferences,
+    radar_port: String,
     epoch: u64,
     monitoring: MonitoringMenu,
     cameras: Vec<(String, String)>,
@@ -92,6 +93,7 @@ impl Desktop {
             oled: self.oled.settings.clone(),
             profile: self.profile_source.clone(),
             prefs: self.saved_prefs.clone(),
+            radar_port: self.radar_port().to_owned(),
             epoch: self.input_epoch,
             monitoring: self.monitoring_menu(),
             cameras: self.cameras.clone(),
@@ -196,11 +198,11 @@ impl Desktop {
             (Start, None)
                 if self.live.is_none()
                     && self.can_start_from_menu()
-                    && self.prefs.port != "auto" =>
+                    && self.radar_port() != "auto" =>
             {
                 format!(
                     "Start monitoring on {}? Saved camera, lock and display actions may run.",
-                    self.prefs.port
+                    self.radar_port()
                 )
             }
             (Stop, None) if self.live.is_some() => {
@@ -620,6 +622,52 @@ mod tests {
         request.edit = Some(Edit::AbsenceMs(ms));
         request
     }
+    #[test]
+    fn one_port_suggestion_does_not_dirty_or_persist_during_oled_review() {
+        let dir=tempfile::tempdir().unwrap();
+        let ctx=egui::Context::default();
+        let agent=std::env::var_os("PRESSENSE_TEST_AGENT");
+        let paths=native::Paths::new(agent.clone().unwrap_or_default().into(),dir.path().to_owned(),true);
+        let mut app=Desktop::new_inner(&ctx,paths.clone(),"unused".into(),false,false,false);
+        app.ports=vec!["COM42".into()];
+        assert_eq!(app.radar_port(),"COM42");
+        assert!(app.prefs.port.is_empty() && app.saved_prefs.port.is_empty());
+        assert!(!app.settings_changed() && app.autosave.due.is_none());
+        let mut request=Request::new(Command::OledEdit);
+        request.edit=Some(Edit::Oled(crate::control::OledChange::Rule{
+            exe:"player.exe".into(),foreground:true,pause:true,
+        }));
+        app.prefs.port="COM42".into();
+        assert_eq!(app.propose(request.clone(),&ctx),Err(Fault::Conflict));
+        app.prefs.port.clear();
+        app.prefs.tray=!app.prefs.tray;
+        assert_eq!(app.propose(request.clone(),&ctx),Err(Fault::Conflict));
+        app.prefs.tray=app.saved_prefs.tray;
+        assert_eq!(app.propose(request.clone(),&ctx).unwrap()["state"],"pending");
+        let mut denied=app.review.take().unwrap();
+        denied.state="declined";
+        assert!(app.commit_review(&denied,&ctx).is_err());
+        assert!(!paths.root.join("oled.json").exists() && !paths.prefs.exists() && !paths.profile.exists());
+        assert_eq!(app.propose(request.clone(),&ctx).unwrap()["state"],"pending");
+        let stale=app.review.take().unwrap();
+        app.ports.push("COM43".into());
+        assert!(app.radar_port().is_empty());
+        assert!(app.commit_review(&stale,&ctx).is_err());
+        app.ports.pop();
+        if agent.is_none() { return; } // Commit requires the paired helper digest.
+        app.propose(request,&ctx).unwrap();
+        let approved=app.review.take().unwrap();
+        assert_eq!(app.commit_review(&approved,&ctx),Ok("saved"));
+        assert_eq!(app.oled.settings.apps.len(),1);
+        assert!(paths.root.join("oled.json").exists());
+        assert!(!paths.prefs.exists() && !paths.profile.exists());
+        app.prefs.port="COM42".into();
+        app.save_preferences().unwrap();
+        app.ports=vec!["COM43".into()];
+        assert_eq!(app.radar_port(),"COM42");
+        assert_eq!(super::super::local_preferences(&paths.prefs).unwrap().port,"COM42");
+    }
+
     #[test]
     fn oled_capacity_hides_names_and_preserves_targeted_review() {
         use crate::control::OledChange;
