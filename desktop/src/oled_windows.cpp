@@ -4,6 +4,7 @@
 #include <physicalmonitorenumerationapi.h>
 #include <tlhelp32.h>
 #include <array>
+#include <dwmapi.h>
 #include <cwchar>
 
 extern "C" bool ps_local_session();
@@ -102,14 +103,17 @@ extern "C" bool ps_oled_read(const char* id, const Route* target, Level* result)
     return current(id, target) && level(h, *result);
 }
 
-extern "C" bool ps_oled_change(const char* id, const Route* expected, Level before, DWORD value) {
+extern "C" bool ps_oled_change(const char* id, const Route* expected, Level before, DWORD value, ULONGLONG until,
+                               bool (*allowed)(const void*), const void* context) {
     if (!expected->sdr || value < before.low || value > before.high || !current(id, expected)) return false;
     Physical physical;
     auto h = physical.open(expected->monitor);
     Level now{};
     if (!current(id, expected) || !level(h, now) || now.low != before.low ||
         now.high != before.high || now.value != before.value) return false;
-    return current(id, expected) && SetMonitorBrightness(h, value) &&
+    // A slow read must not initiate a late write after the owner has timed out.
+    return current(id, expected) && allowed(context) && GetTickCount64() < until &&
+           SetMonitorBrightness(h, value) &&
            current(id, expected) && level(h, now) && now.value == value;
 }
 
@@ -118,25 +122,29 @@ extern "C" bool ps_oled_raise(HWND window) {
            (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
 }
 
-extern "C" HWND ps_oled_cover(const char* id, const Route* route, BYTE opacity) {
+extern "C" HWND ps_oled_cover(const Route* route, BYTE opacity) {
     const DWORD style = pressense::oled_cover_style(route->sdr, opacity);
-    if (!style || !current(id, route)) return nullptr;
+    if (!style || !ps_oled_desktop()) return nullptr;
     static const ATOM atom = cover_class();
     if (!atom) return nullptr;
-    const auto r = route->rect;
     HWND window = CreateWindowExW(style,
         reinterpret_cast<LPCWSTR>(static_cast<ULONG_PTR>(atom)), L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!window) return nullptr;
-    if (!SetLayeredWindowAttributes(window, 0, opacity, LWA_ALPHA) ||
-        !current(id, route) ||
-        !SetWindowPos(window, HWND_TOPMOST, r.left, r.top, r.right-r.left, r.bottom-r.top,
-                      SWP_NOACTIVATE | SWP_SHOWWINDOW) ||
-        !ps_oled_raise(window)) {
+    if (!SetLayeredWindowAttributes(window, 0, opacity, LWA_ALPHA)) {
         DestroyWindow(window);
         return nullptr;
     }
-    UpdateWindow(window);
     return window;
+}
+
+// The owner revalidates the target on the driver thread before showing it.
+extern "C" bool ps_oled_show(HWND window, const Route* route) {
+    const auto r = route->rect;
+    if (display_changed || !ps_oled_desktop() ||
+        !SetWindowPos(window, HWND_TOPMOST, r.left, r.top, r.right-r.left, r.bottom-r.top,
+                      SWP_NOACTIVATE | SWP_SHOWWINDOW) || !ps_oled_raise(window)) return false;
+    UpdateWindow(window);
+    return true;
 }
 
 extern "C" void ps_oled_close(HWND window) { if(window) DestroyWindow(window); }
@@ -191,5 +199,7 @@ extern "C" bool ps_oled_sample(POINT* cursor, RECT* focus, DWORD* tick, bool nee
     *tick=input.dwTime;
     if(!need_focus)return true;
     auto hwnd=GetForegroundWindow();
-    return hwnd && !IsIconic(hwnd) && GetWindowRect(hwnd,focus) && !IsRectEmpty(focus);
+    return hwnd && !IsIconic(hwnd) && SUCCEEDED(DwmGetWindowAttribute(
+        hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, focus, sizeof(*focus))) &&
+        !IsRectEmpty(focus) && hwnd == GetForegroundWindow();
 }

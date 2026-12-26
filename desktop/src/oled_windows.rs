@@ -54,8 +54,17 @@ extern "C" {
     fn ps_oled_route(id: *const i8, out: *mut Route) -> bool;
     fn ps_oled_sample(cursor: *mut Point, focus: *mut Rect, tick: *mut u32, need: bool) -> bool;
     fn ps_oled_read(id: *const i8, route: *const Route, level: *mut Level) -> bool;
-    fn ps_oled_change(id: *const i8, route: *const Route, level: Level, value: u32) -> bool;
-    fn ps_oled_cover(id: *const i8, route: *const Route, opacity: u8) -> usize;
+    fn ps_oled_change(
+        id: *const i8,
+        route: *const Route,
+        level: Level,
+        value: u32,
+        until: u64,
+        allowed: unsafe extern "C" fn(*const std::ffi::c_void) -> bool,
+        context: *const std::ffi::c_void,
+    ) -> bool;
+    fn ps_oled_cover(route: *const Route, opacity: u8) -> usize;
+    fn ps_oled_show(window: usize, route: *const Route) -> bool;
     fn ps_oled_raise(window: usize) -> bool;
     fn ps_oled_close(window: usize);
     fn ps_oled_foreground(name: *mut u16) -> bool;
@@ -68,31 +77,135 @@ extern "C" {
 fn active() -> bool {
     !cfg!(test) && unsafe { ps_oled_desktop() }
 }
+// Driver calls can outlive their caller. Never park the thread that owns a cover
+// in a topology or brightness API. A single worker retains the read gate until
+// the native call actually finishes. Requests that expired in the queue are inert.
+fn driver<T: Send + 'static>(read: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
+    type Job = Box<dyn FnOnce() + Send>;
+    static JOBS: std::sync::OnceLock<mpsc::SyncSender<Job>> = std::sync::OnceLock::new();
+    let queue = JOBS.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Job>(1);
+        std::thread::spawn(move || {
+            for job in rx {
+                job();
+            }
+        });
+        tx
+    });
+    // Only one call may be outstanding, including across a worker restart.
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering;
+    struct Reservation;
+    impl Drop for Reservation {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::Release);
+        }
+    }
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let permit = Reservation;
+    let until = Instant::now() + Duration::from_millis(500);
+    let (tx, rx) = mpsc::sync_channel(1);
+    queue
+        .try_send(Box::new(move || {
+            let result = {
+                let _permit = permit;
+                let Ok(_gate) = crate::owner::DISPLAY_READ.try_lock() else {
+                    return;
+                };
+                if Instant::now() >= until {
+                    return;
+                }
+                read()
+            };
+            let _ = tx.send(result);
+        }))
+        .ok()?;
+    rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+        .ok()
+        .flatten()
+}
+
 fn route(id: &str) -> Option<Route> {
     let id = CString::new(id).ok()?;
-    let mut r = Route::default();
-    (active() && unsafe { ps_oled_route(id.as_ptr(), &mut r) }).then_some(r)
+    driver(move || {
+        let mut r = Route::default();
+        (active() && unsafe { ps_oled_route(id.as_ptr(), &mut r) }).then_some(r)
+    })
 }
 fn sample(need: bool) -> Option<Sample> {
     let mut s = Sample::default();
     (active() && unsafe { ps_oled_sample(&mut s.pointer, &mut s.focus, &mut s.tick, need) })
         .then_some(s)
 }
-fn cover(id: &str, r: &Route, opacity: u8) -> usize {
-    std::ffi::CString::new(id).map_or(0, |id| unsafe { ps_oled_cover(id.as_ptr(), r, opacity) })
+fn cover(id: &str, r: &Route, opacity: u8, permit: &Permit) -> usize {
+    if route(id).as_ref() != Some(r) {
+        return 0;
+    }
+    let window = unsafe { ps_oled_cover(r, opacity) };
+    if window != 0
+        && (route(id).as_ref() != Some(r) || !permit.fresh() || !unsafe { ps_oled_show(window, r) })
+    {
+        unsafe { ps_oled_close(window) };
+        return 0;
+    }
+    window
 }
-fn read(id: &str, r: &Route) -> Option<Level> {
-    let id = std::ffi::CString::new(id).ok()?;
-    let mut l = Level {
-        low: 0,
-        value: 0,
-        high: 0,
+fn read(claim: &Arc<Claim>, id: &str, r: &Route) -> Option<Level> {
+    let id = CString::new(id).ok()?;
+    let r = *r;
+    let owner = claim.clone();
+    driver(move || {
+        let _owner = owner;
+        let mut l = Level {
+            low: 0,
+            value: 0,
+            high: 0,
+        };
+        (active() && unsafe { ps_oled_read(id.as_ptr(), &r, &mut l) }).then_some(l)
+    })
+}
+fn write(
+    claim: &Arc<Claim>,
+    id: &str,
+    r: &Route,
+    expected: Level,
+    value: u32,
+    permit: Option<Permit>,
+) -> bool {
+    // Invoked synchronously on the driver worker immediately before the physical write.
+    unsafe extern "C" fn allowed(data: *const std::ffi::c_void) -> bool {
+        let permit = unsafe { &*data.cast::<Option<Permit>>() };
+        permit.as_ref().is_none_or(Permit::fresh)
+    }
+    let Ok(id) = CString::new(id) else {
+        return false;
     };
-    (active() && unsafe { ps_oled_read(id.as_ptr(), r, &mut l) }).then_some(l)
-}
-fn write(id: &str, r: &Route, expected: Level, value: u32) -> bool {
-    CString::new(id)
-        .is_ok_and(|id| active() && unsafe { ps_oled_change(id.as_ptr(), r, expected, value) })
+    let r = *r;
+    extern "system" {
+        fn GetTickCount64() -> u64;
+    }
+    let until = unsafe { GetTickCount64() }.saturating_add(400);
+    let owner = claim.clone();
+    driver(move || {
+        let _owner = owner;
+        Some(
+            active()
+                && unsafe {
+                    ps_oled_change(
+                        id.as_ptr(),
+                        &r,
+                        expected,
+                        value,
+                        until,
+                        allowed,
+                        std::ptr::addr_of!(permit).cast(),
+                    )
+                },
+        )
+    })
+    .unwrap_or(false)
 }
 fn foreground() -> Option<String> {
     let mut name = [0u16; 260];
@@ -153,14 +266,21 @@ impl Recovery {
         serde_json::to_vec(&self.held)
             .is_ok_and(|data| native::save_file(&self.path, &data).is_ok())
     }
-    fn dim(&mut self, id: &str, r: &Route, percent: u8) -> bool {
+    fn dim(
+        &mut self,
+        claim: &Arc<Claim>,
+        id: &str,
+        r: &Route,
+        percent: u8,
+        permit: &Permit,
+    ) -> bool {
         if self.held.contains_key(id) || self.held.len() >= 16 {
             return false;
         }
         if !r.sdr {
             return false;
         }
-        let Some(before) = read(id, r) else {
+        let Some(before) = read(claim, id, r) else {
             return false;
         };
         let Some(next) = Held::new(before, percent) else {
@@ -171,9 +291,10 @@ impl Recovery {
             self.held.remove(id);
             return false;
         }
-        write(id, r, before, next.target)
+        write(claim, id, r, before, next.target, Some(permit.clone()))
     }
-    fn restore(&mut self, id: &str) {
+    fn restore(&mut self, claim: Option<&Arc<Claim>>, id: &str) {
+        let Some(claim) = claim else { return };
         let Some(&held) = self.held.get(id) else {
             return;
         };
@@ -181,10 +302,12 @@ impl Recovery {
         if !r.sdr {
             return;
         }
-        let Some(current) = read(id, &r) else { return };
+        let Some(current) = read(claim, id, &r) else {
+            return;
+        };
         match held.restore(current) {
             Restore::Hold => return,
-            Restore::Set(value) if !write(id, &r, current, value) => return,
+            Restore::Set(value) if !write(claim, id, &r, current, value, None) => return,
             _ => {}
         }
         self.held.remove(id);
@@ -201,6 +324,7 @@ struct Status {
     unavailable: usize,
     pending: usize,
     pause_reason: Option<&'static str>,
+    paused_by: Option<usize>,
     recent: Option<String>,
 }
 struct Applied {
@@ -210,6 +334,9 @@ struct Applied {
     failed: bool,
 }
 impl Applied {
+    fn retry_due(&self, now: u64) -> bool {
+        self.failed && self.cover.is_none() && now >= self.next_raise
+    }
     // Windows can reorder visible covers. Follow OLED Sleeper's one-second cadence
     // only while the existing idle and session checks still want this cover.
     fn maintain(&mut self, now: u64, raise: impl FnOnce(usize) -> bool) {
@@ -222,16 +349,72 @@ impl Applied {
     }
 }
 
+#[derive(Clone)]
+struct Permit {
+    policy: Option<Arc<Settings>>,
+    hits: u32,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+    screen: Screen,
+    route: Route,
+    tick: u32,
+}
+impl Permit {
+    fn valid(&self, current: Option<Sample>) -> bool {
+        current.is_some_and(|v| {
+            !self
+                .route
+                .rect
+                .activity(&v)
+                .matches(&self.screen, v.tick != self.tick)
+        }) && !self.stopped.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn matches_policy(&self, front: Option<&str>, running: Option<&BTreeSet<String>>) -> bool {
+        self.policy.as_ref().is_none_or(|p| {
+            p.matches(front, running).is_ok_and(|bits| bits == self.hits ||
+                p.effective(bits).screens.iter().any(|s| s == &self.screen))
+        })
+    }
+    fn fresh(&self) -> bool {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) { return false; }
+        if let Some(policy) = &self.policy {
+            let running = policy.apps.iter().any(|r| !r.foreground).then(apps).flatten();
+            let front = policy.apps.iter().any(|r| r.foreground).then(foreground).flatten();
+            if !self.matches_policy(front.as_deref(), running.as_ref()) { return false; }
+        }
+        self.valid(sample(self.screen.focus))
+    }
+}
+
 struct Engine {
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+    verified_at: u64,
     running: Option<BTreeSet<String>>,
     next_apps: u64,
     idle: Idle,
     routes: BTreeMap<String, Route>,
     applied: BTreeMap<String, Applied>,
     recovery: Recovery,
-    claim: Option<Claim>,
+    claim: Option<Arc<Claim>>,
 }
 impl Engine {
+    fn invalidate(&mut self, id: &str) {
+        self.routes.remove(id);
+        self.idle.last.remove(id);
+        self.applied.remove(id);
+        self.recovery.restore(self.claim.as_ref(), id);
+    }
+    fn replace_routes(&mut self, routes: BTreeMap<String, Route>) {
+        if routes != self.routes {
+            for (id, old) in &self.routes {
+                if routes.get(id) != Some(old) {
+                    self.idle.last.remove(id);
+                    self.applied.remove(id);
+                    self.recovery.restore(self.claim.as_ref(), id);
+                }
+            }
+            self.routes = routes;
+        }
+    }
     fn clear(&mut self) {
         self.idle = Idle::default();
         self.routes.clear();
@@ -239,7 +422,7 @@ impl Engine {
             .into_keys()
             .collect::<Vec<_>>();
         for id in ids {
-            self.recovery.restore(&id)
+            self.recovery.restore(self.claim.as_ref(), &id)
         }
         self.claim = None;
     }
@@ -254,32 +437,38 @@ impl Engine {
         if ids.is_empty() {
             return;
         }
-        let _claim = if self.claim.is_none() {
-            let Some(token) = Claim::take(false) else {
-                return;
-            };
-            Some(token)
-        } else {
-            None
+        let Some(claim) = self
+            .claim
+            .clone()
+            .or_else(|| Claim::take(false).map(Arc::new))
+        else {
+            return;
         };
         for id in ids {
-            self.recovery.restore(&id)
+            self.recovery.restore(Some(&claim), &id)
         }
     }
-    fn run(&mut self, settings: &Settings, now: u64, state: &mut Status, refresh: bool) {
+    fn run(
+        &mut self,
+        settings: &Settings,
+        now: u64,
+        state: &mut Status,
+        refresh: bool,
+        cache: &mut Option<(u32, Settings)>,
+    ) {
         if refresh {
             self.restore_pending()
         }
-        if !settings.enabled {
+        if !settings.armed() {
             return;
         }
-        let need = settings.screens.iter().any(|s| s.enabled && s.focus);
-        let Some(input) = sample(need) else {
+        let follow = settings.mode == Mode::Follow;
+        if !active() {
             self.clear();
             state.pause_reason = Some("Paused. Waiting for the local desktop.");
             return;
-        };
-        let active = if refresh || settings.apps.iter().any(|r| r.foreground) {
+        }
+        let active = if follow && (refresh || settings.apps.iter().any(|r| r.foreground)) {
             foreground()
         } else {
             None
@@ -287,20 +476,47 @@ impl Engine {
         if let Some(name) = active.as_deref().and_then(app_name) {
             state.recent = Some(name)
         }
-        if settings.apps.iter().any(|r| !r.foreground) && now >= self.next_apps {
+        if follow && settings.apps.iter().any(|r| !r.foreground) && now >= self.next_apps {
             self.running = apps().map(|mut names| {
                 names.retain(|n| settings.apps.iter().any(|r| r.exe == *n));
                 names
             });
             self.next_apps = now + 500;
         }
-        if let Some(reason) = settings.app_pause_reason(active.as_deref(), self.running.as_ref()) {
-            self.clear();
-            state.pause_reason = Some(reason);
-            return;
+        let hits = match settings.matches(active.as_deref(), self.running.as_ref()) {
+            Ok(bits) => bits,
+            Err(reason) => {
+                self.clear();
+                state.pause_reason = Some(reason.reason);
+                state.paused_by = reason.rule;
+                return;
+            }
+        };
+        let rules_changed = cache.as_ref().is_none_or(|(bits, _)| *bits != hits);
+        if rules_changed {
+            let next = settings.effective(hits);
+            if let Some((_, prev)) = cache.as_ref() {
+                self.idle.reset_changed(prev, &next);
+            }
+            *cache = Some((hits, next));
         }
-        let changed = refresh || (self.routes.is_empty() && self.idle.sample.is_none());
-        if changed {
+        let baseline = settings;
+        let settings = &cache.as_ref().unwrap().1;
+        let need = settings.screens.iter().any(|s| s.enabled && s.focus);
+        let Some(input) = sample(need) else {
+            self.clear();
+            state.pause_reason = Some("Paused. Waiting for the local desktop.");
+            return;
+        };
+        let changed =
+            rules_changed || refresh || (self.routes.is_empty() && self.idle.sample.is_none());
+        // A short concurrent discovery is not evidence that a display vanished.
+        // Allow one refresh interval of grace, then fail closed.
+        let busy = crate::owner::DISPLAY_READ.try_lock().is_err();
+        if changed && (!busy || rules_changed || now.saturating_sub(self.verified_at) >= 4000) {
+            if !busy {
+                self.verified_at = now;
+            }
             let routes: BTreeMap<_, _> = settings
                 .screens
                 .iter()
@@ -311,10 +527,7 @@ impl Engine {
                         .map(|r| (s.id.clone(), r))
                 })
                 .collect();
-            if routes != self.routes {
-                self.clear();
-                self.routes = routes;
-            }
+            self.replace_routes(routes);
         }
         state.unavailable =
             settings.screens.iter().filter(|s| s.enabled).count() - self.routes.len();
@@ -335,12 +548,12 @@ impl Engine {
             self.applied.remove(id);
         }
         for id in remove {
-            self.recovery.restore(&id);
+            self.recovery.restore(self.claim.as_ref(), &id);
         }
         if desired.is_empty() {
             self.claim = None
         } else if self.claim.is_none() {
-            self.claim = Claim::take(false);
+            self.claim = Claim::take(false).map(Arc::new);
             if self.claim.is_none() {
                 state.pause_reason = Some("Paused while another display action is active.");
                 self.idle = Idle::default();
@@ -348,23 +561,65 @@ impl Engine {
             }
         }
         for i in desired {
+            if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+                self.clear();
+                return;
+            }
             let s = &settings.screens[i];
-            if let Some(applied) = self.applied.get_mut(&s.id) {
-                applied.maintain(now, |window| unsafe { ps_oled_raise(window) });
+            let retry = self.applied.get(&s.id).is_some_and(|a| a.retry_due(now));
+            if self.applied.get(&s.id).is_some_and(|a| !retry && (a.cover.is_none() || now < a.next_raise)) {
                 continue;
             }
             let r = &self.routes[&s.id];
             if route(&s.id).as_ref() != Some(r) {
-                self.clear();
-                break;
+                self.invalidate(&s.id);
+                state.unavailable += 1;
+                continue;
             }
-            let fallback = s
-                .brightness
-                .is_some_and(|percent| !self.recovery.dim(&s.id, r, percent));
-            if sample(need).is_none_or(|current| current.tick != input.tick) {
-                self.recovery.restore(&s.id);
+            let permit = Permit {
+                policy: (follow && !baseline.apps.is_empty()).then(|| Arc::new(baseline.clone())),
+                hits,
+                stopped: self.stopped.clone(),
+                screen: s.clone(),
+                route: *r,
+                tick: input.tick,
+            };
+            let retry = if let Some(applied) = self.applied.get_mut(&s.id) {
+                if !retry {
+                    if permit.fresh() {
+                        applied.maintain(now, |window| unsafe { ps_oled_raise(window) });
+                    } else {
+                        self.applied.remove(&s.id);
+                        self.idle.last.insert(s.id.clone(), now);
+                        self.recovery.restore(self.claim.as_ref(), &s.id);
+                    }
+                    continue;
+                }
+                Some(applied.fallback)
+            } else {
+                None
+            };
+            let fallback = retry.unwrap_or_else(|| {
+                s.brightness.is_some_and(|percent| {
+                    !self.recovery.dim(
+                        self.claim.as_ref().expect("active display claim"),
+                        &s.id,
+                        r,
+                        percent,
+                        &permit,
+                    )
+                })
+            });
+            let Some(current) = sample(need) else {
+                self.recovery.restore(self.claim.as_ref(), &s.id);
                 self.clear();
                 break;
+            };
+            if !permit.valid(Some(current)) {
+                self.recovery.restore(self.claim.as_ref(), &s.id);
+                self.applied.remove(&s.id);
+                self.idle.last.insert(s.id.clone(), now);
+                continue;
             }
             let opacity = if s.blackout {
                 255
@@ -374,7 +629,7 @@ impl Engine {
                 0
             };
             let cover = if opacity > 0 {
-                Some(cover(&s.id, r, opacity as u8))
+                Some(cover(&s.id, r, opacity as u8, &permit))
                     .filter(|h| *h != 0)
                     .map(Cover)
             } else {
@@ -406,12 +661,15 @@ impl Drop for Engine {
 }
 
 struct Worker {
+    stopped: Arc<std::sync::atomic::AtomicBool>,
     stop: mpsc::Sender<()>,
     thread: Option<std::thread::JoinHandle<()>>,
     status: Arc<Mutex<Status>>,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
         let _ = self.stop.send(());
     }
 }
@@ -430,12 +688,16 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
     let recovery = Recovery::open(&root).ok_or("Check the saved brightness recovery file.")?;
     let (stop, rx) = mpsc::channel();
     let status = Arc::new(Mutex::new(Status::default()));
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel = stopped.clone();
     let shared = status.clone();
     let thread = std::thread::Builder::new()
         .name("OLED displays".into())
         .spawn(move || {
             let _lock = (lock, owner);
             let mut engine = Engine {
+                stopped: cancel,
+                verified_at: 0,
                 running: None,
                 next_apps: 0,
                 idle: Idle::default(),
@@ -445,6 +707,7 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
                 claim: None,
             };
             let start = Instant::now();
+            let mut cache = None;
             let mut next_route = 0;
             let mut status = Status::default();
             loop {
@@ -457,7 +720,7 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
                     recent: status.recent.take(),
                     ..Default::default()
                 };
-                engine.run(&settings, now, &mut next, refresh);
+                engine.run(&settings, now, &mut next, refresh, &mut cache);
                 next.pending = engine
                     .recovery
                     .held
@@ -469,12 +732,14 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
                     status.fallback,
                     status.unavailable,
                     status.pause_reason,
+                    status.paused_by,
                     status.pending,
                 ) != (
                     next.covered,
                     next.fallback,
                     next.unavailable,
                     next.pause_reason,
+                    next.paused_by,
                     next.pending,
                 );
                 status = next;
@@ -482,11 +747,11 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
                 if changed {
                     ctx.request_repaint()
                 }
-                if !settings.enabled && status.pending == 0 {
+                if !settings.armed() && status.pending == 0 {
                     ctx.request_repaint();
                     break;
                 }
-                let delay = if !settings.enabled {
+                let delay = if !settings.armed() {
                     5000
                 } else if status.pause_reason.is_some() {
                     500
@@ -505,6 +770,7 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
         })
         .map_err(|_| "Cannot start OLED protection.")?;
     Ok(Worker {
+        stopped,
         stop,
         thread: Some(thread),
         status,
@@ -551,6 +817,25 @@ impl Controller {
         s.validate()?;
         Ok(s)
     }
+    fn preserve_legacy(paths: &Paths) -> Result<(), String> {
+        let Some(old) = native::read(&paths.root.join("oled.json"), 65536)? else {
+            return Ok(());
+        };
+        let value: serde_json::Value = serde_json::from_slice(&old)
+            .map_err(|_| "Cannot read prior OLED settings.")?;
+        if value.get("mode").is_some() || value["apps"].as_array()
+            .is_some_and(|rules| rules.iter().any(|rule| rule.get("pause").is_none())) {
+            return Ok(());
+        }
+        let backup = paths.root.join("oled.before-alpha17.json");
+        if native::read(&backup, 65536)?.is_none() {
+            native::save_file(&backup, &old)?;
+        }
+        if native::read(&backup, 65536)?.as_ref() != Some(&old) {
+            return Err("Back up your current OLED settings and move the older oled.before-alpha17.json aside before retrying.".into());
+        }
+        Ok(())
+    }
     fn request_stop(&mut self) {
         if let Some(mut worker) = self.worker.take() {
             self.draining = worker.thread.take();
@@ -571,7 +856,7 @@ impl Controller {
             return;
         };
         self.pending = recovery.held.len();
-        if (self.settings.enabled || self.pending > 0) && !self.suspended {
+        if (self.settings.armed() || self.pending > 0) && !self.suspended {
             match start(paths.root.clone(), self.settings.clone(), ctx.clone()) {
                 Ok(w) => self.worker = Some(w),
                 Err(e) => self.error = e,
@@ -596,6 +881,7 @@ impl Controller {
         if bytes.len() > 65536 {
             return Err("Too many display or app rules.".into());
         }
+        Self::preserve_legacy(paths)?;
         native::save_file(&paths.root.join("oled.json"), &bytes)?;
         drop(guard);
         self.settings = next;
@@ -644,7 +930,7 @@ impl Controller {
         enabled: bool,
     ) -> Result<(), String> {
         let mut next = self.settings.clone();
-        next.enabled = enabled;
+        next.toggle(enabled);
         self.update(paths, ctx, next)
     }
     fn status(&self) -> Status {
@@ -658,7 +944,7 @@ impl Controller {
     }
     pub fn summary(&self) -> serde_json::Value {
         let s = self.status();
-        serde_json::json!({"enabled":self.settings.enabled,"restoring":self.restoring(),"monitoring":self.settings.enabled && self.worker.is_some(),"paused":s.pause_reason.is_some() || self.suspended,
+        serde_json::json!({"enabled":self.settings.armed(),"default_enabled":self.settings.enabled,"mode":self.settings.mode,"restoring":self.restoring(),"monitoring":self.settings.armed() && self.worker.is_some(),"paused":s.pause_reason.is_some() || self.suspended,
         "screens":self.settings.screens.iter().filter(|x|x.enabled).count(),"rules":self.settings.apps.len(),
         "protected":s.covered,"fallback":s.fallback,"unavailable":s.unavailable,"restore_pending":s.pending,
         "settings_error":!self.error.is_empty()})
@@ -668,6 +954,101 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timeout_accepts_both_accessible_value_patterns_only_while_enabled() {
+        use eframe::egui::{self, accesskit::{Action, ActionData, ActionRequest}};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut screen = Screen::new("A".into());
+        let draw = |s: &mut Screen, enabled, events| {
+            ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add_enabled_ui(enabled, |ui| screen_controls(ui, s, false));
+                });
+            })
+        };
+        let tree = draw(&mut screen, true, vec![]).platform_output.accesskit_update.unwrap();
+        let target = tree.nodes.iter().find(|(_, n)| n.numeric_value() == Some(30.)).unwrap().0;
+        let edit = |data| vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::SetValue, target, data: Some(data),
+        })];
+        draw(&mut screen, true, edit(ActionData::NumericValue(15.)));
+        assert_eq!(screen.seconds, 15);
+        draw(&mut screen, true, edit(ActionData::Value("3".into())));
+        assert_eq!(screen.seconds, 3);
+        draw(&mut screen, false, edit(ActionData::NumericValue(20.)));
+        assert_eq!(screen.seconds, 3);
+        draw(&mut screen, false, edit(ActionData::Value("20".into())));
+        assert_eq!(screen.seconds, 3);
+        draw(&mut screen, true, edit(ActionData::Value("bad".into())));
+        assert_eq!(screen.seconds, 3);
+    }
+    #[test]
+    fn only_a_checked_list_offers_add_screen() {
+        use eframe::egui;
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new("unused".into(), tmp.path().to_owned(), true);
+        let ctx = egui::Context::default();
+        let mut app = Controller::default();
+        let screens = [("Office  SDR".to_string(), "A".to_string())];
+        let names = std::collections::HashMap::from([("a".to_string(), "Office  SDR".to_string())]);
+        for checked in [true, false] {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.panel(ui, &paths, &screens, &names, checked);
+                });
+            });
+            let has = |label: &str| output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == label)
+            });
+            assert_eq!(has("Add Office  SDR"), checked);
+            assert!(has("Refresh screens"));
+        }
+    }
+    #[test]
+    fn saved_screen_requires_current_exact_id_and_retains_only_a_label() {
+        let mut names = std::collections::HashMap::new();
+        let row = screen_row("A", 1, &[], &names, false);
+        assert!(row.hint.unwrap().contains("not checked"));
+        names.insert("a".into(), "Studio  Display 1  SDR".into());
+        let screens = [("Studio  Display 1  SDR".into(), "B".into())];
+        let row = screen_row("A", 1, &screens, &names, true);
+        assert_eq!(row.label, "Studio");
+        assert!(row.hint.unwrap().contains("Disconnected"));
+        assert!(screen_row("A", 1, &screens, &names, false).hint.unwrap().contains("out of date"));
+        assert!(screen_row("B", 2, &screens, &names, true).hint.is_none());
+        assert!(screen_row("B", 2, &screens, &names, false).hint.is_some());
+        assert!(screen_row("A", 1, &[("Unknown".into(), "A".into())], &names, true).hint.unwrap().contains("detected"));
+    }
+    #[test]
+    fn legacy_rules_have_a_verified_rollback_before_migration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new("unused".into(), tmp.path().to_owned(), true);
+        let file = tmp.path().join("oled.json");
+        let backup = tmp.path().join("oled.before-alpha17.json");
+        let old = br#"{"enabled":false,"screens":[],"apps":[{"exe":"video.exe","foreground":true,"pause":true}]}"#;
+        std::fs::write(&file, old).unwrap();
+        let ctx = eframe::egui::Context::default();
+        let mut app = Controller::open(&paths, &ctx, true, true);
+        let mut next = app.settings.clone();
+        assert_eq!(next.apps[0].action, Action::Off);
+        next.apps[0].foreground = false;
+        std::fs::write(&backup, b"older").unwrap();
+        assert!(app.update(&paths, &ctx, next.clone()).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), old);
+        std::fs::rename(&backup, tmp.path().join("earlier")).unwrap();
+        app.update(&paths, &ctx, next.clone()).unwrap();
+        assert_eq!(Controller::load(&paths).unwrap(), next);
+        next.apps.clear();
+        next.screens.push(Screen::new("A".into()));
+        for mode in [Mode::ForceOn, Mode::Follow, Mode::ForceOn] {
+            next.mode = mode;
+            next.screens[0].seconds += 1;
+            app.update(&paths, &ctx, next.clone()).unwrap();
+            assert_eq!(Controller::load(&paths).unwrap(), next);
+        }
+        assert_eq!(std::fs::read(&backup).unwrap(), old);
+    }
     #[test]
     fn cover_order_is_bounded_and_recovers_without_reapplying_brightness() {
         let mut applied = Applied {
@@ -684,8 +1065,32 @@ mod tests {
         assert!(!applied.failed);
         applied.cover = None;
         applied.maintain(3000, |_| panic!("no window"));
+        assert!(!applied.retry_due(3000));
+        applied.failed = true;
+        assert!(!applied.retry_due(2999));
+        assert!(applied.retry_due(3000));
     }
 
+    #[test]
+    fn wedged_native_probe_has_a_deadline_and_no_overlap() {
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        assert_eq!(
+            driver(move || rx.recv_timeout(Duration::from_secs(5)).ok()),
+            None
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            driver(|| -> Option<u8> { panic!("overlapping native probe") }),
+            None
+        );
+        tx.send(1).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        while driver(|| Some(42)) != Some(42) {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+    }
     #[test]
     fn slow_adapter_drains_off_the_ui_thread() {
         let (release, work) = mpsc::channel();
@@ -695,6 +1100,7 @@ mod tests {
         });
         let mut c = Controller {
             worker: Some(Worker {
+                stopped: Default::default(),
                 stop,
                 thread: Some(thread),
                 status: Default::default(),
@@ -709,6 +1115,81 @@ mod tests {
         assert!(!job.is_finished());
         release.send(()).unwrap();
         job.join().unwrap().unwrap();
+    }
+    #[test]
+    fn changing_a_at_refresh_keeps_b_covered() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut engine = Engine {
+            stopped: Default::default(),
+            verified_at: 0,
+            running: None,
+            next_apps: 0,
+            claim: None,
+            idle: Idle::default(),
+            routes: BTreeMap::from([
+                ("A".into(), Route::default()),
+                ("B".into(), Route::default()),
+            ]),
+            applied: Default::default(),
+            recovery: Recovery::open(temp.path()).unwrap(),
+        };
+        engine.idle.last = BTreeMap::from([("A".into(), 0), ("B".into(), 300)]);
+        engine.applied.insert(
+            "B".into(),
+            Applied {
+                cover: Some(Cover(0)),
+                failed: false,
+                fallback: false,
+                next_raise: 2500,
+            },
+        );
+        engine.invalidate("A");
+        assert!(engine.applied["B"].cover.is_some());
+        assert_eq!(engine.idle.last["B"], 300);
+        engine.routes.insert("A".into(), Route::default());
+        engine.idle.last.insert("A".into(), 0);
+        engine.replace_routes(BTreeMap::from([("B".into(), Route::default())]));
+        assert_eq!(engine.idle.last, BTreeMap::from([("B".into(), 300)]));
+        assert!(engine.applied["B"].cover.is_some());
+    }
+    #[test]
+    fn pending_cover_rechecks_cancellation_and_selected_activity() {
+        let mut p = Permit {
+            policy: None,
+            hits: 0,
+            stopped: Default::default(),
+            screen: Screen::new("A".into()),
+            route: Route {
+                rect: Rect {
+                    left: 0,
+                    top: 0,
+                    right: 100,
+                    bottom: 100,
+                },
+                ..Default::default()
+            },
+            tick: 2,
+        };
+        let elsewhere = || {
+            Some(Sample {
+                pointer: Point { x: 100, y: 40 },
+                tick: 3,
+                ..Default::default()
+            })
+        };
+        assert!(p.valid(elsewhere()));
+        let policy: Settings = serde_json::from_str(r#"{"enabled":true,"apps":[{"exe":"video.exe","foreground":true,"pause":true}]}"#).unwrap();
+        p.policy = Some(Arc::new(policy));
+        assert!(p.matches_policy(Some("music.exe"), None));
+        assert!(!p.matches_policy(Some("video.exe"), None));
+        assert!(!p.matches_policy(None, None));
+        assert!(!p.valid(None));
+        assert!(!p.valid(Some(Sample::default())));
+        p.screen.input = true;
+        assert!(!p.valid(elsewhere()));
+        p.screen.input = false;
+        p.stopped.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!p.valid(elsewhere()));
     }
     #[test]
     fn edges_and_overlap() {
@@ -753,12 +1234,49 @@ mod tests {
     }
 }
 
+struct ScreenRow {
+    label: String,
+    advanced: bool,
+    hint: Option<&'static str>,
+}
+
+fn screen_row(
+    id: &str,
+    number: usize,
+    displays: &[(String, String)],
+    names: &std::collections::HashMap<String, String>,
+    checked: bool,
+) -> ScreenRow {
+    if let Some((label, _)) = displays.iter().find(|(_, path)| path == id).filter(|_| checked) {
+        let advanced = label.ends_with(ADVANCED_BLACKOUT);
+        let supported = advanced || label.ends_with("  SDR") || label.ends_with(" · simulated");
+        return ScreenRow {
+            label: label.clone(),
+            advanced,
+            hint: (!supported).then_some("Screen detected. Check the extended layout and color mode, then refresh screens."),
+        };
+    }
+    let label = names.get(&id.to_ascii_lowercase())
+        .map(|name| name.split("  ").next().unwrap_or(name).to_owned())
+        .unwrap_or_else(|| format!("Saved screen {number}"));
+    let hint = if checked {
+        "Disconnected or inactive at the last check. Reconnect this screen and refresh. Your choices are saved."
+    } else if !names.is_empty() {
+        "Screen list out of date. Refresh to check this screen."
+    } else {
+        "Screen list not checked yet. Choose Find screens to see this screen’s settings."
+    };
+    ScreenRow { label, advanced: false, hint: Some(hint) }
+}
+
 impl Controller {
     pub fn panel(
         &mut self,
         ui: &mut eframe::egui::Ui,
         paths: &Paths,
         displays: &[(String, String)],
+        names: &std::collections::HashMap<String, String>,
+        checked: bool,
     ) -> bool {
         use eframe::egui;
         let status = self.status();
@@ -769,25 +1287,37 @@ impl Controller {
         }
         ui.horizontal_wrapped(|ui| {
             ui.strong("OLED protection");
-            ui.checkbox(&mut next.enabled, "Protect idle screens");
+            ui.selectable_value(&mut next.mode, Mode::Follow, "Follow app rules");
+            ui.selectable_value(&mut next.mode, Mode::ForceOn, "Force on");
+            ui.selectable_value(&mut next.mode, Mode::ForceOff, "Force off");
         });
-        ui.label("Choose a screen and when to darken it. Mouse or keyboard input restores protected screens.");
+        if next.mode == Mode::Follow {
+            ui.checkbox(&mut next.enabled, "Protect by default");
+        } else {
+            ui.label("App rules are ignored. Force on uses the screens selected below.");
+        }
+        ui.label("Each screen returns on its selected activity. Move the pointer before clicking. Use the tray or shortcut to turn protection off.");
         if !self.error.is_empty() {
             ui.colored_label(ui.visuals().warn_fg_color, &self.error);
         }
         if self.restoring() {
-            ui.label("Restoring screens before the next change…");
+            ui.label("Waiting for the previous display operation to finish…");
         }
         if status.pending > 0 {
             ui.label("Brightness restore pending. Check the screen connection, SDR mode and DDC/CI brightness support.");
         }
-        if next.enabled {
+        if next.armed() {
             if self.suspended {
                 ui.label(
                     "Protection paused. Check monitoring or wait for the current task to finish.",
                 );
             } else if let Some(reason) = status.pause_reason {
-                ui.label(reason);
+                if let Some(rule) = status.paused_by.and_then(|i| self.settings.apps.get(i)) {
+                    let when = if rule.foreground { "in front" } else { "running" };
+                    ui.label(format!("Paused by {} ({when}). See App rules.", rule.exe));
+                } else {
+                    ui.label(reason);
+                }
             } else if self.worker.is_some() {
                 ui.label(format!(
                     "{} protected now · {} using software fallback · {} unavailable",
@@ -797,64 +1327,33 @@ impl Controller {
         }
         let mut remove = None;
         for (i, s) in next.screens.iter_mut().enumerate() {
-            let label = displays
-                .iter()
-                .find(|(_, id)| *id == s.id)
-                .map(|(label, _)| label.clone())
-                .unwrap_or_else(|| format!("Saved screen {} · refresh to check", i + 1));
-            let advanced = label.ends_with(crate::oled::ADVANCED_BLACKOUT);
-            let sdr = label.ends_with("  SDR") || label.ends_with(" · simulated");
+            let ScreenRow { label, advanced, hint } = screen_row(&s.id, i + 1, displays, names, checked);
             ui.push_id(("oled",i),|ui|{
                 ui.separator();
                 ui.horizontal_wrapped(|ui|{
                     ui.checkbox(&mut s.enabled,label);
                     if ui.small_button("Remove").clicked(){remove=Some(i)}
                 });
-                if !sdr && !advanced {
-                    ui.label("Protection unavailable. Check the extended display layout and refresh screens. Your choices are saved.");
+                if let Some(hint) = hint {
+                    ui.label(hint);
                     return;
                 }
-                ui.add_enabled_ui(s.enabled,|ui|{
-                    ui.horizontal_wrapped(|ui|{
-                        ui.label("After");
-                        ui.add(egui::DragValue::new(&mut s.seconds).range(1..=86400).suffix(" s"));
-                        if ui.selectable_label(s.blackout,"Blackout").clicked() && (!s.blackout || advanced) {s.blackout=true;s.brightness=None;}
-                        if !advanced && ui.selectable_label(!s.blackout,"Dim").clicked() && s.blackout{s.blackout=false;s.brightness=Some(15);}
-                    });
-                    ui.horizontal_wrapped(|ui|{
-                        ui.label("Keep active while");
-                        ui.checkbox(&mut s.pointer,"Pointer is here");
-                        ui.checkbox(&mut s.focus,"Focused window overlaps");
-                        ui.checkbox(&mut s.input,"Using any screen");
-                    });
-                    if advanced {
-                        if !s.software_only() {
-                            ui.label("Brightness control is paused. Choose Blackout to use this screen without changing its brightness.");
-                        }
-                    }else if s.blackout{
-                        let mut lower=s.brightness.is_some();
-                        if ui.checkbox(&mut lower,"Also lower monitor brightness to minimum (DDC/CI)").changed(){s.brightness=lower.then_some(0);}
-                    }else if let Some(value)=&mut s.brightness{
-                        ui.horizontal_wrapped(|ui|{ui.label("Brightness");ui.add(egui::DragValue::new(value).range(1..=99).suffix("%"));});
-                    }
-                    if !advanced && s.brightness.is_some(){
-                        ui.label("Changes the monitor’s brightness. If DDC/CI is unavailable, PresSense uses a software overlay. Check brightness manually after an interruption.");
-                    }
-                });
+                ui.add_enabled_ui(s.enabled,|ui|screen_controls(ui,s,advanced));
             });
         }
         if let Some(i) = remove {
-            next.screens.remove(i);
+            next.remove_screen(i);
         }
         next.turn_off_if_empty(self.settings.enabled);
         ui.horizontal_wrapped(|ui| {
             list = ui
-                .button(if displays.is_empty() {
+                .button(if displays.is_empty() && names.is_empty() {
                     "Find screens"
                 } else {
                     "Refresh screens"
                 })
                 .clicked();
+            if !checked { return; }
             for (label, id) in displays {
                 if !next.screens.iter().any(|s| &s.id == id)
                     && ui.button(format!("Add {label}")).clicked()
@@ -865,16 +1364,33 @@ impl Controller {
         });
         ui.label("Advanced color supports Blackout only on identified extended screens. Dim and monitor brightness require SDR. Unknown or mirrored screens stay untouched.");
         ui.collapsing("App rules",|ui|{
-            ui.label("Only for limits protection to matching apps. Pause for always takes priority. Rules use executable names, never window titles.");
+            ui.label("Off wins. Only for limits the default to matching apps. On can start protection even when the default is off.");
+            ui.label("For the same screen, In front wins, then the first matching Running rule. Rules use app names, never window titles.");
             let mut remove=None;
             for (i,r) in next.apps.iter_mut().enumerate(){
-                ui.horizontal_wrapped(|ui|{
-                    ui.strong(&r.exe);
-                    ui.selectable_value(&mut r.pause,true,"Pause for");
-                    ui.selectable_value(&mut r.pause,false,"Only for");
-                    ui.selectable_value(&mut r.foreground,true,"In front");
-                    ui.selectable_value(&mut r.foreground,false,"Running");
-                    if ui.small_button("Remove rule").clicked(){remove=Some(i)}
+                ui.push_id(i,|ui|{
+                    ui.horizontal_wrapped(|ui|{
+                        ui.strong(&r.exe);
+                        ui.selectable_value(&mut r.foreground,true,"In front");
+                        ui.selectable_value(&mut r.foreground,false,"Running");
+                        if ui.small_button("Remove rule").clicked(){remove=Some(i)}
+                    });
+                    ui.horizontal_wrapped(|ui|{
+                        ui.label("Protection");
+                        ui.selectable_value(&mut r.action,Action::Inherit,"Use default");
+                        ui.selectable_value(&mut r.action,Action::On,"On");
+                        ui.selectable_value(&mut r.action,Action::Off,"Off");
+                        ui.selectable_value(&mut r.action,Action::Only,"Only for");
+                    });
+                    if r.action!=Action::Off {
+                        eframe::egui::CollapsingHeader::new(format!("Customize screens ({})",r.overrides.len())).id_salt("custom").show(ui,|ui|{
+                            if next.screens.is_empty(){ui.label("Add a screen above first.");}
+                            for (j,base) in next.screens.iter().enumerate(){
+                                let row = screen_row(&base.id, j + 1, displays, names, checked);
+                                ui.push_id(&base.id,|ui|customize(ui,r,base,&row));
+                            }
+                        });
+                    }
                 });
             }
             if let Some(i)=remove{next.apps.remove(i);}
@@ -898,7 +1414,7 @@ impl Controller {
                     }
                 });
             }
-            if let Some(exe)=add{next.apps.push(Rule{exe,foreground:true,pause:true});self.choices.clear();self.filter.clear();}
+            if let Some(exe)=add{next.apps.push(Rule{exe,foreground:true,action:Action::Inherit,overrides:Default::default()});self.choices.clear();self.filter.clear();}
         });
         if next != self.settings {
             if let Err(reason) = self.update(paths, ui.ctx(), next) {
@@ -906,5 +1422,121 @@ impl Controller {
             }
         }
         list
+    }
+}
+
+fn screen_controls(ui: &mut eframe::egui::Ui, s: &mut Screen, advanced: bool) {
+    use eframe::egui;
+    ui.horizontal_wrapped(|ui| {
+        let label = ui.label("After");
+        let mut seconds = s.seconds;
+        let delay = ui.add(egui::DragValue::new(&mut seconds).range(1..=86400).suffix(" s"))
+            .labelled_by(label.id);
+        if delay.enabled() {
+            // egui 0.31 handles UI Automation RangeValue. Value sends text instead.
+            use egui::accesskit::{Action, ActionData};
+            let text = ui.input(|input| {
+                input.accesskit_action_requests(delay.id, Action::SetValue)
+                    .filter_map(|request| match &request.data {
+                        Some(ActionData::Value(text)) => text.trim().trim_end_matches('s').trim().parse::<u32>().ok(),
+                        _ => None,
+                    }).last()
+            });
+            s.seconds = text.unwrap_or(seconds).clamp(1, 86400);
+        }
+        if ui.selectable_label(s.blackout, "Blackout").clicked() && (!s.blackout || advanced) {
+            s.blackout = true;
+            s.brightness = None;
+        }
+        if !advanced && ui.selectable_label(!s.blackout, "Dim").clicked() && s.blackout {
+            s.blackout = false;
+            s.brightness = Some(15);
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Keep active while");
+        ui.checkbox(&mut s.pointer, "Pointer is here");
+        ui.checkbox(&mut s.focus, "Focused window overlaps");
+        ui.checkbox(&mut s.input, "Using any screen");
+    });
+    if advanced {
+        if !s.software_only() {
+            ui.label("Brightness control is paused. Choose Blackout to use this screen without changing its brightness.");
+        }
+    } else if s.blackout {
+        let mut lower = s.brightness.is_some();
+        if ui
+            .checkbox(
+                &mut lower,
+                "Also lower monitor brightness to minimum (DDC/CI)",
+            )
+            .changed()
+        {
+            s.brightness = lower.then_some(0);
+        }
+    } else if let Some(value) = &mut s.brightness {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Brightness");
+            ui.add(egui::DragValue::new(value).range(1..=99).suffix("%"));
+        });
+    }
+    if !advanced && s.brightness.is_some() {
+        ui.label("Changes the monitor’s brightness. If DDC/CI is unavailable, PresSense uses a software overlay. Check brightness manually after an interruption.");
+    }
+}
+
+fn customize(ui: &mut eframe::egui::Ui, r: &mut Rule, base: &Screen, row: &ScreenRow) {
+    let mut o = r.overrides.get(&base.id).copied().unwrap_or_default();
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(&row.label);
+        ui.selectable_value(
+            &mut o.enabled,
+            None,
+            if base.enabled {
+                "Default (on)"
+            } else {
+                "Default (off)"
+            },
+        );
+        ui.selectable_value(&mut o.enabled, Some(true), "On");
+        ui.selectable_value(&mut o.enabled, Some(false), "Off");
+        if o != Overrides::default() && ui.small_button("Reset screen").clicked() {
+            o = Overrides::default();
+        }
+    });
+    let before = base.customized(o);
+    let advanced = row.advanced;
+    if before.enabled && row.hint.is_none()
+    {
+        let mut edited = before.clone();
+        screen_controls(ui, &mut edited, advanced);
+        if edited.seconds != before.seconds {
+            o.seconds = Some(edited.seconds)
+        }
+        if edited.sources() != before.sources() {
+            o.activity = Some(edited.sources())
+        }
+        if edited.method() != before.method() {
+            o.method = Some(edited.method())
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Unchanged settings follow the defaults.");
+            if o.seconds.is_some() && ui.small_button("Reset delay").clicked() {
+                o.seconds = None
+            }
+            if o.activity.is_some() && ui.small_button("Reset activity").clicked() {
+                o.activity = None
+            }
+            if o.method.is_some() && ui.small_button("Reset method").clicked() {
+                o.method = None
+            }
+        });
+    } else if let Some(hint) = row.hint {
+        ui.label(hint);
+    }
+    if o == Overrides::default() {
+        r.overrides.remove(&base.id);
+    } else {
+        r.overrides.insert(base.id.clone(), o);
     }
 }

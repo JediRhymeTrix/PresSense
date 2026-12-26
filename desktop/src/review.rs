@@ -118,12 +118,12 @@ impl Desktop {
         let text = match (&request.command, &request.edit) {
             (OledEdit,Some(Edit::Oled(change)))=>self.oled_proposal(change)?.text,
             (OledSetup,None)=>"Open OLED protection in Settings? Choose your screens, timing and app rules there.".into(),
-            (OledOn,None) if !self.oled.settings.enabled && self.oled.settings.screens.iter().any(|s|s.enabled)=>{
+            (OledOn,None) if !self.oled.settings.armed() && self.oled.settings.screens.iter().any(|s|s.enabled)=>{
                 let screens=self.oled.settings.screens.iter().filter(|s|s.enabled).count();
-                let hardware=self.oled.settings.screens.iter().any(|s|s.enabled && s.brightness.is_some());
+                let hardware=self.oled.settings.may_dim();
                 format!("Enable OLED protection on {screens} selected screen(s)? Idle screens can go black. {}",if hardware{"This includes hardware brightness changes via DDC/CI."}else{""})
             }
-            (OledOff,None) if self.oled.settings.enabled=>"Turn off OLED protection and restore the affected screens?".into(),
+            (OledOff,None) if self.oled.settings.armed()=>"Turn off OLED protection and restore the affected screens?".into(),
             (ConfigRollback,Some(Edit::Revision(number)))=>{
                 if self.live.is_some() || self.rollback_revision()!=Some(*number){return Err(Fault::Conflict)}
                 let undo=self.undo.as_ref().ok_or(Fault::Unavailable)?;
@@ -421,7 +421,7 @@ impl Desktop {
         Ok(())
     }
 
-    fn store_checked(&mut self, proof: &Prepared) -> Result<(), Fault> {
+    pub(super) fn store_checked(&mut self, proof: &Prepared) -> Result<(), Fault> {
         let text = &proof.profile.0;
         let edit = super::ProfileEdit {
             draft: text,
@@ -680,7 +680,7 @@ mod tests {
         let path=paths.root.join("oled.json");
         let mut settings=crate::oled::Settings::default();
         settings.apps=(0..32).map(|i|crate::oled::Rule{
-            exe:format!("private{i}.exe"),foreground:true,pause:true
+            exe:format!("private{i}.exe"),foreground:true,action:crate::oled::Action::Off,overrides:Default::default()
         }).collect();
         app.oled.update(&paths,&ctx,settings.clone()).unwrap();
         let before=std::fs::read(&path).unwrap();
@@ -708,7 +708,7 @@ mod tests {
         assert!(approved.text.contains("private7.exe"));
         assert_eq!(app.commit_review(&approved,&ctx),Ok("saved"));
         settings.apps[7].foreground=false;
-        settings.apps[7].pause=false;
+        settings.apps[7].action=crate::oled::Action::Only;
         assert_eq!(app.oled.settings,settings);
         assert_eq!(serde_json::from_slice::<crate::oled::Settings>(&std::fs::read(&path).unwrap()).unwrap(),settings);
         settings.apps.pop();
@@ -723,6 +723,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn oled_large_saved_rule_set_returns_a_specific_fault() {
+        let temp=tempfile::tempdir().unwrap();
+        let paths=crate::native::Paths::new("unused".into(),temp.path().to_owned(),true);
+        let ctx=eframe::egui::Context::default();
+        let mut app=Desktop::new_inner(&ctx,paths.clone(),"unused".into(),true,false,true);
+        let mut settings=crate::oled::Settings::default();
+        settings.screens=(0..16).map(|i|crate::oled::Screen::new(format!("{i:060}"))).collect();
+        let overrides=settings.screens.iter().map(|s|(s.id.clone(),crate::oled::Overrides{seconds:Some(60),..Default::default()})).collect::<std::collections::BTreeMap<_,_>>();
+        settings.apps=(0..32).map(|i|crate::oled::Rule{exe:format!("a{i}.exe"),foreground:true,action:crate::oled::Action::Inherit,overrides:overrides.clone()}).collect();
+        app.oled.update(&paths,&ctx,settings).unwrap();
+        assert_eq!(app.oled_options(),Err(crate::control::Fault::TooLarge));
+    }
     #[test]
     fn oled_changes_are_opaque_reviewed_and_revalidated() {
         use crate::control::OledChange;
@@ -778,7 +791,27 @@ mod tests {
         let id=&summary["rules"][0]["target"];
         commit(&mut app,req(json!({"op":"update_rule","target":id,"foreground":false,"pause":false})));
         let disk:crate::oled::Settings=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert!(!disk.apps[0].foreground && !disk.apps[0].pause);
+        assert!(!disk.apps[0].foreground && disk.apps[0].action==crate::oled::Action::Only);
+        commit(&mut app,req(json!({"op":"policy","enabled":false,"mode":"force_off"})));
+        commit(&mut app,req(json!({"op":"app_mode","target":id,"action":"on","foreground":true})));
+        assert!(!app.oled.settings.armed());
+        commit(&mut app,blackout(2,None));
+        let customize=|i:usize,settings:serde_json::Value|req(json!({"op":"override","target":id,
+            "screen":choices["screens"][i]["target"],"settings":settings}));
+        assert_eq!(app.propose(customize(2,json!({"method":{"dim":20}})),&ctx),Err(Fault::Unavailable));
+        assert_eq!(app.propose(customize(0,json!({"seconds":0})),&ctx),Err(Fault::Invalid));
+        let before=std::fs::read(&path).unwrap();
+        app.propose(customize(0,json!({"method":{"dim":20}})),&ctx).unwrap();
+        assert!(app.review.take().unwrap().text.contains("20%"));
+        assert_eq!(before,std::fs::read(&path).unwrap());
+        commit(&mut app,customize(2,json!({"method":"blackout","seconds":19})));
+        let options=app.oled_options().unwrap();
+        assert_eq!(options["rules"][0]["overrides"][0]["settings"]["seconds"],19);
+        assert!(!options.to_string().contains("Private") && !options.to_string().contains("player"));
+        commit(&mut app,req(json!({"op":"remove_screen","target":choices["screens"][2]["target"]})));
+        assert!(app.oled.settings.apps[0].overrides.is_empty());
+        commit(&mut app,req(json!({"op":"policy","enabled":false,"mode":"follow"})));
+        assert!(app.oled.settings.armed() && !app.oled.settings.enabled);
         commit(&mut app,req(json!({"op":"remove_rule","target":id})));
         commit(&mut app,req(json!({"op":"remove_screen","target":choices["screens"][0]["target"]})));
         assert!(app.oled.settings.apps.is_empty() && app.oled.settings.screens.is_empty());

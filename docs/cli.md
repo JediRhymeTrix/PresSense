@@ -12,7 +12,7 @@ Use `--help` for supported commands, `config --help` for a group or `config show
 
 On macOS and Linux, `config show`, `camera status`, `lock status` and `saver status` summarize the saved default user profile. These commands cannot see a custom portable folder or identify the active session. Missing profiles return unavailable. Review the reported source before interpreting a result.
 
-Doctor reports the desktop and helper files separately from `firmware_setup`. A host-only build reports `omitted` and returns unavailable (4) for firmware inspect and verify. An invalid setup folder or missing required index reports `invalid` and fails verification (9). The `index_verified` state checks only the index. Run `firmware verify` to check payloads. A capability describes platform support and prerequisites. It does not promise that a desktop or device is available.
+Doctor reports the desktop and helper files separately from `firmware_setup`. A host-only build reports `omitted` and returns unavailable (4) for firmware inspect and verify. Doctor exits successfully when it can report package health. An invalid setup folder or missing required index adds a warning, reports `invalid` and fails verification (9). The `index_verified` state checks only the index. Run `firmware verify` to check payloads. A capability describes platform support and prerequisites. It does not promise that a desktop or device is available.
 
 ## Windows monitor controls
 
@@ -70,7 +70,7 @@ The console reads the installed build's registry. Check the supported, class and
 | Monitoring, radar trace, displays, inputs, alerts and camera tests | Paired desktop with controls described below | Use desktop |
 | Guided capture, comparison, verification, Apply and group selection | Desktop handoff | Use desktop where supported |
 | Board identification, installation and recovery | Setup handoff with separate consent | Use Devices where supported |
-| [OLED protection](oled.md) | `oled status`, `oled options`, reviewed `oled edit --change JSON`, `oled setup`, `oled enable`, `oled disable` | Unavailable |
+| [OLED protection](oled.md) | `oled status`, `oled options`, reviewed `oled edit --change JSON` for policy, apps, individual screen overrides and shortcuts, `oled setup`, `oled enable`, `oled disable` | Unavailable |
 | MCP | Read-only or optional timing, display-list and OLED proposals | Read-only |
 
 ### Guided actions and plans
@@ -86,6 +86,8 @@ Commands marked **[guided]** ask permission to open a workflow. Stop monitoring 
 - `firmware identify`, `firmware recover` and `firmware flash` open [Devices setup](FIRMWARE-START-HERE.md). Select the correct bridge. Identification can restart it. Review the board, eligibility and version before separately authorizing any write. Check readback in setup. The command itself cannot flash a board.
 
 ## Request a change on Windows
+
+Use the 32 hexadecimal digits in the original response’s `request` field for review status. For an OLED edit, use one JSON object per command and get the current IDs from `oled options`.
 
 Commands marked **[review]** in help ask for a decision in the paired desktop. Open PresSense, resolve pending edits and finish setup or tuning first. Requests expire in 30 seconds. Switch to the window, check the exact change and select **Allow once** or **Decline**. Keep PresSense focused until the checks finish. A request ID lets you check the latest decision. It cannot grant permission.
 
@@ -117,7 +119,7 @@ Add `--json` for one response. Watch emits one JSON object per line with sequenc
 {"schema_version":1,"command":"monitor status","result":{"monitor":"running","source":"desktop_request","saved_pause":false},"warnings":[]}
 ```
 
-An error replaces result with code, message and retryable. Exit codes are 0 success, 1 internal, 2 invalid, 3 unsupported, 4 unavailable, 5 conflict, 6 denied, 7 timeout, 8 unknown outcome and 9 verification mismatch. On conflict, check for pending edits or an existing request. On an unknown outcome inspect status before taking further action. Replace a mismatched package as a unit.
+An error replaces result with code, message and retryable. Exit codes are 0 success, 1 internal, 2 invalid, 3 unsupported, 4 unavailable, 5 conflict, 6 denied, 7 timeout, 8 unknown outcome, 9 verification mismatch and 10 response too large. For an oversized OLED options list, use Settings to view all overrides. On conflict, check for pending edits or an existing request. On an unknown outcome inspect status before taking further action. Replace a mismatched package as a unit.
 
 ## Local MCP
 

@@ -1,5 +1,5 @@
 #[path = "oled_change.rs"]
-mod oled_change;
+pub mod oled_change;
 pub use oled_change::OledChange;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -178,6 +178,7 @@ pub enum Fault {
     Timeout = 7,
     Unknown = 8,
     Mismatch = 9,
+    TooLarge = 10,
 }
 pub type Answer = Result<Value, Fault>;
 impl Fault {
@@ -188,6 +189,13 @@ impl Fault {
         if self.missing_setup(name) {
             return "Firmware setup is unavailable in this host-only package. Use a complete PresSense archive.";
         }
+        if self == Self::Invalid {
+            match name {
+                "oled edit" => return "Use --change with one OLED JSON edit. Run pressensectl oled options for screen and app IDs. See oled.md for examples.",
+                "review status" => return "Use --request with the 32 hexadecimal digits returned by the original review request.",
+                _ => (),
+            }
+        }
         match self {
  Self::Internal=>"Internal error.",Self::Invalid=>"Invalid command or arguments. Run pressensectl --help.",
  Self::Unsupported=>"Unavailable here. Use the desktop for attended actions.",
@@ -195,13 +203,24 @@ impl Fault {
  Self::Conflict=>"State changed or another request is active. Check status.",
  Self::Denied=>"This operation is blocked by policy or session state.",
  Self::Timeout=>"No reply before the deadline.",Self::Unknown=>"Outcome unknown. Check status before retrying.",
+ Self::TooLarge=>"OLED settings exceed the local reply limit. Use Settings to review the complete rules.",
  Self::Mismatch=>"Package verification failed. Check the paired build."}
     }
 }
+pub fn setup_warning(value: &Value) -> Option<&'static str> {
+    (value.get("firmware_setup").and_then(Value::as_str) == Some("invalid"))
+        .then_some("Firmware setup is invalid. Run pressensectl firmware verify and extract a complete matching archive.")
+}
+
 pub fn envelope(name: &str, result: Answer) -> Value {
     let mut data = json!({"schema_version":1,"command":name,"warnings":[]});
     match result {
-        Ok(value) => data["result"] = value,
+        Ok(value) => {
+            if let Some(warning) = setup_warning(&value) {
+                data["warnings"] = json!([warning]);
+            }
+            data["result"] = value;
+        }
         Err(e) => {
             data["error"] = json!({"code":e,"message":e.message(name),"retryable":!e.missing_setup(name) && matches!(e,Fault::Unavailable|Fault::Timeout)})
         }

@@ -69,6 +69,19 @@ class Delivery(unittest.TestCase):
         for mode, out in (("site", site), ("stage", self.path), ("verify", self.path)):
             result = run(mode, out)
             self.assertEqual(result.returncode, 0, result.stderr)
+        notice = self.path / "eframe-LICENSE-MIT.txt"
+        source = ROOT / "desktop/vendor/eframe-0.31.1/LICENSE-MIT"
+        self.assertEqual(notice.read_bytes(), source.read_bytes())
+        resources = self.path / "PresSense.app/Contents/Resources"
+        resources.mkdir(parents=True)
+        embedded = resources / notice.name
+        self.assertIn("Missing or changed eframe license", run("verify", self.path).stderr)
+        embedded.write_bytes(source.read_bytes())
+        self.assertEqual(run("verify", self.path).returncode, 0)
+        for target in (notice, embedded):
+            target.write_bytes(b"truncated")
+            self.assertIn("Missing or changed eframe license", run("verify", self.path).stderr)
+            target.write_bytes(source.read_bytes())
         sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
         self.assertIn("](hardware.md)", (self.path / "START-HERE.md").read_text(encoding="utf8"))
         self.assertIn(f"/blob/{sha}/CHANGELOG.md", (self.path / "releases.md").read_text(encoding="utf8"))

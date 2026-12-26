@@ -89,6 +89,17 @@ def main():
         out.mkdir(exist_ok=True, parents=True)
         site(out, pages)
     else:
+        license_file = ROOT / "desktop/vendor/eframe-0.31.1/LICENSE-MIT"
+        notice = out / "eframe-LICENSE-MIT.txt"
+        if args.mode == "stage":
+            shutil.copyfile(license_file, notice)
+        notices = [notice]
+        app = out / "PresSense.app"
+        if args.mode == "verify" and app.is_dir():
+            notices.append(app / "Contents/Resources" / notice.name)
+        for path in notices:
+            if path.is_symlink() or not path.is_file() or path.read_bytes() != license_file.read_bytes():
+                raise ValueError(f"Missing or changed eframe license: {path}")
         for name, text in pages.items():
             if args.mode == "stage":
                 (out / name).write_bytes(text.encode())

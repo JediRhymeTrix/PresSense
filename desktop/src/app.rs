@@ -354,6 +354,9 @@ mod review;
 #[cfg(windows)]
 #[path = "prepared.rs"]
 mod prepared;
+#[cfg(windows)]
+#[path = "display_scan.rs"]
+mod display_scan;
 
 pub struct Desktop {
     #[cfg(windows)]
@@ -386,7 +389,22 @@ pub struct Desktop {
     group_ids: Vec<String>,
     live_ids: Vec<String>,
     display_names: std::collections::HashMap<String, String>,
+    #[cfg(windows)]
     display_view: Option<Page>,
+    #[cfg(windows)]
+    display_scan: Option<display_scan::Scan>,
+    #[cfg(windows)]
+    display_save: Option<display_scan::Save>,
+    #[cfg(windows)]
+    display_close: display_scan::AfterSave,
+    #[cfg(windows)]
+    display_start: Option<display_scan::Start>,
+    #[cfg(windows)]
+    monitor_drain: Option<display_scan::Drain>,
+    #[cfg(windows)]
+    display_detail: Option<display_scan::Detail>,
+    #[cfg(windows)]
+    display_retry_required: bool,
     show_verdict: bool,
     saved_prefs: Preferences,
     displays: String,
@@ -423,6 +441,7 @@ pub struct Desktop {
     tray_probe: Option<TrayProbe>,
     feedback_until: Option<Instant>,
     closing: bool,
+    retire_deadline: Option<Instant>,
     login: bool,
     notice: String,
     preview: Vec<Vec<Vec<u8>>>,
@@ -1004,13 +1023,29 @@ impl Desktop {
             tray_probe: None,
             feedback_until: None,
             closing: false,
+            retire_deadline: None,
             ports: Vec::new(),
             display_choices: Vec::new(),
             displays_checked: false,
             group_ids: Vec::new(),
             live_ids: Vec::new(),
             display_names: Default::default(),
+            #[cfg(windows)]
             display_view: None,
+            #[cfg(windows)]
+            display_scan: None,
+            #[cfg(windows)]
+            display_save: None,
+            #[cfg(windows)]
+            display_close: Default::default(),
+            #[cfg(windows)]
+            display_start: None,
+            #[cfg(windows)]
+            monitor_drain: None,
+            #[cfg(windows)]
+            display_detail: None,
+            #[cfg(windows)]
+            display_retry_required: false,
             show_verdict: false,
             displays: String::new(),
             preview: Vec::new(),
@@ -1267,6 +1302,8 @@ impl Desktop {
     }
 
     fn can_start_from_menu(&self) -> bool {
+        #[cfg(windows)]
+        if self.monitor_drain.is_some() || self.display_start.is_some() {return false}
         !self.wizard.open && !self.radar_port().is_empty() && platform::live_supported() && !self.input_demo
     }
 
@@ -1286,7 +1323,7 @@ impl Desktop {
                 local_profile(&self.paths.profile).unwrap_or_else(|_| DEFAULT_PROFILE.into()),
             );
             #[cfg(windows)]
-            tray.oled(self.oled.settings.enabled);
+            tray.oled(self.oled.settings.armed());
             tray.status(
                 self.monitoring_menu(),
                 self.can_start_from_menu(),
@@ -1307,6 +1344,12 @@ impl Desktop {
     }
 
     fn toggle_presence(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        if self.display_start.take().is_some(){
+            self.monitor_drain=None;
+            self.notice="Start canceled.".into();
+            return;
+        }
         if self.autosave.due.is_some() { self.flush_edits(ctx); }
         if self.input_demo {
             if self.replay.is_some() { self.restore(); } else { self.demo(); }
@@ -1321,8 +1364,11 @@ impl Desktop {
                 self.notice = "Resolve the settings error before starting monitoring.".into();
                 return;
             }
-            self.prefs.paused = false;
+            #[cfg(not(windows))]
+            { self.prefs.paused = false; }
             self.start(ctx);
+            #[cfg(windows)]
+            if let Some(job) = &mut self.display_start { job.unpause = true; }
             self.refresh_tray();
             self.shortcut_feedback(ctx);
             return;
@@ -1330,7 +1376,7 @@ impl Desktop {
         let pause = !self.prefs.paused;
         if let Some(live) = &mut self.live {
             if let Err(error) = live.control(if pause { 'P' } else { 'R' }) {
-                self.live = None;
+                self.stop_transport();
                 self.notice = error;
                 self.refresh_tray();
                 return;
@@ -1353,7 +1399,7 @@ impl Desktop {
         #[cfg(windows)]
         if index == shortcuts::OLED {
             if !self.input_demo {
-                let enabled=!self.oled.settings.enabled;
+                let enabled=!self.oled.settings.armed();
                 if let Err(e)=self.oled.set_enabled(&self.paths,ctx,enabled){ self.notice=e; }
                 self.refresh_tray();
             }
@@ -1627,12 +1673,53 @@ impl Desktop {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
-    fn restore(&mut self) {
+    #[cfg(not(windows))]
+    fn stop_transport(&mut self) {
+        if let Some(live) = self.live.take() { native::retire(move || drop(live)); }
+    }
+
+    fn request_validated_close(&mut self, ctx: &egui::Context) {
+        if !self.closing || !self.wait_for_transport_close(ctx) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn wait_for_transport_close(&mut self, ctx: &egui::Context) -> bool {
         self.tuning.stop();
-        self.live = None;
+        self.stop_transport();
+        if !native::retiring() {
+            self.retire_deadline = None;
+            return false;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        let until = self.retire_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(3));
+        if Instant::now() >= *until {
+            self.closing = false;
+            self.retire_deadline = None;
+            self.pending_tray_reopen = self.hidden;
+            self.notice = "Could not confirm the radar helper closed. Quit canceled. If it remains blocked, use your system’s process manager to close PresSense. Confirm its radar helper has exited before reopening.".into();
+        } else {
+            self.closing = true;
+            ctx.request_repaint_after(Duration::from_millis(50));
+            self.notice = "Waiting for the radar helper to close…".into();
+        }
+        true
+    }
+
+    fn restore(&mut self) {
+        #[cfg(windows)]
+        {self.display_start=None;
+            if let Some(job)=&mut self.monitor_drain{job.resume=false;}
+        }
+        self.tuning.stop();
+        self.stop_transport();
         self.replay = None;
         self.playing = None;
-        self.notice = "Monitoring stopped. PresSense cleared its display action.".into();
+        self.notice = if native::retiring() {
+            "Waiting for the radar helper to close…"
+        } else {
+            "Monitoring stopped. PresSense cleared its display action."
+        }.into();
         self.refresh_tray();
     }
 
@@ -1642,7 +1729,7 @@ impl Desktop {
     }
 
     fn demo(&mut self) {
-        self.live = None;
+        self.stop_transport();
         self.refresh_tray();
         match self.recording.clone().map(Ok).unwrap_or_else(|| native::replay(&self.paths.agent)) {
             Ok(timeline) => {
@@ -1689,6 +1776,14 @@ impl Desktop {
             return;
         }
         self.replay = None;
+        #[cfg(windows)]
+        {
+            if self.radar_port().is_empty(){self.notice="Select a USB serial data port in Devices first.".into();return}
+            self.begin_checked_start(ctx);
+            return;
+        }
+        #[cfg(not(windows))]
+        {
         let result = (|| {
             if !platform::live_supported() {
                 return Err("Live monitoring on Linux requires KDE Plasma on Wayland.".into());
@@ -1696,8 +1791,6 @@ impl Desktop {
             if self.radar_port().is_empty() {
                 return Err("Select a USB serial data port in Devices first.".into());
             }
-            let active = if self.paths.profile.is_file() { Profile(local_profile(&self.paths.profile)?) } else { self.profile.clone() };
-            self.check_display_policy(&active)?;
             if !self.paths.profile.is_file() {
                 if self.profile_source.is_some() {
                     return Err("The saved profile is missing. Reopen PresSense before starting monitoring.".into());
@@ -1708,6 +1801,7 @@ impl Desktop {
             self.launch_monitor(ctx)
         })();
         self.attach_monitor(result);
+        }
     }
 
     fn launch_monitor(&mut self, ctx:&egui::Context)->Result<Live,String>{
@@ -1730,6 +1824,7 @@ impl Desktop {
             Ok(mut live) => {
                 if self.prefs.paused {
                     if let Err(error) = live.control('P') {
+                        native::retire(move || drop(live));
                         self.notice = error;
                         return;
                     }
@@ -1752,7 +1847,10 @@ impl Desktop {
             || self.shortcut_draft.iter().any(|(k, v)| saved.shortcuts.get(k).map_or(!v.is_empty(), |old| old != v))
     }
 
+    #[cfg(not(windows))]
     fn scan_displays(&mut self) -> Result<(), String> {
+        #[cfg(windows)]
+        { self.display_scan = None; }
         self.displays_checked = false;
         self.display_choices.clear();
         self.displays.clear();
@@ -1813,6 +1911,7 @@ impl Desktop {
         Ok(())
     }
 
+    #[cfg(not(windows))]
     fn validate_group(&mut self, profile: &str) -> Result<(), String> {
         self.group_ids.clear();
         self.displays.clear();
@@ -1832,21 +1931,39 @@ impl Desktop {
         Ok(())
     }
 
-    fn refresh_display_view(&mut self, focused: bool) {
-        if !cfg!(windows) || self.input_demo { return; }
-        let page = (focused && matches!(self.page, Page::Live | Page::Settings | Page::Devices))
-            .then_some(self.page);
-        if self.display_view == page { return; }
-        self.display_view = page;
-        if !self.displays_checked && self.prefs.overlay.is_empty() && self.prefs.groups.is_empty()
-            && (self.live.is_none() || self.live_ids.is_empty()) { return; }
+    #[cfg(windows)]
+    fn invalidate_display_view(&mut self) {
+        self.display_view = None;
         self.displays_checked = false;
-        if page.is_none() { return; }
-        if self.scan_displays().is_ok() && !self.prefs.groups.is_empty() {
-            let profile = self.profile.0.clone();
-            if self.validate_group(&profile).is_err() {
-                self.displays = "Group unavailable. Validate group plan or clear the group.".into();
-            }
+        self.display_scan = None;
+    }
+
+    #[cfg(windows)]
+    fn display_refresh_due(&mut self, focused: bool) -> bool {
+        if !focused {
+            if self.display_view.is_some() { self.invalidate_display_view(); }
+            return false;
+        }
+        if self.input_task.is_some() { return false; }
+        if self.display_view == Some(self.page) { return false; }
+        self.display_view = Some(self.page);
+        if !matches!(self.page, Page::Live | Page::Settings | Page::Devices) { return false; }
+
+        // Recheck presence coverage on entry. OLED-only navigation keeps the
+        // last verified list until focus loss or a display-change notification.
+        let coverage = !self.prefs.overlay.is_empty() || !self.prefs.groups.is_empty()
+            || (self.live.is_some() && !self.live_ids.is_empty());
+        if coverage { self.displays_checked = false; }
+        let screens = self.page == Page::Settings
+            && (!self.oled.settings.screens.is_empty() || !self.display_names.is_empty());
+        !self.displays_checked && (coverage || screens) && !self.display_retry_required
+            && self.display_scan.is_none()
+    }
+
+    #[cfg(windows)]
+    fn refresh_display_view(&mut self, focused: bool, ctx: &egui::Context) {
+        if !self.input_demo && self.display_refresh_due(focused) {
+            self.request_displays(ctx, false);
         }
     }
 
@@ -1885,19 +2002,6 @@ impl Desktop {
             .all(|(_, id)| ids.iter().any(|selected| selected.eq_ignore_ascii_case(id)))
     }
 
-    fn check_display_policy(&mut self, profile: &Profile) -> Result<(), String> {
-        if !cfg!(windows) || self.input_demo { return Ok(()); }
-        if !profile.requires_coverage(&self.prefs) { return Ok(()); }
-        self.scan_displays()?;
-        self.validate_group(&profile.0)?;
-        self.require_coverage()?;
-        if profile.value("away_action") == "system_screensaver" {
-            let status = native::output(native::command(&self.paths.agent).arg("screensaver-status"))?;
-            Self::check_saver(&status.stdout)?;
-        }
-        Ok(())
-    }
-
     fn require_coverage(&self) -> Result<(),String>{
         if !self.all_displays_selected() {
             return Err(self.selection_problem(self.selected_ids()).unwrap_or_else(||
@@ -1914,11 +2018,20 @@ impl Desktop {
     }
 
     fn save(&mut self, ctx: &egui::Context) {
+        self.save_ready(ctx, #[cfg(windows)] None);
+    }
+
+    fn save_ready(&mut self, ctx: &egui::Context, #[cfg(windows)] proof: Option<&prepared::Prepared>) {
+        #[cfg(windows)]
+        let checked = proof.is_some();
+        #[cfg(not(windows))]
+        let checked = false;
         let route = self.prefs.overlay != self.saved_prefs.overlay || self.prefs.groups != self.saved_prefs.groups;
         let profile_changed = self.profile.0 != self.profile_source.as_deref().unwrap_or(DEFAULT_PROFILE);
         let restart = route || profile_changed;
-        if let Err(reason) = if restart { self.check_display_policy(&self.profile.clone()) } else { Ok(()) } {
-            self.notice = format!("Settings not saved. {reason}");
+        #[cfg(windows)]
+        if restart && !checked && !self.input_demo {
+            self.begin_display_save(ctx);
             return;
         }
         let demo = self.input_demo;
@@ -1938,6 +2051,8 @@ impl Desktop {
         let result = save_settings(
             &paths, edit, &prefs,
             |file, groups| {
+                #[cfg(windows)]
+                if let Some(ready) = proof {return ready.check_draft(file,groups)}
                 native::output(&mut profile_check(&paths.agent, file, if demo { "" } else { groups })).map(|_| ())
             },
             |restore| {
@@ -1974,6 +2089,11 @@ impl Desktop {
                     }
                 }
                 if restart && !self.closing && self.live.is_some() {
+                    #[cfg(windows)]
+                    if checked {
+                        self.retire_monitor(ctx);
+                        return;
+                    }
                     let previous = self.radar_port().to_owned();
                     self.live.take();
                     if self.radar_port() != previous {
@@ -1997,6 +2117,17 @@ impl Desktop {
 
     fn flush_edits(&mut self, ctx: &egui::Context) {
         self.autosave.due = None;
+        #[cfg(windows)]
+        if self.autosave.settings {
+            self.display_save=None;
+            let route=self.prefs.overlay!=self.saved_prefs.overlay || self.prefs.groups!=self.saved_prefs.groups;
+            let profile=self.profile.0!=self.profile_source.as_deref().unwrap_or(DEFAULT_PROFILE);
+            if !self.input_demo && (route || profile){
+                self.autosave.settings=false;
+                self.begin_display_save(ctx);
+                return;
+            }
+        }
         if std::mem::take(&mut self.autosave.settings) {
             if self.notice.starts_with("Some changes could not be saved.") { self.notice.clear(); }
             if self.settings_changed() || self.prefs.port != self.saved_prefs.port {
@@ -2028,6 +2159,13 @@ impl Desktop {
 
     fn can_close_after_edits(&mut self, ctx: &egui::Context) -> bool {
         self.flush_edits(ctx);
+        #[cfg(windows)]
+        if self.display_save.is_some() {
+            self.display_close.request(self.closing);
+            self.closing=false;
+            self.notice="Checking displays before saving…".into();
+            return false;
+        }
         let reason = if !self.autosave.error.is_empty() {
             &self.autosave.error
         } else if self.input_targets != self.input_draft {
@@ -2116,7 +2254,7 @@ impl Desktop {
         });
         if let Some(live) = &mut self.live {
             if let Err(error) = live.view(view.active()) {
-                self.live = None;
+                self.stop_transport();
                 self.notice = error;
                 self.refresh_tray();
             }
@@ -3777,13 +3915,14 @@ impl Desktop {
         );
         #[cfg(windows)]
         card(ui,|ui|{
-            let before=self.oled.settings.enabled;
-            if self.oled.panel(ui,&self.paths,&self.display_choices){
+            if self.display_scan.is_some(){ui.label("Checking screens…");}
+            let before=self.oled.settings.armed();
+            if self.oled.panel(ui,&self.paths,&self.display_choices,&self.display_names,self.displays_checked){
                 if self.input_demo{
                     self.install_displays(vec![("Desk display · simulated".into(),"simulation".into())]);
-                }else if let Err(error)=self.scan_displays(){self.notice=error}
+                }else{self.request_displays(ctx,true)}
             }
-            if before!=self.oled.settings.enabled{self.refresh_tray()}
+            if before!=self.oled.settings.armed(){self.refresh_tray()}
         });
         card(ui, |ui| {
             ui.strong("Presence timing");
@@ -3852,11 +3991,11 @@ impl Desktop {
             if saver.automatic() && !native::simulation_active() &&
                 ui.button("Check Windows screensaver").clicked()
             {
-                let result = native::output(native::command(&self.paths.agent).arg("screensaver-status"))
-                    .ok().filter(|result| result.status.success())
-                    .and_then(|result| String::from_utf8(result.stdout).ok())
-                    .unwrap_or_else(|| "Windows screensaver status unavailable.".into());
-                ui.data_mut(|data| data.insert_temp(saver_status_id, result));
+                #[cfg(windows)]
+                {
+                    ui.data_mut(|data| data.remove::<String>(saver_status_id));
+                    self.request_detail(ctx,display_scan::Read::Saver);
+                }
             }
             let saver_status = ui.data(|data| data.get_temp::<String>(saver_status_id));
             let configured = saver_status.as_deref().is_some_and(saver_configured);
@@ -3944,9 +4083,14 @@ impl Desktop {
                         self.displays_checked = true;
                         self.display_choices = vec![("Desk display · simulated".into(), "simulation".into())];
                     } else {
-                        let profile = self.profile.0.clone();
-                        let result = self.scan_displays().and_then(|_| self.validate_group(&profile));
-                        self.display_feedback(result);
+                        #[cfg(windows)]
+                        self.request_displays(ctx,true);
+                        #[cfg(not(windows))]
+                        {
+                            let profile = self.profile.0.clone();
+                            let result = self.scan_displays().and_then(|_| self.validate_group(&profile));
+                            self.display_feedback(result);
+                        }
                     }
                 }
                 if self.displays_checked {
@@ -4005,6 +4149,10 @@ impl Desktop {
             });
             ui.label("Advanced display group");
             if let Some(file) = display_file(ui, &mut self.notice) {
+                #[cfg(windows)]
+                self.request_detail(ctx,display_scan::Read::Group(file));
+                #[cfg(not(windows))]
+                {
                 let old = self.prefs.clone();
                 let previous = self.group_ids.clone();
                 self.prefs.groups = file;
@@ -4015,13 +4163,19 @@ impl Desktop {
                     self.group_ids = previous;
                     self.notice = error;
                 } else { self.display_feedback(Ok(())); }
+                }
             }
             if !self.prefs.groups.is_empty() {
                 ui.label(Path::new(&self.prefs.groups).file_name().unwrap_or_default().to_string_lossy().as_ref());
                 if ui.button("Validate group plan").clicked() {
-                    let profile = self.profile.0.clone();
-                    let result = self.scan_displays().and_then(|_| self.validate_group(&profile));
-                    self.display_feedback(result);
+                    #[cfg(windows)]
+                    self.request_displays(ctx,true);
+                    #[cfg(not(windows))]
+                    {
+                        let profile = self.profile.0.clone();
+                        let result = self.scan_displays().and_then(|_| self.validate_group(&profile));
+                        self.display_feedback(result);
+                    }
                 }
                 if !self.displays.is_empty() { ui.monospace(&self.displays); }
             }
@@ -4184,14 +4338,8 @@ impl Desktop {
             muted(ui, "This is the refresh rate set by your system. The panel’s live rate may differ.");
             if cfg!(windows) {
                 if ui.button("Read configured refresh").clicked() {
-                    match native::output(native::command(&self.paths.agent).arg("monitor-timings")) {
-                        Ok(out) => {
-                            self.monitor_timing = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                            if self.monitor_timing.is_empty() { self.monitor_timing = "No active timing available.".into(); }
-                        }
-                        Err(err) => { self.monitor_timing.clear(); self.notice = err; }
-                    }
-                    self.refresh_tray();
+                    #[cfg(windows)]
+                    self.request_detail(ctx,display_scan::Read::Timing);
                 }
             } else {
                 muted(ui, "Read configured refresh in your system display settings.");
@@ -4340,7 +4488,11 @@ impl Desktop {
                 }
             }
         }
-        if self.autosave.due.is_some() {
+        #[cfg(windows)]
+        let preparing=self.display_save.is_some();
+        #[cfg(not(windows))]
+        let preparing=false;
+        if preparing || self.autosave.due.is_some() {
             ui.weak("Saving…");
         } else if !self.autosave.error.is_empty() {
             ui.colored_label(colors(ui).amber, "Changes not saved").on_hover_text(&self.autosave.error);
@@ -4691,8 +4843,7 @@ pub(crate) fn run_window(
                         if let Some(state) = hook_slot.try_borrow().ok().and_then(|slot| slot.upgrade()) {
                             if state.route.owns_window(message.hwnd) {
                                 state.run(|app| {
-                                    app.display_view = None;
-                                    app.displays_checked = false;
+                                    app.invalidate_display_view();
                                     state.ctx.request_repaint_of(egui::ViewportId::ROOT);
                                 });
                             }
@@ -4756,6 +4907,13 @@ impl Drop for Desktop {
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(windows)]
+        {
+            self.poll_display_save(ctx);
+            self.poll_checked_start(ctx);
+            self.poll_monitor_drain(ctx);
+            self.poll_display_detail(ctx);
+        }
+        #[cfg(windows)]
         self.service_control(ctx);
         #[cfg(windows)]
         self.finish_review(ctx);
@@ -4787,7 +4945,7 @@ impl eframe::App for Desktop {
         self.drain_tray(ctx, false);
         #[cfg(windows)]
         self.oled.suspend(&self.paths,ctx,self.input_task.is_some() || self.closing || self.wizard.open || self.prefs.paused || self.tuning.validation.active() || self.replay.is_some());
-        if self.closing { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+        if self.closing { self.request_validated_close(ctx); }
         let reopen = std::mem::take(&mut self.pending_tray_reopen);
         if let Some(result) = self.input_task.as_ref().and_then(|task| match task.try_recv() {
             Ok(result) => Some(result),
@@ -4887,6 +5045,7 @@ impl eframe::App for Desktop {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.hide(ctx);
             } else {
+                if self.wait_for_transport_close(ctx) { return; }
                 #[cfg(windows)]
                 {
                     self.oled.suspend(&self.paths,ctx,true);
@@ -4907,7 +5066,7 @@ impl eframe::App for Desktop {
             .as_ref()
             .is_some_and(|live| live.finished.load(Ordering::Acquire))
         {
-            self.live = None;
+            self.stop_transport();
             self.refresh_tray();
             self.notice="Monitoring stopped unexpectedly. Check the selected display and radar port. Close any other app using the radar, then start monitoring again.".into();
         }
@@ -4959,7 +5118,10 @@ impl eframe::App for Desktop {
         if let Some(alerts) = self.preview_worker() {
             alerts.render(ctx, !view.hidden && !view.minimized);
         }
-        self.refresh_display_view(view.focused && !view.hidden && !view.minimized && !view.closing);
+        #[cfg(windows)]
+        self.refresh_display_view(view.focused && !view.hidden && !view.minimized && !view.closing, ctx);
+        #[cfg(windows)]
+        self.poll_displays();
         if self.page != Page::Tune || !view.focused || view.hidden || view.minimized || view.closing {
             if self.sim_preview.take().is_some() || self.tuning.has_live() || self.tuning.validation.active() {
                 let verifying = self.tuning.validation.active();
@@ -5039,6 +5201,14 @@ impl Desktop {
         if previous_page != self.page && self.autosave.due.is_some() { self.flush_edits(ctx); }
         // Resolve the recorder before choosing the scroll area that owns the verdict.
         if self.page == Page::Tune && self.tuning.validation.active() {
+            if self.tuning.validation.pending() {
+                let available = !self.closing && !self.wizard.open && self.live.is_none()
+                    && self.camera_task.is_none() && !self.tuning.has_live()
+                    && !ctx.input(|i| i.viewport().close_requested());
+                let source = self.wizard.source(self.radar_port());
+                self.tuning.poll_handoff(&self.paths, &source, available);
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
             self.tuning.validation.poll(&self.paths.agent, self.tuning.baseline.as_ref());
             self.show_verdict = !self.tuning.validation.active();
         }
@@ -5064,7 +5234,7 @@ impl Desktop {
                                 && ui.button("Quit without failed changes").clicked() {
                                 self.closing = true;
                                 self.restore();
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                self.request_validated_close(ctx);
                             }
                         });
                     });
@@ -6773,17 +6943,311 @@ mod profile_tests {
 
     #[cfg(windows)]
     #[test]
+    fn quit_waits_for_real_recorder_exit_and_cancels_pending_handoff() {
+        use std::os::windows::io::AsRawHandle;
+        extern "system" { fn WaitForSingleObject(handle: *mut std::ffi::c_void, ms: u32) -> u32; }
+        let exe = std::env::current_exe().unwrap();
+        if std::env::var_os("PRESSENSE_TEST_QUIT_OWNER").is_none() {
+            let output = std::process::Command::new(&exe)
+                .env("PRESSENSE_TEST_QUIT_OWNER", "1")
+                .args(["--exact", "app::profile_tests::quit_waits_for_real_recorder_exit_and_cancels_pending_handoff"])
+                .output().unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(exe.clone(), tmp.path().to_owned(), true);
+        let ctx = egui::Context::default();
+        let mut app = Desktop::new_inner(&ctx, paths, PathBuf::new(), false, false, true);
+        app.closing = true;
+        let source = crate::validation::Source { port: "fixture".into(), verified: None };
+        app.tuning.validation.start(&exe, source, crate::tuning_model::Draft::load("")).unwrap();
+        assert!(app.tuning.validation.pending());
+        assert!(!app.wait_for_transport_close(&ctx));
+        assert!(!app.tuning.validation.active());
+        let child = app.tuning.validation.slow_test_capture();
+        assert_eq!(unsafe { WaitForSingleObject(child.as_raw_handle(), 0) }, 258);
+        assert!(app.wait_for_transport_close(&ctx));
+        assert!(native::retiring());
+        let limit = Instant::now() + Duration::from_secs(4);
+        while app.wait_for_transport_close(&ctx) {
+            assert!(app.closing && Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(unsafe { WaitForSingleObject(child.as_raw_handle(), 0) }, 0);
+        assert!(native::serial_ready().is_ok());
+    }
+
+    // A blocked display read occupies the process-wide queue. Give each
+    // contention test its own real owner so parallel tests cannot fill it.
+    #[cfg(windows)]
+    fn in_isolated_owner(name: &str) -> bool {
+        if std::env::var("PRESSENSE_TEST_ISOLATED_QUEUE").as_deref() == Ok(name) {
+            return true;
+        }
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("PRESSENSE_TEST_ISOLATED_QUEUE", name)
+            .arg("--exact").arg(format!("app::profile_tests::{name}"))
+            .output().unwrap();
+        let log = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && log.contains("1 passed"), "{log} {}", String::from_utf8_lossy(&result.stderr));
+        false
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn oled_wedged_child_does_not_block_start_autosave_or_quit_intent(){
+        if !in_isolated_owner("oled_wedged_child_does_not_block_start_autosave_or_quit_intent") { return; }
+        use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+        let tmp=tempfile::tempdir().unwrap();
+        let paths=Paths::new("unused".into(),tmp.path().to_owned(),true);
+        let mut ui=Workspace{ctx:Default::default(),size:egui::vec2(780.,1100.),time:0.};
+        let mut app=Desktop::new_inner(&ui.ctx,paths.clone(),PathBuf::new(),false,false,true);
+        let (tx,rx)=std::sync::mpsc::channel();
+        let (done,finished)=std::sync::mpsc::channel();
+        let stopped=Arc::new(AtomicBool::new(false));
+        let flag=stopped.clone();
+        crate::owner::enqueue(move||{
+            let mut cmd=std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.env("PRESSENSE_TEST_CONTROL_DELAY","1").args(["--exact","owner::read_deadline_and_cancel_stop_a_pending_child"]);
+            tx.send(()).unwrap();
+            let result=crate::owner::run_bounded(&mut cmd,Instant::now()+Duration::from_secs(4),&flag);
+            done.send(result.unwrap_err()).unwrap();
+        }).unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (retire_tx, retire_rx) = std::sync::mpsc::channel::<()>();
+        let (reaped, finished_reaping) = std::sync::mpsc::channel();
+        native::retire_then(move || { let _ = retire_rx.recv_timeout(Duration::from_secs(3)); },
+            move || { let _ = reaped.send(()); });
+        assert!(native::retiring());
+        assert!(Live::start(&paths, &app.prefs, Duration::from_secs(1), "Preview", &ui.ctx)
+            .err().unwrap().contains("still stopping"));
+        assert!(!ui.draw(&mut app,vec![]).is_empty());
+        drop(retire_tx);
+        finished_reaping.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!native::retiring());
+        app.prefs.port="fixture".into();
+        app.saved_prefs = app.prefs.clone();
+        app.prefs.paused = true;
+        app.saved_prefs.paused = true;
+        app.toggle_presence(&ui.ctx);
+        assert!(app.prefs.paused && app.saved_prefs.paused);
+        assert!(app.display_start.is_some() && app.live.is_none());
+        app.monitor_drain=Some(display_scan::Drain::finished(app.radar_port().into()));
+        app.autosave.settings=true;
+        app.poll_monitor_drain(&ui.ctx);
+        assert!(app.monitor_drain.is_some());
+        app.autosave.settings=false;
+        app.prefs.port="changed".into();
+        app.poll_checked_start(&ui.ctx);
+        assert!(app.display_start.is_none() && app.live.is_none());
+        app.poll_monitor_drain(&ui.ctx);
+        assert!(app.monitor_drain.is_none() && app.prefs.paused);
+        for page in [Page::Settings,Page::Live,Page::Devices]{
+            app.page=page;
+            assert!(!ui.draw(&mut app,vec![]).is_empty());
+        }
+        assert!(finished.try_recv().is_err());
+        stopped.store(true,Ordering::Release);
+        assert_eq!(finished.recv_timeout(Duration::from_secs(2)).unwrap(),"timeout");
+        let (release_tx,wait)=std::sync::mpsc::channel::<()>();
+        let (busy,blocked)=std::sync::mpsc::channel();
+        let limit=Instant::now()+Duration::from_secs(2);
+        let flush=Arc::new(std::sync::Mutex::new(Some((busy,wait))));
+        loop{
+            let token=flush.clone();
+            if crate::owner::enqueue(move||{
+                let (ready,release)=token.lock().unwrap().take().unwrap();
+                ready.send(()).unwrap();
+                let _=release.recv_timeout(Duration::from_secs(3));
+            }).is_ok(){break}
+            assert!(Instant::now()<limit);
+            std::thread::yield_now();
+        }
+        blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+        app.profile.set("absence_ms",3210);
+        app.autosave.settings=true;
+        app.closing=true;
+        assert!(!app.can_close_after_edits(&ui.ctx));
+        assert!(app.display_save.is_some() && !paths.profile.exists());
+        app.profile.set("absence_ms",3211);
+        app.poll_display_save(&ui.ctx);
+        assert!(app.display_save.is_none() && app.autosave.settings);
+        assert_eq!(app.display_close,display_scan::AfterSave::Quit);
+        app.page=Page::Settings;
+        assert!(!ui.draw(&mut app,vec![]).is_empty());
+        assert!(!paths.profile.exists());
+        drop(release_tx);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn oled_failed_scan_is_not_a_disconnected_screen() {
+        let temp=tempfile::tempdir().unwrap();
+        let paths=Paths::new("unused".into(),temp.path().to_owned(),true);
+        let mut ui=Workspace{ctx:Default::default(),size:egui::vec2(900.,2400.),time:0.};
+        let mut app=Desktop::new(&ui.ctx,paths.clone(),PathBuf::new(),true,false);
+        app.page=Page::Settings;
+        let a=("Studio  SDR".to_owned(),"A".to_owned());
+        let b=("Office  SDR".to_owned(),"B".to_owned());
+        app.oled.settings.screens=vec![crate::oled::Screen::new(a.1.clone()),crate::oled::Screen::new(b.1.clone())];
+        app.oled.settings.screens[1].seconds=17;
+        let saved=app.oled.settings.clone();
+        let file=paths.root.join("oled.json");
+        let original=serde_json::to_vec(&saved).unwrap();
+        std::fs::write(&file,&original).unwrap();
+
+        for (result,count,offline) in [
+            (Ok(vec![a.clone(),b.clone()]),2,false),
+            (Err("Display discovery denied.".to_owned()),0,false),
+            (Ok(vec![a.clone(),b]),2,false),
+            (Ok(vec![a]),1,true),
+        ] {
+            let checked=result.is_ok();
+            app.invalidate_display_view();
+            app.queue_scan(&ui.ctx,true,Duration::from_secs(3),move |_,_,_,_| {
+                result.map(|screens|(screens,None))
+            });
+            let deadline=Instant::now()+Duration::from_secs(4);
+            while app.display_scan.is_some() && Instant::now()<deadline {
+                app.poll_displays();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(app.display_scan.is_none());
+            assert_eq!(app.displays_checked,checked);
+            assert_eq!(app.display_retry_required,!checked);
+            let labels=ui.draw(&mut app,vec![]);
+            let has=|fragment:&str|labels.iter().any(|(text,_)|text.contains(fragment));
+            assert!(has("Studio") && has("Office"));
+            assert_eq!(has("Screen list out of date"),!checked);
+            assert_eq!(has("Disconnected or inactive"),offline);
+            for control in ["Dim","Blackout","Also lower monitor brightness to minimum (DDC/CI)"] {
+                assert_eq!(labels.iter().filter(|(text,_)|text==control).count(),count,"{control}");
+            }
+            if !checked {
+                assert!(!app.all_displays_selected());
+                assert!(app.select_all_displays().is_err());
+            }
+            assert_eq!(app.oled.settings,saved);
+            assert_eq!(std::fs::read(&file).unwrap(),original);
+        }
+        assert_eq!(app.display_choices.len(),1);
+        assert_eq!(app.display_choices[0].1,"A");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn oled_navigation_keeps_verified_rows_until_focus_or_topology_changes() {
+        let tmp=tempfile::tempdir().unwrap();
+        let paths=Paths::new("unused".into(),tmp.path().to_owned(),true);
+        let ctx=egui::Context::default();
+        let mut app=Desktop::new(&ctx,paths,PathBuf::new(),true,false);
+        app.input_demo=false;
+        app.page=Page::Settings;
+        app.display_view=Some(Page::Settings);
+        app.install_displays(vec![("Desk  SDR".into(),"desk".into())]);
+        for page in [Page::Live,Page::Devices,Page::Tune,Page::Settings] {
+            app.page=page;
+            app.refresh_display_view(true,&ctx);
+            assert!(app.displays_checked,"navigation invalidated a checked screen");
+            assert_eq!(app.display_choices[0].1,"desk");
+            assert!(app.display_scan.is_none());
+        }
+        app.refresh_display_view(false,&ctx);
+        assert!(!app.displays_checked);
+        assert!(app.display_refresh_due(true));
+        assert!(!app.display_refresh_due(true));
+        app.install_displays(vec![("Desk  SDR".into(),"desk".into())]);
+        assert!(app.displays_checked);
+
+        // A WM_DISPLAYCHANGE must discard an old reply, even if already queued.
+        app.queue_scan(&ctx,false,Duration::from_secs(2),|_,_,_,_|{
+            Ok((vec![("Desk  SDR".into(),"desk".into())],None))
+        });
+        app.invalidate_display_view();
+        app.poll_displays();
+        assert!(app.display_scan.is_none() && !app.displays_checked);
+        assert!(app.display_refresh_due(true));
+        app.install_displays(vec![("Office  SDR".into(),"office".into())]);
+        assert!(!app.display_choices.iter().any(|(_,id)| id=="desk"));
+        app.invalidate_display_view();
+        app.display_retry_required=true;
+        assert!(!app.display_refresh_due(true));
+        app.display_retry_required=false;
+        app.invalidate_display_view();
+        app.display_names.clear();
+        app.oled.settings.screens.push(crate::oled::Screen::new("desk".into()));
+        assert!(app.display_refresh_due(true),"a saved OLED-only profile needs an initial check");
+        app.input_demo=true;
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn oled_slow_display_read_never_blocks_frames_or_retries_in_background() {
+        if !in_isolated_owner("oled_slow_display_read_never_blocks_frames_or_retries_in_background") { return; }
+        let tmp=tempfile::tempdir().unwrap();
+        let paths=Paths::new("unused".into(),tmp.path().to_owned(),true);
+        let mut ui=Workspace{ctx:Default::default(),size:egui::vec2(780.,1100.),time:0.};
+        let mut app=Desktop::new(&ui.ctx,paths,PathBuf::new(),true,false);
+        let (tx,rx)=std::sync::mpsc::channel();
+        let (release,wait)=std::sync::mpsc::channel();
+        app.queue_scan(&ui.ctx,true,Duration::from_secs(2),move |_,_,_,_|{
+            let _held=crate::owner::DISPLAY_READ.lock().unwrap();
+            tx.send(()).unwrap();
+            let _=wait.recv_timeout(Duration::from_secs(8));
+            Ok((vec![("stale".into(),"stale".into())],None))
+        });
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let mut probe=std::process::Command::new("nonexistent-test-agent");
+        probe.arg("monitors");
+        assert_eq!(crate::owner::run_bounded(&mut probe,Instant::now()+Duration::from_secs(1),&Default::default()).unwrap_err(),"display busy");
+        for page in [Page::Live,Page::Settings,Page::Devices,Page::Settings] {
+            app.page=page;
+            app.poll_displays();
+            assert!(!ui.draw(&mut app,vec![]).is_empty());
+        }
+        assert!(ui.visible(&mut app,"Checking screens"));
+        ui.click(&mut app,"App rules");
+        assert!(ui.visible(&mut app,"Choose running app"));
+        ui.click(&mut app,"App rules");
+        assert!(app.display_scan.is_some());
+        app.display_scan.as_mut().unwrap().expire_for_test();
+        app.poll_displays();
+        assert!(app.display_retry_required && !app.displays_checked);
+        assert!(app.notice.contains("timed out"));
+        release.send(()).unwrap();
+        app.queue_scan(&ui.ctx,true,Duration::from_secs(3),|_,_,_,_|{
+            Ok((vec![("fresh".into(),"fresh".into())],None))
+        });
+        let until=Instant::now()+Duration::from_secs(3);
+        while app.display_scan.is_some() && Instant::now()<until {
+            app.poll_displays();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.display_retry_required && app.displays_checked, "{}", app.notice);
+        assert_eq!(app.display_choices[0].1,"fresh");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn oled_setup_from_scratch_saves_only_screen_preferences() {
         let temp=tempfile::tempdir().unwrap();
         let paths=Paths::new("unused".into(),temp.path().to_owned(),true);
         let mut ui=Workspace{ctx:Default::default(),size:egui::vec2(600.,800.),time:0.};
         let mut app=Desktop::new(&ui.ctx,paths.clone(),PathBuf::new(),true,false);
         app.page=Page::Settings;
-        assert!(ui.visible(&mut app,"Protect idle screens"));
+        assert!(ui.visible(&mut app,"Protect by default"));
         ui.click(&mut app,"Find screens");
         ui.click(&mut app,"Add Desk display · simulated");
-        ui.click(&mut app,"Protect idle screens");
+        ui.click(&mut app,"Protect by default");
         assert!(app.oled.settings.enabled && app.oled.settings.screens.len()==1);
+        ui.click(&mut app,"Force off");
+        assert!(!app.oled.settings.armed() && app.oled.settings.enabled);
+        ui.click(&mut app,"Force on");
+        assert!(app.oled.settings.armed());
+        ui.click(&mut app,"Follow app rules");
+        assert!(app.oled.settings.enabled && app.oled.settings.mode==crate::oled::Mode::Follow);
         let file=paths.root.join("oled.json");
         let stored=std::fs::read(&file).unwrap();
         let id=app.oled.settings.screens[0].id.clone();
@@ -7062,6 +7526,15 @@ mod profile_tests {
         assert_eq!(saved.value("camera_master"), "true");
         assert_eq!(stale.profile.number("opacity"), 39);
         stale.save(&ctx);
+        #[cfg(windows)]
+        {
+            let deadline=Instant::now()+Duration::from_secs(5);
+            while stale.display_save.is_some() && Instant::now()<deadline {
+                stale.poll_display_save(&ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(stale.display_save.is_none());
+        }
         assert!(stale.notice.contains("Reopen PresSense"), "{}", stale.notice);
         assert_eq!(local_profile(&paths.profile).unwrap(), saved.0);
         // Second delayed toggle must use the committed true value, not its stale false.

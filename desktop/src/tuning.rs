@@ -252,6 +252,12 @@ impl Tuning {
         self.setup.candidate_in_draft = true;
     }
 
+    pub fn poll_handoff(&mut self, paths: &Paths, source: &crate::validation::Source, available: bool) {
+        if !self.validation.pending() { return; }
+        let unchanged = available && native::read(&paths.profile, 8192).is_ok_and(|current| current == self.original);
+        self.validation.handoff(&paths.agent, source, self.draft.as_ref(), unchanged);
+    }
+
     pub fn based_on(&self, source: Option<&str>) -> bool {
         self.original.as_deref() == source.map(str::as_bytes)
     }
@@ -374,7 +380,9 @@ impl Tuning {
     }
 
     pub fn stop(&mut self) {
-        self.live = None;
+        if let Some(preview) = self.live.take() {
+            native::retire(move || drop(preview));
+        }
         if self.validation.active() { self.validation.cancel(); }
         self.setup.cancel();
         self.frame = None;
@@ -426,7 +434,10 @@ impl Tuning {
         } else {
             Live::start(&scratch, &prefs, stale, "Legacy preview only", ctx)?
         };
-        live.view(true)?;
+        if let Err(error) = live.view(true) {
+            native::retire(move || drop((live, folder)));
+            return Err(error);
+        }
         self.verified_preview = source.cloned();
         self.live = Some((live, folder, draft));
         self.preview_link = Some(Link::Waiting);

@@ -2,7 +2,7 @@
 use super::{inputs, shortcuts, Desktop};
 use crate::{
     control::{Answer, Fault, OledChange},
-    oled::{app_name, Settings},
+    oled::{app_name, Action, Overrides, Settings},
 };
 use eframe::egui;
 use serde_json::json;
@@ -67,13 +67,21 @@ impl Desktop {
         }
         let mut rules = vec![];
         for rule in &self.oled.settings.apps {
-            rules.push(json!({"target":token("rule",&rule.exe)?,"foreground":rule.foreground,"pause":rule.pause}));
+            let mut overrides = vec![];
+            for (id, settings) in &rule.overrides {
+                overrides.push(json!({"screen":token("screen",id)?,"settings":settings}));
+            }
+            rules.push(json!({"target":token("rule",&rule.exe)?,"foreground":rule.foreground,"pause":rule.action==Action::Off,"action":rule.action,"overrides":overrides}));
         }
-        Ok(
-            json!({"screens":screens,"rules":rules,"enabled":self.oled.settings.enabled,
+        let options=
+            json!({"screens":screens,"rules":rules,"enabled":self.oled.settings.armed(),"default_enabled":self.oled.settings.enabled,"mode":self.oled.settings.mode,
             "shortcut_assigned":self.saved_prefs.shortcuts.get("oled").is_some_and(|s|!s.is_empty()),
-            "source":"loaded_settings_and_last_display_list","live_verified":false}),
-        )
+            "source":"loaded_settings_and_last_display_list","live_verified":false});
+        // Leave space for the versioned response envelope in the 32 KiB pipe.
+        if serde_json::to_vec(&options).map_err(|_|Fault::Internal)?.len()>31*1024 {
+            return Err(Fault::TooLarge);
+        }
+        Ok(options)
     }
 
     pub(super) fn oled_proposal(&self, change: &OledChange) -> Result<Proposal, Fault> {
@@ -158,69 +166,115 @@ impl Desktop {
                     };
                     format!("{} {name} for OLED protection? After {seconds} s, {effect}. Keep active for {}.",if *enabled{"Select"}else{"Deselect"},sources.join(", "))
                 } else {
-                    next.screens.remove(pos.ok_or(Fault::Conflict)?);
+                    next.remove_screen(pos.ok_or(Fault::Conflict)?);
                     format!("Remove {name} from OLED protection?")
                 }
             }
+            Policy { enabled, mode } => {
+                next.enabled = *enabled;
+                next.mode = *mode;
+                format!(
+                    "Set OLED default to {} and {}?",
+                    if *enabled { "on" } else { "off" },
+                    match mode {
+                        crate::oled::Mode::Follow => "follow app rules",
+                        crate::oled::Mode::ForceOff => "force off, ignoring apps",
+                        crate::oled::Mode::ForceOn => "force on, ignoring apps",
+                    }
+                )
+            }
             Rule {
-                exe,
-                foreground,
-                pause,
+                exe, foreground, ..
+            }
+            | App {
+                exe, foreground, ..
             } => {
-                // At capacity even an upsert would reveal membership before consent.
                 if next.apps.len() >= crate::oled::MAX_APPS {
                     return Err(Fault::Conflict);
                 }
                 let name = app_name(exe).ok_or(Fault::Invalid)?;
-                let updated = crate::oled::Rule {
-                    exe: name.clone(),
-                    foreground: *foreground,
-                    pause: *pause,
-                };
+                let action = rule_action(change);
                 if let Some(rule) = next.apps.iter_mut().find(|r| r.exe == name) {
-                    *rule = updated
+                    rule.foreground = *foreground;
+                    rule.action = action;
                 } else {
-                    next.apps.push(updated)
+                    next.apps.push(crate::oled::Rule {
+                        exe: name.clone(),
+                        foreground: *foreground,
+                        action,
+                        overrides: Default::default(),
+                    });
                 }
-                describe_rule(&name, *foreground, *pause)
+                describe_app(&name, *foreground, action)
             }
-            UpdateRule { target, .. } | RemoveRule { target } => {
+            UpdateRule { target, .. }
+            | AppMode { target, .. }
+            | Override { target, .. }
+            | RemoveRule { target } => {
                 let i = next
                     .apps
                     .iter()
                     .position(|r| token("rule", &r.exe).as_ref() == Ok(target))
                     .ok_or(Fault::Conflict)?;
-                if let UpdateRule {
-                    foreground, pause, ..
-                } = change
-                {
-                    let rule = &mut next.apps[i];
-                    rule.foreground = *foreground;
-                    rule.pause = *pause;
-                    describe_rule(&rule.exe, *foreground, *pause)
-                } else {
-                    format!("Remove the OLED rule for {}?", next.apps.remove(i).exe)
+                let rule = &mut next.apps[i];
+                match change {
+                    UpdateRule { foreground, .. } | AppMode { foreground, .. } => {
+                        rule.foreground = *foreground;
+                        rule.action = rule_action(change);
+                        describe_app(&rule.exe, *foreground, rule.action)
+                    }
+                    Override {
+                        screen, settings, ..
+                    } => {
+                        let (id, label) = self
+                            .oled_choices()
+                            .find(|(id, _)| token("screen", id).as_ref() == Ok(screen))
+                            .ok_or(Fault::Conflict)?;
+                        let pos = next
+                            .screens
+                            .iter()
+                            .position(|s| s.id == id)
+                            .ok_or(Fault::Conflict)?;
+                        let base = &next.screens[pos];
+                        let name = label
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("saved screen {}", pos + 1));
+                        if *settings == Overrides::default() {
+                            rule.overrides.remove(id);
+                            format!("Reset {} on {name} to the display defaults?", rule.exe)
+                        } else {
+                            let s = base.customized(*settings);
+                            s.validate().map_err(|_| Fault::Invalid)?;
+                            if (s.enabled || settings.method.is_some())
+                                && !label.is_some_and(|l| {
+                                    l.ends_with("  SDR")
+                                        || (s.software_only()
+                                            && l.ends_with(crate::oled::ADVANCED_BLACKOUT))
+                                })
+                            {
+                                return Err(Fault::Unavailable);
+                            }
+                            rule.overrides.insert(id.into(), *settings);
+                            format!("Replace {} overrides on {name}? {}. Other settings follow display defaults.",rule.exe,describe_overrides(settings))
+                        }
+                    }
+                    _ => format!("Remove the OLED rule for {}?", next.apps.remove(i).exe),
                 }
             }
         };
         next.turn_off_if_empty(self.oled.settings.enabled);
         next.validate().map_err(|_| Fault::Invalid)?;
         // A guessed executable must not disclose whether that rule already exists.
-        if next == self.oled.settings && !matches!(change, Rule { .. }) {
+        if next == self.oled.settings && !matches!(change, Rule { .. } | App { .. }) {
             return Err(Fault::Conflict);
         }
-        if self.oled.settings.enabled {
-            if !next.enabled {
-                text.push_str(" This turns protection off.")
-            } else if next
-                .screens
-                .iter()
-                .any(|s| s.enabled && s.brightness.is_some())
-            {
-                text.push_str(" Active protection can change monitor brightness over DDC/CI.")
-            } else {
-                text.push_str(" Protection stays on.")
+        if next.armed() {
+            text.push_str(" Protection may darken screens.");
+            if next.may_dim() {
+                text.push_str(" Includes monitor brightness control over DDC/CI.")
             }
+        } else if self.oled.settings.armed() {
+            text.push_str(" This turns protection off.")
         } else {
             text.push_str(" Protection stays off.")
         }
@@ -280,4 +334,63 @@ fn describe_rule(name: &str, foreground: bool, pause: bool) -> String {
             "running, even in the background"
         }
     )
+}
+
+fn rule_action(change: &OledChange) -> Action {
+    use OledChange::*;
+    match change {
+        App { action, .. } | AppMode { action, .. } => *action,
+        Rule { pause, .. } | UpdateRule { pause, .. } => {
+            if *pause {
+                Action::Off
+            } else {
+                Action::Only
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+fn describe_app(name: &str, foreground: bool, action: Action) -> String {
+    match action {
+        Action::Off | Action::Only => describe_rule(name, foreground, action == Action::Off),
+        _ => format!(
+            "{} when {name} is {}?",
+            if action == Action::On {
+                "Turn protection on"
+            } else {
+                "Use the protection default"
+            },
+            if foreground { "in front" } else { "running" }
+        ),
+    }
+}
+fn describe_overrides(o: &Overrides) -> String {
+    let mut parts = vec![];
+    if let Some(e) = o.enabled {
+        parts.push(if e { "Selected" } else { "Deselected" }.to_owned());
+    }
+    if let Some(t) = o.seconds {
+        parts.push(format!("after {t} s"));
+    }
+    if let Some(a) = o.activity {
+        let mut flags = vec![];
+        if a.focus {
+            flags.push("focused window")
+        }
+        if a.pointer {
+            flags.push("pointer")
+        }
+        if a.input {
+            flags.push("any input")
+        }
+        parts.push(format!("active for {}", flags.join(", ")));
+    }
+    if let Some(m) = o.method {
+        parts.push(match m {
+            crate::oled::Method::Blackout => "software blackout".into(),
+            crate::oled::Method::Minimum => "blackout plus minimum monitor brightness".into(),
+            crate::oled::Method::Dim(v) => format!("monitor brightness {v}%"),
+        });
+    }
+    parts.join(", ")
 }

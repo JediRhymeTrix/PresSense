@@ -277,6 +277,10 @@ pub(crate) fn enqueue(work: impl FnOnce() + Send + 'static) -> Result<(), Fault>
         .map_err(|_| Fault::Conflict)
 }
 
+// One desktop owns all display reads. A stalled worker retains the gate until
+// the child is reaped, including after the requesting view has timed out.
+pub(crate) static DISPLAY_READ: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(crate) fn run_bounded(
     command: &mut std::process::Command,
     until: Instant,
@@ -284,6 +288,13 @@ pub(crate) fn run_bounded(
 ) -> Result<std::process::Output, String> {
     use std::{io::Read, process::Stdio, time::Duration};
     const LIMIT: u64 = 1024 * 1024;
+    let _display = if matches!(command.get_args().next().and_then(|v|v.to_str()),
+        Some("monitors" | "monitor-timings" | "display-plan")) {
+        Some(DISPLAY_READ.try_lock().map_err(|_| "display busy")?)
+    } else { None };
+    if Instant::now() >= until || cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("timeout".into());
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stderr(Stdio::null())
