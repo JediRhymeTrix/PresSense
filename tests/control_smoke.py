@@ -122,7 +122,9 @@ def paired(exe, fixture):
                     break
                 time.sleep(.05)
             else:
-                raise AssertionError("fixture unavailable")
+                raise AssertionError("No reply from the isolated Windows owner. Check that both "
+                                     "processes use the same standard-user session, the build IDs "
+                                     "match and the sandbox permits local named pipes.")
             assert invoke(client, "monitor", "status")["monitor"] == "running"
             assert invoke(client, "config", "validate")["valid"]
             plan = invoke(client, "config", "plan", "--absence-ms", "17000")
@@ -169,5 +171,22 @@ def paired(exe, fixture):
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     smoke(binary)
-    if len(sys.argv) == 3:
+    if len(sys.argv) == 4 and sys.platform == "win32":
+        probe = Path(sys.argv[3]).resolve()
+        mode = subprocess.check_output([probe], text=True, timeout=10).strip()
+        if mode == "standard":
+            paired(binary, Path(sys.argv[2]).resolve())
+        elif mode == "elevated":
+            # The native probe checked the actual endpoint guard. No owner runs here.
+            with tempfile.TemporaryDirectory() as path:
+                client = Path(path) / "pressensectl.exe"
+                shutil.copyfile(binary, client)
+                assert invoke(client, "monitor", "status", code=4)["code"] == "unavailable"
+            print("Windows elevated IPC rejection passed. Positive pairing requires "
+                  "a separate standard-user run and was not exercised here.")
+        else:
+            raise AssertionError("Windows control identity probe returned an unknown mode")
+    elif len(sys.argv) == 3:
         paired(binary, Path(sys.argv[2]).resolve())
+    elif len(sys.argv) != 2:
+        raise SystemExit("Expected console [Windows test owner [identity probe]]")

@@ -183,7 +183,7 @@ jobs:
           if ($IsWindows) {
             $testOwner = @(Get-ChildItem desktop/target/debug/deps/pressense_desktop-*.exe -File)
             if ($testOwner.Count -ne 1) { throw "Expected one Rust test owner" }
-            $fixtureArgs = @($testOwner[0].FullName)
+            $fixtureArgs = @($testOwner[0].FullName, "build/Release/pressense_control_identity_tests.exe")
           }
           & $python -B tests/control_smoke.py $console @fixtureArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
