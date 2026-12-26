@@ -98,6 +98,8 @@ jobs:
             "PRESSENSE_HELPER_SHA256=$helper" >> $env:GITHUB_ENV
           }
       - name: Test Rust desktop
+        env:
+          PRESSENSE_BUILD_ID: ${{ github.sha }}
         working-directory: desktop
         run: cargo test --locked
       - name: Build Rust desktop
@@ -176,7 +178,13 @@ jobs:
           $relativeApp = if ($IsMacOS) { "PresSense-portable/PresSense.app/Contents/MacOS/pressense-desktop" } else { "PresSense-portable/pressense-desktop$ext" }
           $application = Join-Path $extracted $relativeApp
           $console = Join-Path (Split-Path $application) "pressensectl$ext"
-          & $python -B tests/control_smoke.py $console
+          $fixtureArgs = @()
+          if ($IsWindows) {
+            $testOwner = @(Get-ChildItem desktop/target/debug/deps/pressense_desktop-*.exe -File)
+            if ($testOwner.Count -ne 1) { throw "Expected one Rust test owner" }
+            $fixtureArgs = @($testOwner[0].FullName)
+          }
+          & $python -B tests/control_smoke.py $console @fixtureArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $arguments = "--portable `"$scratchProfile`" --self-test --pipe-fixture `"$fixture`""
           if ($IsWindows) {

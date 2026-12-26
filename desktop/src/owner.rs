@@ -9,6 +9,13 @@ pub struct Pending {
     pub request: Request,
     pub reply: mpsc::SyncSender<Answer>,
     pub until: Instant,
+    pub cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    delivered: mpsc::Receiver<bool>,
+}
+impl Pending {
+    pub fn expired(&self) -> bool {
+        Instant::now() >= self.until || self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 #[cfg(test)]
 pub fn active() -> bool {
@@ -98,12 +105,20 @@ fn lease_worker(rx: mpsc::Receiver<Pending>) {
         match next {
             Ok(job) => {
                 let now = Instant::now();
-                let result = if now >= job.until {
+                let result = if now >= job.until
+                    || job.cancelled.load(std::sync::atomic::Ordering::Acquire)
+                {
                     Err(Fault::Timeout)
                 } else {
                     state.apply(&job.request, now, active(), power)
                 };
-                if job.reply.send(result).is_err() && job.request.command == Command::Acquire {
+                // Only this worker changes the lease. A failed second acquire must
+                // never release a previous caller's successful request.
+                let created = result.is_ok() && job.request.command == Command::Acquire;
+                let sent = job.reply.send(result).is_ok();
+                if created
+                    && (!sent || job.delivered.recv_timeout(Duration::from_millis(450)) != Ok(true))
+                {
                     state.expire(now, false, power);
                 }
             }
@@ -132,6 +147,8 @@ pub fn start(
             let Ok(request) = pipe.read::<Request>(500) else {
                 continue;
             };
+            let (ack, delivered) = mpsc::sync_channel(1);
+            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let answer = (|| {
                 request.validate()?;
                 let timed = matches!(
@@ -144,6 +161,8 @@ pub fn start(
                     request,
                     reply,
                     until,
+                    delivered,
+                    cancelled: cancelled.clone(),
                 };
                 let channel = if timed { &lease } else { &tx };
                 channel.try_send(pending).map_err(|_| Fault::Conflict)?;
@@ -151,12 +170,23 @@ pub fn start(
                     route.post_tray_wake("local control");
                     ctx.request_repaint()
                 }
-                done.recv_timeout(Duration::from_secs(3))
-                    .unwrap_or(Err(Fault::Unknown))
+                loop {
+                    match done.recv_timeout(Duration::from_millis(40)) {
+                        Ok(result) => return result,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Fault::Unknown),
+                        Err(_)
+                            if !pipe.connected()
+                                || Instant::now() >= until + Duration::from_millis(500) =>
+                        {
+                            cancelled.store(true, std::sync::atomic::Ordering::Release);
+                            return Err(Fault::Unknown);
+                        }
+                        _ => {}
+                    }
+                }
             })();
-            if pipe.send(&answer).is_ok() {
-                let _ = pipe.read::<bool>(300);
-            }
+            let received = pipe.send(&answer).is_ok() && pipe.read::<bool>(300) == Ok(true);
+            let _ = ack.send(received);
         }
     });
     rx
@@ -165,6 +195,37 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn acquire_needs_ack_and_rejected_acquire_cannot_cancel_another() {
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || lease_worker(rx));
+        let call = |command, ack| {
+            let mut request = Request::new(command);
+            if command == Command::Acquire {
+                request.seconds = Some(20)
+            }
+            let (reply, done) = mpsc::sync_channel(1);
+            let (confirm, delivered) = mpsc::sync_channel(1);
+            tx.send(Pending {
+                request,
+                reply,
+                until: Instant::now() + Duration::from_secs(1),
+                cancelled: Default::default(),
+                delivered,
+            })
+            .unwrap();
+            let result = done.recv_timeout(Duration::from_secs(1)).unwrap();
+            let _ = confirm.send(ack);
+            result
+        };
+        call(Command::Acquire, false).unwrap();
+        assert_eq!(call(Command::Awake, true).unwrap()["requested"], false);
+        call(Command::Acquire, true).unwrap();
+        assert_eq!(call(Command::Acquire, false), Err(Fault::Conflict));
+        assert_eq!(call(Command::Awake, true).unwrap()["requested"], true);
+        drop(tx);
+        worker.join().unwrap();
+    }
     #[test]
     fn lease_is_bounded_exclusive_and_does_not_touch_monitor() {
         let mut state = Lease::default();

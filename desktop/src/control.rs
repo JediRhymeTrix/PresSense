@@ -170,6 +170,7 @@ pub mod pipe {
         fn ps_listen() -> Raw;
         fn ps_connect() -> Raw;
         fn ps_accept(pipe: Raw) -> bool;
+        fn ps_connected(pipe: Raw) -> bool;
         fn ps_send(pipe: Raw, data: *const u8, len: u32) -> bool;
         fn ps_read(pipe: Raw, data: *mut u8, cap: u32, timeout: u32) -> u32;
         fn ps_close(pipe: Raw);
@@ -196,6 +197,9 @@ pub mod pipe {
             } else {
                 Ok(Self(raw))
             }
+        }
+        pub fn connected(&self) -> bool {
+            unsafe { ps_connected(self.0) }
         }
         pub fn accept(&self) -> bool {
             unsafe { ps_accept(self.0) }

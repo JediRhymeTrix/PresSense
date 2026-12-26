@@ -42,10 +42,25 @@ impl Desktop {
         let Some(job) = self.control.as_ref().and_then(|rx| rx.try_recv().ok()) else {
             return;
         };
-        let answer = if Instant::now() >= job.until {
+        let answer = if job.expired() {
             Err(Fault::Timeout)
         } else if !owner::active() || self.input_demo || self.closing {
             Err(Fault::Denied)
+        } else if matches!(
+            job.request.command,
+            Command::Validate | Command::Replay | Command::Verify | Command::Firmware
+        ) {
+            ReadTask {
+                job,
+                agent: self.paths.agent.clone(),
+                executable: self.executable.clone(),
+                profile: self
+                    .profile_source
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_PROFILE.to_owned()),
+            }
+            .submit();
+            return;
         } else {
             self.command(job.request.command, ctx)
         };
@@ -72,12 +87,6 @@ impl Desktop {
                 }
             }
         }
-        // Keep the verified helper open without write/delete sharing through dispatch.
-        let _helper = if matches!(command, Validate | Replay) {
-            Some(verified_helper(&self.paths.agent)?)
-        } else {
-            None
-        };
         let profile = Profile(
             self.profile_source
                 .clone()
@@ -120,36 +129,6 @@ impl Desktop {
                 self.pending_tray_reopen = true;
                 ctx.request_repaint();
                 json!({"requested":true})
-            }
-            Validate => {
-                super::native::with_profile(&profile.0, |path| {
-                    super::native::output(
-                        super::native::command(&self.paths.agent)
-                            .arg("validate")
-                            .arg(path),
-                    )
-                    .map(|_| ())
-                })
-                .map_err(|_| Fault::Invalid)?;
-                json!({"valid":true,"scope":"loaded_profile_syntax"})
-            }
-            Replay => {
-                let events =
-                    super::native::replay(&self.paths.agent).map_err(|_| Fault::Unavailable)?;
-                json!({"source":"built_in","events":events.len(),"last_ms":events.last().map(|e|e.0)})
-            }
-            Verify => {
-                let bundle = crate::setup_runtime::Assets::open(&self.executable)
-                    .map_err(|_| Fault::Mismatch)?;
-                for board in [crate::firmware::Board::S3, crate::firmware::Board::C3] {
-                    bundle.stage_firmware(board).map_err(|_| Fault::Mismatch)?;
-                }
-                json!({"payloads_verified":["esp32s3","esp32c3"],"board_probed":false})
-            }
-            Firmware => {
-                crate::setup_runtime::Assets::open(&self.executable)
-                    .map_err(|_| Fault::Mismatch)?;
-                json!({"index_verified":true,"board_probed":false})
             }
             _ => return Err(Fault::Unsupported),
         })
@@ -198,4 +177,141 @@ fn paired_transport_fixture() {
     app.live = None;
     assert_eq!(std::fs::read_to_string(log).unwrap(), "P\nR\n");
     assert!(!super::local_preferences(&app.paths.prefs).unwrap().paused);
+}
+
+fn run_bounded(
+    command: &mut std::process::Command,
+    job: &owner::Pending,
+) -> Result<std::process::Output, String> {
+    use std::{io::Read, process::Stdio, time::Duration};
+    const LIMIT: u64 = 1024 * 1024;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|_| "launch")?;
+    let stdout = child.stdout.take().ok_or("stdout")?;
+    let (send, recv) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes);
+        let _ = send.send(result);
+    });
+    loop {
+        if job.expired() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("timeout".into());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = recv
+                    .recv_timeout(job.until.saturating_duration_since(Instant::now()))
+                    .map_err(|_| "timeout")?
+                    .map_err(|_| "read")?;
+                if !status.success() || bytes.len() > LIMIT as usize {
+                    return Err("invalid output".into());
+                }
+                return Ok(std::process::Output {
+                    status,
+                    stdout: bytes,
+                    stderr: Vec::new(),
+                });
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("wait".into());
+            }
+        }
+    }
+}
+
+struct ReadTask {
+    job: owner::Pending,
+    agent: std::path::PathBuf,
+    executable: std::path::PathBuf,
+    profile: String,
+}
+impl ReadTask {
+    fn submit(self) {
+        use std::sync::{mpsc, OnceLock};
+        static QUEUE: OnceLock<mpsc::SyncSender<ReadTask>> = OnceLock::new();
+        let queue = QUEUE.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<ReadTask>(1);
+            std::thread::spawn(move || {
+                for task in rx {
+                    let answer = task.execute();
+                    let _ = task.job.reply.send(if task.job.expired() {
+                        Err(Fault::Timeout)
+                    } else {
+                        answer
+                    });
+                }
+            });
+            tx
+        });
+        if let Err(mpsc::TrySendError::Full(task) | mpsc::TrySendError::Disconnected(task)) =
+            queue.try_send(self)
+        {
+            let _ = task.job.reply.send(Err(Fault::Conflict));
+        }
+    }
+    fn execute(&self) -> Answer {
+        use Command::*;
+        let Self {
+            job,
+            agent,
+            executable,
+            profile,
+        } = self;
+        if job.expired() {
+            return Err(Fault::Timeout);
+        }
+        let _helper = if matches!(job.request.command, Validate | Replay) {
+            Some(verified_helper(agent)?)
+        } else {
+            None
+        };
+        if job.expired() {
+            return Err(Fault::Timeout);
+        }
+        let run = |cmd: &mut std::process::Command| run_bounded(cmd, job);
+        Ok(match job.request.command {
+            Validate => {
+                super::native::with_profile(profile, |path| {
+                    run(super::native::command(agent).arg("validate").arg(path)).map(|_| ())
+                })
+                .map_err(|_| Fault::Invalid)?;
+                json!({"valid":true,"scope":"loaded_profile_syntax"})
+            }
+            Replay => {
+                let events =
+                    super::native::replay_bounded(agent, run).map_err(|_| Fault::Unavailable)?;
+                json!({"source":"built_in","events":events.len(),"last_ms":events.last().map(|e|e.0)})
+            }
+            Verify => {
+                let bundle =
+                    crate::setup_runtime::Assets::open(executable).map_err(|_| Fault::Mismatch)?;
+                for board in [crate::firmware::Board::S3, crate::firmware::Board::C3] {
+                    if job.expired() {
+                        return Err(Fault::Timeout);
+                    }
+                    bundle.stage_firmware(board).map_err(|_| Fault::Mismatch)?;
+                }
+                json!({"payloads_verified":["esp32s3","esp32c3"],"board_probed":false})
+            }
+            Firmware => {
+                crate::setup_runtime::Assets::open(executable).map_err(|_| Fault::Mismatch)?;
+                json!({"index_verified":true,"board_probed":false})
+            }
+
+            _ => return Err(Fault::Unsupported),
+        })
+    }
 }

@@ -23,6 +23,12 @@ Open the matching desktop normally as a regular user in the same unlocked local 
 
 Pause retains the port. Resume can allow configured actions again. Both commands set a desired state and save it just like the tray control. Repeating a command leaves that state alone. A stopped monitor stays stopped. Read the original state first and resume only if you paused a running monitor. Status reports the desktop's requested state, without sensor readings or confirmation of physical effects. Watch samples at one-second intervals for 1 to 60 reports, default 10.
 
+### Local trust boundary
+
+The Windows endpoint accepts only local pipe connections under the same regular Windows account, session and package directory. Both sides check the peer executable path. A request must match the desktop version and build. The owner checks the active console before dispatch. A timed request expires if the client fails to acknowledge it. Use a trusted installation folder where other users cannot replace the executables. This protects against accidental cross-installation use. A process already controlling your account or replacing your software is outside this protection.
+
+Replay and validation check the packaged helper digest. These checks and bundled firmware inspection run off the window thread. If the client leaves or time runs out, PresSense cancels the read and discards late results.
+
 ## Request display availability for a short task
 
 A timed Windows request asks the OS to prevent idle display sleep. It cannot unlock a session, guarantee illumination, suppress other screensavers, or override an explicit sleep command. The request is separate from monitoring and other applications' power requests.

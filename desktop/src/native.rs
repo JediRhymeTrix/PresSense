@@ -408,6 +408,17 @@ fn recording_import_requires_a_bounded_regular_file() {
 }
 
 pub fn recorded_replay(agent: &Path, data: &[u8], config: &str) -> Result<Vec<(u64, Event)>, String> {
+    replay_using(agent, data, config, output)
+}
+
+#[cfg(windows)]
+pub fn replay_bounded(agent: &Path, run: impl FnOnce(&mut Command) -> Result<Output, String>)
+    -> Result<Vec<(u64, Event)>, String> {
+    replay_using(agent, include_bytes!("../../tests/fixtures/room.replay"), DEMO_PROFILE, run)
+}
+
+fn replay_using(agent: &Path, data: &[u8], config: &str,
+                run: impl FnOnce(&mut Command) -> Result<Output, String>) -> Result<Vec<(u64, Event)>, String> {
     if data.is_empty() || data.len() > 8_000_000 || data.split(|b| *b == b'\n').count() > 32_768 {
         return Err("Choose a nonempty local replay of at most 8 MB and 32,768 lines.".into());
     }
@@ -415,7 +426,7 @@ pub fn recorded_replay(agent: &Path, data: &[u8], config: &str) -> Result<Vec<(u
     // Replay needs only thresholds and timing, even when callers supply a full profile.
     let safe = crate::tuning_model::Draft::load(config).preview_profile();
     let profile = temporary(safe.as_bytes())?;
-    let out = output(
+    let out = run(
         command(agent)
             .arg("replay")
             .arg(fixture.path())

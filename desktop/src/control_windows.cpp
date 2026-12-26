@@ -75,9 +75,23 @@ extern "C" bool ps_display_request(bool on) {
 extern "C" HANDLE ps_listen() {
     auto name = endpoint();
     if (name.empty()) return INVALID_HANDLE_VALUE;
-    return CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+    const auto sid = identity(GetCurrentProcess());
+    if (sid.empty()) return INVALID_HANDLE_VALUE;
+    const auto dacl = L"D:P(A;;GA;;;" + sid + L")";
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(dacl.c_str(), SDDL_REVISION_1,
+                                                             &descriptor, nullptr)) return INVALID_HANDLE_VALUE;
+    SECURITY_ATTRIBUTES access{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+    auto pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-        1, 65536, 4096, 500, nullptr);
+        1, 65536, 4096, 500, &access);
+    LocalFree(descriptor);
+    return pipe;
+}
+
+extern "C" bool ps_connected(HANDLE pipe) {
+    DWORD size = 0;
+    return PeekNamedPipe(pipe, nullptr, 0, nullptr, &size, nullptr) != FALSE;
 }
 
 extern "C" HANDLE ps_connect() {
