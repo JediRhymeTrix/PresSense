@@ -5,6 +5,7 @@
 #include <atomic>
 #include <charconv>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -46,6 +47,8 @@ class DesktopBridge {
         Link link;
         std::optional<Reading> reading;
         std::optional<CameraReading> camera;
+        std::optional<std::array<Millis, 6>> alert = std::nullopt;
+        bool alert_stop = false;
     };
 
 public:
@@ -93,7 +96,38 @@ public:
         }
     }
 
+    void clear_alerts(Millis time) {
+        const auto generation = alert_generation_.load();
+        if (generation & 1) alert(generation, time, {});
+    }
+    void enable_alerts() {
+        const std::lock_guard lock(mutex_);
+        if (!(alert_generation_.load() & 1)) ++alert_generation_;
+    }
+    void disable_alerts() {
+        const std::lock_guard lock(mutex_);
+        if (!(alert_generation_.load() & 1)) return;
+        ++alert_generation_;
+        alert_.clear();
+        ++alert_stops_;
+        ready_.notify_one();
+    }
+
+    void alert(std::uint64_t generation, Millis time, std::array<Millis, 6> plan) {
+        const std::lock_guard lock(mutex_);
+        if (generation != alert_generation_.load()) return;
+        // Coalesce heartbeats, but keep different events in order. A hold
+        // invalidates even alerts the pipe writer has not yet collected.
+        if (!plan[0] || alert_.size() >= 32) alert_.clear();
+        if (!alert_.empty() && alert_.back().alert == plan) alert_.back().timestamp = time;
+        else alert_.push_back(Record{0, time, link_, {}, {}, plan});
+        ready_.notify_one();
+    }
+
     void event(Millis time, Link event) {
+        const auto generation = alert_generation_.load();
+        if ((generation & 1) && event != Link::attached)
+            alert(generation, time, {event == Link::lost ? 4u : 0u});
         if (!enabled_) return;
         const std::lock_guard lock(mutex_);
         link_ = event;
@@ -108,6 +142,10 @@ public:
     }
 
     bool frame(Millis time, const auto& agent, const Sample& sample, bool live_calibration = false) {
+        if constexpr (requires { agent.notification_plan(time); }) {
+            const auto generation = alert_generation_.load();
+            if (generation & 1) alert(generation, time, agent.notification_plan(time));
+        }
         return enqueue(time, agent, sample, live_calibration, [] { return true; });
     }
 
@@ -212,7 +250,16 @@ public:
 private:
     std::optional<Record> next(bool wait) {
         std::unique_lock lock(mutex_);
-        if (wait) ready_.wait(lock, [&] { return stopping() || status_ || camera_ || reading_; });
+        if (wait) ready_.wait(lock, [&] { return stopping() || alert_stops_ || !alert_.empty() || status_ || camera_ || reading_; });
+        if (alert_stops_) {
+            --alert_stops_;
+            return Record{0, 0, link_, {}, {}, {}, true};
+        }
+        if (!alert_.empty()) {
+            auto record = alert_.front();
+            alert_.pop_front();
+            return record;
+        }
         auto& slot = status_ ? status_ : camera_ ? camera_ : reading_;
         auto record = slot;
         slot.reset();
@@ -220,6 +267,13 @@ private:
     }
 
     void write(std::ostream& out, const Record& record) const {
+        if (record.alert_stop) { out << "PSN0\n" << std::flush; return; }
+        if (record.alert) {
+            out << "PSN1 " << record.timestamp;
+            for (auto field : *record.alert) out << ' ' << field;
+            out << '\n' << std::flush;
+            return;
+        }
         if (record.epoch != epoch_.load(std::memory_order_acquire)) return;
         // Format one mailbox record at a time. Keep frame and detail in the
         // same flush without paying formatted stream overhead for each gate.
@@ -294,6 +348,10 @@ private:
     Link link_ = Link::lost;
     Millis timestamp_ = 0;
     std::optional<Millis> last_;
+    // Odd generations accept plans. Drop in-flight computations across a stop/start.
+    std::atomic<std::uint64_t> alert_generation_{0};
+    std::size_t alert_stops_ = 0;
+    std::deque<Record> alert_;
     std::optional<Record> status_;
     std::optional<Record> reading_;
     std::optional<Record> camera_;
@@ -310,6 +368,8 @@ inline void start_desktop_io(std::shared_ptr<DesktopBridge> bridge) {
                 if (length < line.size()) line[length++] = byte;
                 continue;
             }
+            if (length == 1 && line[0] == 'N') bridge->enable_alerts();
+            if (length == 1 && line[0] == 'n') bridge->disable_alerts();
             if (length == 1 && line[0] == 'U') bridge->subscribe(0);
             if (length == 1 && (line[0] == 'P' || line[0] == 'R' || line[0] == 'C')) bridge->control(line[0]);
             if (length > 2 && length < line.size() && line[0] == 'S' && line[1] == ' ') {

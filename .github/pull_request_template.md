@@ -4,7 +4,7 @@ Describe the user-visible behavior and any migration.
 
 ## Validation
 
-List the exact checks run. Separate simulated, native and physical results.
+List the exact checks run. Separate developer checks, Synthetic UAT (S.UAT), native smoke and physical results.
 
 ## Display and ownership
 

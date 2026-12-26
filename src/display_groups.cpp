@@ -397,9 +397,7 @@ void DisplayFleet::advance_learned_sleep(Millis now, bool just_locked, bool fres
         if (outputs_.empty()) primary_.pre_sleep(now, true);
         for (auto& output : outputs_) output.engine.pre_sleep(now, true);
     }
-    if (!primary_.display_ok() || std::ranges::any_of(outputs_, [](const auto& output) {
-        return !output.engine.display_ok();
-    })) {
+    if (!outputs_ready()) {
         stop_effect(now);
         fallback_ = true;
         return;
@@ -423,7 +421,7 @@ bool DisplayFleet::dispatch_learned(Millis now, calibrated::LearnedDirection dir
         if (session_display_ != SessionDisplay::off) {
             if (defaults_.away_action == AwayAction::sleep) {
                 if (!sleep_eligible()) return false;
-                if (defaults_.power.lock_ms || learned_sleep_animated()) pending_learned_sleep_ = true;
+                if (sleep_deferred()) pending_learned_sleep_ = true;
                 else {
                     if (!power_->sleep_displays()) return false;
                     sleeping_ = true;
@@ -441,9 +439,7 @@ bool DisplayFleet::dispatch_learned(Millis now, calibrated::LearnedDirection dir
                 shade_until_ = now + 300000;
                 if (outputs_.empty()) primary_.pre_sleep(now, true);
                 for (auto& output : outputs_) output.engine.pre_sleep(now, true);
-                if (!primary_.display_ok() || std::any_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
-                    return !output.engine.display_ok();
-                })) {
+                if (!outputs_ready()) {
                     stop_effect(now);
                     render_learned(now, State::present);
                     return false;
@@ -589,9 +585,17 @@ void DisplayFleet::wake(WakeCause cause) {
     if (!power_->wake_displays()) fallback_ = backend_failed_ = true;
 }
 
-bool DisplayFleet::sleep_eligible() const {
+bool DisplayFleet::sleep_configured() const {
     return !backend_failed_ && defaults_.away_action == AwayAction::sleep &&
-           !defaults_.wake_route_port.empty() && !selected_.empty() && power_->supports_sleep(selected_);
+           !defaults_.wake_route_port.empty() && !selected_.empty();
+}
+
+bool DisplayFleet::sleep_eligible() const {
+    return sleep_configured() && power_->supports_sleep(selected_);
+}
+
+bool DisplayFleet::sleep_deferred() const {
+    return defaults_.power.lock_ms || learned_sleep_animated();
 }
 
 void DisplayFleet::cancel_dark_candidate() {
@@ -654,6 +658,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
     const bool dark = session_display_ == SessionDisplay::off;
     const bool system_saver = defaults_.away_action == AwayAction::system_screensaver;
     const bool saver_running = system_saver && power_->saver_running();
+    legacy_saver_running_ = saver_running;
     if (system_saver && !saver_running) saver_return_attempted_ = false;
     const auto close_saver = [&] {
         if (system_saver && !locked_ && !just_locked && !saver_return_attempted_ &&
@@ -749,16 +754,11 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
         return;
     }
     if (defaults_.away_action == AwayAction::software_shade) {
-        const auto valid = [&] {
-            return primary_.display_ok() && std::all_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
-                return output.engine.display_ok();
-            });
-        };
-        if (backend_failed_ || locked_ || state == State::unknown || !valid()) {
+        if (backend_failed_ || locked_ || state == State::unknown || !outputs_ready()) {
             camera_.cancel();
             stop_effect(now);
             armed_ = wake_vetoed_ = false;
-            if (!valid()) fallback_ = true;
+            if (!outputs_ready()) fallback_ = true;
             return;
         }
         if (shade_until_) {
@@ -796,7 +796,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
         shade_until_ = now + 300000;
         if (outputs_.empty()) primary_.pre_sleep(now, true);
         for (auto& output : outputs_) output.engine.pre_sleep(now, true);
-        if (!valid()) {
+        if (!outputs_ready()) {
             dismiss_software_shade(now);
             fallback_ = true;
         }
@@ -984,8 +984,78 @@ std::optional<Millis> DisplayFleet::deadline() const {
     return result;
 }
 
+std::array<Millis, 6> DisplayFleet::notification_plan(Millis now) const {
+    std::array<Millis, 6> plan{};
+    if (paused() || locked_ || !presence().fresh_at(now)) return plan;
+    const bool learned = learned_.owns_policy();
+    if (learned && learned_.mode() != calibrated::LearnedController::Mode::active) return plan;
+    auto state = learned ? learned_render_ : presence().state();
+    if (state == State::unknown) return plan;
+    const bool leaving = learned ? learned_.pending_direction() == calibrated::LearnedDirection::away :
+        presence().pending_transition() == "away";
+    if (leaving && state == State::present) state = State::pending;
+    plan[0] = static_cast<Millis>(state);
+    if (actions_) {
+        if (const auto lock = actions_->deadline(); lock && *lock > now) plan[1] = *lock;
+    }
+    const bool primary_away = !learned && state == State::away && !presence().has_return_evidence();
+    // A failed shade attempt remains in diagnostics until the next attempt.
+    // Once presence rearms it, that history no longer describes the new deadline.
+    const bool shade_retry = defaults_.away_action == AwayAction::software_shade &&
+        !learned && armed_ && !attempted_ && (leaving || primary_away);
+    if (!power_ || backend_failed_ || (fallback_ && !shade_retry) || selected_.empty()) return plan;
+    // Check the advisory route only for a pending decision. Dispatch must still
+    // recheck live scope and permissions and may decline at the deadline.
+    const auto action = defaults_.away_action;
+    const auto route = [&] { return power_->notification_route(action, selected_); };
+    const bool returning = learned ? learned_.pending_direction() == calibrated::LearnedDirection::returning :
+        presence().pending_transition() == "return";
+    if (returning && defaults_.camera.master && defaults_.camera.before_wake && !wake_vetoed_ &&
+        (sleeping_ || software_shading()) && !camera_.active() && !learned_verifying_phase()) {
+        const auto left = learned ? learned_pending_remaining() : presence().transition_remaining(now);
+        if (left && left <= UINT64_MAX - now && route()) plan[3] = now + left;
+    }
+    if (session_display_ == SessionDisplay::off || sleeping_ || software_shading()) return plan;
+    if (pre_sleep_ && action == AwayAction::sleep) {
+        if (!sleep_configured() || !route()) return plan;
+        plan[2] = primary_.effect_end();
+        for (const auto& output : outputs_) plan[2] = std::max(plan[2], output.engine.effect_end());
+        if (plan[2] <= now) plan[2] = 0;
+        return plan;
+    }
+    const bool saver = action == AwayAction::system_screensaver;
+    if (saver && (learned ? saver_cached_running_ : legacy_saver_running_ || saver_start_attempted_)) return plan;
+    if ((!leaving && !primary_away) || (!saver && !learned && (!armed_ || attempted_)) || camera_.active() ||
+        learned_verifying_phase() || action == AwayAction::os_idle) return plan;
+    auto left = learned ? learned_pending_remaining() : presence().transition_remaining(now);
+    if (!left && !primary_away) return plan;
+    if (!learned) for (const auto& out : outputs_) {
+        const auto& p = out.engine.presence();
+        if (p.state() == State::away && !p.has_return_evidence()) continue;
+        if (p.pending_transition() != "away" || !p.transition_remaining(now)) return plan;
+        left = std::max(left, p.transition_remaining(now));
+    }
+    if (!left || left > UINT64_MAX - now) return plan;
+    if (action == AwayAction::software_shade && !outputs_ready()) return plan;
+    if (action == AwayAction::sleep && (!sleep_configured() ||
+        (defaults_.power.lock_ms && !learned))) return plan;
+    if (!route()) return plan;
+    // Only the next decision is timed. Never predict through a verifier or lock.
+    const auto due = now + left;
+    if (defaults_.camera.master && defaults_.camera.before_sleep) plan[3] = due;
+    // A display rule covers the timed decision even when the verifier can veto it.
+    // Both fields then denote one shared check, never a predicted completion time.
+    if (action == AwayAction::sleep && !sleep_deferred()) plan[2] = due;
+    else if (action == AwayAction::system_screensaver && !saver_start_attempted_) plan[4] = due;
+    else if (action == AwayAction::software_shade) plan[5] = due;
+    return plan;
+}
+
 bool DisplayFleet::display_ok() const {
-    if (power_) return !fallback_;
+    return power_ ? !fallback_ : outputs_ready();
+}
+
+bool DisplayFleet::outputs_ready() const {
     return primary_.display_ok() && std::all_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
         return output.engine.display_ok();
     });

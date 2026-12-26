@@ -428,7 +428,11 @@ impl Tray {
                 .map(|(_, timing)| timing).filter(|timing| timing.len() <= 58)
                 .unwrap_or_default().to_string();
         }
-        self.monitoring_label.set_text(monitoring.status());
+        self.monitoring_label.set_text(if monitoring == MonitoringMenu::Stopped && !can_start {
+            "Monitoring stopped · check Devices"
+        } else {
+            monitoring.status()
+        });
         self.pause.set_enabled(can_start || monitoring != MonitoringMenu::Stopped);
         self.camera.set_text(action_label("Use camera for presence checks", keys, "camera_master"));
         self.camera.set_checked(camera);

@@ -10,7 +10,7 @@ flowchart LR
     B -->|USB serial| H[C++ helper]
     H -->|bounded status pipe| D[Rust desktop]
     D -->|subscribe or pause| H
-    D -->|explicit save| P[Local profile]
+    D -->|validated settings or confirmed calibration| P[Local profile]
     P -->|launch settings| H
     H -->|optional verification| C[Camera worker]
     C -->|result| H

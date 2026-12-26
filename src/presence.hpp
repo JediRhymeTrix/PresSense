@@ -89,6 +89,7 @@ public:
     std::optional<Millis> deadline() const;
 
     Millis stale_ms() const { return config_.stale_ms; }
+    bool fresh_at(Millis now) const { return last_ && now >= *last_ && now - *last_ < stale_ms(); }
     State state() const { return state_; }
     Reason reason() const { return reason_; }
     int margin() const { return margin_; }
@@ -134,6 +135,7 @@ public:
     void pre_sleep(Millis now, bool enabled);
     // The policy owner supplies only a previously accepted state, never a tentative match.
     void approved_render_state(Millis now, std::optional<State> state);
+    Millis effect_end() const { return next_step_ ? fade_start_ + duration_ : 0; }
     bool animating() const { return next_step_.has_value(); }
 
     void observe(Millis now, const Sample& sample);

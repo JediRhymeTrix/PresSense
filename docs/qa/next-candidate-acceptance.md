@@ -54,7 +54,7 @@ Use `pass`, `fail`, `not-run`, `blocked`, or `unsupported` for each case. Attach
 | Local packaging | Extract complete package and launch one obvious app. Check firmware resources, scorer guide, artifact identity and offline smoke. Use separate Mac acceptance where available. | Exact archive hash, native smoke and dependency diagnostics. | Not run on combined package |
 | Resources | Compare baseline/candidate matched idle, paused tray, visible screens, live monitoring, setup/tuning, display action and camera cold/repeat/recovery. | Whole-process CPU, private working set and private commit, normalized cores, sampling overhead and transient coverage. See [runbook](performance-and-vrr.md). | Not measured on Windows |
 
-## Independent UAT and evidence
+## Synthetic UAT (S.UAT, pronounced “swat”) and evidence
 
 The coordinator records the exact archive SHA-256, platform, Windows display scaling and clean-profile identity in the [versioned evidence manifest](next-candidate-evidence.example.json). Create an isolated disposable profile and use the canonical package launcher. Preserve the operator's profile. Give the blind tester only product-facing docs and the [task card](blind-uat-tasks.md). Keep this acceptance matrix, fixture wiring and implementation details with the coordinator.
 
@@ -88,7 +88,7 @@ Check interrupted firmware write and failed or interrupted readback separately f
 
 ## Supplementary offscreen regression
 
-Run `cargo test --locked --offline` from desktop with the toolchain and locked dependencies available. The test `offscreen_workspace_uses_real_navigation_and_expiring_engineering_evidence` lays out and tessellates the app workspace at 482 and 1060 logical pixels wide. It submits pointer events to Tune, checks visible Saved and Draft text and checks removal of stale reasons. It does not open a native window. Keep independent visual, screen-reader, physical and blind UAT evidence separate.
+Run `cargo test --locked --offline` from desktop with the toolchain and locked dependencies available. The test `offscreen_workspace_uses_real_navigation_and_expiring_engineering_evidence` lays out and tessellates the app workspace at 482 and 1060 logical pixels wide. It submits pointer events to Tune, checks visible Saved and Draft text and checks removal of stale reasons. It does not open a native window. Keep independent visual, screen-reader, physical and blind S.UAT evidence separate.
 
 The Overview age refers to the last engineering sample delivered to the desktop while subscribed. Previews use host monotonic time. Replay uses the recorded timeline. A missing sample does not establish a board power fault or a specific UART configuration. The built-in scenario expires at 400 ms, local default replay at 900 ms, and live monitoring at the active profile timeout. Age updates on repaint. The stale value is a lower bound during idle. The redacted diagnostic snapshot records age separately from the opt-in trace counters.
 

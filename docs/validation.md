@@ -1,5 +1,9 @@
 # Validation
 
+## User acceptance
+
+[S.UAT](https://github.com/JediRhymeTrix/synthetic-uat) pairs a new tester using only the packaged app and user guides with the original finder checking each fix on a separate copy. Record the exact package, guide revision and simulated adapters. Keep independently authorized live checks separate. A simulated display transition cannot establish that a physical panel slept or woke.
+
 ## Automated checks
 
 CTest covers the bounded engineering report parser, serial fragmentation and resynchronization, gate masking and hysteresis, absence and return timing, the stale watchdog, fail-bright display transitions, bounded calibration, and invalid configuration. The integration check runs the actual CLI against synthetic desk traces and matches display output and transition reasons exactly. Separate traces cover fixed fades, nearest-gate distance debounce and rearm, and manual override during a CRT-style transition.

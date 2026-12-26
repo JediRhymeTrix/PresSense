@@ -1,4 +1,5 @@
 #include "desktop_bridge.hpp"
+#include "display_groups.hpp"
 
 #include <chrono>
 
@@ -8,7 +9,43 @@ class DryDisplay final : public pressense::Display {
 };
 }
 
-int main() {
+class Fixture final : public pressense::Display, public pressense::DisplayPower {
+public:
+    bool shade(pressense::Shade) override { return true; }
+    bool supports_sleep(std::span<const std::string>) const override { return true; }
+    bool sleep_displays() override { std::abort(); }
+    bool wake_displays() override { std::abort(); }
+};
+
+int alert_fixture() {
+    using namespace pressense;
+    auto bridge = std::make_shared<DesktopBridge>(true);
+    Fixture os;
+    Config c;
+    c.away_action = AwayAction::system_screensaver;
+    c.camera.master = c.camera.before_sleep = c.camera.before_wake = true;
+    c.camera.device = "synthetic";
+    c.absence_ms = 60000;
+    c.stale_ms = 900;
+    c.animation = Animation::linear;
+    c.fade_ms = 1500;
+    DisplayFleet fleet(c, os, {}, {}, false, nullptr, &os, "test");
+    fleet.session_display(SessionDisplay::on);
+    bridge->event(0, Link::attached);
+    start_desktop_io(bridge);
+    Sample present;
+    present.motion[2] = 90;
+    for (Millis ms = 0; ms < 2000 && !bridge->stopping(); ms += 100) {
+        const auto sample = ms < 500 || ms >= 1500 ? present : Sample{};
+        fleet.observe(ms, sample);
+        bridge->frame(ms, fleet, sample);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--alerts") return alert_fixture();
     using namespace pressense;
     using namespace std::chrono_literals;
     auto bridge = std::make_shared<DesktopBridge>(true);

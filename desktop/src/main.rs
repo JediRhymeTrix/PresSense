@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod alerts;
 mod brand;
 mod diagnostics;
 mod inputs;
@@ -239,6 +240,7 @@ fn smoke(paths: &native::Paths, fixture: Option<&Path>) -> Result<(), String> {
     println!("Desktop replay, presence ownership, native preset preview and input guards passed");
     if let Some(fixture) = fixture {
         pipe_test(fixture)?;
+        alerts::pipe_test(fixture)?;
     }
     // The isolation latch lasts for this process. Finish in the same mode as --demo.
     native::isolate_simulation();

@@ -251,10 +251,24 @@ public:
             shade_hotkey_ = false;
         }
     }
-    bool supports_software_shade() const override {
+    void invalidate_notification_scope() { alert_scope_.reset(); }
+
+    bool notification_route(AwayAction action, std::span<const std::string> selected) const override {
+        if (inactive_) return false;
+        if (action == AwayAction::software_shade) return supports_software_shade();
+        if (action == AwayAction::os_idle || !active_console(false)) return false;
+        if (!alert_scope_) alert_scope_ = covers_console(selected);
+        return *alert_scope_;
+    }
+
+    static bool active_console(bool allow_locked) {
         DWORD session = 0;
-        return shade_hotkey_ && !GetSystemMetrics(SM_REMOTESESSION) && session_unlocked() &&
+        return !GetSystemMetrics(SM_REMOTESESSION) && session_available(allow_locked) &&
                ProcessIdToSessionId(GetCurrentProcessId(), &session) && session == WTSGetActiveConsoleSessionId();
+    }
+
+    bool supports_software_shade() const override {
+        return shade_hotkey_ && active_console(false);
     }
 
     bool camera_session_unlocked() const override { return session_unlocked(); }
@@ -262,9 +276,10 @@ public:
     bool lock_session() override { return LockWorkStation() != FALSE; }
 
     bool supports_sleep(std::span<const std::string> selected) const override {
-        DWORD session = 0;
-        if (inactive_ || GetSystemMetrics(SM_REMOTESESSION) || !session_available(true) || !ProcessIdToSessionId(GetCurrentProcessId(), &session) ||
-            session != WTSGetActiveConsoleSessionId()) return false;
+        return !inactive_ && active_console(true) && covers_console(selected);
+    }
+
+    static bool covers_console(std::span<const std::string> selected) {
         try {
             const auto outputs = active_outputs();
             if (outputs.size() != selected.size()) return false;
@@ -343,6 +358,7 @@ private:
         const auto& scope = *static_cast<const SaverScope*>(value);
         return scope.power.supports_wake(scope.selected);
     }
+    mutable std::optional<bool> alert_scope_;
     bool shade_hotkey_ = false;
     NativeRequest display_{PowerRequestDisplayRequired};
     NativeRequest system_{PowerRequestSystemRequired};
@@ -1136,6 +1152,8 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 if (message.message == WM_QUIT) controls.quit = true;
                 DispatchMessageW(&message);
             }
+            if (controls.console_changed || controls.changed_display || controls.suspended_boundary)
+                power.invalidate_notification_scope();
             if (controls.console_changed) {
                 controls.console_changed = false;
                 forget_learned();
@@ -1194,6 +1212,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                     } else forget_learned();
                 }
                 agent.session_locked(GetTickCount64(), controls.locked);
+                if (controls.locked) bridge.clear_alerts(GetTickCount64());
                 calibration.reset();
                 controls.lock_changed = false;
                 trace_state();

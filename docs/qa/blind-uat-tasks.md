@@ -1,4 +1,4 @@
-# PresSense usability session
+# PresSense usability session · Synthetic UAT (S.UAT, pronounced “swat”)
 
 Use the supplied simulation and the product’s normal user documentation. Stop if you cannot tell whether simulation is active. Keep devices disconnected. Keep notes about what you expected, what happened and where you got stuck. Pause and report if anything attempts a real device or display action.
 

@@ -40,6 +40,30 @@ For Windows, copy `build/Release/pressense.exe` beside `desktop/target/release/p
 
 Add a CTest target in CMakeLists.txt for native cases, a Rust test next to the relevant module, or a Python test under the appropriate tools directory. Keep fixture data small and synthetic. Assert visible output or adapter calls. When changing a wire field, update both ends, malformed-input tests and [the protocol guide](protocol.md).
 
+### Synthetic UAT (S.UAT, pronounced “swat”)
+
+Use the [S.UAT skill](https://github.com/JediRhymeTrix/synthetic-uat) (`suat`) for the iterative acceptance workflow. Keep the blind, docs-only S.UAT run and original-finder regression on separate clean profiles of the same frozen candidate. Follow the skill’s narrow minor-change exception and label any skipped run. Audit the evidence for each round. Keep developer checks, S.UAT and separately authorized live smoke results distinct.
+
+### Autosave and notification previews
+
+The desktop collects ordinary changes in `Desktop::draw_edits`. A 350 ms quiet period coalesces edits. Navigation and normal close flush pending work. Keep validation, profile writer locking, atomic file replacement and rollback checks intact. Do not route a preview through a display, camera, monitor command or calibration adapter. The preview and live alerts share the renderer and delivery channels. The optional adjacent file `notification-theme` stores `match` or `neutral`. Missing means match. This keeps the strictly parsed preferences compatible with earlier builds. A live warning takes priority. Notification changes alone never restart the sensor.
+
+Run `cargo test --locked -- autosave_ alerts:: rejected_settings interrupted_profile guided_route` in `desktop`. Set `PRESSENSE_TEST_AGENT` to the matching native helper and run `cargo test --locked workspace_save_reloads_exact_policy -- --ignored` for isolated policy checks. Test real OS delivery only with approval.
+
+### Notification compatibility
+
+Run `cargo test --locked alerts::` from `desktop`. Keep `Preferences.notifications` optional. The nine entries in `alerts::Settings` store `toast`, `screen`, `native` and `lead` in seconds. Preserve the order of present, pending absence, away, signal loss, lock, sleep, camera, screensaver and shade. The grouped controls edit this array directly. Opening Settings must preserve mixed choices. Test a legacy profile without the field and a mixed array before changing the UI.
+
+For a rollback, quit PresSense, keep a separate copy of the current profile and restore the matching desktop and helper together. Both notification previews read the same format. For versions that predate notifications, keep the newer profile separate and use the matching backup to avoid losing rules on save.
+
+## PresSense UX standard
+
+- Put the common task first. Give it one visible action and a short outcome. Use the existing cards, typography, status colors and keyboard controls.
+- Keep permission, privacy, loss of data and hardware consequences visible before a choice. Explain disabled actions and give one useful recovery step. Separate a proposed action from a completed one.
+- Keep diagnostics and individual overrides available under a named disclosure. Preserve stored values, mixed selections, focus behavior and existing safety checks. Opening a page must never enable a feature.
+- Check keyboard access, narrow and wide layouts, first use, old profiles and cancellation. Run `cargo test --locked first_run_page_matrix` in `desktop` and the tests for the changed controls. Headless tests cannot establish live hardware behavior or OS delivery.
+- Update the same controls in the canonical guides, packaged docs and Pages. Preserve internal settings identifiers even when user-facing wording changes.
+
 ## Documentation and delivery
 
 ```sh
@@ -53,7 +77,7 @@ Open the loopback preview. Test keyboard traversal, narrow and wide screens, anc
 
 CI runs documentation, both board builds and three desktop jobs. Check the actual job names and SHA using `gh pr checks NUMBER --watch`. Require passing jobs on the reviewed commit. A new runner or renamed check needs a successful run before making it required. Preserve an administrator recovery path. Record synthetic and physical results separately.
 
-For a prerelease follow [the release guide](releases.md#cut-an-experimental-release). From reviewed main, rehearse with `gh workflow run release.yml --ref main -f tag=v0.2.0-alpha.13 -f publish=false`, substituting the matching unused version. Review the run with `gh run view RUN_ID`. Only with release approval repeat with `-f publish=true`. Never reuse a published tag. A rehearsal builds no downloadable release.
+For a prerelease follow [the release guide](releases.md#cut-an-experimental-release). From reviewed main, rehearse with `gh workflow run release.yml --ref main -f tag=v0.2.0-alpha.14 -f publish=false`, substituting the matching unused version. Review the run with `gh run view RUN_ID`. Only with release approval repeat with `-f publish=true`. Never reuse a published tag. A rehearsal builds no downloadable release.
 
 ## Roll back safely
 

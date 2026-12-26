@@ -66,6 +66,8 @@ class DisplayPower {
 public:
     virtual ~DisplayPower() = default;
     virtual bool healthy() const { return true; }
+    // Advisory only. Never trigger fresh hardware probes or prime dispatch.
+    virtual bool notification_route(AwayAction, std::span<const std::string>) const { return true; }
     virtual bool supports_sleep(std::span<const std::string> selected) const = 0;
     virtual bool sleep_displays() = 0;
     // Per-output adapters can restore individual owned routes even after a partial failure.
@@ -139,6 +141,8 @@ public:
     void controls(Millis now, const Config& config);
     std::optional<Millis> deadline() const;
     bool display_ok() const;
+    // State, lock, sleep, camera, saver and shade. Times use the sensor clock.
+    std::array<Millis, 6> notification_plan(Millis now) const;
     bool software_shading() const { return shade_until_.has_value(); }
     void dismiss_software_shade(Millis now);
     bool paused() const { return primary_.paused(); }
@@ -170,7 +174,10 @@ private:
     void restore_custom(Millis now, WakeCause cause);
     bool camera_allows_return(Millis now, bool confirmed, bool quiet);
     CameraDecision check_departure(Millis now);
+    bool sleep_configured() const;
     bool sleep_eligible() const;
+    bool sleep_deferred() const;
+    bool outputs_ready() const;
     bool has_return_evidence() const;
     std::optional<CameraPhase> capturing_phase() const { return camera_.capturing_phase(); }
 
@@ -202,6 +209,7 @@ private:
     bool saver_return_attempted_ = false;
     bool saver_camera_checked_ = false;
     bool saver_cached_running_ = false;
+    bool legacy_saver_running_ = false;
     std::optional<Millis> saver_sample_at_;
     std::optional<SessionDisplay> wake_basis_;
     WakeCause wake_cause_ = WakeCause::none;

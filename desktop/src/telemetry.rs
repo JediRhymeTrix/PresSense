@@ -421,6 +421,8 @@ fn dev_trace_is_scoped_to_view_time_and_count() {
 
 #[derive(Default)]
 pub struct Inbox {
+    pub pending_alert_stops: usize,
+    pub alerts: std::collections::VecDeque<crate::alerts::Sample>,
     pub trace: SessionTrace,
     pub sensor: Sensor,
     generation: u64,

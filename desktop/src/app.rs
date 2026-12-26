@@ -337,13 +337,35 @@ enum CameraSetupResult {
     Tested(String, native::CameraTiming),
 }
 
+#[derive(Default)]
+struct AutoSave {
+    input_error: String,
+    due: Option<Instant>,
+    settings: bool,
+    inputs: bool,
+    error: String,
+}
+
+impl AutoSave {
+    fn schedule(&mut self, now: Instant, settings: bool, inputs: bool) {
+        if !settings && !inputs { return; }
+        self.settings |= settings;
+        self.inputs |= inputs;
+        self.due = Some(now + Duration::from_millis(350));
+    }
+}
+
 pub struct Desktop {
+    autosave: AutoSave,
+    match_theme: bool,
+    alert_preview: Option<crate::alerts::Worker>,
     paths: Paths,
     executable: PathBuf,
     tuning: Tuning,
     appearance: Appearance,
     applied_appearance: Appearance,
     prefs: Preferences,
+    alert_draft: crate::alerts::Settings,
     shortcut_draft: std::collections::BTreeMap<String, String>,
     profile: Profile,
     profile_source: Option<String>,
@@ -428,6 +450,14 @@ impl SaverCapability {
             requested
         }
     }
+}
+
+fn banner_style(ctx: &egui::Context, appearance: Appearance, follow: bool) {
+    let colors = appearance.palette();
+    let style = if follow {
+        crate::alerts::Banner { bg: colors.back, text: colors.text, accent: colors.mint }
+    } else { crate::alerts::Banner::default() };
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("banner-theme"), style));
 }
 
 fn theme(ctx: &egui::Context, appearance: Appearance) {
@@ -697,47 +727,77 @@ fn header(ui: &mut egui::Ui, page: Page, subtitle: &str) {
     ui.add_space(10.);
 }
 
+struct ProfileEdit<'a> {
+    draft: &'a str,
+    expected: Option<&'a str>,
+}
+
+impl ProfileEdit<'_> {
+    fn check_revision(&self, path: &Path) -> Result<(), String> {
+        if native::read(path, 8192)?.as_deref() != self.expected.map(str::as_bytes) {
+            return Err("The saved radar profile changed. Reopen PresSense and reapply your edits. No settings were saved.".into());
+        }
+        Ok(())
+    }
+
+    fn restore(&self, path: &Path) -> Result<(), String> {
+        match self.expected {
+            Some(old) => native::save_file(path, old.as_bytes()),
+            None => std::fs::remove_file(path).map_err(|e| e.to_string()),
+        }
+    }
+}
+
 fn save_settings(
     paths: &Paths,
-    profile: &str,
-    expected: Option<&str>,
+    profile: Option<ProfileEdit<'_>>,
     prefs: &Preferences,
     validate: impl FnOnce(&Path, &str) -> Result<(), String>,
     mut register: impl FnMut(bool) -> Result<(), String>,
 ) -> Result<(), String> {
-    if !prefs.overlay.is_empty() && !prefs.groups.is_empty() {
+    if profile.is_some() && !prefs.overlay.is_empty() && !prefs.groups.is_empty() {
         return Err("Choose a single display or a group manifest.".into());
     }
     let bytes = serde_json::to_vec_pretty(prefs).map_err(|e| e.to_string())?;
-    if bytes.len() > 4096 || profile.len() > 8192 {
+    if bytes.len() > 4096 || profile.as_ref().is_some_and(|edit| edit.draft.len() > 8192) {
         return Err("Settings exceed the profile size limit. Shorten paths or remove unused entries.".into());
     }
-    let conflict = || "The saved radar profile changed. Reopen PresSense and reapply your edits. No settings were saved.".to_string();
-    // Read the actual disk snapshot before reporting a calibration lock. Then
-    // validate without a lock and compare the same byte reference under lock
-    // before any shortcut registration or write.
-    let original = native::read(&paths.profile, 8192)?;
-    if original.as_deref() != expected.map(str::as_bytes) { return Err(conflict()); }
-    crate::posture_holdout::protect_ordinary_save(expected, profile)?;
-    native::with_profile(profile, |file| validate(file, &prefs.groups))?;
+    // Validate outside the lock, then recheck the original revision before registration.
+    if let Some(edit) = &profile {
+        edit.check_revision(&paths.profile)?;
+        crate::posture_holdout::protect_ordinary_save(edit.expected, edit.draft)?;
+        native::with_profile(edit.draft, |file| validate(file, &prefs.groups))?;
+    }
     let _writer = native::profile_writer(paths)?;
-    if native::read(&paths.profile, 8192)? != original { return Err(conflict()); }
+    if let Some(edit) = &profile { edit.check_revision(&paths.profile)?; }
     register(false)?;
-    let saved = native::save_file(&paths.profile, profile.as_bytes()).and_then(|()| {
+    let changed = profile.filter(|edit| edit.expected != Some(edit.draft));
+    let saved = (|| {
+        if let Some(edit) = &changed {
+            native::save_file(&paths.profile, edit.draft.as_bytes())?;
+        }
+        if paths.prefs.is_file() && local_preferences(&paths.prefs).is_ok_and(|old| old == *prefs) {
+            return Ok(());
+        }
         native::save_file(&paths.prefs, &bytes).map_err(|error| {
-            let undo = match original {
-                Some(old) => native::save_file(&paths.profile, &old),
-                None => std::fs::remove_file(&paths.profile).map_err(|e| e.to_string()),
-            };
-            match undo {
-                Ok(()) => error,
-                Err(reason) => format!("{error} Could not restore the profile. {reason}"),
+            if let Some(edit) = &changed {
+                if let Err(reason) = edit.restore(&paths.profile) {
+                    return format!("{error} Could not restore the profile. {reason}");
+                }
             }
+            error
         })
-    });
+    })();
     if let Err(error) = saved {
         register(true).map_err(|reason| format!("Save failed. {error} Could not restore shortcuts. {reason}"))?;
         return Err(format!("Settings were not saved. {error}"));
+    }
+    Ok(())
+}
+
+fn check_preferences_revision(path: &Path, saved: &Preferences) -> Result<(), String> {
+    if local_preferences(path)? != *saved {
+        return Err("Preferences changed elsewhere. Reopen PresSense to load them.".into());
     }
     Ok(())
 }
@@ -865,12 +925,19 @@ impl Desktop {
             .ok().flatten().as_deref().map_or(Appearance::Dark, Appearance::from_bytes);
         let applied_appearance = appearance.resolve(ctx.system_theme());
         theme(ctx, applied_appearance);
+        let match_theme = native::read(&paths.root.join("notification-theme"), 16)
+            .ok().flatten().as_deref() != Some(b"neutral");
+        banner_style(ctx, applied_appearance, match_theme);
         let mut app = Self {
+            autosave: AutoSave::default(),
+            match_theme,
+            alert_preview: None,
             paths,
             executable,
             tuning: Tuning::default(),
             appearance,
             applied_appearance,
+            alert_draft: prefs.notifications,
             shortcut_draft: prefs.shortcuts.clone(),
             saved_prefs: prefs.clone(),
             prefs,
@@ -965,7 +1032,7 @@ impl Desktop {
         }
         match native::discover(&self.paths.agent) {
             Ok(ports) => {
-                if self.prefs.port.is_empty() && ports.len() == 1 {
+                if self.live.is_none() && self.prefs.port.is_empty() && ports.len() == 1 {
                     self.prefs.port = ports[0].clone();
                 }
                 self.ports = ports;
@@ -1042,12 +1109,27 @@ impl Desktop {
         }
     }
 
+    fn clear_input_error(&mut self) {
+        let reason = &self.autosave.input_error;
+        if !reason.is_empty() && (self.notice == *reason ||
+            (self.notice.starts_with("Some changes could not be saved.") && self.notice.contains(reason))) {
+            self.notice.clear();
+        }
+        self.autosave.input_error.clear();
+    }
+
     fn commit_inputs(&mut self, ctx: &egui::Context) {
         if self.input_demo || !platform::SUPPORTED || self.input_targets == self.input_draft {
             return;
         }
+        self.input_report.clear();
+        self.clear_input_error();
+        if !inputs::load(&self.input_path).is_ok_and(|saved| saved == self.input_targets) {
+            self.autosave.input_error = "Input targets changed or could not be read. Reopen PresSense to check them.".into();
+            return;
+        }
         if let Err(error) = inputs::validate_targets(&self.input_draft) {
-            self.input_report = error;
+            self.autosave.input_error = error;
             return;
         }
         // Use the currently registered presence settings. Saving input targets must not
@@ -1056,12 +1138,12 @@ impl Desktop {
         let keys = inputs::bindings(&previous, &self.input_draft);
         let epoch = self.input_epoch + 1;
         if !self.replace_shortcuts(keys, epoch, ctx) {
-            self.input_report.clone_from(&self.notice);
+            self.autosave.input_error.clone_from(&self.notice);
             return;
         }
         if let Err(error) = inputs::save(&self.input_path, &self.input_draft) {
             self.replace_shortcuts(previous, self.input_epoch, ctx);
-            self.input_report = error;
+            self.autosave.input_error = error;
             return;
         }
         self.input_targets.clone_from(&self.input_draft);
@@ -1179,6 +1261,7 @@ impl Desktop {
     }
 
     fn toggle_presence(&mut self, ctx: &egui::Context) {
+        if self.autosave.due.is_some() { self.flush_edits(ctx); }
         if self.input_demo {
             if self.replay.is_some() { self.restore(); } else { self.demo(); }
             return;
@@ -1188,6 +1271,10 @@ impl Desktop {
             return;
         }
         if self.live.is_none() {
+            if self.settings_changed() || !self.autosave.error.is_empty() {
+                self.notice = "Resolve the settings error before starting monitoring.".into();
+                return;
+            }
             self.prefs.paused = false;
             self.start(ctx);
             self.refresh_tray();
@@ -1298,7 +1385,7 @@ impl Desktop {
             muted(ui, "Live camera checks are available on Windows, macOS, and a signed-in KDE Plasma Wayland desktop.");
             return;
         }
-        muted(ui, "Test camera shows a detection result and timing, without a video preview. The camera stays closed between checks.");
+        muted(ui, "The camera stays closed between checks. Test camera shows a result and timing without a video preview.");
         let blocked = camera_test_blocker(self.camera_task.is_some(),
             self.live.is_some() && !self.prefs.paused, !self.profile.value("camera_device").is_empty(), !self.cameras.is_empty());
         if let Some(reason) = blocked {
@@ -1371,16 +1458,23 @@ impl Desktop {
         {
             self.profile.set("camera_master", master);
         }
+        if !master {
+            muted(ui, "Automatic checks are off. Test camera uses your camera once.");
+        } else if self.profile.value("away_action") == "os_idle" {
+            muted(ui, "Your system controls the display. Automatic camera checks need a PresSense display action.");
+        } else {
+            muted(ui, "Checks run before supported display changes. They never sign you in.");
+        }
         for (key, sensitivity, label) in [
             (
                 "camera_pre_sleep",
                 "camera_sleep_sensitivity",
-                "Check before display sleep",
+                "Check when I step away",
             ),
             (
                 "camera_pre_wake",
                 "camera_wake_sensitivity",
-                "Check before display wake",
+                "Check when I return",
             ),
         ] {
             let mut enabled = self.profile.value(key) == "true";
@@ -1394,17 +1488,19 @@ impl Desktop {
                 self.profile.slider(ui, sensitivity, "Sensitivity", 1..=100)
             });
         }
-        if cfg!(windows) {
-            muted(ui, "In Windows Settings > Privacy & security > Camera, check Camera access and Let desktop apps access your camera. Your organization may manage these settings.");
-        } else if cfg!(target_os = "macos") {
-            muted(
-                ui,
-                "Allow PresSense in System Settings > Privacy & Security > Camera.",
-            );
-        } else {
-            muted(ui, "Select a USB camera and run Test camera. Linux uses your session’s existing video-device permissions. If access is denied, sign in locally and check your distribution’s video ACL or group.");
-        }
-        muted(ui, "Pause monitoring to test in normal lighting, including while leaning back. Higher sensitivity accepts more possible detections.");
+        ui.collapsing("Camera permissions and test tips", |ui| {
+            if cfg!(windows) {
+                muted(ui, "In Windows Settings > Privacy & security > Camera, check Camera access and Let desktop apps access your camera. Your organization may manage these settings.");
+            } else if cfg!(target_os = "macos") {
+                muted(
+                    ui,
+                    "Allow PresSense in System Settings > Privacy & Security > Camera.",
+                );
+            } else {
+                muted(ui, "Select a USB camera and run Test camera. Linux uses your session’s existing video-device permissions. If access is denied, sign in locally and check your distribution’s video ACL or group.");
+            }
+            muted(ui, "Pause monitoring to test in normal lighting, including while leaning back. Higher sensitivity accepts more possible detections.");
+        });
     }
 
     fn begin_camera_task(&mut self, ctx: &egui::Context, request: CameraSetup) {
@@ -1505,9 +1601,18 @@ impl Desktop {
     }
 
     fn save_preferences(&mut self) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(&self.prefs).map_err(|error| error.to_string())?;
+        // Pause, setup and shortcuts must not commit an unrelated invalid display edit.
+        let mut prefs = self.saved_prefs.clone();
+        prefs.port.clone_from(&self.prefs.port);
+        prefs.lock_grace_ms = self.prefs.lock_grace_ms;
+        prefs.paused = self.prefs.paused;
+        if prefs == self.saved_prefs { return Ok(()); }
+        let _writer = native::profile_writer(&self.paths)?;
+        check_preferences_revision(&self.paths.prefs, &self.saved_prefs)?;
+        let bytes = serde_json::to_vec_pretty(&prefs).map_err(|error| error.to_string())?;
+        if bytes.len() > 4096 { return Err("Settings exceed the profile size limit.".into()); }
         native::save_file(&self.paths.prefs, &bytes)?;
-        self.saved_prefs.clone_from(&self.prefs);
+        self.saved_prefs = prefs;
         Ok(())
     }
 
@@ -1574,6 +1679,7 @@ impl Desktop {
         self.profile.0 != self.profile_source.as_deref().unwrap_or(DEFAULT_PROFILE)
             || self.prefs.overlay != saved.overlay || self.prefs.groups != saved.groups
             || self.prefs.tray != saved.tray || self.prefs.start_at_login != saved.start_at_login
+            || self.alert_draft != saved.notifications
             || self.shortcut_draft.iter().any(|(k, v)| saved.shortcuts.get(k).map_or(!v.is_empty(), |old| old != v))
     }
 
@@ -1718,7 +1824,10 @@ impl Desktop {
     }
 
     fn save(&mut self, ctx: &egui::Context) {
-        if let Err(reason) = self.check_display_policy(&self.profile.clone()) {
+        let route = self.prefs.overlay != self.saved_prefs.overlay || self.prefs.groups != self.saved_prefs.groups;
+        let profile_changed = self.profile.0 != self.profile_source.as_deref().unwrap_or(DEFAULT_PROFILE);
+        let restart = route || profile_changed;
+        if let Err(reason) = if restart { self.check_display_policy(&self.profile.clone()) } else { Ok(()) } {
             self.notice = format!("Settings not saved. {reason}");
             return;
         }
@@ -1729,9 +1838,15 @@ impl Desktop {
         let paths = self.paths.clone();
         let profile = self.profile.0.clone();
         let mut prefs = self.prefs.clone();
+        prefs.notifications = self.alert_draft;
         prefs.shortcuts.clone_from(&self.shortcut_draft);
+        prefs.shortcuts.retain(|key, value| !value.is_empty() || self.saved_prefs.shortcuts.contains_key(key));
+        let keys_changed = prefs.shortcuts != self.saved_prefs.shortcuts;
+        let alerts_changed = prefs.notifications != self.saved_prefs.notifications;
+        let tray_changed = prefs.tray != self.saved_prefs.tray;
+        let edit = restart.then_some(ProfileEdit { draft: &profile, expected: expected.as_deref() });
         let result = save_settings(
-            &paths, &profile, expected.as_deref(), &prefs,
+            &paths, edit, &prefs,
             |file, groups| {
                 let mut command = native::command(&paths.agent);
                 if demo || groups.is_empty() {
@@ -1742,7 +1857,9 @@ impl Desktop {
                 native::output(&mut command).map(|_| ())
             },
             |restore| {
-                if demo { return Ok(()); }
+                if !restore { check_preferences_revision(&paths.prefs, &self.saved_prefs)?; }
+                if !keys_changed { return Ok(()); }
+                if demo { return shortcuts::validate(&proposed); }
                 let keys = if restore { &previous } else { &proposed };
                 if self.replace_shortcuts(keys.clone(), self.input_epoch, ctx) {
                     Ok(())
@@ -1753,25 +1870,147 @@ impl Desktop {
         );
         match result {
             Ok(()) => {
-                self.profile_source = Some(profile);
+                if restart { self.profile_source = Some(profile); }
                 self.saved_prefs = prefs.clone();
+                self.prefs.notifications = prefs.notifications;
                 self.prefs.shortcuts = prefs.shortcuts;
                 if demo {
                     self.notice = "Saved in temporary simulation only. Shortcuts are not registered.".into();
                     return;
                 }
-                self.refresh_tray_inputs();
-                if self.live.take().is_some() {
+                if tray_changed { self.apply_tray(); }
+                if keys_changed { self.refresh_tray_inputs(); }
+                if alerts_changed && !restart {
+                    if let Some(live) = &mut self.live {
+                        self.alert_preview = None;
+                        if let Err(error) = live.configure_alerts(self.alert_draft, ctx) {
+                            self.notice = format!("Saved, but live alerts could not update. {error}");
+                            return;
+                        }
+                    }
+                }
+                if restart && !self.closing && self.live.take().is_some() {
                     self.start(ctx);
                     if self.live.is_none() {
                         return;
                     }
                 }
-                self.notice = "Profile saved on this computer.".into();
-                self.refresh_tray();
+                if self.notice.is_empty() || !tray_changed || !self.prefs.tray || self.tray.is_some() {
+                    self.notice = "Profile saved on this computer.".into();
+                }
+                if tray_changed || keys_changed || restart { self.refresh_tray(); }
             }
             Err(error) => self.notice = error,
         }
+    }
+
+    fn flush_edits(&mut self, ctx: &egui::Context) {
+        self.autosave.due = None;
+        if std::mem::take(&mut self.autosave.settings) {
+            if self.notice.starts_with("Some changes could not be saved.") { self.notice.clear(); }
+            if self.settings_changed() || self.prefs.port != self.saved_prefs.port {
+                let previous = std::mem::take(&mut self.notice);
+                self.save(ctx);
+                if self.save_feedback() {
+                    if previous != self.autosave.error && !previous.starts_with("Settings not saved.") && !previous.starts_with("Could not save") {
+                        self.notice = previous;
+                    } else {
+                        self.notice.clear();
+                    }
+                }
+            }
+            if self.notice == self.autosave.error && !self.settings_changed() && self.prefs.port == self.saved_prefs.port {
+                self.notice.clear();
+            }
+            self.autosave.error = if self.settings_changed() || self.prefs.port != self.saved_prefs.port {
+                self.notice.clone()
+            } else { String::new() };
+        }
+        if std::mem::take(&mut self.autosave.inputs) {
+            self.commit_inputs(ctx);
+            if self.input_targets == self.input_draft && self.notice.starts_with("Some changes could not be saved.") {
+                self.notice.clear();
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn can_close_after_edits(&mut self, ctx: &egui::Context) -> bool {
+        self.flush_edits(ctx);
+        let reason = if !self.autosave.error.is_empty() {
+            &self.autosave.error
+        } else if self.input_targets != self.input_draft {
+            &self.autosave.input_error
+        } else {
+            return true;
+        };
+        self.notice = format!("Some changes could not be saved. {reason} Correct the issue or quit without those changes.");
+        self.closing = false;
+        false
+    }
+
+    fn tick_edits(&mut self, ctx: &egui::Context, now: Instant) {
+        if let Some(due) = self.autosave.due {
+            if now >= due && !ctx.input(|i| i.pointer.primary_down()) {
+                self.flush_edits(ctx);
+            } else {
+                ctx.request_repaint_after(due.saturating_duration_since(now).max(Duration::from_millis(40)));
+            }
+        }
+    }
+
+    fn preview_worker(&self) -> Option<&crate::alerts::Worker> {
+        self.live.as_ref().and_then(|live| live.alerts.as_ref()).or(self.alert_preview.as_ref())
+    }
+
+    fn notification_theme(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut follow = self.match_theme;
+        if ui.checkbox(&mut follow, "Match PresSense theme").changed() {
+            let result = if self.input_demo { Ok(()) } else {
+                native::save_file(&self.paths.root.join("notification-theme"),
+                    if follow { b"match" } else { b"neutral" })
+            };
+            match result {
+                Ok(()) => {
+                    self.match_theme = follow;
+                    banner_style(ctx, self.applied_appearance, follow);
+                    ctx.request_repaint();
+                }
+                Err(error) => self.notice = error,
+            }
+        }
+        muted(ui, "Turn off for neutral colors. System alerts use your system theme.");
+    }
+
+    fn notification_preview(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.input_demo {
+            muted(ui, "Notification previews are off in simulation.");
+            return;
+        }
+        let running = self.preview_worker().is_some_and(|worker| worker.previewing());
+        if running {
+            if ui.button("Cancel preview").clicked() {
+                if let Some(worker) = self.preview_worker() { worker.preview(None); }
+            }
+        } else {
+            if !self.alert_draft.enabled() {
+                muted(ui, "Try a five-second on-screen countdown without turning alerts on.");
+            } else {
+                muted(ui, "In app and On screen count down for five seconds. System alert sends one test banner that may remain afterward.");
+            }
+            let ready = self.autosave.due.is_none() && self.alert_draft == self.saved_prefs.notifications;
+            if ui.add_enabled(ready, egui::Button::new("Preview notification")).clicked() {
+                if self.preview_worker().is_none() {
+                    match crate::alerts::Worker::preview_only(ctx.clone()) {
+                        Ok(worker) => self.alert_preview = Some(worker),
+                        Err(error) => { self.notice = error; return; }
+                    }
+                }
+                if let Some(worker) = self.preview_worker() { worker.preview(Some(self.alert_draft)); }
+                ctx.request_repaint();
+            }
+        }
+        if let Some(worker) = self.preview_worker() { worker.status(ui); }
     }
 
     fn sync_view(&mut self, ctx: &egui::Context) -> View {
@@ -1821,7 +2060,7 @@ impl Desktop {
         let hidden = !view && !paused && (self.live.is_some() || demo);
         let (title, reason, next) = match (link, reading.map(|r| r.presence)) {
             _ if paused =>
-                ("Paused", "Monitoring still owns the radar port.", "Resume here or use Stop monitoring in Tune to release it."),
+                ("Paused", "The radar stays connected while monitoring is paused.", "Resume here or use Stop monitoring in Tune to release it."),
             _ if hidden =>
                 ("Telemetry hidden", "The dashboard only receives reports while focused.", "Focus this window for a fresh report."),
             (Link::Held, _) =>
@@ -1829,11 +2068,11 @@ impl Desktop {
             _ if link == Link::Stale || observation.interrupted =>
                 ("Signal lost", "Radar reports stopped. Retrying automatically.", "Check the bridge, USB cable and KVM routing."),
             (_, Some(Presence::Present)) =>
-                ("Present", "The radar has fresh evidence of presence.", "Continue monitoring."),
+                ("Present", "The radar detects someone here.", "Monitoring is active."),
             (_, Some(Presence::Pending)) =>
-                ("Checking absence", "The configured delay is running.", "A fresh presence report cancels the delay."),
+                ("Checking absence", "Waiting to confirm you’ve stepped away.", "If the radar detects you again, the timer stops."),
             (_, Some(Presence::Away)) =>
-                ("Away", "The absence delay elapsed.", "Watch for a fresh return."),
+                ("Away", "The absence delay has passed.", "Monitoring for your return."),
             _ if demo =>
                 ("Waiting for replay", "Example reports are playing.", "Watch the next state transition."),
             _ if self.live.is_some() =>
@@ -1851,7 +2090,7 @@ impl Desktop {
                     "Unchecked this session. Use Validate bridge & radar in Devices."
                 }),
             _ =>
-                ("Monitoring off", "PresSense is ready to set up or start.", "Choose a radar bridge, or try the demo."),
+                ("Monitoring off", "Connect your radar to get started.", "No sensor yet? Try the demo."),
         };
         let color = colors(ui);
         Frame::new().fill(color.hero).corner_radius(18).inner_margin(22)
@@ -1870,9 +2109,9 @@ impl Desktop {
                             } else {
                                 format!("fresh · {} ms ago", age.as_millis())
                             };
-                            muted(ui, &format!("Engineering report · {age_label}"));
+                            muted(ui, &format!("Radar update · {age_label}"));
                         } else if link != Link::Held && !observation.interrupted {
-                            muted(ui, "Waiting for engineering reports");
+                            muted(ui, "Waiting for the next radar update");
                         }
                     }
                     if let Some((received, detail)) = detail {
@@ -1902,7 +2141,7 @@ impl Desktop {
                         ui.label(mode).on_hover_text(description);
                         if calibration.mode == crate::telemetry::CalibrationMode::Active {
                             if let Some(pose) = calibration.pose {
-                                muted(ui, &format!("Native learned pose: {}", calibration_pose_name(pose)));
+                                muted(ui, &format!("Detected posture · {}", calibration_pose_name(pose)));
                             }
                             if let Some(pending) = calibration.pending {
                                 let left = Duration::from_millis(calibration.remaining).saturating_sub(received.elapsed());
@@ -2404,7 +2643,7 @@ impl Desktop {
         let saved = Profile(self.profile_source.clone().unwrap_or_else(|| DEFAULT_PROFILE.into()));
         let wake = saved.value("wake_route_port");
         if self.profile.value("wake_route_port") != wake {
-            return Some(format!("The USB wake route has unsaved changes. Check the route for {port} in Settings and save before starting a new verification."));
+            return Some(format!("The USB wake route has unsaved changes. Check the route for {port} in Settings before starting a new verification."));
         }
         if cfg!(windows) && wake != port {
             let previous = if wake.is_empty() { "none" } else { wake };
@@ -2544,11 +2783,13 @@ impl Desktop {
             let countdown = self.tuning.setup.countdown(Instant::now());
             Frame::new().fill(colors(ui).hero).corner_radius(11).inner_margin(14).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.label("Guided posture · operator label");
+                if stage < names.len() {
+                    ui.label(format!("Step {} of {}", stage + 1, names.len()));
+                }
                 ui.heading(names.get(stage).copied().unwrap_or("Review your captures"));
                 if let Some((capturing, remaining)) = countdown {
                     ui.label(RichText::new(format!("{}", remaining.as_secs_f32().ceil() as u32)).size(58.).strong());
-                    ui.label(if capturing { "Capturing radar energy" } else { "Get into position" });
+                    ui.label(if capturing { "Reading the radar" } else { "Get into position" });
                 }
             });
             if self.input_demo {
@@ -2898,9 +3139,6 @@ impl Desktop {
                         Err(error) => self.notice = error,
                     }
                 }
-                if ui.button("Save preset").clicked() {
-                    self.save(ctx);
-                }
             });
             if let Some(start) = self.playing {
                 self.preview_index = (start.elapsed().as_millis() * 20
@@ -2951,14 +3189,15 @@ impl Desktop {
             Page::Devices,
             "Connect a bridge, validate the radar, then start monitoring.",
         );
-        let mut setup_heading = None;
+        let mut setup_location = None;
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                setup_heading = Some(ui.strong("Radar setup"));
-                if !self.wizard.open && ui.add_enabled(self.input_task.is_none(),
-                    egui::Button::new("Set up & validate radar")).clicked()
-                {
-                    self.open_radar_setup();
+                ui.strong("Radar setup");
+                if !self.wizard.open {
+                    let setup = ui.add_enabled(self.input_task.is_none(),
+                        egui::Button::new("Set up & validate radar"));
+                    setup_location = Some(setup.rect);
+                    if setup.clicked() { self.open_radar_setup(); }
                 }
                 if self.wizard.open && ui.add_enabled(!self.wizard.busy(),
                     egui::Button::new("Close setup")).clicked()
@@ -2983,13 +3222,15 @@ impl Desktop {
                 }
             } else {
                 let hint = if self.ports.is_empty() {
-                    "Connect the bridge using a USB data cable, then choose Refresh devices. On Mac, unlock the session and approve the accessory if asked."
+                    "Connect the bridge with a USB data cable, then refresh the device list below."
                 } else if self.prefs.port.is_empty() || (self.prefs.port != "auto" && !self.ports.contains(&self.prefs.port)) {
                     "Choose the matching USB data port below or open setup to identify and validate a bridge."
                 } else {
-                    "Opening setup stops monitoring and releases the radar port. You can start monitoring again after validation."
+                    "For an existing setup, keep the radar connected and choose Validate bridge & radar."
                 };
                 muted(ui, hint);
+                muted(ui, "Setup stops monitoring and releases the port. Start monitoring again when you’re ready.");
+                if self.input_task.is_some() { muted(ui, "Wait for the monitor input check to finish."); }
             }
         });
         card(ui, |ui| {
@@ -3005,24 +3246,27 @@ impl Desktop {
                             port_label(&self.prefs.port, index)
                         })
                 };
-                egui::ComboBox::from_id_salt("sensor-port")
-                    .selected_text(label)
-                    .show_ui(ui, |ui| {
-                        for (index, port) in self.ports.iter().enumerate() {
-                            ui.selectable_value(
-                                &mut self.prefs.port,
-                                port.clone(),
-                                port_label(port, index),
-                            );
-                        }
-                        if cfg!(any(target_os = "macos", target_os = "linux")) {
-                            ui.selectable_value(
-                                &mut self.prefs.port,
-                                "auto".into(),
-                                "Follow one Espressif bridge",
-                            );
-                        }
-                    });
+                ui.add_enabled_ui(self.live.is_none(), |ui| {
+                    egui::ComboBox::from_id_salt("sensor-port")
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            for (index, port) in self.ports.iter().enumerate() {
+                                ui.selectable_value(
+                                    &mut self.prefs.port,
+                                    port.clone(),
+                                    port_label(port, index),
+                                );
+                            }
+                            if cfg!(any(target_os = "macos", target_os = "linux")) {
+                                ui.selectable_value(
+                                    &mut self.prefs.port,
+                                    "auto".into(),
+                                    "Follow one Espressif bridge",
+                                );
+                            }
+                        });
+                });
+                if self.live.is_some() { muted(ui, "Use Stop monitoring in Tune before changing the radar port."); }
                 if quick_icon(ui, QuickIcon::Refresh, "Refresh radar devices").clicked() {
                     self.refresh();
                 }
@@ -3041,19 +3285,14 @@ impl Desktop {
                     self.toggle_presence(ctx);
                 }
             });
-            if !self.wizard.open && ui.add_enabled(self.input_task.is_none(),
-                egui::Button::new("Open setup to validate")).clicked()
-            {
-                self.open_radar_setup();
-                if let Some(heading) = setup_heading {
-                    heading.scroll_to_me(Some(egui::Align::TOP));
+            if let Some(rect) = setup_location {
+                if !self.wizard.open && !ui.clip_rect().intersects(rect) && ui.link("Back to radar setup").clicked() {
+                    ui.scroll_to_rect(rect, Some(egui::Align::TOP));
                 }
             }
-            muted(ui, "Setup stops monitoring and releases the port. Validate bridge & radar skips BOOT.");
-            muted(
-                ui,
-                "Connect a USB data cable. With a shared sensor, route USB to the active KVM host.",
-            );
+            if self.ports.is_empty() {
+                muted(ui, "No radar port found. If you use a KVM, switch USB to this computer.");
+            }
             if cfg!(target_os = "macos") {
                 muted(ui,"Unlock Apple silicon laptops to approve a new accessory. A powered board may have no serial data.");
             }
@@ -3068,7 +3307,7 @@ impl Desktop {
         }
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.strong("Doctor");
+                ui.strong("Doctor · troubleshoot devices");
                 if ui.button("Run local checks").clicked() {
                     self.refresh();
                     if !self.input_demo && cfg!(target_os = "linux") {
@@ -3143,75 +3382,76 @@ impl Desktop {
             }
         });
         card(ui, |ui| {
-            ui.strong("Local update feed");
-            let previous = self.channel;
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.channel, Channel::App, "Desktop app");
-                ui.selectable_value(&mut self.channel, Channel::Firmware, "Radar firmware");
-            });
-            if self.channel != previous {
-                        self.candidate = None;
-            }
-            let folder_changed = ui.button("Choose feed manifest.json").clicked() && pick_file(&mut self.notice).is_some_and(|file| {
-                let path = Path::new(&file);
-                if path.file_name() == Some(std::ffi::OsStr::new("manifest.json")) {
-                    if let Some(parent) = path.parent() {
-                        self.feed = parent.to_string_lossy().into_owned();
-                        return true;
+            ui.collapsing("Local update feed", |ui| {
+                let previous = self.channel;
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.channel, Channel::App, "Desktop app");
+                    ui.selectable_value(&mut self.channel, Channel::Firmware, "Radar firmware");
+                });
+                if self.channel != previous {
+                    self.candidate = None;
+                }
+                let folder_changed = ui.button("Choose feed manifest.json").clicked() && pick_file(&mut self.notice).is_some_and(|file| {
+                    let path = Path::new(&file);
+                    if path.file_name() == Some(std::ffi::OsStr::new("manifest.json")) {
+                        if let Some(parent) = path.parent() {
+                            self.feed = parent.to_string_lossy().into_owned();
+                            return true;
+                        }
+                    }
+                    self.notice = "Select manifest.json from the signed feed.".into();
+                    false
+                });
+                ui.label(&self.feed);
+                ui.label("Trusted Ed25519 public key");
+                let key_changed = ui.button("Choose trusted public key file").clicked() && pick_file(&mut self.notice).is_some_and(|file| {
+                    let Some(bytes) = native::read(Path::new(&file), 128).ok().flatten() else {
+                        self.notice = "Choose a public key file containing 64 hexadecimal characters.".into();
+                        return false;
+                    };
+                    let value = std::str::from_utf8(&bytes).unwrap_or_default().trim();
+                    if value.len() != 64 || !value.bytes().all(|c| c.is_ascii_hexdigit()) {
+                        self.notice = "Invalid public key file. Obtain the key separately from the feed.".into();
+                        return false;
+                    }
+                    self.key = value.into();
+                    true
+                });
+                muted(ui, "Obtain the public key separately from the feed and verify it before checking updates.");
+                ui.monospace(&self.key);
+                if folder_changed || key_changed {
+                    self.candidate = None;
+                    self.check = None;
+                }
+                if let Some(hint) = update_feed_blocker(&self.feed, &self.key) {
+                    muted(ui, hint);
+                }
+                if ui
+                    .add_enabled(self.check.is_none(), egui::Button::new("Check signed feed"))
+                    .clicked()
+                {
+                    self.check_feed(ctx);
+                }
+                if self.check.is_some() {
+                    ui.spinner();
+                }
+                if let Some(candidate) = &self.candidate {
+                    ui.label(format!(
+                        "Verified {} · {} · {}",
+                        candidate.version, candidate.target, candidate.asset
+                    ));
+                    if candidate.channel == Channel::App
+                        && ui.button("Stage verified app package").clicked()
+                    {
+                        self.notice = match crate::updates::stage_app(candidate, &self.paths.root) {
+                            Ok(())=>"Verified package staged in the local profile folder. Installation is a separate step.".into(),
+                            Err(error)=>error,
+                        };
+                    } else if candidate.channel == Channel::Firmware {
+                        muted(ui, "Use Radar setup to identify this board and apply the verified signed update.");
                     }
                 }
-                self.notice = "Select manifest.json from the signed feed.".into();
-                false
             });
-            ui.label(&self.feed);
-            ui.label("Trusted Ed25519 public key");
-            let key_changed = ui.button("Choose trusted public key file").clicked() && pick_file(&mut self.notice).is_some_and(|file| {
-                let Some(bytes) = native::read(Path::new(&file), 128).ok().flatten() else {
-                    self.notice = "Choose a public key file containing 64 hexadecimal characters.".into();
-                    return false;
-                };
-                let value = std::str::from_utf8(&bytes).unwrap_or_default().trim();
-                if value.len() != 64 || !value.bytes().all(|c| c.is_ascii_hexdigit()) {
-                    self.notice = "Invalid public key file. Obtain the key separately from the feed.".into();
-                    return false;
-                }
-                self.key = value.into();
-                true
-            });
-            muted(ui, "Obtain the public key separately from the feed and verify it before checking updates.");
-            ui.monospace(&self.key);
-            if folder_changed || key_changed {
-                        self.candidate = None;
-                self.check = None;
-            }
-            if let Some(hint) = update_feed_blocker(&self.feed, &self.key) {
-                muted(ui, hint);
-            }
-            if ui
-                .add_enabled(self.check.is_none(), egui::Button::new("Check signed feed"))
-                .clicked()
-            {
-                self.check_feed(ctx);
-            }
-            if self.check.is_some() {
-                ui.spinner();
-            }
-            if let Some(candidate) = &self.candidate {
-                ui.label(format!(
-                    "Verified {} · {} · {}",
-                    candidate.version, candidate.target, candidate.asset
-                ));
-                if candidate.channel == Channel::App
-                    && ui.button("Stage verified app package").clicked()
-                {
-                    self.notice = match crate::updates::stage_app(candidate, &self.paths.root) {
-                        Ok(())=>"Verified package staged in the local profile folder. Installation is a separate step.".into(),
-                        Err(error)=>error,
-                    };
-                } else if candidate.channel == Channel::Firmware {
-                    muted(ui, "Use Radar setup to identify this board and apply the verified signed update.");
-                }
-            }
         });
     }
 
@@ -3254,7 +3494,7 @@ impl Desktop {
             muted(ui, "Monitor controls are disabled in the hardware-free demo.");
             return;
         }
-        muted(ui, "Choose a target slot. Clear the label and save to disable a saved target.");
+        muted(ui, "Choose a target. Clearing its label disables it automatically.");
         ui.strong(if cfg!(windows) { "1. Choose a monitor" } else { "1. Find Shortcuts" });
         let prior_slot = self.input_slot;
         let keys = self.displayed_shortcuts().clone();
@@ -3356,7 +3596,7 @@ impl Desktop {
             if !target.active() || !previous_path.trim().eq_ignore_ascii_case(target.monitor.trim()) {
                 if !target.cycle_shortcut.is_empty() {
                     target.cycle_shortcut.clear();
-                    self.input_report = "Cycle shortcut cleared in the draft. Check the monitor and order before saving.".into();
+                    self.input_report = "Cycle shortcut cleared. Check the monitor and order.".into();
                 }
             }
             if target.active() && !target.monitor.trim().is_empty() {
@@ -3371,7 +3611,7 @@ impl Desktop {
                     self.recorder.capture(ui, inputs::BINDINGS[inputs::SLOTS + owner].0, &mut self.input_draft[owner].cycle_shortcut);
                 });
                 if members.len() < 2 {
-                    muted(ui, "Add another labeled target with this monitor path to enable cycling.");
+                    muted(ui, "Cycling needs two inputs on this monitor. Clear its cycle shortcut before removing either input.");
                 } else {
                     ui.label(format!("Cycle order by target number: {labels}, then repeat."));
                     muted(ui, "One shortcut for this monitor. Cycling requires a stable current input in this list.");
@@ -3383,10 +3623,12 @@ impl Desktop {
             muted(ui, "Cycling is unavailable because Shortcuts cannot verify the current input.");
         }
         if self.input_targets != self.input_draft {
-            muted(ui, "Input edits apply after saving. Discard restores all slots to their saved values.");
+            muted(ui, "Valid changes save automatically. Switching inputs is always manual.");
             let keys = inputs::bindings(&self.active_keys, &self.input_draft);
             if let Err(error) = inputs::validate_targets(&self.input_draft).and_then(|_| shortcuts::validate(&keys)) {
                 ui.label(RichText::new(error).color(colors(ui).amber));
+            } else if !self.autosave.input_error.is_empty() {
+                ui.label(RichText::new(&self.autosave.input_error).color(colors(ui).amber));
             }
         }
         if scan {
@@ -3396,17 +3638,14 @@ impl Desktop {
             if self.input_task.is_some() { self.discovery.pending = Some(path); }
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(!busy && self.input_targets != self.input_draft,
-                egui::Button::new("Save input targets")).clicked()
-            {
-                self.commit_inputs(ctx);
-            }
-            if ui.add_enabled(!busy && self.input_targets != self.input_draft,
-                egui::Button::new("Discard input changes")).clicked()
-            {
-                self.input_draft.clone_from(&self.input_targets);
-                self.recorder.cancel();
-                self.input_report = "Unsaved input changes discarded.".into();
+            if self.input_targets != self.input_draft && self.autosave.due.is_none() {
+                if ui.button("Retry input changes").clicked() { self.commit_inputs(ctx); }
+                if ui.button("Restore saved inputs").clicked() {
+                    self.input_draft.clone_from(&self.input_targets);
+                    self.recorder.cancel();
+                    self.clear_input_error();
+                    self.input_report = "Saved inputs restored.".into();
+                }
             }
             let slot = self.input_slot;
             let saved = &self.input_targets[slot];
@@ -3434,10 +3673,11 @@ impl Desktop {
         header(
             ui,
             Page::Settings,
-            "Configure radar, presence actions, camera checks and shortcuts. Choose Save settings to apply changes.",
+            "Configure radar, presence actions, camera checks and shortcuts. Valid changes save automatically.",
         );
         card(ui, |ui| {
             ui.strong("Presence timing");
+            muted(ui, "How long should PresSense wait before reporting you away?");
             muted(ui, "Absence delay range: 1000–3600000 ms. Values outside this range use the nearest limit.");
             let learned = self.profile_source.as_deref().is_some_and(crate::posture_holdout::has_saved_fields);
             if learned {
@@ -3446,12 +3686,15 @@ impl Desktop {
             ui.add_enabled_ui(!learned, |ui| {
                 self.profile
                     .slider(ui, "absence_ms", "Absence delay (ms)", 1000..=3_600_000);
-                self.profile
-                    .slider(ui, "stale_ms", "Report timeout (ms)", 200..=10000);
-                let max_return = self.profile.number("stale_ms").saturating_sub(1).min(2000);
-                self.profile
-                    .slider(ui, "return_ms", "Return debounce (ms)", 0..=max_return);
-                self.profile.slider(ui, "hysteresis", "Hold sensitivity", 0..=30);
+                ui.collapsing("Fine-tune detection", |ui| {
+                    muted(ui, "Report timeout stops using old readings. Return debounce confirms you’re back before changing state.");
+                    self.profile
+                        .slider(ui, "stale_ms", "Report timeout (ms)", 200..=10000);
+                    let max_return = self.profile.number("stale_ms").saturating_sub(1).min(2000);
+                    self.profile
+                        .slider(ui, "return_ms", "Return debounce (ms)", 0..=max_return);
+                    self.profile.slider(ui, "hysteresis", "Hold sensitivity", 0..=30);
+                });
                 egui::CollapsingHeader::new("Radar thresholds").show(ui, |ui| {
                     muted(
                         ui,
@@ -3485,6 +3728,7 @@ impl Desktop {
         });
         card(ui, |ui| {
             ui.strong("Display");
+            muted(ui, "Choose what happens when you step away.");
             let mut policy = self.profile.value("away_action").to_owned();
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut policy, "sleep".into(), self.shortcut_label("Sleep & wake", "away_action"));
@@ -3509,6 +3753,9 @@ impl Desktop {
             ui.add_enabled_ui(saver.automatic() && configured, |ui| {
                 ui.selectable_value(&mut policy, "system_screensaver".into(), "System Screensaver");
             });
+            if saver.automatic() && !configured && !native::simulation_active() {
+                muted(ui, "Set a screensaver in Windows, then choose Check Windows screensaver to enable this option.");
+            }
             if let Some(status) = saver_status {
                 muted(ui, status.trim());
             }
@@ -3637,7 +3884,7 @@ impl Desktop {
                 } else if policy == "system_screensaver" && !configured {
                     "Check Windows screensaver to confirm availability"
                 } else { self.profile.display_policy(&self.prefs, true) };
-                ui.strong(format!("Before save · {effective}"));
+                ui.strong(format!("Display plan · {effective}"));
                 if self.displays_checked { muted(ui, "Based on the last display check. Saving and starting check again."); }
             }
             ui.collapsing("Display identifiers", |ui| {
@@ -3670,7 +3917,7 @@ impl Desktop {
             ui.strong("Presence actions");
             muted(
                 ui,
-                "Idle requests are system-wide and independent of monitor groups.",
+                "These choices affect the whole computer, including displays outside your group.",
             );
             for (key, label) in [
                 ("keep_awake_display", "Keep display awake while present"),
@@ -3724,12 +3971,20 @@ impl Desktop {
         });
         card(ui, |ui| self.camera_settings(ui, ctx));
         card(ui, |ui| {
+            self.alert_draft.settings(ui, self.profile.value("away_action"),
+                self.profile.value("camera_master") == "true" &&
+                    (self.profile.value("camera_pre_sleep") == "true" || self.profile.value("camera_pre_wake") == "true"),
+                self.profile.value("away_action") != "software_shade" && self.profile.number("auto_lock_ms") > 0);
+            self.notification_theme(ui, ctx);
+            self.notification_preview(ui, ctx);
+        });
+        card(ui, |ui| {
             ui.strong("Keyboard Shortcuts");
             if platform::SUPPORTED {
                 if ui.link("Configure monitor input shortcuts").clicked() {
                     self.navigate(Page::Monitors);
                 }
-                muted(ui, "Leave an entry empty to disable it. Use combinations such as Ctrl+Alt+F9. Save settings to register shortcuts.");
+                muted(ui, "Leave an entry empty to disable it. Use combinations such as Ctrl+Alt+F9. Valid shortcuts register automatically.");
                 let before = (!self.notice.is_empty()).then(|| self.shortcut_draft.clone());
                 for (index, (key, label)) in shortcuts::FEATURES.iter().enumerate() {
                     if !shortcuts::supported(index) {
@@ -3758,18 +4013,13 @@ impl Desktop {
                 muted(ui, "System tray, login and global shortcut registration are off in simulation.");
                 return;
             }
-            if ui
-                .add_enabled(
+            ui.add_enabled(
                     platform::SUPPORTED,
                     egui::Checkbox::new(
                         &mut self.prefs.tray,
                         "Keep monitoring in the tray when I close the window",
                     ),
-                )
-                .changed()
-            {
-                self.apply_tray();
-            }
+                );
             if self.paths.portable {
                 muted(
                     ui,
@@ -3805,7 +4055,7 @@ impl Desktop {
     }
 
     fn monitors(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        header(ui, Page::Monitors, "Choose and save manual input targets independently of presence monitoring.");
+        header(ui, Page::Monitors, "Save the inputs you switch between. Presence changes never switch inputs.");
         if self.input_demo {
             card(ui, |ui| {
                 ui.strong("Desk display · simulated");
@@ -3816,9 +4066,9 @@ impl Desktop {
             });
             return;
         }
-        card(ui, |ui| {
-            ui.strong("Display timing");
-            muted(ui, "Configured refresh describes the OS display mode. Live panel refresh is unavailable.");
+        card(ui, |ui| self.input_settings(ui, ctx));
+        ui.collapsing("Display timing", |ui| {
+            muted(ui, "This is the refresh rate set by your system. The panel’s live rate may differ.");
             if cfg!(windows) {
                 if ui.button("Read configured refresh").clicked() {
                     match native::output(native::command(&self.paths.agent).arg("monitor-timings")) {
@@ -3836,7 +4086,6 @@ impl Desktop {
             if !self.monitor_timing.is_empty() { ui.label(&self.monitor_timing); }
             muted(ui, "The tray uses the radar mark while measured live refresh is unavailable.");
         });
-        card(ui, |ui| self.input_settings(ui, ctx));
         if ui.link("Configure presence-driven display sleep and display groups").clicked() {
             self.navigate(Page::Settings);
         }
@@ -3971,15 +4220,21 @@ impl Desktop {
             self.appearance = selected;
             self.applied_appearance = selected.resolve(ctx.system_theme());
             theme(ctx, self.applied_appearance);
+            banner_style(ctx, self.applied_appearance, self.match_theme);
             if !self.input_demo {
                 if let Err(error) = native::save_file(&self.paths.root.join("appearance"), selected.bytes()) {
                     self.notice = error;
                 }
             }
         }
-        if self.page == Page::Settings {
-            if action(ui, "Save settings") { self.save(ctx); }
-            if self.settings_changed() { ui.strong("Unsaved changes"); }
+        if self.autosave.due.is_some() {
+            ui.weak("Saving…");
+        } else if !self.autosave.error.is_empty() {
+            ui.colored_label(colors(ui).amber, "Changes not saved").on_hover_text(&self.autosave.error);
+            if ui.button("Retry").clicked() {
+                self.autosave.settings = true;
+                self.flush_edits(ctx);
+            }
         }
         if self.paths.portable {
             ui.label(RichText::new("Portable profile").color(colors(ui).mint));
@@ -4239,8 +4494,15 @@ impl Desktop {
                     self.notice = "Wait for the setup operation to finish before quitting.".into();
                 }
                 Action::Quit => {
-                    self.window_route.note("orderly close", "quit");
                     self.closing = true;
+                    if !self.can_close_after_edits(ctx) {
+                        self.pending_tray_reopen = true;
+                        #[cfg(windows)]
+                        if self.hidden { self.window_route.wake(Action::Open); }
+                        ctx.request_repaint();
+                        break;
+                    }
+                    self.window_route.note("orderly close", "quit");
                     self.restore();
                     #[cfg(windows)]
                     if self.hidden && _outside_frame { self.window_route.prepare_hidden_exit(); }
@@ -4402,6 +4664,7 @@ impl eframe::App for Desktop {
         if appearance != self.applied_appearance {
             self.applied_appearance = appearance;
             theme(ctx, appearance);
+            banner_style(ctx, appearance, self.match_theme);
         }
         self.drain_tray(ctx, false);
         if self.closing { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
@@ -4492,7 +4755,11 @@ impl eframe::App for Desktop {
             }
             ctx.request_repaint_of(root);
         } else if close {
-            if self.tray_quit_blocked() {
+            let already_quitting = self.closing;
+            if !self.tray_quit_blocked() && !self.prefs.tray { self.closing = true; }
+            if !already_quitting && !self.can_close_after_edits(ctx) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if self.tray_quit_blocked() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.notice = "Wait for firmware maintenance to finish before closing.".into();
             } else if !self.closing && self.tray.is_some() {
@@ -4511,7 +4778,7 @@ impl eframe::App for Desktop {
         {
             self.live = None;
             self.refresh_tray();
-            self.notice="The helper exited. Check the selected display, serial port and any already-running agent.".into();
+            self.notice="Monitoring stopped unexpectedly. Check the selected display and radar port. Close any other app using the radar, then start monitoring again.".into();
         }
         if let Some(check) = &self.check {
             match check.try_recv() {
@@ -4550,6 +4817,15 @@ impl eframe::App for Desktop {
             self.recorder.cancel();
         }
         let view = self.sync_view(ctx);
+        if let Some(worker) = &self.alert_preview {
+            if !worker.previewing() || self.live.as_ref().is_some_and(|l| l.alerts.is_some()) {
+                if worker.failed() { self.notice = "The notification preview could not be delivered.".into(); }
+                self.alert_preview = None;
+            }
+        }
+        if let Some(alerts) = self.preview_worker() {
+            alerts.render(ctx, !view.hidden && !view.minimized);
+        }
         self.refresh_display_view(view.focused && !view.hidden && !view.minimized && !view.closing);
         if self.page != Page::Tune || !view.focused || view.hidden || view.minimized || view.closing {
             if self.sim_preview.take().is_some() || self.tuning.has_live() || self.tuning.validation.active() {
@@ -4565,6 +4841,7 @@ impl eframe::App for Desktop {
             }
         }
         if view.hidden || view.minimized {
+            self.tick_edits(ctx, Instant::now());
             return;
         }
         let now = Instant::now();
@@ -4595,12 +4872,28 @@ impl eframe::App for Desktop {
             ctx.request_repaint_after(expires - now);
         }
 
-        self.draw_workspace(ctx, now, view.active(), observation);
+        self.draw_edits(ctx, now, view.active(), observation);
         self.sync_view(ctx);
     }
 }
 
 impl Desktop {
+    fn draw_edits(&mut self, ctx: &egui::Context, now: Instant, active: bool, observation: Observation) {
+        let page = self.page;
+        let editing = matches!(page, Page::Settings | Page::Effects | Page::Devices);
+        let before = editing.then(|| (self.profile.0.clone(), self.prefs.clone(), self.alert_draft, self.shortcut_draft.clone()));
+        let targets = (page == Page::Monitors).then(|| self.input_draft.clone());
+        self.draw_workspace(ctx, now, active, observation);
+        let settings = before.is_some_and(|before| {
+            before.0 != self.profile.0 || before.1 != self.prefs || before.2 != self.alert_draft ||
+                self.shortcut_draft.iter().any(|(k,v)| before.3.get(k).map_or(!v.is_empty(), |old| v != old))
+        });
+        if !self.autosave.input_error.is_empty() && self.input_targets == self.input_draft { self.clear_input_error(); }
+        self.autosave.schedule(now, settings, targets.is_some_and(|t| t != self.input_draft));
+        if page != self.page && self.autosave.due.is_some() { self.flush_edits(ctx); }
+        else { self.tick_edits(ctx, now); }
+    }
+
     fn draw_workspace(&mut self, ctx: &egui::Context, now: Instant, active: bool, observation: Observation) {
         if self.input_demo {
             egui::TopBottomPanel::top("simulation").show(ctx, |ui| {
@@ -4608,7 +4901,9 @@ impl Desktop {
                     else { "SIMULATION · Synthetic data · Temporary profile" });
             });
         }
+        let previous_page = self.page;
         self.navigation(ctx, ctx.input(|input| input.screen_rect().width() < 760.));
+        if previous_page != self.page && self.autosave.due.is_some() { self.flush_edits(ctx); }
         // Resolve the recorder before choosing the scroll area that owns the verdict.
         if self.page == Page::Tune && self.tuning.validation.active() {
             self.tuning.validation.poll(&self.paths.agent, self.tuning.baseline.as_ref());
@@ -4630,7 +4925,15 @@ impl Desktop {
                         if quick_icon(ui, QuickIcon::Dismiss, "Dismiss notice").clicked() {
                             self.notice.clear();
                         }
-                        ui.add(egui::Label::new(&self.notice).wrap());
+                        ui.vertical(|ui| {
+                            ui.add(egui::Label::new(&self.notice).wrap());
+                            if self.notice.starts_with("Some changes could not be saved.") && !self.tray_quit_blocked()
+                                && ui.button("Quit without failed changes").clicked() {
+                                self.closing = true;
+                                self.restore();
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        });
                     });
                 });
         }
@@ -4943,7 +5246,7 @@ mod profile_tests {
         assert!(app.live.is_none() && !app.tuning.has_live());
 
         app.navigate(Page::Settings);
-        click_control(&ctx, "Save settings", |ui, ctx| app.navigation_actions(ui, ctx));
+        app.save(&ctx);
         assert_eq!(call_count(), 5);
         let with_camera = persisted();
         assert!(with_camera.contains("camera_master=true"));
@@ -4993,7 +5296,7 @@ mod profile_tests {
         app.profile.set("motion", "0,99,40,45,0,0,0,0,0");
         app.profile.set("still", "0,0,37,40,0,0,0,0,0");
         app.profile.set("camera_master", "true");
-        ui.click(&mut app, "Save settings");
+        app.save(&ui.ctx);
         for field in ["Remove it in Tune", "Absence delay", "Return debounce", "Report timeout",
                       "Hold sensitivity", "Motion gate thresholds", "Still gate thresholds"] {
             assert!(app.notice.contains(field), "missing {field}: {}", app.notice);
@@ -5004,7 +5307,7 @@ mod profile_tests {
 
         let changed_disk = format!("{saved}# newer write\n");
         std::fs::write(&paths.profile, &changed_disk).unwrap();
-        ui.click(&mut app, "Save settings");
+        app.save(&ui.ctx);
         assert!(app.notice.contains("saved radar profile changed"), "{}", app.notice);
         assert_eq!(persisted(), changed_disk);
         assert_eq!(call_count(), 0);
@@ -5013,7 +5316,7 @@ mod profile_tests {
         // An ordinary non-model toggle may save with the exact pins retained.
         app.profile.0.clone_from(&saved);
         app.profile.set("camera_master", "true");
-        ui.click(&mut app, "Save settings");
+        app.save(&ui.ctx);
         assert_eq!(call_count(), 1);
         assert!(app.notice.contains("Profile saved"), "{}", app.notice);
         let camera_saved = persisted();
@@ -5028,7 +5331,7 @@ mod profile_tests {
         assert!(!ui.visible(&mut app, "Remove it in Tune to change presence timing or thresholds."));
         app.profile.set("absence_ms", 1800);
         app.profile.set("still", "0,0,37,40,0,0,0,0,0");
-        ui.click(&mut app, "Save settings");
+        app.save(&ui.ctx);
         let final_profile = persisted();
         assert_eq!(call_count(), 3);
         assert!(final_profile.contains("absence_ms=1800"));
@@ -5091,6 +5394,57 @@ mod profile_tests {
 
     #[test]
     #[cfg(any(windows, target_os = "macos"))]
+    fn review_input_error_survives_slot_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path().join("no-agent"), temp.path().join("profile"), true);
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut app = Desktop::new(&ctx, paths, PathBuf::new(), false, false);
+        let mut saved = Targets::default();
+        saved[0].label = "Desk".into();
+        saved[0].destination = if cfg!(windows) { "0F" } else { "Office" }.into();
+        if cfg!(windows) { saved[0].monitor = r"\\?\DISPLAY#FIXTURE".into(); }
+        app.input_targets = saved.clone();
+        app.input_draft = saved.clone();
+        app.input_draft[0].label = "Pending".into();
+        let mut external = saved.clone();
+        external[0].label = "External".into();
+        inputs::save(&app.input_path, &external).unwrap();
+        let bytes = std::fs::read(&app.input_path).unwrap();
+        let epoch = app.input_epoch;
+        let keys = app.active_keys.clone();
+        app.autosave.inputs = true;
+        app.flush_edits(&ctx);
+        let error = "Input targets changed or could not be read. Reopen PresSense to check them.";
+        let visible = |app: &mut Desktop| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO, egui::vec2(840., 1200.))), ..Default::default() };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.input_settings(ui, ctx));
+            }).shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text().contains(error)))
+        };
+        visible(&mut app);
+        assert!(visible(&mut app));
+        for label in ["Target 1", "Target 2"] {
+            click_control(&ctx, label, |ui, ctx| app.input_settings(ui, ctx));
+        }
+        assert_eq!(app.input_slot, 1);
+        assert!(visible(&mut app), "slot change hid the save failure");
+        assert!(!app.can_close_after_edits(&ctx));
+        assert!(app.notice.contains(error));
+        assert_eq!(app.input_draft[0].label, "Pending");
+        assert!(app.input_targets == saved);
+        assert_eq!(app.active_keys, keys);
+        assert_eq!(app.input_epoch, epoch);
+        assert_eq!(std::fs::read(&app.input_path).unwrap(), bytes);
+        click_control(&ctx, "Restore saved inputs", |ui, ctx| app.input_settings(ui, ctx));
+        assert!(!visible(&mut app));
+        assert!(!app.notice.contains(error));
+        assert!(app.can_close_after_edits(&ctx));
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "macos"))]
     fn discard_input_changes_restores_saved_and_empty_slots_without_saving() {
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths::new(temp.path().join("no-agent"), temp.path().join("profile"), true);
@@ -5117,7 +5471,7 @@ mod profile_tests {
         let keys = app.active_keys.clone();
         let epoch = app.input_epoch;
 
-        click_control(&ctx, "Discard input changes", |ui, ctx| app.input_settings(ui, ctx));
+        click_control(&ctx, "Restore saved inputs", |ui, ctx| app.input_settings(ui, ctx));
 
         assert!(app.input_draft == saved && app.input_targets == saved);
         assert_eq!(app.input_slot, 1);
@@ -5133,6 +5487,8 @@ mod profile_tests {
         let paths = Paths::new(temp.path().join("no-agent"), temp.path().join("profile"), true);
         let ctx = egui::Context::default();
         let mut app = Desktop::new(&ctx, paths, PathBuf::new(), false, false);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        click_control(&ctx, "Local update feed", |ui, ctx| app.devices(ui, ctx));
         let key = "a5".repeat(32);
         for (channel, feed, supplied_key, expected) in [
             (Channel::App, "", "", "Choose a feed manifest.json and a trusted public key file."),
@@ -5167,7 +5523,7 @@ mod profile_tests {
             ] {
                 app.profile.set(key, value);
             }
-            save_settings(&paths, &app.profile.0, app.profile_source.as_deref(), &app.prefs, |file, groups| {
+            save_settings(&paths, Some(ProfileEdit { draft: &app.profile.0, expected: app.profile_source.as_deref() }), &app.prefs, |file, groups| {
                 assert!(groups.is_empty());
                 assert_eq!(std::fs::read_to_string(file).unwrap(), app.profile.0);
                 Ok(())
@@ -5238,7 +5594,8 @@ mod profile_tests {
         click(&mut app, "HDMI 1 (11)");
         assert_eq!(app.input_draft[0].label, "My desk");
         assert!(!app.input_path.exists());
-        click(&mut app, "Save input targets");
+        app.autosave.schedule(Instant::now(), false, true);
+        app.flush_edits(&ctx);
         let saved = inputs::load(&app.input_path).unwrap();
         assert_eq!(saved[0].monitor, path);
         assert_eq!(saved[0].destination, "11");
@@ -5337,7 +5694,7 @@ mod profile_tests {
         assert!(app.wizard.open && app.wizard.simulated);
         assert_eq!(app.wizard.port, "simulation");
         click_control(&ctx, "Close setup", |ui, ctx| app.devices(ui, ctx));
-        click_control(&ctx, "Open setup to validate", |ui, ctx| app.devices(ui, ctx));
+        click_control(&ctx, "Set up & validate radar", |ui, ctx| app.devices(ui, ctx));
         assert!(app.wizard.open && !app.wizard.busy());
         click_control(&ctx, "Validate bridge & radar", |ui, ctx| app.devices(ui, ctx));
         app.wizard.advance();
@@ -5551,6 +5908,25 @@ mod profile_tests {
     }
 
     #[test]
+    fn setup_reentry_without_devices() {
+        for width in [482., 1060.] {
+            let temp = tempfile::tempdir().unwrap();
+            let paths = Paths::new(temp.path().join("absent"), temp.path().join("empty"), true);
+            let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(width, 720.), time: 0. };
+            let mut app = Desktop::new(&ui.ctx, paths, PathBuf::new(), true, false);
+            ui.click(&mut app, "Devices");
+            for _ in 0..2 {
+                assert!(ui.visible(&mut app, "Setup stops monitoring"));
+                ui.click(&mut app, "Set up & validate radar");
+                assert!(app.wizard.open && app.wizard.simulated);
+                ui.click(&mut app, "Close setup");
+                assert!(!app.wizard.open);
+            }
+            assert!(!app.paths.root.exists() && app.live.is_none());
+        }
+    }
+
+    #[test]
     fn workspace_bridge_reentry_and_recovery_consent() {
         for width in [482., 1060.] {
             let temp = tempfile::tempdir().unwrap();
@@ -5566,7 +5942,13 @@ mod profile_tests {
             assert!(app.page == Page::Live && !app.wizard.open);
             ui.click(&mut app, "Devices");
             ui.scroll(&mut app, -1200.);
-            ui.click(&mut app, "Open setup to validate");
+            if ui.visible(&mut app, "Back to radar setup") {
+                ui.click(&mut app, "Back to radar setup");
+                for _ in 0..12 { ui.draw(&mut app, vec![]); }
+            } else {
+                ui.scroll(&mut app, 1200.);
+            }
+            ui.click(&mut app, "Set up & validate radar");
             assert!(app.wizard.open && !app.wizard.busy());
             ui.click(&mut app, "Validate bridge & radar");
             app.wizard.replace_simulated_health_with_heartbeat_only();
@@ -5632,7 +6014,7 @@ mod profile_tests {
         let keys = inputs::bindings(&prefs.shortcuts, &app.input_targets);
         let duplicate = "Toggle keep display awake conflicts with Pause / resume presence monitoring.";
         assert_eq!(shortcuts::validate(&keys).unwrap_err(), duplicate);
-        let error = save_settings(&paths, &app.profile.0.clone(), None, &prefs, |_, _| Ok(()), |restore| {
+        let error = save_settings(&paths, Some(ProfileEdit { draft: &app.profile.0.clone(), expected: None }), &prefs, |_, _| Ok(()), |restore| {
             assert!(!restore);
             assert!(!app.replace_shortcuts(keys.clone(), app.input_epoch, &ui.ctx));
             Err(app.notice.clone())
@@ -5753,7 +6135,7 @@ mod profile_tests {
         app.profile.set("wake_route_port","COM42");
         app.profile.set("away_action","sleep");
         let saved=app.profile.0.clone();
-        save_settings(&app.paths,&saved,None,&app.prefs,|_,_|Ok(()),|_|Ok(())).unwrap();
+        save_settings(&app.paths, Some(ProfileEdit { draft: &saved, expected: None }),&app.prefs,|_,_|Ok(()),|_|Ok(())).unwrap();
         app.profile_source=Some(saved.clone());
         app.saved_prefs=app.prefs.clone();
         app.navigate(Page::Tune);
@@ -5766,7 +6148,7 @@ mod profile_tests {
         app.navigate(Page::Settings);
         app.profile.set("wake_route_port","COM43");
         let changed=app.profile.0.clone();
-        save_settings(&app.paths,&changed,Some(&saved),&app.prefs,|_,_|Ok(()),|_|Ok(())).unwrap();
+        save_settings(&app.paths, Some(ProfileEdit { draft: &changed, expected: Some(&saved) }),&app.prefs,|_,_|Ok(()),|_|Ok(())).unwrap();
         app.profile_source=Some(changed.clone());
         app.navigate(Page::Tune);
         ui.draw(&mut app,vec![]);
@@ -5791,7 +6173,7 @@ mod profile_tests {
         }
         app.tuning.setup.finish_continuous(start+Duration::from_secs(10));
         app.navigate(Page::Settings);
-        save_settings(&app.paths,&saved,Some(&changed),&app.prefs,|_,_|Ok(()),|_|Ok(())).unwrap();
+        save_settings(&app.paths, Some(ProfileEdit { draft: &saved, expected: Some(&changed) }),&app.prefs,|_,_|Ok(()),|_|Ok(())).unwrap();
         app.profile_source=Some(saved.clone());
         app.navigate(Page::Tune);
         ui.draw(&mut app,vec![]);
@@ -6086,7 +6468,8 @@ mod profile_tests {
         assert_eq!(app.prefs.overlay, "simulation");
         app.notice = "Profile saved on this computer.".into();
         app.profile.set("absence_ms", 2000);
-        assert!(ui.visible(&mut app, "Unsaved changes"));
+        app.autosave.schedule(Instant::now(), true, false);
+        assert!(ui.visible(&mut app, "Saving…"));
         assert!(app.notice.is_empty());
     }
 
@@ -6211,7 +6594,7 @@ mod profile_tests {
                     ui.click(&mut app, "OS idle");
                     expected = expected.replace("away_action=system_screensaver", "away_action=os_idle");
                 }
-                ui.click(&mut app, "Save settings");
+                app.save(&ui.ctx);
                 assert!(app.notice.contains("Saved in temporary simulation"), "{}", app.notice);
                 drop(app);
                 assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), expected);
@@ -6229,13 +6612,93 @@ mod profile_tests {
             ui.click(&mut app, "Settings");
             ui.click(&mut app, "Sleep & wake");
             assert_eq!(app.profile.value("away_action"), "sleep");
-            ui.click(&mut app, "Save settings");
+            app.save(&ui.ctx);
             assert!(app.notice.contains("Native agent exited"), "{}", app.notice);
             drop(app);
             let fresh = Desktop::new(&Default::default(), paths.clone(), PathBuf::new(), true, false);
             assert_eq!(fresh.profile.0, expected);
             assert_eq!(std::fs::read(&paths.prefs).unwrap(), prefs);
         }
+    }
+
+    #[test]
+    fn notification_theme_preserves_legacy_preferences() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join("absent"), tmp.path().join("profile"), true);
+        std::fs::create_dir_all(&paths.root).unwrap();
+        std::fs::write(&paths.prefs, b"{}").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Desktop::new(&ctx, paths.clone(), PathBuf::new(), false, false);
+        assert!(app.match_theme && !paths.root.join("notification-theme").exists());
+        click_control(&ctx,"Match PresSense theme", |ui,ctx| app.notification_theme(ui,ctx));
+        assert!(!app.match_theme);
+        let reopened = Desktop::new(&ctx, paths.clone(), PathBuf::new(), false, false);
+        assert!(!reopened.match_theme);
+        assert_eq!(std::fs::read(&paths.prefs).unwrap(),b"{}");
+        assert!(!paths.profile.exists() && !app.alert_draft.enabled());
+    }
+
+    #[test]
+    fn autosave_coalesces_and_flushes_only_edited_preferences() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path().join("absent"), temp.path().join("profile"), true);
+        std::fs::create_dir_all(&paths.root).unwrap();
+        let legacy = b"{\"tray\":false,\"start_monitoring\":true}";
+        std::fs::write(&paths.prefs, legacy).unwrap();
+        let profile = b"# retained\nabsence_ms=42000\n";
+        std::fs::write(&paths.profile, profile).unwrap();
+        let ctx = egui::Context::default();
+        let now = Instant::now();
+        let mut app = Desktop::new(&ctx, paths.clone(), PathBuf::new(), false, false);
+        app.page = Page::Settings;
+        let draw = |app: &mut Desktop, time: Instant, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1050., 5500.))),
+                events, ..Default::default()
+            };
+            ctx.run(input, |ctx| app.draw_edits(ctx, time, true, Observation::default()))
+        };
+        draw(&mut app, now, vec![]);
+        let output = draw(&mut app, now, vec![]);
+        let button = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Display changes" => Some(t.pos + egui::vec2(5.,5.)),
+            _ => None
+        }).unwrap();
+        assert!(app.autosave.due.is_none());
+        assert_eq!(std::fs::read(&paths.prefs).unwrap(), legacy);
+        for pressed in [true, false] {
+            draw(&mut app, now, vec![egui::Event::PointerMoved(button), egui::Event::PointerButton {
+                pos:button, button:egui::PointerButton::Primary, pressed, modifiers:Default::default(),
+            }]);
+        }
+        assert!(app.alert_draft.enabled() && app.autosave.settings);
+        app.autosave.schedule(now + Duration::from_millis(200), true, false);
+        app.tick_edits(&ctx, now + Duration::from_millis(400));
+        assert_eq!(std::fs::read(&paths.prefs).unwrap(), legacy);
+        app.tick_edits(&ctx, now + Duration::from_millis(550));
+        assert!(app.autosave.error.is_empty() && !app.settings_changed(), "{}", app.notice);
+        let saved = local_preferences(&paths.prefs).unwrap();
+        assert!(saved.start_at_login && saved.notifications == app.alert_draft && saved.shortcuts.is_empty());
+        let mut reopened = Desktop::new(&ctx, paths.clone(), PathBuf::new(), false, false);
+        assert!(reopened.alert_draft == saved.notifications);
+        reopened.prefs.start_at_login = false;
+        reopened.autosave.schedule(now, true, false);
+        reopened.flush_edits(&ctx);
+        assert!(!local_preferences(&paths.prefs).unwrap().start_at_login);
+        assert_eq!(std::fs::read(&paths.profile).unwrap(), profile);
+        assert!(app.live.is_none() && app.alert_preview.is_none() && app.registered_keys.is_none());
+        app.alert_draft = Default::default();
+        app.autosave.schedule(now, true, false);
+        app.flush_edits(&ctx);
+        assert!(app.autosave.error.contains("changed elsewhere"));
+        app.closing = true;
+        assert!(!app.can_close_after_edits(&ctx));
+        assert!(!app.closing && app.notice.contains("could not be saved"));
+        app.alert_draft = saved.notifications;
+        app.autosave.schedule(now, true, false);
+        assert!(app.can_close_after_edits(&ctx));
+        assert!(app.notice.is_empty());
+        assert!(local_preferences(&paths.prefs).unwrap().notifications.enabled());
     }
 
     #[test]
@@ -6263,6 +6726,29 @@ mod profile_tests {
                     });
                 });
                 assert!(!output.shapes.is_empty());
+                let count = |label: &str| output.shapes.iter().filter(|item| matches!(
+                    &item.shape, egui::Shape::Text(text) if text.galley.text() == label
+                )).count();
+                match page {
+                    Page::Devices => {
+                        assert_eq!(count("Set up & validate radar"), 1);
+                        assert_eq!(count("Check signed feed"), 0);
+                    }
+                    Page::Settings => {
+                        assert_eq!(count("Fine-tune detection"), 1);
+                        assert_eq!(count("Notify me about"), 1);
+                        if platform::live_supported() {
+                            assert_eq!(count("Check when I step away"), 1);
+                            assert_eq!(count("Check when I return"), 1);
+                        }
+                        assert_eq!(count("Show as"), 0);
+                    }
+                    Page::Monitors => {
+                        assert_eq!(count("Monitor inputs"), 1);
+                        assert_eq!(count("Read configured refresh"), 0);
+                    }
+                    _ => {}
+                }
             }
         }
         assert!(app.input_task.is_none() && app.camera_task.is_none() && app.live.is_none());
@@ -6320,7 +6806,7 @@ mod profile_tests {
         let paths = Paths::new("unused".into(), dir.path().into(), true);
         std::fs::write(&paths.profile, "hysteresis=7\n").unwrap();
         std::fs::write(&paths.prefs, "{}").unwrap();
-        let err = save_settings(&paths, "hysteresis=7\nopacity=41\n", Some("hysteresis=7\n"),
+        let err = save_settings(&paths, Some(ProfileEdit { draft: "hysteresis=7\nopacity=41\n", expected: Some("hysteresis=7\n") }),
             &Preferences::default(), |_, _| {
                 let _competing = native::profile_writer(&paths)?;
                 native::save_file(&paths.profile, b"hysteresis=9\n")
@@ -6329,7 +6815,7 @@ mod profile_tests {
         assert_eq!(local_profile(&paths.profile).unwrap(), "hysteresis=9\n");
         assert_eq!(std::fs::read(&paths.prefs).unwrap(), b"{}");
         // A snapshot taken while absent must not overwrite a newly created file either.
-        assert!(save_settings(&paths, "new", None, &Preferences::default(),
+        assert!(save_settings(&paths, Some(ProfileEdit { draft: "new", expected: None }), &Preferences::default(),
             |_, _| Ok(()), |_| panic!("no registration")).is_err());
     }
 
@@ -6422,27 +6908,84 @@ mod profile_tests {
         assert!(native::save_profile(&paths, DEFAULT_PROFILE).is_err());
     }
     #[test]
+    fn invalid_autosave_preserves_active_and_saved_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new("unused".into(), dir.path().into(), true);
+        let ctx = egui::Context::default();
+        let legacy: &[u8] = if platform::SUPPORTED {
+            br#"{"tray":false,"start_monitoring":true}"#
+        } else {
+            br#"{"tray":false,"start_monitoring":true,"shortcuts":{"pause":"Ctrl+Alt+K"}}"#
+        };
+        std::fs::write(&paths.prefs, legacy).unwrap();
+        let mut app = Desktop::new(&ctx, paths.clone(), PathBuf::new(), false, false);
+        app.input_demo = true;
+        let previous = app.saved_prefs.clone();
+        let active = app.active_keys.clone();
+        if platform::SUPPORTED {
+            app.shortcut_draft.insert("pause".into(), "not a shortcut".into());
+        } else {
+            // No shortcut editor here. Reject an oversized preference with inherited bindings intact.
+            app.prefs.port = "x".repeat(4097);
+        }
+        app.autosave.settings = true;
+        app.flush_edits(&ctx);
+        let reason = if platform::SUPPORTED { "Pause / resume" } else { "profile size limit" };
+        assert!(app.autosave.error.contains(reason), "{}", app.autosave.error);
+        assert!(app.saved_prefs == previous);
+        assert_eq!(app.active_keys, active);
+        assert_eq!(std::fs::read(&paths.prefs).unwrap(), legacy);
+        assert!(!paths.profile.exists());
+    }
+
+    #[test]
+    fn preferences_only_rollback_never_opens_or_rewrites_the_radar_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new("unused".into(), dir.path().into(), true);
+        std::fs::create_dir(&paths.profile).unwrap(); // even reading this as a profile fails
+        std::fs::create_dir(&paths.prefs).unwrap();
+        let mut calls = Vec::new();
+        let err = save_settings(&paths, None, &Preferences::default(),
+            |_, _| panic!("no profile validation"), |undo| {
+                assert!(native::profile_writer(&paths).is_err());
+                calls.push(undo);
+                Ok(())
+            }).unwrap_err();
+        assert!(err.contains("not saved"));
+        assert_eq!(calls, [false, true]);
+        assert!(paths.profile.is_dir());
+        assert!(native::profile_writer(&paths).is_ok());
+    }
+
+    #[test]
     fn rejected_settings_keep_shortcuts_and_profile() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new("unused".into(), dir.path().into(), true);
         let prefs = Preferences { groups: "invalid.groups".into(), ..Default::default() };
         std::fs::write(&paths.profile, "old").unwrap();
         let mut calls = vec![];
-        let error = save_settings(&paths, "new", Some("old"), &prefs,
+        let error = save_settings(&paths, Some(ProfileEdit { draft: "new", expected: Some("old") }), &prefs,
             |_, groups| { assert_eq!(groups, "invalid.groups"); Err("bad groups".into()) },
             |undo| { calls.push(undo); Ok(()) }).unwrap_err();
         assert_eq!(error, "bad groups");
         assert!(calls.is_empty());
         let prefs = Preferences::default();
-        assert!(save_settings(&paths, "new", Some("old"), &prefs, |_, _| Ok(()),
+        assert!(save_settings(&paths, Some(ProfileEdit { draft: "new", expected: Some("old") }), &prefs, |_, _| Ok(()),
             |_| Err("already registered".into())).is_err());
         assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), "old");
         // A directory at the preference path forces a real second-file save failure.
         std::fs::create_dir(&paths.prefs).unwrap();
-        assert!(save_settings(&paths, "new", Some("old"), &prefs, |_, _| Ok(()),
+        assert!(save_settings(&paths, Some(ProfileEdit { draft: "new", expected: Some("old") }), &prefs, |_, _| Ok(()),
             |undo| { calls.push(undo); Ok(()) }).is_err());
         assert_eq!(calls, [false, true]);
         assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), "old");
+
+        std::fs::remove_file(&paths.profile).unwrap();
+        calls.clear();
+        assert!(save_settings(&paths, Some(ProfileEdit { draft: "new", expected: None }), &prefs,
+            |_, _| Ok(()), |undo| { calls.push(undo); Ok(()) }).is_err());
+        assert_eq!(calls, [false, true]);
+        assert!(!paths.profile.exists());
     }
 
     #[test]
@@ -6534,6 +7077,14 @@ fn appearance_round_trips_and_keeps_legacy_dark_default() {
     assert_eq!(Appearance::from_bytes(b"unknown"), Appearance::Dark);
     assert_eq!(Appearance::System.resolve(Some(egui::Theme::Light)), Appearance::Light);
     let ctx = egui::Context::default();
+    for mode in [Appearance::Light, Appearance::Dark, Appearance::Oled] {
+        banner_style(&ctx, mode, true);
+        let banner = crate::alerts::Banner::current(&ctx);
+        assert_eq!(banner.bg, mode.palette().back);
+        assert_eq!(banner.accent, mode.palette().mint);
+        banner_style(&ctx, mode, false);
+        assert!(crate::alerts::Banner::current(&ctx) == Default::default());
+    }
     theme(&ctx, Appearance::Oled);
     let visuals = &ctx.style().visuals;
     assert_eq!(visuals.panel_fill, Color32::BLACK);

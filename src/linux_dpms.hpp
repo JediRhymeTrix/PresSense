@@ -30,6 +30,7 @@ public:
     void scope(bool owned_session, bool unlocked, bool explicit_opt_in);
 
     bool healthy() const override;
+    bool notification_route(AwayAction, std::span<const std::string>) const override;
     bool supports_sleep(std::span<const std::string> selected) const override;
     bool sleep_displays() override;
     bool wake_displays() override;

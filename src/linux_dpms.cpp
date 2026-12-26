@@ -313,8 +313,8 @@ void LinuxDpms::scope(bool owned_session, bool unlocked, bool explicit_opt_in) {
 
 bool LinuxDpms::healthy() const { return !impl_->fault && (!impl_->ready || !impl_->dead); }
 
-bool LinuxDpms::supports_sleep(std::span<const std::string> selected) const {
-    impl_->selected = false;
+bool LinuxDpms::notification_route(AwayAction action, std::span<const std::string> selected) const {
+    if (action != AwayAction::sleep) return false;
     if (!impl_->ready || !healthy() || !advertised() || selected.empty() || selected.size() != impl_->outputs.size())
         return false;
     std::set<std::string_view> remaining(selected.begin(), selected.end());
@@ -322,7 +322,12 @@ bool LinuxDpms::supports_sleep(std::span<const std::string> selected) const {
         if (!output.dpms || output.name.empty() || !output.state.eligible() || remaining.erase(output.name) != 1)
             return false;
     }
-    impl_->selected = remaining.empty();
+    return remaining.empty();
+}
+
+bool LinuxDpms::supports_sleep(std::span<const std::string> selected) const {
+    impl_->selected = false;
+    impl_->selected = notification_route(AwayAction::sleep, selected);
     return impl_->selected;
 }
 
