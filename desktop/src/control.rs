@@ -1,5 +1,5 @@
 #[path = "oled_change.rs"]
-mod oled_change;
+pub mod oled_change;
 pub use oled_change::OledChange;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

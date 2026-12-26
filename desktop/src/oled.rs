@@ -1,4 +1,5 @@
 //! Per-screen idle policy. Windows handles and application discovery stay in the adapter.
+pub use crate::control::oled_change::{Action, Method, Mode, Overrides, Sources};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Settings {
     pub enabled: bool,
     pub screens: Vec<Screen>,
+    #[serde(skip_serializing_if = "is_follow")]
+    pub mode: Mode,
     pub apps: Vec<Rule>,
 }
 
@@ -49,7 +52,83 @@ impl Screen {
 pub struct Rule {
     pub exe: String,
     pub foreground: bool,
-    pub pause: bool,
+    #[serde(alias = "pause", deserialize_with = "read_action")]
+    pub action: Action,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub overrides: BTreeMap<String, Overrides>,
+}
+
+fn is_follow(mode: &Mode) -> bool {
+    *mode == Mode::Follow
+}
+
+fn read_action<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Action, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Current(Action),
+        Legacy(bool),
+    }
+    Ok(match Value::deserialize(d)? {
+        Value::Current(a) => a,
+        Value::Legacy(true) => Action::Off,
+        Value::Legacy(false) => Action::Only,
+    })
+}
+
+impl Screen {
+    pub fn sources(&self) -> Sources {
+        Sources {
+            pointer: self.pointer,
+            focus: self.focus,
+            input: self.input,
+        }
+    }
+    pub fn method(&self) -> Method {
+        match self.brightness {
+            None => Method::Blackout,
+            Some(0) => Method::Minimum,
+            Some(v) => Method::Dim(v),
+        }
+    }
+    pub fn customized(&self, o: Overrides) -> Self {
+        let mut s = self.clone();
+        if let Some(e) = o.enabled {
+            s.enabled = e
+        }
+        if let Some(t) = o.seconds {
+            s.seconds = t
+        }
+        if let Some(a) = o.activity {
+            s.pointer = a.pointer;
+            s.focus = a.focus;
+            s.input = a.input
+        }
+        if let Some(m) = o.method {
+            (s.blackout, s.brightness) = match m {
+                Method::Blackout => (true, None),
+                Method::Minimum => (true, Some(0)),
+                Method::Dim(v) => (false, Some(v)),
+            };
+        }
+        s
+    }
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let s = self;
+        if !(1..=86400).contains(&s.seconds) {
+            return Err("Set the delay to 1–86,400 seconds.");
+        }
+        if !(s.pointer || s.focus || s.input) {
+            return Err("Keep at least one activity option selected for this screen.");
+        }
+        if !matches!(
+            (s.blackout, s.brightness),
+            (true, None | Some(0)) | (false, Some(1..=99))
+        ) {
+            return Err("Choose blackout or a brightness between 1 and 99%.");
+        }
+        Ok(())
+    }
 }
 
 pub fn app_name(value: &str) -> Option<String> {
@@ -83,20 +162,9 @@ impl Settings {
             {
                 return Err("List displays again and select each screen once.");
             }
-            if !(1..=86400).contains(&s.seconds) {
-                return Err("Set the delay to 1–86,400 seconds.");
-            }
-            if !(s.pointer || s.focus || s.input) {
-                return Err("Keep at least one activity option selected for this screen.");
-            }
-            if !matches!(
-                (s.blackout, s.brightness),
-                (true, None | Some(0)) | (false, Some(1..=99))
-            ) {
-                return Err("Choose blackout or a brightness between 1 and 99%.");
-            }
+            s.validate()?;
         }
-        if self.enabled && !self.screens.iter().any(|s| s.enabled) {
+        if (self.enabled || self.mode == Mode::ForceOn) && !self.screens.iter().any(|s| s.enabled) {
             return Err("Select at least one screen before turning on OLED protection.");
         }
         let mut names = BTreeSet::new();
@@ -104,42 +172,135 @@ impl Settings {
             if app_name(&r.exe).as_ref() != Some(&r.exe) || !names.insert(&r.exe) {
                 return Err("Choose a unique app executable for each rule.");
             }
+            for (id, o) in &r.overrides {
+                let base = self
+                    .screens
+                    .iter()
+                    .find(|s| s.id == *id)
+                    .ok_or("Choose a saved display.")?;
+                base.customized(*o).validate()?;
+            }
         }
         Ok(())
     }
+    pub fn remove_screen(&mut self, index: usize) {
+        let id = self.screens.remove(index).id;
+        for r in &mut self.apps {
+            r.overrides.remove(&id);
+        }
+        if !self.screens.iter().any(|s| s.enabled) && self.mode == Mode::ForceOn {
+            self.mode = Mode::ForceOff;
+        }
+    }
+    pub fn toggle(&mut self, on: bool) {
+        if self.apps.is_empty() {
+            self.enabled = on;
+            self.mode = Mode::Follow;
+        } else if !on {
+            self.mode = Mode::ForceOff;
+        } else {
+            self.mode = Mode::Follow;
+            if !self.armed() {
+                self.enabled = true;
+            }
+        }
+    }
+    pub fn armed(&self) -> bool {
+        match self.mode {
+            Mode::ForceOff => false,
+            Mode::ForceOn => true,
+            Mode::Follow => {
+                self.enabled
+                    || (!self.screens.is_empty()
+                        && self.apps.iter().any(|r| r.action == Action::On))
+            }
+        }
+    }
+    pub fn may_dim(&self) -> bool {
+        self.screens.iter().any(|s| s.brightness.is_some())
+            || self.apps.iter().any(|r| {
+                r.overrides
+                    .values()
+                    .any(|o| matches!(o.method, Some(Method::Minimum | Method::Dim(_))))
+            })
+    }
+    #[cfg(test)]
     pub fn app_pause_reason(
         &self,
         active: Option<&str>,
         running: Option<&BTreeSet<String>>,
     ) -> Option<&'static str> {
-        if !self.enabled {
-            return Some("OLED protection is off.");
+        self.matches(active, running).err()
+    }
+    pub fn matches(
+        &self,
+        active: Option<&str>,
+        running: Option<&BTreeSet<String>>,
+    ) -> Result<u32, &'static str> {
+        if self.mode == Mode::ForceOn {
+            return Ok(0);
         }
-        let mut allowed = !self.apps.iter().any(|r| !r.pause);
-        for r in &self.apps {
+        if !self.armed() {
+            return Err("OLED protection is off.");
+        }
+        let mut hits = 0;
+        let mut enabled = self.enabled;
+        let mut allowed = !self.apps.iter().any(|r| r.action == Action::Only);
+        for (i, r) in self.apps.iter().enumerate() {
             let hit = if r.foreground {
-                let Some(name) = active else {
-                    return Some("Paused. Cannot check the foreground app.");
-                };
-                name == r.exe
+                active.ok_or("Paused. Cannot check the foreground app.")? == r.exe
             } else {
-                let Some(set) = running else {
-                    return Some("Paused. Cannot check running apps.");
-                };
-                set.contains(&r.exe)
+                running
+                    .ok_or("Paused. Cannot check running apps.")?
+                    .contains(&r.exe)
             };
-            if hit {
-                if r.pause {
-                    return Some(if r.foreground {
+            if !hit {
+                continue;
+            }
+            hits |= 1u32 << i;
+            match r.action {
+                Action::Off => {
+                    return Err(if r.foreground {
                         "Paused by an app in front. Check App rules."
                     } else {
                         "Paused by a running app. Check App rules."
-                    });
+                    })
                 }
-                allowed = true;
+                Action::Only => allowed = true,
+                Action::On => {
+                    enabled = true;
+                    allowed = true
+                }
+                Action::Inherit => (),
             }
         }
-        (!allowed).then_some("Paused. No app matches your Only for rules.")
+        if !enabled {
+            return Err("Waiting for an app that turns protection on.");
+        }
+        if !allowed {
+            return Err("Paused. No app matches your Only for rules.");
+        }
+        Ok(hits)
+    }
+    pub fn effective(&self, hits: u32) -> Self {
+        let screens = self
+            .screens
+            .iter()
+            .map(|s| {
+                self.apps
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| hits & (1 << i) != 0)
+                    .filter_map(|(_, r)| r.overrides.get(&s.id).map(|o| (!r.foreground, o)))
+                    .min_by_key(|(running, _)| *running)
+                    .map_or_else(|| s.clone(), |(_, o)| s.customized(*o))
+            })
+            .collect();
+        Self {
+            enabled: true,
+            screens,
+            ..Self::default()
+        }
     }
 }
 
@@ -162,6 +323,13 @@ impl Activity {
 }
 
 impl Idle {
+    pub fn reset_changed(&mut self, previous: &Settings, next: &Settings) {
+        for (a, b) in previous.screens.iter().zip(&next.screens) {
+            if a != b {
+                self.last.remove(&a.id);
+            }
+        }
+    }
     // Begin every route with a full delay. Never catch up after suspension or a lost sample.
     pub fn step(
         &mut self,
@@ -197,6 +365,87 @@ impl Idle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn app_override_profile_loads() {
+        let mut p = policy();
+        p.enabled = false;
+        let mut json = serde_json::to_value(&p).unwrap();
+        json["apps"] = serde_json::json!([{"exe":"editor.exe","foreground":true,"action":"on",
+            "overrides":{"A":{"seconds":60},"B":{"enabled":false}}}]);
+        let loaded: Settings = serde_json::from_value(json).unwrap();
+        loaded.validate().unwrap();
+    }
+
+    #[test]
+    fn default_off_can_arm_and_force_modes_bypass_every_app() {
+        let mut p = policy();
+        p.enabled = false;
+        p.apps=serde_json::from_str(r#"[{"exe":"player.exe","action":"on","foreground":true,"overrides":{"A":{"seconds":60,"method":{"dim":24}},"B":{"enabled":false}}},{"exe":"call.exe","foreground":false,"pause":true}]"#).unwrap();
+        let empty = BTreeSet::new();
+        assert!(p.armed());
+        assert!(p.matches(Some("other.exe"), Some(&empty)).is_err());
+        let rule = p.matches(Some("player.exe"), Some(&empty)).unwrap();
+        let effective = p.effective(rule);
+        assert_eq!(effective.screens[0].seconds, 60);
+        assert_eq!(effective.screens[0].brightness, Some(24));
+        assert!(!effective.screens[1].enabled);
+        let call = BTreeSet::from(["call.exe".into()]);
+        for default in [false, true] {
+            p.enabled = default;
+            assert!(p.matches(Some("player.exe"), Some(&call)).is_err());
+        }
+        p.mode = Mode::ForceOn;
+        assert_eq!(
+            p.effective(p.matches(None, None).unwrap()).screens,
+            p.screens
+        );
+        p.mode = Mode::ForceOff;
+        assert!(!p.armed());
+        assert!(p.matches(Some("player.exe"), Some(&empty)).is_err());
+        p.enabled = false;
+        p.toggle(true);
+        assert!(p.armed() && !p.enabled);
+        assert_eq!(
+            p.effective(p.matches(Some("player.exe"), Some(&empty)).unwrap()),
+            effective
+        );
+    }
+
+    #[test]
+    fn app_inherits_live_defaults_and_only_changed_screen_restarts() {
+        let mut p = policy();
+        p.apps=serde_json::from_str(r#"[{"exe":"music.exe","action":"inherit","foreground":false,"overrides":{"A":{"seconds":8}}},{"exe":"player.exe","action":"inherit","foreground":true,"overrides":{"A":{"activity":{"focus":true,"pointer":false,"input":false}}}}]"#).unwrap();
+        p.screens[0].seconds = 3;
+        let running = BTreeSet::from(["music.exe".into()]);
+        let a = p.effective(p.matches(Some("other.exe"), Some(&running)).unwrap());
+        let b = p.effective(p.matches(Some("player.exe"), Some(&running)).unwrap());
+        assert_eq!(a.screens[0].seconds, 8);
+        assert!(b.screens[0].focus && !b.screens[0].pointer);
+        assert_eq!(b.screens[0].seconds, 3);
+        assert_eq!(b.screens[1], p.screens[1]);
+        let mut idle = Idle::default();
+        idle.last = BTreeMap::from([("A".into(), 1), ("B".into(), 1)]);
+        idle.reset_changed(&a, &b);
+        assert_eq!(idle.last, BTreeMap::from([("B".into(), 1)]));
+        assert_eq!(
+            serde_json::from_slice::<Settings>(&serde_json::to_vec(&p).unwrap()).unwrap(),
+            p
+        );
+        for bad in [
+            r#"{"seconds":0}"#,
+            r#"{"activity":{"pointer":false,"focus":false,"input":false}}"#,
+            r#"{"method":{"dim":0}}"#,
+        ] {
+            p.apps[0]
+                .overrides
+                .insert("A".into(), serde_json::from_str(bad).unwrap());
+            assert!(p.validate().is_err());
+        }
+        p.remove_screen(0);
+        assert!(p.apps.iter().all(|r| r.overrides.is_empty()));
+        p.validate().unwrap();
+    }
+
     fn policy() -> Settings {
         Settings {
             enabled: true,
@@ -213,6 +462,7 @@ mod tests {
                 },
             ],
             apps: vec![],
+            mode: Mode::Follow,
         }
     }
     fn activity() -> BTreeMap<String, Activity> {
@@ -288,12 +538,14 @@ mod tests {
         p.apps.push(Rule {
             exe: "editor.exe".into(),
             foreground: true,
-            pause: false,
+            action: Action::Only,
+            overrides: Default::default(),
         });
         p.apps.push(Rule {
             exe: "call.exe".into(),
             foreground: false,
-            pause: true,
+            action: Action::Off,
+            overrides: Default::default(),
         });
         let mut running = BTreeSet::from(["editor.exe".into()]);
         assert!(p

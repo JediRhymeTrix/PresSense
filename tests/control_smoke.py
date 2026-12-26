@@ -104,7 +104,7 @@ def smoke(exe):
         edit = next(t for t in review_tools if t["name"] == "pressense_oled_edit")
         variants = edit["inputSchema"]["properties"]["change"]["oneOf"]
         assert {item["properties"]["op"]["const"] for item in variants} == {
-            "screen", "remove_screen", "rule", "update_rule", "remove_rule", "shortcut"}
+            "screen", "remove_screen", "rule", "update_rule", "remove_rule", "policy", "app", "app_mode", "override", "shortcut"}
         assert all(not item["additionalProperties"] for item in variants)
     print("CLI and MCP contract passed", version, len(tools), "read-only tools", len(writes), "optional proposals")
 

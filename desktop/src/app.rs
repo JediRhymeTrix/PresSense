@@ -1297,7 +1297,7 @@ impl Desktop {
                 local_profile(&self.paths.profile).unwrap_or_else(|_| DEFAULT_PROFILE.into()),
             );
             #[cfg(windows)]
-            tray.oled(self.oled.settings.enabled);
+            tray.oled(self.oled.settings.armed());
             tray.status(
                 self.monitoring_menu(),
                 self.can_start_from_menu(),
@@ -1364,7 +1364,7 @@ impl Desktop {
         #[cfg(windows)]
         if index == shortcuts::OLED {
             if !self.input_demo {
-                let enabled=!self.oled.settings.enabled;
+                let enabled=!self.oled.settings.armed();
                 if let Err(e)=self.oled.set_enabled(&self.paths,ctx,enabled){ self.notice=e; }
                 self.refresh_tray();
             }
@@ -3790,13 +3790,13 @@ impl Desktop {
         #[cfg(windows)]
         card(ui,|ui|{
             if self.display_scan.is_some(){ui.label("Checking screens…");}
-            let before=self.oled.settings.enabled;
+            let before=self.oled.settings.armed();
             if self.oled.panel(ui,&self.paths,&self.display_choices){
                 if self.input_demo{
                     self.install_displays(vec![("Desk display · simulated".into(),"simulation".into())]);
                 }else{self.request_displays(ctx,true)}
             }
-            if before!=self.oled.settings.enabled{self.refresh_tray()}
+            if before!=self.oled.settings.armed(){self.refresh_tray()}
         });
         card(ui, |ui| {
             ui.strong("Presence timing");
@@ -6850,11 +6850,17 @@ mod profile_tests {
         let mut ui=Workspace{ctx:Default::default(),size:egui::vec2(600.,800.),time:0.};
         let mut app=Desktop::new(&ui.ctx,paths.clone(),PathBuf::new(),true,false);
         app.page=Page::Settings;
-        assert!(ui.visible(&mut app,"Protect idle screens"));
+        assert!(ui.visible(&mut app,"Protect by default"));
         ui.click(&mut app,"Find screens");
         ui.click(&mut app,"Add Desk display · simulated");
-        ui.click(&mut app,"Protect idle screens");
+        ui.click(&mut app,"Protect by default");
         assert!(app.oled.settings.enabled && app.oled.settings.screens.len()==1);
+        ui.click(&mut app,"Force off");
+        assert!(!app.oled.settings.armed() && app.oled.settings.enabled);
+        ui.click(&mut app,"Force on");
+        assert!(app.oled.settings.armed());
+        ui.click(&mut app,"Follow app rules");
+        assert!(app.oled.settings.enabled && app.oled.settings.mode==crate::oled::Mode::Follow);
         let file=paths.root.join("oled.json");
         let stored=std::fs::read(&file).unwrap();
         let id=app.oled.settings.screens[0].id.clone();

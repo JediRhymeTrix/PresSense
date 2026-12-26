@@ -270,20 +270,34 @@ impl Engine {
             self.recovery.restore(&id)
         }
     }
-    fn run(&mut self, settings: &Settings, now: u64, state: &mut Status, refresh: bool) {
+    fn run(
+        &mut self,
+        settings: &Settings,
+        now: u64,
+        state: &mut Status,
+        refresh: bool,
+        cache: &mut Option<(u32, Settings)>,
+    ) {
         if refresh {
             self.restore_pending()
         }
-        if !settings.enabled {
+        if !settings.armed() {
             return;
         }
-        let need = settings.screens.iter().any(|s| s.enabled && s.focus);
+        let follow = settings.mode == Mode::Follow;
+        let need = settings.screens.iter().any(|s| s.focus)
+            || (follow
+                && settings.apps.iter().any(|r| {
+                    r.overrides
+                        .values()
+                        .any(|o| o.activity.is_some_and(|a| a.focus))
+                }));
         let Some(input) = sample(need) else {
             self.clear();
             state.pause_reason = Some("Paused. Waiting for the local desktop.");
             return;
         };
-        let active = if refresh || settings.apps.iter().any(|r| r.foreground) {
+        let active = if follow && (refresh || settings.apps.iter().any(|r| r.foreground)) {
             foreground()
         } else {
             None
@@ -291,19 +305,32 @@ impl Engine {
         if let Some(name) = active.as_deref().and_then(app_name) {
             state.recent = Some(name)
         }
-        if settings.apps.iter().any(|r| !r.foreground) && now >= self.next_apps {
+        if follow && settings.apps.iter().any(|r| !r.foreground) && now >= self.next_apps {
             self.running = apps().map(|mut names| {
                 names.retain(|n| settings.apps.iter().any(|r| r.exe == *n));
                 names
             });
             self.next_apps = now + 500;
         }
-        if let Some(reason) = settings.app_pause_reason(active.as_deref(), self.running.as_ref()) {
-            self.clear();
-            state.pause_reason = Some(reason);
-            return;
+        let hits = match settings.matches(active.as_deref(), self.running.as_ref()) {
+            Ok(bits) => bits,
+            Err(reason) => {
+                self.clear();
+                state.pause_reason = Some(reason);
+                return;
+            }
+        };
+        let rules_changed = cache.as_ref().is_none_or(|(bits, _)| *bits != hits);
+        if rules_changed {
+            let next = settings.effective(hits);
+            if let Some((_, prev)) = cache.as_ref() {
+                self.idle.reset_changed(prev, &next);
+            }
+            *cache = Some((hits, next));
         }
-        let changed = refresh || (self.routes.is_empty() && self.idle.sample.is_none());
+        let settings = &cache.as_ref().unwrap().1;
+        let changed =
+            rules_changed || refresh || (self.routes.is_empty() && self.idle.sample.is_none());
         if changed {
             let routes: BTreeMap<_, _> = settings
                 .screens
@@ -316,7 +343,14 @@ impl Engine {
                 })
                 .collect();
             if routes != self.routes {
-                self.clear();
+                if !rules_changed
+                    || self
+                        .routes
+                        .iter()
+                        .any(|(id, r)| routes.get(id).is_some_and(|new| new != r))
+                {
+                    self.clear();
+                }
                 self.routes = routes;
             }
         }
@@ -454,6 +488,7 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
                 claim: None,
             };
             let start = Instant::now();
+            let mut cache = None;
             let mut next_route = 0;
             let mut status = Status::default();
             loop {
@@ -466,7 +501,7 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
                     recent: status.recent.take(),
                     ..Default::default()
                 };
-                engine.run(&settings, now, &mut next, refresh);
+                engine.run(&settings, now, &mut next, refresh, &mut cache);
                 next.pending = engine
                     .recovery
                     .held
@@ -491,11 +526,11 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
                 if changed {
                     ctx.request_repaint()
                 }
-                if !settings.enabled && status.pending == 0 {
+                if !settings.armed() && status.pending == 0 {
                     ctx.request_repaint();
                     break;
                 }
-                let delay = if !settings.enabled {
+                let delay = if !settings.armed() {
                     5000
                 } else if status.pause_reason.is_some() {
                     500
@@ -580,7 +615,7 @@ impl Controller {
             return;
         };
         self.pending = recovery.held.len();
-        if (self.settings.enabled || self.pending > 0) && !self.suspended {
+        if (self.settings.armed() || self.pending > 0) && !self.suspended {
             match start(paths.root.clone(), self.settings.clone(), ctx.clone()) {
                 Ok(w) => self.worker = Some(w),
                 Err(e) => self.error = e,
@@ -653,7 +688,7 @@ impl Controller {
         enabled: bool,
     ) -> Result<(), String> {
         let mut next = self.settings.clone();
-        next.enabled = enabled;
+        next.toggle(enabled);
         self.update(paths, ctx, next)
     }
     fn status(&self) -> Status {
@@ -667,7 +702,7 @@ impl Controller {
     }
     pub fn summary(&self) -> serde_json::Value {
         let s = self.status();
-        serde_json::json!({"enabled":self.settings.enabled,"restoring":self.restoring(),"monitoring":self.settings.enabled && self.worker.is_some(),"paused":s.pause_reason.is_some() || self.suspended,
+        serde_json::json!({"enabled":self.settings.armed(),"default_enabled":self.settings.enabled,"mode":self.settings.mode,"restoring":self.restoring(),"monitoring":self.settings.armed() && self.worker.is_some(),"paused":s.pause_reason.is_some() || self.suspended,
         "screens":self.settings.screens.iter().filter(|x|x.enabled).count(),"rules":self.settings.apps.len(),
         "protected":s.covered,"fallback":s.fallback,"unavailable":s.unavailable,"restore_pending":s.pending,
         "settings_error":!self.error.is_empty()})
@@ -778,8 +813,15 @@ impl Controller {
         }
         ui.horizontal_wrapped(|ui| {
             ui.strong("OLED protection");
-            ui.checkbox(&mut next.enabled, "Protect idle screens");
+            ui.selectable_value(&mut next.mode, Mode::Follow, "Follow app rules");
+            ui.selectable_value(&mut next.mode, Mode::ForceOn, "Force on");
+            ui.selectable_value(&mut next.mode, Mode::ForceOff, "Force off");
         });
+        if next.mode == Mode::Follow {
+            ui.checkbox(&mut next.enabled, "Protect by default");
+        } else {
+            ui.label("App rules are ignored. Force on uses the screens selected below.");
+        }
         ui.label("Each screen returns on its selected activity. Move the pointer before clicking. Use the tray or shortcut to turn protection off.");
         if !self.error.is_empty() {
             ui.colored_label(ui.visuals().warn_fg_color, &self.error);
@@ -790,7 +832,7 @@ impl Controller {
         if status.pending > 0 {
             ui.label("Brightness restore pending. Check the screen connection, SDR mode and DDC/CI brightness support.");
         }
-        if next.enabled {
+        if next.armed() {
             if self.suspended {
                 ui.label(
                     "Protection paused. Check monitoring or wait for the current task to finish.",
@@ -823,37 +865,11 @@ impl Controller {
                     ui.label("Protection unavailable. Check the extended display layout and refresh screens. Your choices are saved.");
                     return;
                 }
-                ui.add_enabled_ui(s.enabled,|ui|{
-                    ui.horizontal_wrapped(|ui|{
-                        ui.label("After");
-                        ui.add(egui::DragValue::new(&mut s.seconds).range(1..=86400).suffix(" s"));
-                        if ui.selectable_label(s.blackout,"Blackout").clicked() && (!s.blackout || advanced) {s.blackout=true;s.brightness=None;}
-                        if !advanced && ui.selectable_label(!s.blackout,"Dim").clicked() && s.blackout{s.blackout=false;s.brightness=Some(15);}
-                    });
-                    ui.horizontal_wrapped(|ui|{
-                        ui.label("Keep active while");
-                        ui.checkbox(&mut s.pointer,"Pointer is here");
-                        ui.checkbox(&mut s.focus,"Focused window overlaps");
-                        ui.checkbox(&mut s.input,"Using any screen");
-                    });
-                    if advanced {
-                        if !s.software_only() {
-                            ui.label("Brightness control is paused. Choose Blackout to use this screen without changing its brightness.");
-                        }
-                    }else if s.blackout{
-                        let mut lower=s.brightness.is_some();
-                        if ui.checkbox(&mut lower,"Also lower monitor brightness to minimum (DDC/CI)").changed(){s.brightness=lower.then_some(0);}
-                    }else if let Some(value)=&mut s.brightness{
-                        ui.horizontal_wrapped(|ui|{ui.label("Brightness");ui.add(egui::DragValue::new(value).range(1..=99).suffix("%"));});
-                    }
-                    if !advanced && s.brightness.is_some(){
-                        ui.label("Changes the monitor’s brightness. If DDC/CI is unavailable, PresSense uses a software overlay. Check brightness manually after an interruption.");
-                    }
-                });
+                ui.add_enabled_ui(s.enabled,|ui|screen_controls(ui,s,advanced));
             });
         }
         if let Some(i) = remove {
-            next.screens.remove(i);
+            next.remove_screen(i);
         }
         next.turn_off_if_empty(self.settings.enabled);
         ui.horizontal_wrapped(|ui| {
@@ -874,16 +890,33 @@ impl Controller {
         });
         ui.label("Advanced color supports Blackout only on identified extended screens. Dim and monitor brightness require SDR. Unknown or mirrored screens stay untouched.");
         ui.collapsing("App rules",|ui|{
-            ui.label("Only for limits protection to matching apps. Pause for always takes priority. Rules use executable names, never window titles.");
+            ui.label("Off wins. Only for limits the default to matching apps. On can start protection even when the default is off.");
+            ui.label("For the same screen, In front wins, then the first matching Running rule. Rules use app names, never window titles.");
             let mut remove=None;
             for (i,r) in next.apps.iter_mut().enumerate(){
-                ui.horizontal_wrapped(|ui|{
-                    ui.strong(&r.exe);
-                    ui.selectable_value(&mut r.pause,true,"Pause for");
-                    ui.selectable_value(&mut r.pause,false,"Only for");
-                    ui.selectable_value(&mut r.foreground,true,"In front");
-                    ui.selectable_value(&mut r.foreground,false,"Running");
-                    if ui.small_button("Remove rule").clicked(){remove=Some(i)}
+                ui.push_id(&r.exe.clone(),|ui|{
+                    ui.horizontal_wrapped(|ui|{
+                        ui.strong(&r.exe);
+                        ui.selectable_value(&mut r.foreground,true,"In front");
+                        ui.selectable_value(&mut r.foreground,false,"Running");
+                        if ui.small_button("Remove rule").clicked(){remove=Some(i)}
+                    });
+                    ui.horizontal_wrapped(|ui|{
+                        ui.label("Protection");
+                        ui.selectable_value(&mut r.action,Action::Inherit,"Use default");
+                        ui.selectable_value(&mut r.action,Action::On,"On");
+                        ui.selectable_value(&mut r.action,Action::Off,"Off");
+                        ui.selectable_value(&mut r.action,Action::Only,"Only for");
+                    });
+                    if r.action!=Action::Off {
+                        eframe::egui::CollapsingHeader::new(format!("Customize screens ({})",r.overrides.len())).id_salt("custom").show(ui,|ui|{
+                            if next.screens.is_empty(){ui.label("Add a screen above first.");}
+                            for (j,base) in next.screens.iter().enumerate(){
+                                let label=displays.iter().find(|(_,id)|*id==base.id).map(|(label,_)|label.clone()).unwrap_or_else(||format!("Saved screen {} · refresh to check",j+1));
+                                ui.push_id(&base.id,|ui|customize(ui,r,base,&label));
+                            }
+                        });
+                    }
                 });
             }
             if let Some(i)=remove{next.apps.remove(i);}
@@ -907,7 +940,7 @@ impl Controller {
                     }
                 });
             }
-            if let Some(exe)=add{next.apps.push(Rule{exe,foreground:true,pause:true});self.choices.clear();self.filter.clear();}
+            if let Some(exe)=add{next.apps.push(Rule{exe,foreground:true,action:Action::Inherit,overrides:Default::default()});self.choices.clear();self.filter.clear();}
         });
         if next != self.settings {
             if let Err(reason) = self.update(paths, ui.ctx(), next) {
@@ -915,5 +948,111 @@ impl Controller {
             }
         }
         list
+    }
+}
+
+fn screen_controls(ui: &mut eframe::egui::Ui, s: &mut Screen, advanced: bool) {
+    use eframe::egui;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("After");
+        ui.add(
+            egui::DragValue::new(&mut s.seconds)
+                .range(1..=86400)
+                .suffix(" s"),
+        );
+        if ui.selectable_label(s.blackout, "Blackout").clicked() && (!s.blackout || advanced) {
+            s.blackout = true;
+            s.brightness = None;
+        }
+        if !advanced && ui.selectable_label(!s.blackout, "Dim").clicked() && s.blackout {
+            s.blackout = false;
+            s.brightness = Some(15);
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Keep active while");
+        ui.checkbox(&mut s.pointer, "Pointer is here");
+        ui.checkbox(&mut s.focus, "Focused window overlaps");
+        ui.checkbox(&mut s.input, "Using any screen");
+    });
+    if advanced {
+        if !s.software_only() {
+            ui.label("Brightness control is paused. Choose Blackout to use this screen without changing its brightness.");
+        }
+    } else if s.blackout {
+        let mut lower = s.brightness.is_some();
+        if ui
+            .checkbox(
+                &mut lower,
+                "Also lower monitor brightness to minimum (DDC/CI)",
+            )
+            .changed()
+        {
+            s.brightness = lower.then_some(0);
+        }
+    } else if let Some(value) = &mut s.brightness {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Brightness");
+            ui.add(egui::DragValue::new(value).range(1..=99).suffix("%"));
+        });
+    }
+    if !advanced && s.brightness.is_some() {
+        ui.label("Changes the monitor’s brightness. If DDC/CI is unavailable, PresSense uses a software overlay. Check brightness manually after an interruption.");
+    }
+}
+
+fn customize(ui: &mut eframe::egui::Ui, r: &mut Rule, base: &Screen, label: &str) {
+    let mut o = r.overrides.get(&base.id).copied().unwrap_or_default();
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(label);
+        ui.selectable_value(
+            &mut o.enabled,
+            None,
+            if base.enabled {
+                "Default (on)"
+            } else {
+                "Default (off)"
+            },
+        );
+        ui.selectable_value(&mut o.enabled, Some(true), "On");
+        ui.selectable_value(&mut o.enabled, Some(false), "Off");
+        if o != Overrides::default() && ui.small_button("Reset screen").clicked() {
+            o = Overrides::default();
+        }
+    });
+    let before = base.customized(o);
+    let advanced = label.ends_with(ADVANCED_BLACKOUT);
+    if before.enabled && (advanced || label.ends_with("  SDR") || label.ends_with(" · simulated"))
+    {
+        let mut edited = before.clone();
+        screen_controls(ui, &mut edited, advanced);
+        if edited.seconds != before.seconds {
+            o.seconds = Some(edited.seconds)
+        }
+        if edited.sources() != before.sources() {
+            o.activity = Some(edited.sources())
+        }
+        if edited.method() != before.method() {
+            o.method = Some(edited.method())
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Unchanged settings follow the defaults.");
+            if o.seconds.is_some() && ui.small_button("Reset delay").clicked() {
+                o.seconds = None
+            }
+            if o.activity.is_some() && ui.small_button("Reset activity").clicked() {
+                o.activity = None
+            }
+            if o.method.is_some() && ui.small_button("Reset method").clicked() {
+                o.method = None
+            }
+        });
+    } else if before.enabled {
+        ui.label("Refresh screens to check availability.");
+    }
+    if o == Overrides::default() {
+        r.overrides.remove(&base.id);
+    } else {
+        r.overrides.insert(base.id.clone(), o);
     }
 }
