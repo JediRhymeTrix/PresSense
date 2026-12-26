@@ -85,7 +85,7 @@ Open the loopback preview. Test keyboard traversal, narrow and wide screens, anc
 
 CI runs documentation, both board builds and three desktop jobs. Check the actual job names and SHA using `gh pr checks NUMBER --watch`. Require passing jobs on the reviewed commit. A new runner or renamed check needs a successful run before making it required. Preserve an administrator recovery path. Record synthetic and physical results separately.
 
-For a prerelease follow [the release guide](releases.md#cut-an-experimental-release). From reviewed main, rehearse with `gh workflow run release.yml --ref main -f tag=v0.2.0-alpha.15 -f publish=false`, substituting the matching unused version. Review the run with `gh run view RUN_ID`. Only with release approval repeat with `-f publish=true`. Never reuse a published tag. A rehearsal builds no downloadable release.
+For a prerelease follow [the release guide](releases.md#cut-an-experimental-release). From reviewed main, rehearse with `gh workflow run release.yml --ref main -f tag=v0.2.0-alpha.16 -f publish=false`, substituting the matching unused version. Review the run with `gh run view RUN_ID`. Only with release approval repeat with `-f publish=true`. Never reuse a published tag. A rehearsal builds no downloadable release.
 
 ## Roll back safely
 
