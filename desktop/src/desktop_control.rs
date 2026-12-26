@@ -5,6 +5,7 @@ use crate::{
 };
 use eframe::egui;
 use serde_json::json;
+#[cfg(test)]
 use std::time::Instant;
 
 pub(super) fn verified_helper(path: &std::path::Path) -> Result<std::fs::File, Fault> {
@@ -60,7 +61,7 @@ impl Desktop {
         } else {
             use crate::control::Kind;
             match job.request.command.kind() {
-                Kind::Proposal | Kind::PlanOnly => self.propose(job.request, ctx),
+                Kind::Handoff | Kind::Proposal | Kind::PlanOnly => self.propose(job.request, ctx),
                 _ => self.command(job.request.command, ctx),
             }
         };
@@ -97,7 +98,8 @@ impl Desktop {
             let mut summary = crate::profile_fields::summary(&profile.0, command)?;
             summary["source"] = json!("loaded_profile");
             if command == Config {
-                summary["dirty"] = json!(self.settings_changed())
+                summary["dirty"] = json!(self.settings_changed());
+                summary["rollback_revision"] = json!(self.rollback_revision())
             }
             if command == Lock {
                 summary["grace_ms"] = json!(prefs.lock_grace_ms)
@@ -123,6 +125,18 @@ impl Desktop {
                     .filter_map(|(i, target)| target.active().then_some(i + 1))
                     .collect();
                 json!({"configured":slots.len(),"slots":slots})
+            }
+            GroupPlan => {
+                json!({"listed":self.displays_checked.then_some(self.display_choices.len()),"selected":self.selected_ids().len(),"covers_last_list":self.all_displays_selected(),"live_verified":false})
+            }
+            LockPlan => {
+                json!({"auto_lock_ms":profile.number("auto_lock_ms"),"grace_ms":prefs.lock_grace_ms,"unlocks":false,"deadline_known":false})
+            }
+            SaverPlan => {
+                json!({"policy":profile.display_policy(prefs,true),"requires_all_displays":profile.value("away_action")=="system_screensaver","live_verified":false})
+            }
+            FirmwarePlan => {
+                json!({"board_identified":false,"version":crate::control::VERSION,"targets":[crate::firmware::Board::S3.target(),crate::firmware::Board::C3.target()],"required":"Identify and check board in Devices. Follow the verified layout and version checks before confirming any write.","automatic_write":false})
             }
             Plan | Wake => {
                 json!({"configured_policy":profile.display_policy(prefs,true),"sleep_route_configured":profile.screen_sleep(prefs),"live_verified":false})
@@ -189,26 +203,16 @@ struct ReadTask {
 }
 impl ReadTask {
     fn submit(self) {
-        use std::sync::{mpsc, OnceLock};
-        static QUEUE: OnceLock<mpsc::SyncSender<ReadTask>> = OnceLock::new();
-        let queue = QUEUE.get_or_init(|| {
-            let (tx, rx) = mpsc::sync_channel::<ReadTask>(1);
-            std::thread::spawn(move || {
-                for task in rx {
-                    let answer = task.execute();
-                    let _ = task.job.reply.send(if task.job.expired() {
-                        Err(Fault::Timeout)
-                    } else {
-                        answer
-                    });
-                }
+        let reply = self.job.reply.clone();
+        if let Err(error) = owner::enqueue(move || {
+            let answer = self.execute();
+            let _ = self.job.reply.send(if self.job.expired() {
+                Err(Fault::Timeout)
+            } else {
+                answer
             });
-            tx
-        });
-        if let Err(mpsc::TrySendError::Full(task) | mpsc::TrySendError::Disconnected(task)) =
-            queue.try_send(self)
-        {
-            let _ = task.job.reply.send(Err(Fault::Conflict));
+        }) {
+            let _ = reply.send(Err(error));
         }
     }
     fn execute(&self) -> Answer {
@@ -225,7 +229,8 @@ impl ReadTask {
         if job.expired() {
             return Err(Fault::Timeout);
         }
-        let run = |cmd: &mut std::process::Command| owner::run_bounded(cmd, job);
+        let run =
+            |cmd: &mut std::process::Command| owner::run_bounded(cmd, job.until, &job.cancelled);
         Ok(match job.request.command {
             Validate => {
                 super::native::with_profile(profile, |path| {
@@ -242,4 +247,46 @@ impl ReadTask {
             _ => return Err(Fault::Unsupported),
         })
     }
+}
+
+#[test]
+fn desktop_answers_status_while_an_offline_helper_is_delayed() {
+    use std::{sync::mpsc, time::Duration};
+    let root = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let paths = super::Paths::new("unused".into(), root.path().into(), true);
+    let mut app = Desktop::new_inner(&ctx, paths, "unused".into(), true, false, true);
+    app.input_demo = false;
+    let (send, receive) = mpsc::channel();
+    app.control = Some(receive);
+    let (began, ready) = mpsc::channel();
+    let (finished, done) = mpsc::channel();
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = cancelled.clone();
+    owner::enqueue(move || {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "owner::read_deadline_and_cancel_stop_a_pending_child",
+        ])
+        .env("PRESSENSE_TEST_CONTROL_DELAY", "1");
+        began.send(()).unwrap();
+        let outcome = owner::run_bounded(&mut cmd, Instant::now() + Duration::from_secs(3), &stop);
+        finished.send(outcome).unwrap()
+    })
+    .unwrap();
+    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let (pending, answer) = owner::status_fixture();
+    send.send(pending).unwrap();
+    app.service_control(&ctx);
+    assert_eq!(answer.try_recv().unwrap().unwrap()["monitor"], "stopped");
+    assert!(matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    cancelled.store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(
+        done.recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap_err(),
+        "timeout"
+    );
 }

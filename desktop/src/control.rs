@@ -25,7 +25,7 @@ pub enum Kind {
     Control,
     Proposal,
     PlanOnly,
-    Review,
+    Handoff,
 }
 commands! {
  Version,"version",Local,"Show package and protocol versions.";
@@ -58,39 +58,39 @@ commands! {
  Effects,"effect list",Local,"List built-in visual effects.";
  Tune,"tune guide",Local,"Show the posture capture and verification sequence.";
  RadarList,"radar list",Proposal,"Discover connected bridges in Devices.";
- Record,"radar record",Review,"Record only with consent in Tune.";
+ Record,"radar record",Proposal,"Trace radar for 15 seconds in Overview.";
  Decision,"review status",PlanOnly,"Check a desktop review request by ID.";
  ConfigDiff,"config diff",PlanOnly,"Compare a proposed absence delay with the loaded value.";
  ConfigPlan,"config plan",PlanOnly,"Plan a change to the absence delay.";
  ConfigApply,"config apply",Proposal,"Request a change to the absence delay.";
- ConfigRollback,"config rollback",Review,"Use the saved profile backup with the desktop closed.";
- Capture,"tune capture",Review,"Capture four postures in Tune.";
- Compare,"tune compare",Review,"Compare the saved profile with a draft in Tune.";
- Check,"tune verify",Review,"Use independent verification in Tune.";
- Apply,"tune apply",Review,"Review prerequisites before applying in Tune.";
+ ConfigRollback,"config rollback",Proposal,"Restore the previous console absence delay using its revision.";
+ Capture,"tune capture",Handoff,"Capture four postures in Tune.";
+ Compare,"tune compare",Handoff,"Compare the saved profile with a draft in Tune.";
+ Check,"tune verify",Handoff,"Use independent verification in Tune.";
+ Apply,"tune apply",Handoff,"Review prerequisites before applying in Tune.";
  Displays,"display list",Proposal,"List connected displays in Settings.";
- GroupPlan,"display group plan",Review,"Review coverage in Settings.";
- GroupApply,"display group apply",Review,"Select displays in Settings.";
- EffectPreview,"effect preview",Review,"Preview a synthetic ramp in Effects.";
+ GroupPlan,"display group plan",Read,"Review coverage in Settings.";
+ GroupApply,"display group apply",Handoff,"Select displays in Settings.";
+ EffectPreview,"effect preview",Proposal,"Preview a synthetic ramp in Effects.";
  Scan,"input scan",Proposal,"Scan a selected monitor in Monitors.";
  InputPlan,"input plan",PlanOnly,"Check a saved input slot without probing hardware.";
- SaverPlan,"saver plan",Review,"Review saver availability in Settings.";
- LockPlan,"lock plan",Review,"Review lock timing in Settings.";
+ SaverPlan,"saver plan",Read,"Review saver availability in Settings.";
+ LockPlan,"lock plan",Read,"Review lock timing in Settings.";
  AlertPlan,"alert plan",PlanOnly,"Check how many enabled timers would change.";
  AlertApply,"alert apply",Proposal,"Request one lead time for enabled warnings.";
  Cameras,"camera list",Proposal,"List cameras in Settings.";
- Identify,"firmware identify",Review,"Check board identity in Devices.";
- FirmwarePlan,"firmware plan",Review,"Review the firmware route in Devices.";
- Recover,"firmware recover",Review,"Confirm recovery in Devices.";
+ Identify,"firmware identify",Handoff,"Check board identity in Devices.";
+ FirmwarePlan,"firmware plan",Read,"Show supported targets and required board-identification steps.";
+ Recover,"firmware recover",Handoff,"Confirm recovery in Devices.";
  Start,"monitor start",Proposal,"Start monitoring from Overview.";
  Stop,"monitor stop",Proposal,"Stop monitoring in Tune to release the device.";
  Preview,"alert preview",Proposal,"Review and preview the selected channels in Settings.";
  Test,"camera test",Proposal,"Review camera permissions and run a test in Settings.";
  Switch,"input switch",Proposal,"Review detected input targets and switch in the desktop.";
  Cycle,"input cycle",Proposal,"Use the configured desktop input cycle.";
- Flash,"firmware flash",Review,"Confirm board identity and recovery in Devices.";
+ Flash,"firmware flash",Handoff,"Confirm board identity and recovery in Devices.";
 }
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub command: Command,
@@ -107,6 +107,7 @@ pub enum Edit {
     LeadSeconds(u16),
     Slot(u8),
     ReviewId(String),
+    Revision(u64),
 }
 impl Request {
     pub fn new(command: Command) -> Self {
@@ -128,11 +129,12 @@ impl Request {
             (ConfigPlan | ConfigDiff | ConfigApply, Some(Edit::AbsenceMs(1000..=3_600_000)))
             | (AlertPlan | AlertApply, Some(Edit::LeadSeconds(1..=3600)))
             | (InputPlan | Scan | Switch | Cycle, Some(Edit::Slot(1..=6))) => {}
+            (ConfigRollback, Some(Edit::Revision(1..))) => {}
             (Decision, Some(Edit::ReviewId(id)))
                 if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) => {}
             (
                 ConfigPlan | ConfigDiff | ConfigApply | AlertPlan | AlertApply | InputPlan | Scan
-                | Switch | Cycle | Decision,
+                | Switch | Cycle | Decision | ConfigRollback,
                 _,
             ) => return Err(Fault::Invalid),
             (_, None) => {}

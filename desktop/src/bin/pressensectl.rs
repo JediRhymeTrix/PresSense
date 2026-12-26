@@ -56,7 +56,6 @@ fn available(command: Command) -> bool {
     }
     match command.kind() {
         Kind::Local => true,
-        Kind::Review => false,
         _ => cfg!(windows),
     }
 }
@@ -71,11 +70,11 @@ fn capabilities() -> Value {
                 Kind::Control => ("control", "paired_windows_desktop"),
                 Kind::Proposal => ("request_review", "paired_windows_desktop_confirmation"),
                 Kind::PlanOnly => ("read", "paired_windows_desktop"),
-                Kind::Review => ("attended", "desktop_ui"),
+                Kind::Handoff => ("guided_handoff", "paired_windows_desktop_confirmation"),
             };
             json!({
                 "command": cmd.name(), "supported": available(cmd), "class": risk,
-                "requires": requires, "description": cmd.description(), "mcp": mcp::allowed(cmd)
+                "requires": requires, "description": cmd.description(), "mcp": mcp::allowed(cmd),"mcp_request_review":mcp::requestable(cmd)
             })
         })
         .collect::<Vec<_>>();
@@ -134,7 +133,10 @@ fn remote(req: Request) -> Answer {
     let pipe = pipe::Pipe::open(false)?;
     pipe.send(&req)?;
     let reply = pipe.read::<Answer>(4000).map_err(|e| {
-        if matches!(req.command.kind(), Kind::Control | Kind::Proposal) {
+        if matches!(
+            req.command.kind(),
+            Kind::Control | Kind::Proposal | Kind::Handoff
+        ) {
             Fault::Unknown
         } else {
             e
@@ -151,14 +153,14 @@ fn remote(_: Request) -> Answer {
 }
 
 fn usage() {
-    println!("pressensectl COMMAND [--json]\npressensectl monitor watch --format ndjson [--count 1..60]\npressensectl display awake acquire --seconds 1..900\npressensectl display awake release --lease ID\npressensectl mcp serve --stdio [--policy read-only]");
+    println!("pressensectl COMMAND [--json]\npressensectl monitor watch --format ndjson [--count 1..60]\npressensectl display awake acquire --seconds 1..900\npressensectl display awake release --lease ID\npressensectl mcp serve --stdio [--policy read-only|request-review]");
     #[cfg(windows)]
-    println!("config diff|plan|apply --absence-ms 1000..3600000\nalert plan|apply --lead-seconds 1..3600\ninput plan|scan|switch|cycle --slot 1..6\nreview status --request ID\nRequests marked [review] require explicit desktop confirmation.");
+    println!("config diff|plan|apply --absence-ms 1000..3600000\nalert plan|apply --lead-seconds 1..3600\ninput plan|scan|switch|cycle --slot 1..6\nconfig rollback --revision NUMBER\nreview status --request ID\nRequests marked [review] require desktop confirmation. [guided] opens a workflow after confirmation and leaves the action to you.");
     for &cmd in Command::ALL.iter().filter(|&&cmd| available(cmd)) {
-        let review = if cmd.kind() == Kind::Proposal {
-            "[review] "
-        } else {
-            ""
+        let review = match cmd.kind() {
+            Kind::Handoff => "[guided] ",
+            Kind::Proposal => "[review] ",
+            _ => "",
         };
         println!("  {:26} {review}{}", cmd.name(), cmd.description())
     }
@@ -191,6 +193,9 @@ fn parse(args: &[String]) -> Result<Request, Fault> {
         [key, value] if key == "--slot" => {
             req.edit = Some(Edit::Slot(value.parse().map_err(|_| Fault::Invalid)?))
         }
+        [key, value] if key == "--revision" => {
+            req.edit = Some(Edit::Revision(value.parse().map_err(|_| Fault::Invalid)?))
+        }
         [key, value] if key == "--request" => req.edit = Some(Edit::ReviewId(value.clone())),
         [key, value] if key == "--lease" => req.lease = Some(value.clone()),
         _ => return Err(Fault::Invalid),
@@ -214,9 +219,15 @@ fn run() -> Result<u8, Fault> {
     }
     if !structured
         && (args == ["mcp", "serve", "--stdio"]
-            || args == ["mcp", "serve", "--stdio", "--policy", "read-only"])
+            || args == ["mcp", "serve", "--stdio", "--policy", "read-only"]
+            || args == ["mcp", "serve", "--stdio", "--policy", "request-review"])
     {
-        mcp::serve(io::stdin().lock(), io::stdout().lock()).map_err(|_| Fault::Internal)?;
+        mcp::serve(
+            io::stdin().lock(),
+            io::stdout().lock(),
+            args.last().is_some_and(|arg| arg == "request-review"),
+        )
+        .map_err(|_| Fault::Internal)?;
         return Ok(0);
     }
     if !structured

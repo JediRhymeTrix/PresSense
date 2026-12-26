@@ -57,9 +57,34 @@ Keep the returned ID private. Only one timed request can be active in this deskt
 - `config validate` checks loaded profile syntax. `radar replay` runs a built-in synthetic timeline through the matching helper. Neither accepts file arguments.
 
 
+## Capability matrix
+
+The console reads the installed build's registry. Check the supported, class and requires fields in `capabilities --json`. Supported means the entry point exists. A guided command requires you to finish the task in PresSense.
+
+| Task | Windows | macOS and Linux |
+| --- | --- | --- |
+| Package, effects catalog, tuning guide, firmware files | Offline | Offline |
+| Profile, camera policy, saver and lock configuration | Paired desktop | Saved default profile only |
+| Monitoring, radar trace, displays, inputs, alerts and camera tests | Paired desktop with controls described below | Use desktop |
+| Guided capture, comparison, verification, Apply and group selection | Desktop handoff | Use desktop where supported |
+| Board identification, installation and recovery | Setup handoff with separate consent | Use Devices where supported |
+| MCP | Read-only or optional timing proposals | Read-only |
+
+### Guided actions and plans
+
+Use `radar record` with monitoring running on Overview. After confirmation, keep Overview focused for 15 seconds. Open Local diagnostics to view the trace. Switching windows can clear it. The console receives no individual readings. `effect preview` plays a synthetic ramp in Effects.
+
+Check `display group plan` for coverage of the last listed screens. `saver plan` and `lock plan` explain loaded policy without predicting a deadline. Neither changes the session or unlocks it. `firmware plan` lists build targets and required steps. It does not identify a connected board.
+
+Commands marked **[guided]** ask permission to open a workflow. Stop monitoring first. After confirmation, **handed_off** means you must continue in the desktop.
+
+- `tune capture`, `tune compare`, `tune verify` and `tune apply` take you to [Tune](desktop-tuning.md). Keep Tune focused during capture. Compare your fit, collect independent verification and check the verdict. Only the desktop can accept qualifying evidence and apply the draft.
+- `display group apply` opens Settings. List the displays, check the selection and [confirm coverage](display-groups.md).
+- `firmware identify`, `firmware recover` and `firmware flash` open [Devices setup](FIRMWARE-START-HERE.md). Select the correct bridge. Identification can restart it. Review the board, eligibility and version before separately authorizing any write. Check readback in setup. The command itself cannot flash a board.
+
 ## Request a change on Windows
 
-Commands marked **[review]** in help ask for a decision in the paired desktop. Open PresSense, resolve pending edits and finish setup or tuning first. Requests expire in 30 seconds. Switch to the window, check the exact change and select **Allow once** or **Decline**. A request ID lets you check the latest decision. It cannot grant permission.
+Commands marked **[review]** in help ask for a decision in the paired desktop. Open PresSense, resolve pending edits and finish setup or tuning first. Requests expire in 30 seconds. Switch to the window, check the exact change and select **Allow once** or **Decline**. Keep PresSense focused until the checks finish. A request ID lets you check the latest decision. It cannot grant permission.
 
 Stop monitoring before changing saved timings. For example, review the absence delay before setting it to 45 seconds.
 
@@ -77,9 +102,9 @@ if ($LASTEXITCODE -ne 0) { throw $change.error.message }
 - `camera list` requests discovery. Choose a camera in Settings. Pause monitoring before `camera test`. The test opens that camera briefly and shows the result in PresSense.
 - Use `input list` to find saved slot numbers. `input plan --slot 1` checks local configuration only. To request a read-only scan with `input scan --slot 1`, select that slot and list monitors in Monitors first. `input switch --slot 1` and `input cycle --slot 1` request the same guarded operations as desktop controls. Use the cycle owner slot. Switching can make the desktop disappear.
 
-**Pending** means the request reached the desktop. Only one request can wait at a time. **Saved** confirms a settings transaction. **Listed** reports discovery. **Dispatched** means the desktop issued the action. Check the desktop for the actual device result. Declined, expired or blocked requests do not imply success. Only the most recent review is available. No request has an unattended approval flag.
+After a console delay change, `config show --json` includes a rollback_revision when the previous profile can be restored. Use `config rollback --revision 1` with the actual revision and confirm in PresSense. One backup is held in memory for the current desktop session. Another console delay edit replaces it. Changes to the saved profile invalidate the restore. Rollback consumes the backup and leaves unrelated preferences alone. If the profile was originally implicit, the previous default values are saved explicitly.
 
-Use the desktop for guided tuning, group selection and [firmware setup](FIRMWARE-START-HERE.md).
+**Pending** means the request reached the desktop. **Checking** means the user allowed preparation. It can still fail or expire. **Recording** and **previewing** describe a local start, without verifying the final result. Only one request can wait at a time. **Saved** confirms a settings transaction. **Listed** reports discovery. **Dispatched** means the desktop issued the action. Check the desktop for the actual device result. Declined, expired or blocked requests do not imply success. Only the most recent review is available. No request has an unattended approval flag.
 
 ## JSON and errors
 
@@ -91,7 +116,7 @@ Add `--json` for one response. Watch emits one JSON object per line with sequenc
 
 An error replaces result with code, message and retryable. Exit codes are 0 success, 1 internal, 2 invalid, 3 unsupported, 4 unavailable, 5 conflict, 6 denied, 7 timeout, 8 unknown outcome and 9 verification mismatch. On conflict, check for pending edits or an existing request. On an unknown outcome inspect status before taking further action. Replace a mismatched package as a unit.
 
-## Read-only MCP
+## Local MCP
 
 Configure a trusted local MCP client to launch the absolute path to the console above with these arguments.
 
@@ -99,6 +124,6 @@ Configure a trusted local MCP client to launch the absolute path to the console 
 ["mcp","serve","--stdio","--policy","read-only"]
 ```
 
-Read-only is the default and only policy. The server uses [MCP stdio](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) with protocol 2025-06-18. Each UTF-8 JSON line including its newline must fit in 65,536 bytes. An oversized request ends the session. There is no network listener.
+Read-only is the default. On Windows you may explicitly launch with `--policy request-review` instead. That adds only `pressense_config_apply` with one integer absence_ms and `pressense_alert_apply` with one integer lead_seconds. These create proposals. You must separately approve each one in the paired desktop. No MCP argument changes policy, grants consent or initiates a device command. The server uses [MCP stdio](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) with protocol 2025-06-18. Each UTF-8 JSON line including its newline must fit in 65,536 bytes. An oversized request ends the session. There is no network listener.
 
-Ask the client to call `pressense_capabilities` with an empty object. Only entries marked mcp are available as tools. For example, on Windows ask for `pressense_monitor_status`. Review what you share with your client. Saved timings, alert rules and feature selections may be sensitive. Tools do not return occupancy, camera images, raw frames, file paths, serial numbers or lease IDs. MCP cannot pause, resume, acquire a request, launch a helper, apply a profile or operate a device.
+Ask the client to call `pressense_capabilities` with an empty object. Entries marked mcp are available in read-only mode. Additional request tools are marked mcp_request_review. Use the input schema returned by tools/list. For example, call `pressense_config_plan` with `{"absence_ms":45000}` on Windows. For example, on Windows ask for `pressense_monitor_status`. Review what you share with your client. Saved timings, alert rules and feature selections may be sensitive. Tools do not return occupancy, camera images, raw frames, file paths, serial numbers or lease IDs. MCP cannot pause, resume, acquire a request, launch a helper, apply a profile or operate a device.

@@ -450,8 +450,12 @@ fn replay_using(agent: &Path, data: &[u8], config: &str,
 }
 
 pub fn preview(agent: &Path, profile: &str) -> Result<Vec<Vec<Vec<u8>>>, String> {
+    preview_using(agent,profile,output)
+}
+
+pub fn preview_using(agent:&Path,profile:&str,run:impl FnOnce(&mut Command)->Result<Output,String>) -> Result<Vec<Vec<Vec<u8>>>,String>{
     let temp = temporary(profile.as_bytes())?;
-    let out = output(command(agent).arg("preview-strip").arg(temp.path()))?;
+    let out = run(command(agent).arg("preview-strip").arg(temp.path()))?;
     let mut frames = Vec::new();
     for line in out.stdout.split(|byte| *byte == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);

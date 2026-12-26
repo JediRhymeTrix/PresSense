@@ -232,6 +232,11 @@ impl Profile {
         crate::profile_fields::value(&self.0,key)
     }
 
+    fn requires_coverage(&self, prefs:&Preferences)->bool{
+        let policy=self.value("away_action");
+        policy=="system_screensaver" || (policy=="sleep" && (!prefs.overlay.is_empty() || !prefs.groups.is_empty()))
+    }
+
     fn screen_sleep(&self, prefs: &Preferences) -> bool {
         self.value("away_action") == "sleep"
             && (!cfg!(target_os = "linux") || self.value("linux_experimental_dpms") == "true")
@@ -343,12 +348,17 @@ mod desktop_control;
 #[cfg(windows)]
 #[path = "review.rs"]
 mod review;
+#[cfg(windows)]
+#[path = "prepared.rs"]
+mod prepared;
 
 pub struct Desktop {
     #[cfg(windows)]
     control: Option<mpsc::Receiver<crate::owner::Pending>>,
     #[cfg(windows)]
     review: Option<review::Review>,
+    #[cfg(windows)]
+    undo: Option<review::Undo>,
     autosave: AutoSave,
     match_theme: bool,
     alert_preview: Option<crate::alerts::Worker>,
@@ -741,6 +751,13 @@ impl ProfileEdit<'_> {
     }
 }
 
+fn profile_check(agent:&Path, file:&Path, groups:&str) -> std::process::Command {
+    let mut command=native::command(agent);
+    if groups.is_empty(){ command.arg("validate").arg(file); }
+    else { command.arg("display-plan").arg(file).arg(groups); }
+    command
+}
+
 fn save_settings(
     paths: &Paths,
     profile: Option<ProfileEdit<'_>>,
@@ -926,6 +943,8 @@ impl Desktop {
             control: None,
             #[cfg(windows)]
             review: None,
+            #[cfg(windows)]
+            undo: None,
             autosave: AutoSave::default(),
             match_theme,
             alert_preview: None,
@@ -1647,6 +1666,12 @@ impl Desktop {
                 native::save_profile(&self.paths, &self.profile.0)?;
                 self.profile_source = Some(self.profile.0.clone());
             }
+            self.launch_monitor(ctx)
+        })();
+        self.attach_monitor(result);
+    }
+
+    fn launch_monitor(&mut self, ctx:&egui::Context)->Result<Live,String>{
             let actual = Profile(local_profile(&self.paths.profile)?);
             let stale = Duration::from_millis(actual.number("stale_ms").clamp(200, 10000));
             self.save_preferences()?;
@@ -1657,7 +1682,9 @@ impl Desktop {
                 actual.display_policy(&self.prefs, cfg!(windows)),
                 ctx,
             )
-        })();
+    }
+
+    fn attach_monitor(&mut self, result:Result<Live,String>) {
         match result {
             Ok(mut live) => {
                 if self.prefs.paused {
@@ -1691,19 +1718,29 @@ impl Desktop {
         self.group_ids.clear();
         let out = native::output(native::command(&self.paths.agent).arg("monitors"))
             .map_err(|_| "Display discovery failed. Check the desktop session and list displays again.")?;
-        let text = std::str::from_utf8(&out.stdout).map_err(|_| "Invalid display list.")?;
+        self.install_displays(Self::parse_displays(&out.stdout)?);
+        Ok(())
+    }
+
+    fn parse_displays(output: &[u8]) -> Result<Vec<(String,String)>,String> {
+        let text = std::str::from_utf8(output).map_err(|_| "Invalid display list.")?;
         let choices = if cfg!(windows) {
             inputs::monitors(text)
         } else { unix_displays(text, cfg!(target_os = "macos")) };
         if choices.is_empty() || (cfg!(windows) && choices.len() != text.lines().count()) {
             return Err("Cannot identify every active display. Check for missing or cloned screens and list displays again.".into());
         }
+        Ok(choices)
+    }
+
+    fn install_displays(&mut self, choices: Vec<(String,String)>) {
+        self.group_ids.clear();
+        self.displays.clear();
         self.displays_checked = true;
         for (label, id) in &choices {
             self.display_names.insert(id.to_ascii_lowercase(), label.clone());
         }
         self.display_choices = choices;
-        Ok(())
     }
 
     fn select_all_displays(&mut self) -> Result<(), String> {
@@ -1742,7 +1779,11 @@ impl Desktop {
         let result = native::with_profile(profile, |file| {
             native::output(native::command(&self.paths.agent).arg("display-plan").arg(file).arg(&self.prefs.groups))
         }).map_err(|_| "Invalid display group. Check the file, unique display IDs and referenced profiles.")?;
-        let plan = String::from_utf8(result.stdout).map_err(|_| "Unreadable group plan.")?;
+        self.install_group(result.stdout)
+    }
+
+    fn install_group(&mut self, bytes: Vec<u8>) -> Result<(),String>{
+        let plan = String::from_utf8(bytes).map_err(|_| "Unreadable group plan.")?;
         self.group_ids = plan.lines().map(|line| line.rsplit_once("  opacity=")
             .map(|(id, _)| id.to_owned()).ok_or("Unrecognized group plan."))
             .collect::<Result<Vec<_>, _>>()?;
@@ -1805,21 +1846,28 @@ impl Desktop {
 
     fn check_display_policy(&mut self, profile: &Profile) -> Result<(), String> {
         if !cfg!(windows) || self.input_demo { return Ok(()); }
-        let policy = profile.value("away_action");
-        if policy != "system_screensaver" && !(policy == "sleep" &&
-            (!self.prefs.overlay.is_empty() || !self.prefs.groups.is_empty())) { return Ok(()); }
+        if !profile.requires_coverage(&self.prefs) { return Ok(()); }
         self.scan_displays()?;
         self.validate_group(&profile.0)?;
+        self.require_coverage()?;
+        if profile.value("away_action") == "system_screensaver" {
+            let status = native::output(native::command(&self.paths.agent).arg("screensaver-status"))?;
+            Self::check_saver(&status.stdout)?;
+        }
+        Ok(())
+    }
+
+    fn require_coverage(&self) -> Result<(),String>{
         if !self.all_displays_selected() {
             return Err(self.selection_problem(self.selected_ids()).unwrap_or_else(||
                 "Incomplete display selection. In Settings select all active displays or choose OS idle.".into()));
         }
-        if policy == "system_screensaver" {
-            let status = native::output(native::command(&self.paths.agent).arg("screensaver-status"))?;
-            let text = String::from_utf8_lossy(&status.stdout);
-            if !saver_configured(&text) {
-                return Err("The screensaver is unavailable. Check Windows screensaver in Settings or choose OS idle.".into());
-            }
+        Ok(())
+    }
+
+    fn check_saver(status:&[u8]) -> Result<(),String>{
+        if !saver_configured(&String::from_utf8_lossy(status)) {
+            return Err("The screensaver is unavailable. Check Windows screensaver in Settings or choose OS idle.".into());
         }
         Ok(())
     }
@@ -1849,13 +1897,7 @@ impl Desktop {
         let result = save_settings(
             &paths, edit, &prefs,
             |file, groups| {
-                let mut command = native::command(&paths.agent);
-                if demo || groups.is_empty() {
-                    command.arg("validate").arg(file);
-                } else {
-                    command.arg("display-plan").arg(file).arg(groups);
-                }
-                native::output(&mut command).map(|_| ())
+                native::output(&mut profile_check(&paths.agent, file, if demo { "" } else { groups })).map(|_| ())
             },
             |restore| {
                 if !restore { check_preferences_revision(&paths.prefs, &self.saved_prefs)?; }
@@ -3023,6 +3065,14 @@ impl Desktop {
         });
     }
 
+    fn play_effect(&mut self, preview:Vec<Vec<Vec<u8>>>) {
+        self.preview = preview;
+        let animate = self.profile.value("reduced_motion") != "true"
+            && self.profile.number("fade_ms") > 0;
+        self.preview_index = if animate { 0 } else { 20 };
+        self.playing = animate.then(Instant::now);
+    }
+
     fn effects(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         header(
             ui,
@@ -3123,13 +3173,7 @@ impl Desktop {
             ui.horizontal_wrapped(|ui| {
                 if action(ui, "Preview effect") {
                     match native::preview(&self.paths.agent, &self.profile.0) {
-                        Ok(preview) => {
-                            self.preview = preview;
-                            let animate = self.profile.value("reduced_motion") != "true"
-                                && self.profile.number("fade_ms") > 0;
-                            self.preview_index = if animate { 0 } else { 20 };
-                            self.playing = animate.then(Instant::now);
-                        }
+                        Ok(preview) => self.play_effect(preview),
                         Err(error) => self.notice = error,
                     }
                 }
@@ -3163,6 +3207,10 @@ impl Desktop {
     fn open_radar_setup(&mut self) {
         self.restore();
         self.refresh();
+        self.begin_setup();
+    }
+
+    fn begin_setup(&mut self) {
         self.tuning.validation.cancel();
         self.wizard.start(&self.ports);
         if self.ports.contains(&self.prefs.port) {
@@ -4641,6 +4689,8 @@ impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(windows)]
         self.service_control(ctx);
+        #[cfg(windows)]
+        self.finish_review(ctx);
         #[cfg(all(windows, debug_assertions))]
         if let Some(probe) = &mut self.tray_probe {
             if probe.entered != Some(probe.stage) {

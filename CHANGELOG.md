@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.0-alpha.15
+
+- Query PresSense from the packaged console or a local read-only MCP client. Review optional configuration proposals in the Windows desktop.
+- Pause or resume an existing Windows monitor and request a short display idle hold with automatic expiry.
+- Review changes to saved timings and devices, restore the last console delay change within the same session and continue guided steps in the desktop. See the [command guide](docs/cli.md) for platform differences and confirmation requirements.
+
 ## v0.2.0-alpha.14
 
 - Show larger countdowns and match the selected theme in PresSense banners. Turn off **Match PresSense theme** for neutral colors.

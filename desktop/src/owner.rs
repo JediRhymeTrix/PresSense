@@ -260,9 +260,27 @@ mod tests {
     }
 }
 
+pub(crate) fn enqueue(work: impl FnOnce() + Send + 'static) -> Result<(), Fault> {
+    type Work = Box<dyn FnOnce() + Send>;
+    static QUEUE: std::sync::OnceLock<mpsc::SyncSender<Work>> = std::sync::OnceLock::new();
+    QUEUE
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<Work>(1);
+            std::thread::spawn(move || {
+                for run in rx {
+                    run()
+                }
+            });
+            tx
+        })
+        .try_send(Box::new(work))
+        .map_err(|_| Fault::Conflict)
+}
+
 pub(crate) fn run_bounded(
     command: &mut std::process::Command,
-    job: &Pending,
+    until: Instant,
+    cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<std::process::Output, String> {
     use std::{io::Read, process::Stdio, time::Duration};
     const LIMIT: u64 = 1024 * 1024;
@@ -283,7 +301,7 @@ pub(crate) fn run_bounded(
         let _ = send.send(result);
     });
     loop {
-        if job.expired() {
+        if Instant::now() >= until || cancelled.load(std::sync::atomic::Ordering::Acquire) {
             let _ = child.kill();
             let _ = child.wait();
             return Err("timeout".into());
@@ -291,7 +309,7 @@ pub(crate) fn run_bounded(
         match child.try_wait() {
             Ok(Some(status)) => {
                 let bytes = recv
-                    .recv_timeout(job.until.saturating_duration_since(Instant::now()))
+                    .recv_timeout(until.saturating_duration_since(Instant::now()))
                     .map_err(|_| "timeout")?
                     .map_err(|_| "read")?;
                 if !status.success() || bytes.len() > LIMIT as usize {
@@ -349,8 +367,27 @@ fn read_deadline_and_cancel_stop_a_pending_child() {
             "--exact",
             "owner::read_deadline_and_cancel_stop_a_pending_child",
         ]);
-        assert_eq!(run_bounded(&mut cmd, &job).unwrap_err(), "timeout");
+        assert_eq!(
+            run_bounded(&mut cmd, job.until, &job.cancelled).unwrap_err(),
+            "timeout"
+        );
         signal.join().unwrap();
         assert!(start.elapsed() < Duration::from_secs(5));
     }
+}
+
+#[cfg(test)]
+pub fn status_fixture() -> (Pending, mpsc::Receiver<Answer>) {
+    let (reply, done) = mpsc::sync_channel(1);
+    let (_, delivered) = mpsc::sync_channel(1);
+    (
+        Pending {
+            request: Request::new(Command::Monitor),
+            reply,
+            delivered,
+            until: Instant::now() + Duration::from_secs(1),
+            cancelled: Default::default(),
+        },
+        done,
+    )
 }

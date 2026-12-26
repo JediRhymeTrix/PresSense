@@ -39,7 +39,10 @@ def smoke(exe):
                  ["display", "awake", "release", "--lease", "x"],
                  ["monitor", "resume", "--yes"], ["mcp", "serve", "--stdio", "--policy", "write"]):
         assert invoke(exe, *args, code=2)["code"] == "invalid"
-    assert invoke(exe, "firmware", "flash", code=3)["code"] == "unsupported"
+    assert invoke(exe, "firmware", "flash", "--yes", code=2)["code"] == "invalid"
+    if sys.platform=="win32":
+        assert all(item["class"]=="guided_handoff" and not item["mcp"]
+                   for item in commands if item["command"] in {"firmware flash","tune apply","firmware recover"})
 
     def request(method, number, **params):
         return dict(jsonrpc="2.0", method=method, id=number, params=params)
@@ -67,7 +70,14 @@ def smoke(exe):
                and t["outputSchema"]["type"] == "object" for t in tools)
     assert rows[3]["result"]["structuredContent"]["result"] == version
     assert [r["error"]["code"] for r in rows[4:]] == [-32602, -32602, -32600]
-    print("CLI and MCP contract passed", version, len(tools), "read-only tools")
+    opted = subprocess.run([exe, "mcp", "serve", "--stdio", "--policy", "request-review"],
+                           capture_output=True, check=True, input=payload.encode(), timeout=10)
+    review_rows = list(map(json.loads, opted.stdout.splitlines()))
+    review_tools = review_rows[2]["result"]["tools"]
+    writes = {t["name"] for t in review_tools if not t["annotations"]["readOnlyHint"]}
+    assert writes == ({"pressense_config_apply", "pressense_alert_apply"} if sys.platform == "win32" else set())
+    assert review_rows[4]["error"]["code"] == -32602
+    print("CLI and MCP contract passed", version, len(tools), "read-only tools", len(writes), "optional proposals")
 
 
 def paired(exe, fixture):
@@ -98,6 +108,9 @@ def paired(exe, fixture):
             assert plan["proposed"] == 17000 and plan["changed"]
             invoke(client, "config", "apply", "--absence-ms", "17000", code=5)
             assert invoke(client, "config", "show")["absence_ms"] == plan["current"]
+            for name in ("display group plan", "saver plan", "lock plan", "firmware plan"):
+                result = invoke(client, *name.split())
+                assert result and not result.get("automatic_write", False)
             review = invoke(client, "monitor", "stop")
             assert review["state"] == "pending"
             assert invoke(client, "review", "status", "--request", review["request"]) == review
