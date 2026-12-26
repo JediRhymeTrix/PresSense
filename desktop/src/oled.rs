@@ -8,7 +8,6 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Settings {
     pub enabled: bool,
     pub screens: Vec<Screen>,
-    #[serde(skip_serializing_if = "is_follow")]
     pub mode: Mode,
     pub apps: Vec<Rule>,
 }
@@ -56,10 +55,6 @@ pub struct Rule {
     pub action: Action,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub overrides: BTreeMap<String, Overrides>,
-}
-
-fn is_follow(mode: &Mode) -> bool {
-    *mode == Mode::Follow
 }
 
 fn read_action<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Action, D::Error> {

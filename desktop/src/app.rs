@@ -1342,6 +1342,7 @@ impl Desktop {
     fn toggle_presence(&mut self, ctx: &egui::Context) {
         #[cfg(windows)]
         if self.display_start.take().is_some(){
+            self.monitor_drain=None;
             self.notice="Start canceled.".into();
             return;
         }
@@ -1359,8 +1360,11 @@ impl Desktop {
                 self.notice = "Resolve the settings error before starting monitoring.".into();
                 return;
             }
-            self.prefs.paused = false;
+            #[cfg(not(windows))]
+            { self.prefs.paused = false; }
             self.start(ctx);
+            #[cfg(windows)]
+            if let Some(job) = &mut self.display_start { job.unpause = true; }
             self.refresh_tray();
             self.shortcut_feedback(ctx);
             return;
@@ -1368,7 +1372,7 @@ impl Desktop {
         let pause = !self.prefs.paused;
         if let Some(live) = &mut self.live {
             if let Err(error) = live.control(if pause { 'P' } else { 'R' }) {
-                self.live = None;
+                self.stop_transport();
                 self.notice = error;
                 self.refresh_tray();
                 return;
@@ -1665,13 +1669,16 @@ impl Desktop {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
+    #[cfg(not(windows))]
+    fn stop_transport(&mut self) { self.live = None; }
+
     fn restore(&mut self) {
         #[cfg(windows)]
         {self.display_start=None;
             if let Some(job)=&mut self.monitor_drain{job.resume=false;}
         }
         self.tuning.stop();
-        self.live = None;
+        self.stop_transport();
         self.replay = None;
         self.playing = None;
         self.notice = "Monitoring stopped. PresSense cleared its display action.".into();
@@ -1684,7 +1691,7 @@ impl Desktop {
     }
 
     fn demo(&mut self) {
-        self.live = None;
+        self.stop_transport();
         self.refresh_tray();
         match self.recording.clone().map(Ok).unwrap_or_else(|| native::replay(&self.paths.agent)) {
             Ok(timeline) => {
@@ -1779,6 +1786,7 @@ impl Desktop {
             Ok(mut live) => {
                 if self.prefs.paused {
                     if let Err(error) = live.control('P') {
+                        native::retire(move || drop(live));
                         self.notice = error;
                         return;
                     }
@@ -2189,7 +2197,7 @@ impl Desktop {
         });
         if let Some(live) = &mut self.live {
             if let Err(error) = live.view(view.active()) {
-                self.live = None;
+                self.stop_transport();
                 self.notice = error;
                 self.refresh_tray();
             }
@@ -4983,8 +4991,9 @@ impl eframe::App for Desktop {
             } else {
                 #[cfg(windows)]
                 {
+                    self.stop_transport();
                     self.oled.suspend(&self.paths,ctx,true);
-                    if self.oled.restoring() || self.input_task.is_some() {
+                    if self.monitor_drain.as_ref().is_some_and(display_scan::Drain::waiting) || self.oled.restoring() || self.input_task.is_some() {
                         ctx.request_repaint_after(Duration::from_millis(100));
                         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                         self.notice="Finishing display changes before closing…".into();
@@ -5001,7 +5010,7 @@ impl eframe::App for Desktop {
             .as_ref()
             .is_some_and(|live| live.finished.load(Ordering::Acquire))
         {
-            self.live = None;
+            self.stop_transport();
             self.refresh_tray();
             self.notice="Monitoring stopped unexpectedly. Check the selected display and radar port. Close any other app using the radar, then start monitoring again.".into();
         }
@@ -6897,12 +6906,34 @@ mod profile_tests {
             done.send(result.unwrap_err()).unwrap();
         }).unwrap();
         rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (retire_tx, retire_rx) = std::sync::mpsc::channel::<()>();
+        let (reaped, finished_reaping) = std::sync::mpsc::channel();
+        native::retire_then(move || { let _ = retire_rx.recv_timeout(Duration::from_secs(3)); },
+            move || { let _ = reaped.send(()); });
+        assert!(native::retiring());
+        assert!(Live::start(&paths, &app.prefs, Duration::from_secs(1), "Preview", &ui.ctx)
+            .err().unwrap().contains("still stopping"));
+        assert!(!ui.draw(&mut app,vec![]).is_empty());
+        drop(retire_tx);
+        finished_reaping.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!native::retiring());
         app.prefs.port="fixture".into();
-        app.start(&ui.ctx);
+        app.saved_prefs = app.prefs.clone();
+        app.prefs.paused = true;
+        app.saved_prefs.paused = true;
+        app.toggle_presence(&ui.ctx);
+        assert!(app.prefs.paused && app.saved_prefs.paused);
         assert!(app.display_start.is_some() && app.live.is_none());
+        app.monitor_drain=Some(display_scan::Drain::finished(app.radar_port().into()));
+        app.autosave.settings=true;
+        app.poll_monitor_drain(&ui.ctx);
+        assert!(app.monitor_drain.is_some());
+        app.autosave.settings=false;
         app.prefs.port="changed".into();
         app.poll_checked_start(&ui.ctx);
         assert!(app.display_start.is_none() && app.live.is_none());
+        app.poll_monitor_drain(&ui.ctx);
+        assert!(app.monitor_drain.is_none() && app.prefs.paused);
         for page in [Page::Settings,Page::Live,Page::Devices]{
             app.page=page;
             assert!(!ui.draw(&mut app,vec![]).is_empty());

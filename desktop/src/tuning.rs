@@ -374,7 +374,9 @@ impl Tuning {
     }
 
     pub fn stop(&mut self) {
-        self.live = None;
+        if let Some(preview) = self.live.take() {
+            native::retire(move || drop(preview));
+        }
         if self.validation.active() { self.validation.cancel(); }
         self.setup.cancel();
         self.frame = None;
@@ -426,7 +428,10 @@ impl Tuning {
         } else {
             Live::start(&scratch, &prefs, stale, "Legacy preview only", ctx)?
         };
-        live.view(true)?;
+        if let Err(error) = live.view(true) {
+            native::retire(move || drop((live, folder)));
+            return Err(error);
+        }
         self.verified_preview = source.cloned();
         self.live = Some((live, folder, draft));
         self.preview_link = Some(Link::Waiting);

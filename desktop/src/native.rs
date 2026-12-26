@@ -954,6 +954,9 @@ impl Live {
 
     fn start_internal(paths: &Paths, prefs: &Preferences, stale: Duration, display_policy: &'static str,
                       ctx: &egui::Context, capture_identity: Option<(&str, &str)>) -> Result<Self, String> {
+        if retiring() {
+            return Err("Monitoring is still stopping. Wait for the previous connection to close.".into());
+        }
         if SIMULATION.load(Ordering::Acquire) {
             return Err("Simulation cannot start a live agent.".into());
         }
@@ -1006,8 +1009,7 @@ impl Live {
                 repaint.request_repaint();
             });
         if let Err(error) = reader {
-            let _ = child.kill();
-            let _ = child.wait();
+            retire(move || finish_child(&mut child));
             return Err(error.to_string());
         }
         let mut live = Self {
@@ -1020,7 +1022,10 @@ impl Live {
             display_policy,
         };
         if capture_identity.is_none() {
-            live.configure_alerts(alerts, ctx)?;
+            if let Err(error) = live.configure_alerts(alerts, ctx) {
+                retire(move || drop(live));
+                return Err(error);
+            }
         }
         Ok(live)
     }
@@ -1079,20 +1084,46 @@ impl Live {
     }
 }
 
-impl Drop for Live {
-    fn drop(&mut self) {
-        drop(self.alerts.take());
-        drop(self.child.stdin.take());
-        let deadline = Instant::now() + Duration::from_millis(600);
+static RETIRING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static STALLED: AtomicBool = AtomicBool::new(false);
+
+pub fn retiring() -> bool {
+    RETIRING.load(Ordering::Acquire) != 0 || STALLED.load(Ordering::Acquire)
+}
+
+pub fn retire(work: impl FnOnce() + Send + 'static) {
+    retire_then(work, || {});
+}
+
+pub fn retire_then(work: impl FnOnce() + Send + 'static, done: impl FnOnce() + Send + 'static) {
+    RETIRING.fetch_add(1, Ordering::AcqRel);
+    thread::spawn(move || {
+        work();
+        RETIRING.fetch_sub(1, Ordering::Release);
+        done();
+    });
+}
+
+fn finish_child(child: &mut Child) {
+    drop(child.stdin.take());
+    for (terminate, wait) in [(false, 600), (true, 400)] {
+        if terminate { let _ = child.kill(); }
+        let deadline = Instant::now() + Duration::from_millis(wait);
         while Instant::now() < deadline {
-            match self.child.try_wait() {
+            match child.try_wait() {
                 Ok(Some(_)) => return,
                 Ok(None) => thread::sleep(Duration::from_millis(15)),
                 Err(_) => break,
             }
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    }
+    STALLED.store(true, Ordering::Release);
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        drop(self.alerts.take());
+        finish_child(&mut self.child);
     }
 }
 

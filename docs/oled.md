@@ -44,7 +44,7 @@ Screen IDs and app names stay in the local profile’s `oled.json`. A temporary 
 
 ## Upgrade or roll back
 
-Before upgrading, quit PresSense and back up the whole profile, including `oled.json`. Existing Pause for and Only for rules load in the new version. Older builds cannot read all new rules. Before writing incompatible rules over an existing alpha.16 file, PresSense keeps a verified copy as `oled.before-alpha17.json` beside it. Keep your full backup too. To go back, quit, keep a separate copy of your newer profile and restore the original app and its matching profile backup together. Resolve pending brightness restoration first.
+Before upgrading, quit PresSense and back up the whole profile, including `oled.json`. Existing Pause for and Only for rules load in the new version. Older builds cannot read all new rules. Before the first OLED edit to an existing alpha.16 file, PresSense keeps a verified copy as `oled.before-alpha17.json` beside it. Keep your full backup too. To go back, quit, keep a separate copy of your newer profile and restore the original app and its matching profile backup together. Resolve pending brightness restoration first.
 
 ## Configure from PowerShell or MCP
 

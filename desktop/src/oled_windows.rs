@@ -350,6 +350,8 @@ impl Applied {
 
 #[derive(Clone)]
 struct Permit {
+    policy: Option<Arc<Settings>>,
+    hits: u32,
     stopped: Arc<std::sync::atomic::AtomicBool>,
     screen: Screen,
     route: Route,
@@ -365,7 +367,19 @@ impl Permit {
                 .matches(&self.screen, v.tick != self.tick)
         }) && !self.stopped.load(std::sync::atomic::Ordering::Acquire)
     }
+    fn matches_policy(&self, front: Option<&str>, running: Option<&BTreeSet<String>>) -> bool {
+        self.policy.as_ref().is_none_or(|p| {
+            p.matches(front, running).is_ok_and(|bits| bits == self.hits ||
+                p.effective(bits).screens.iter().any(|s| s == &self.screen))
+        })
+    }
     fn fresh(&self) -> bool {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) { return false; }
+        if let Some(policy) = &self.policy {
+            let running = policy.apps.iter().any(|r| !r.foreground).then(apps).flatten();
+            let front = policy.apps.iter().any(|r| r.foreground).then(foreground).flatten();
+            if !self.matches_policy(front.as_deref(), running.as_ref()) { return false; }
+        }
         self.valid(sample(self.screen.focus))
     }
 }
@@ -382,6 +396,12 @@ struct Engine {
     claim: Option<Arc<Claim>>,
 }
 impl Engine {
+    fn invalidate(&mut self, id: &str) {
+        self.routes.remove(id);
+        self.idle.last.remove(id);
+        self.applied.remove(id);
+        self.recovery.restore(self.claim.as_ref(), id);
+    }
     fn replace_routes(&mut self, routes: BTreeMap<String, Route>) {
         if routes != self.routes {
             for (id, old) in &self.routes {
@@ -478,6 +498,7 @@ impl Engine {
             }
             *cache = Some((hits, next));
         }
+        let baseline = settings;
         let settings = &cache.as_ref().unwrap().1;
         let need = settings.screens.iter().any(|s| s.enabled && s.focus);
         let Some(input) = sample(need) else {
@@ -543,25 +564,38 @@ impl Engine {
                 return;
             }
             let s = &settings.screens[i];
+            let retry = self.applied.get(&s.id).is_some_and(|a| a.retry_due(now));
+            if self.applied.get(&s.id).is_some_and(|a| !retry && (a.cover.is_none() || now < a.next_raise)) {
+                continue;
+            }
+            let r = &self.routes[&s.id];
+            if route(&s.id).as_ref() != Some(r) {
+                self.invalidate(&s.id);
+                state.unavailable += 1;
+                continue;
+            }
+            let permit = Permit {
+                policy: (follow && !baseline.apps.is_empty()).then(|| Arc::new(baseline.clone())),
+                hits,
+                stopped: self.stopped.clone(),
+                screen: s.clone(),
+                route: *r,
+                tick: input.tick,
+            };
             let retry = if let Some(applied) = self.applied.get_mut(&s.id) {
-                if !applied.retry_due(now) {
-                    applied.maintain(now, |window| unsafe { ps_oled_raise(window) });
+                if !retry {
+                    if permit.fresh() {
+                        applied.maintain(now, |window| unsafe { ps_oled_raise(window) });
+                    } else {
+                        self.applied.remove(&s.id);
+                        self.idle.last.insert(s.id.clone(), now);
+                        self.recovery.restore(self.claim.as_ref(), &s.id);
+                    }
                     continue;
                 }
                 Some(applied.fallback)
             } else {
                 None
-            };
-            let r = &self.routes[&s.id];
-            if route(&s.id).as_ref() != Some(r) {
-                self.clear();
-                break;
-            }
-            let permit = Permit {
-                stopped: self.stopped.clone(),
-                screen: s.clone(),
-                route: *r,
-                tick: input.tick,
             };
             let fallback = retry.unwrap_or_else(|| {
                 s.brightness.is_some_and(|percent| {
@@ -779,10 +813,7 @@ impl Controller {
         s.validate()?;
         Ok(s)
     }
-    fn preserve_legacy(paths: &Paths, next: &Settings) -> Result<(), String> {
-        if next.apps.is_empty() && next.mode == Mode::Follow {
-            return Ok(());
-        }
+    fn preserve_legacy(paths: &Paths) -> Result<(), String> {
         let Some(old) = native::read(&paths.root.join("oled.json"), 65536)? else {
             return Ok(());
         };
@@ -846,7 +877,7 @@ impl Controller {
         if bytes.len() > 65536 {
             return Err("Too many display or app rules.".into());
         }
-        Self::preserve_legacy(paths, &next)?;
+        Self::preserve_legacy(paths)?;
         native::save_file(&paths.root.join("oled.json"), &bytes)?;
         drop(guard);
         self.settings = next;
@@ -938,6 +969,14 @@ mod tests {
         std::fs::rename(&backup, tmp.path().join("earlier")).unwrap();
         app.update(&paths, &ctx, next.clone()).unwrap();
         assert_eq!(Controller::load(&paths).unwrap(), next);
+        next.apps.clear();
+        next.screens.push(Screen::new("A".into()));
+        for mode in [Mode::ForceOn, Mode::Follow, Mode::ForceOn] {
+            next.mode = mode;
+            next.screens[0].seconds += 1;
+            app.update(&paths, &ctx, next.clone()).unwrap();
+            assert_eq!(Controller::load(&paths).unwrap(), next);
+        }
         assert_eq!(std::fs::read(&backup).unwrap(), old);
     }
     #[test]
@@ -1034,6 +1073,11 @@ mod tests {
                 next_raise: 2500,
             },
         );
+        engine.invalidate("A");
+        assert!(engine.applied["B"].cover.is_some());
+        assert_eq!(engine.idle.last["B"], 300);
+        engine.routes.insert("A".into(), Route::default());
+        engine.idle.last.insert("A".into(), 0);
         engine.replace_routes(BTreeMap::from([("B".into(), Route::default())]));
         assert_eq!(engine.idle.last, BTreeMap::from([("B".into(), 300)]));
         assert!(engine.applied["B"].cover.is_some());
@@ -1041,6 +1085,8 @@ mod tests {
     #[test]
     fn pending_cover_rechecks_cancellation_and_selected_activity() {
         let mut p = Permit {
+            policy: None,
+            hits: 0,
             stopped: Default::default(),
             screen: Screen::new("A".into()),
             route: Route {
@@ -1062,6 +1108,11 @@ mod tests {
             })
         };
         assert!(p.valid(elsewhere()));
+        let policy: Settings = serde_json::from_str(r#"{"enabled":true,"apps":[{"exe":"video.exe","foreground":true,"pause":true}]}"#).unwrap();
+        p.policy = Some(Arc::new(policy));
+        assert!(p.matches_policy(Some("music.exe"), None));
+        assert!(!p.matches_policy(Some("video.exe"), None));
+        assert!(!p.matches_policy(None, None));
         assert!(!p.valid(None));
         assert!(!p.valid(Some(Sample::default())));
         p.screen.input = true;
