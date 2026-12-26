@@ -12,6 +12,8 @@ A USB radar senses movement and stillness at your desk. PresSense processes the 
 
 The native Rust desktop opens when you need controls. A separate local helper owns the radar connection and display actions. A camera is optional.
 
+You can also [protect an idle OLED screen on Windows](docs/oled.md) without radar or [switch between saved monitor inputs](docs/monitor-inputs.md) on Windows and macOS.
+
 ![Illustration of the display staying awake during presence, sleeping after confirmed absence and waking on return](docs/media/presence-loop.svg)
 
 ## Quick start
@@ -51,9 +53,12 @@ Optional local camera checks run on Windows 11 x64, macOS, and KDE Plasma Waylan
 | --- | --- |
 | A less distracting empty desk | Request display sleep after confirmed absence and request wake on qualifying presence. New profiles start with animations off. |
 | Different behavior on each screen | Assign displays to groups and override the optional transitions per display. If an active output is unselected, the OS keeps control of display power. |
+| Keep an idle screen dark while you work on another | Set a timer for each screen and pause [Windows OLED protection](docs/oled.md) for specific apps. Choose software Blackout for an eligible screen or dim a verified SDR display. |
 | A calmer animation | Preview a short SDR transition and adjust intensity, motion and effect-local black point. The overlay clears before the sleep request. |
 | Normal OS behavior when you leave | Optionally keep the display or system awake during presence. Optionally lock Windows or macOS after confirmed absence and a grace period. macOS requires Accessibility permission for the native agent. |
 | Switch your monitor between computers | Save labeled targets under **Monitors**, then use the tray/menu bar or your own shortcuts. [Windows DDC/CI and macOS BetterDisplay setup](docs/monitor-inputs.md) |
+| A warning before the screen changes | Choose [notifications](#notifications) and preview a countdown without changing display power. |
+| Check your setup from a terminal | Run diagnostics with the [PresSense CLI](docs/cli.md) or connect a client to the local MCP server, which defaults to read-only access. |
 | A dashboard you can put away | Keep sensor automation running in the Windows tray or macOS menu bar. Live readings stream into the app only while the Overview is visible and focused. |
 
 ## Notifications
@@ -69,7 +74,7 @@ Choose [what to hear about and how to see it](docs/presence-actions.md#notificat
 | Linux x64 | Live radar, PowerDevil idle inhibition, and optional V4L2 USB camera checks on KDE Plasma Wayland. Replay and preset preview elsewhere. | KWin DPMS requires explicit opt-in. Tray, global shortcuts and monitor input switching are unavailable. |
 | ESP32-S3 Super Mini or ESP32-C3 Super Mini + Hi-Link LD2410C | Separate USB firmware archives with target manifests and guarded ROM identification. S3 comes first in setup. | 4 MiB physical SPI flash and native USB Serial/JTAG. See the [board and enclosure matrix](docs/compatibility.md#choose-your-board). |
 
-PresSense requires all active displays to be selected for direct display power. Partial selections and unverified USB routes leave display timing to OS idle. The host must stay awake to read radar data. Dell’s OLED care and the OS sign-in screen remain under their own controls. Physical display sleep, USB and KVM behavior still require bench validation. On Windows, [protect an idle screen from Settings, CLI or MCP](docs/oled.md) while you work on another. See [display controls](docs/display-controls.md), [presence actions](docs/presence-actions.md) and the [KVM setup](docs/host-handoff.md).
+PresSense requires all active displays to be selected for direct display power. Partial selections and unverified USB routes leave display timing to OS idle. The host must stay awake to read radar data. Dell’s OLED care and the OS sign-in screen remain under their own controls. Physical display sleep, USB and KVM behavior still require bench validation. See [display controls](docs/display-controls.md), [presence actions](docs/presence-actions.md) and the [KVM setup](docs/host-handoff.md).
 
 Linux setup, runtime dependencies and camera scope are documented in the [Plasma Wayland guide](docs/linux-plasma.md).
 
@@ -77,7 +82,6 @@ Linux setup, runtime dependencies and camera scope are documented in the [Plasma
 
 Radar processing stays local. Live telemetry is local. Guided captures and verification use bounded local data. Keep optional exports private. **Pause monitoring** suspends automation and can leave a sleeping screen dark. Use ordinary keyboard or mouse input to wake it and sign in if prompted. Each host uses an independent local profile. The [hardware guide](docs/hardware.md) covers radar Bluetooth commissioning and KVM handoff.
 
-- [Command line and local MCP](docs/cli.md)
 - [Desktop workspace and guided tuning](docs/desktop-tuning.md) · [Developer handbook](docs/developer.md)
 - [Start here and troubleshoot](docs/START-HERE.md) · [Desktop controls](docs/desktop.md) · [Multiple displays](docs/display-groups.md)
 - [Build from source and verify](docs/getting-started.md#build-and-test-the-desktop) · [Architecture](docs/architecture.md) · [Validation and hardware checklist](docs/validation.md)
