@@ -209,6 +209,17 @@ pub fn envelope(name: &str, result: Answer) -> Value {
     data
 }
 
+#[test]
+fn incompatible_owner_request_is_rejected() {
+    let mut request = Request::new(Command::Status);
+    assert_eq!(request.validate(), Ok(()));
+    request.build.push('x');
+    assert_eq!(request.validate(), Err(Fault::Mismatch));
+    let mut request = Request::new(Command::Status);
+    request.version.push('x');
+    assert_eq!(request.validate(), Err(Fault::Mismatch));
+}
+
 #[cfg(windows)]
 pub mod pipe {
     use super::*;

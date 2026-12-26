@@ -29,7 +29,7 @@ Pause retains the port. Resume can allow configured actions again. Both commands
 
 ### Local trust boundary
 
-The Windows endpoint accepts only local pipe connections under the same regular Windows account, session and package directory. Both sides check the peer executable path. A request must match the desktop version and build. The owner checks the active console before dispatch. A timed request expires if the client fails to acknowledge it. Use a trusted installation folder where other users cannot replace the executables. This protects against accidental cross-installation use. A process already controlling your account or replacing your software is outside this protection.
+The Windows endpoint accepts only local pipe connections under the same regular Windows account, session and package directory. Both sides check the Windows-resolved package folder and exact sibling filenames. Capitalization differences in a normal Windows folder are fine. Keep both executables together. Renamed files, links to individual executables and paths Windows cannot resolve are refused. A request must match the desktop version and build. The owner checks the active console before dispatch. A timed request expires if the client fails to acknowledge it. Use a trusted installation folder where other users cannot replace the executables. This protects against accidental cross-installation use. A process already controlling your account or replacing your software is outside this protection.
 
 Replay and validation check the packaged helper digest. These checks run off the window thread. The console checks firmware files directly. If the client leaves or time runs out, PresSense cancels the read and discards late results.
 

@@ -633,7 +633,9 @@ int monitors() {
     for (const auto& output : outputs) {
         std::wcout << output.label << L"  " << output.source
                    << (output.known_sdr ? L"  SDR  " : advanced_blackout(output, outputs)
-                       ? L"  Advanced color (blackout only)  " : L"  advanced color or unknown  ")
+                       ? L"  Advanced color (blackout only)  "
+                       : output.color_known && output.available && outputs.size() == 1
+                           ? L"  Advanced color (needs extended layout)  " : L"  advanced color or unknown  ")
                    << (output.cloned ? L"cloned  " : L"") << output.path << L'\n';
     }
     return 0;

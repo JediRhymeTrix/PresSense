@@ -768,12 +768,17 @@ impl Controller {
                 .map(|(label, _)| label.clone())
                 .unwrap_or_else(|| format!("Saved screen {} · refresh to check", i + 1));
             let advanced = label.ends_with(crate::oled::ADVANCED_BLACKOUT);
+            let sdr = label.ends_with("  SDR") || label.ends_with(" · simulated");
             ui.push_id(("oled",i),|ui|{
                 ui.separator();
                 ui.horizontal_wrapped(|ui|{
                     ui.checkbox(&mut s.enabled,label);
                     if ui.small_button("Remove").clicked(){remove=Some(i)}
                 });
+                if !sdr && !advanced {
+                    ui.label("Protection unavailable. Check the extended display layout and refresh screens. Your choices are saved.");
+                    return;
+                }
                 ui.add_enabled_ui(s.enabled,|ui|{
                     ui.horizontal_wrapped(|ui|{
                         ui.label("After");

@@ -6752,7 +6752,24 @@ mod profile_tests {
         ui.click(&mut app,"Add Desk display · simulated");
         ui.click(&mut app,"Protect idle screens");
         assert!(app.oled.settings.enabled && app.oled.settings.screens.len()==1);
-        assert!(paths.root.join("oled.json").exists());
+        let file=paths.root.join("oled.json");
+        let stored=std::fs::read(&file).unwrap();
+        let id=app.oled.settings.screens[0].id.clone();
+        ui.size=egui::vec2(650.,1600.);
+        for (label,brightness) in [
+            ("Display 1  SDR",true),
+            ("Display 1  Advanced color (blackout only)",false),
+            ("Display 1  Advanced color (needs extended layout)",false),
+            ("Display 1  advanced color or unknown",false),
+            ("Display 1  SDR",true),
+        ] {
+            app.install_displays(vec![(label.into(),id.clone())]);
+            let labels=ui.draw(&mut app,vec![]);
+            for control in ["Dim","Also lower monitor brightness to minimum (DDC/CI)"] {
+                assert_eq!(labels.iter().any(|(text,_)| text==control),brightness,"{label} {control}");
+            }
+            assert_eq!(std::fs::read(&file).unwrap(),stored);
+        }
         assert!(!paths.prefs.exists() && !paths.profile.exists());
     }
 

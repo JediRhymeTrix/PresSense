@@ -113,7 +113,8 @@ def paired(exe, fixture, oled=False):
     # A Rust test executable is the only permitted server. Never use the installed directory.
     assert sys.platform == "win32" and fixture.name.startswith("pressense_desktop-")
     with tempfile.TemporaryDirectory() as path:
-        root = Path(path)
+        root = Path(path) / "Package"
+        root.mkdir()
         server = root / "pressense-desktop.exe"
         client = root / "pressensectl.exe"
         shutil.copyfile(fixture, server)
@@ -123,7 +124,16 @@ def paired(exe, fixture, oled=False):
         env = dict(os.environ, PRESSENSE_TEST_CONTROL="1")
         if oled == "full":
             env["PRESSENSE_TEST_OLED_FULL"] = "1"
-        proc = subprocess.Popen([server, "--exact", "app::desktop_control::paired_transport_fixture",
+        # Windows may pass a different path spelling to an app launcher.
+        # Keep the CLI at the original path, and exercise both directions of peer checking.
+        launch = server
+        if oled == "full":
+            alternate = root.with_name("package") / server.name
+            if alternate.exists() and alternate.samefile(server):
+                launch = alternate
+            else:
+                print("Skipped mixed-case pairing on a case-sensitive temporary directory.")
+        proc = subprocess.Popen([launch, "--exact", "app::desktop_control::paired_transport_fixture",
                                  "--nocapture"], cwd=root, env=env)
         try:
             for _ in range(100):
@@ -137,6 +147,23 @@ def paired(exe, fixture, oled=False):
                                      "processes use the same standard-user session, the build IDs "
                                      "match and the sandbox permits local named pipes.")
             assert invoke(client, "monitor", "status")["monitor"] == "running"
+            if oled == "full":
+                other = root.parent / "Other"
+                other.mkdir()
+                for foreign in (other / client.name, root / "renamed.exe"):
+                    shutil.copyfile(client, foreign)
+                    assert invoke(foreign, "status", code=4)["code"] == "unavailable"
+                alias = other / "Link" / client.name
+                alias.parent.mkdir()
+                try:
+                    alias.symlink_to(client)
+                except OSError as exc:
+                    print("Skipped executable reparse test. Link unavailable", exc.winerror)
+                else:
+                    assert invoke(alias, "status", code=4)["code"] == "unavailable"
+                if str(launch) != str(server):
+                    print("Mixed-case package paired.")
+                print("Adjacent installation and renamed client rejected.")
             choices = invoke(client, "oled", "options")
             assert not choices["live_verified"] and choices["screens"] == [] and len(choices["rules"]) == (32 if oled == "full" else 0)
             assert "private" not in json.dumps(choices)
