@@ -6908,20 +6908,30 @@ mod profile_tests {
         assert!(native::save_profile(&paths, DEFAULT_PROFILE).is_err());
     }
     #[test]
-    fn invalid_shortcut_autosave_preserves_active_and_saved_preferences() {
+    fn invalid_autosave_preserves_active_and_saved_preferences() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new("unused".into(), dir.path().into(), true);
         let ctx = egui::Context::default();
-        let legacy = br#"{"tray":false,"start_monitoring":true}"#;
+        let legacy: &[u8] = if platform::SUPPORTED {
+            br#"{"tray":false,"start_monitoring":true}"#
+        } else {
+            br#"{"tray":false,"start_monitoring":true,"shortcuts":{"pause":"Ctrl+Alt+K"}}"#
+        };
         std::fs::write(&paths.prefs, legacy).unwrap();
         let mut app = Desktop::new(&ctx, paths.clone(), PathBuf::new(), false, false);
         app.input_demo = true;
         let previous = app.saved_prefs.clone();
         let active = app.active_keys.clone();
-        app.shortcut_draft.insert("pause".into(), "not a shortcut".into());
+        if platform::SUPPORTED {
+            app.shortcut_draft.insert("pause".into(), "not a shortcut".into());
+        } else {
+            // No shortcut editor here. Reject an oversized preference with inherited bindings intact.
+            app.prefs.port = "x".repeat(4097);
+        }
         app.autosave.settings = true;
         app.flush_edits(&ctx);
-        assert!(!app.autosave.error.is_empty());
+        let reason = if platform::SUPPORTED { "Pause / resume" } else { "profile size limit" };
+        assert!(app.autosave.error.contains(reason), "{}", app.autosave.error);
         assert!(app.saved_prefs == previous);
         assert_eq!(app.active_keys, active);
         assert_eq!(std::fs::read(&paths.prefs).unwrap(), legacy);
