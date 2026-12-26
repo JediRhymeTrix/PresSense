@@ -1,12 +1,9 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 use crate::{firmware::Board, native};
 
@@ -14,60 +11,11 @@ const PYTHON: &str = "cpython-3.12.16";
 const WHEELS: &[u8] = include_bytes!("../resources/setup-wheels.txt");
 const ESPTOOL: &[u8] = include_bytes!("../resources/setup-esptool.txt");
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Index {
-    version: String,
-    files: BTreeMap<String, String>,
-}
-
-pub struct Assets {
-    root: PathBuf,
-    index: Index,
-}
-
+pub use crate::bundle::{Assets,sha};
 impl Assets {
-    pub fn open(executable: &Path) -> Result<Self, String> {
-        let base = if cfg!(target_os = "macos") &&
-            executable.ancestors().nth(3).is_some_and(|path| path.ends_with("PresSense.app"))
-        {
-            executable.ancestors().nth(4)
-        } else {
-            executable.parent()
-        };
-        let root = base.ok_or("Could not locate the portable setup bundle.")?.join("setup");
-        let expected = option_env!("PRESSENSE_SETUP_INDEX")
-            .ok_or("This development build has no packaged setup resources. Use a complete PresSense release archive.")?;
-        let raw = native::read(&root.join("files.json"), 8192)
-            .map_err(|_| "The setup integrity index could not be read.")?
-            .ok_or("The setup folder is missing. Extract the complete portable archive.")?;
-        if sha(&raw) != expected {
-            return Err("The setup integrity index failed verification. Replace the archive from the private release.".into());
-        }
-        let index: Index = serde_json::from_slice(&raw).map_err(|_| "Invalid setup index.")?;
-        if index.version != env!("CARGO_PKG_VERSION") {
-            return Err("The packaged firmware and desktop versions are different.".into());
-        }
-        Ok(Self { root, index })
-    }
-
-    fn checked(&self, name: &str, limit: u64) -> Result<Vec<u8>, String> {
-        let path = self.root.join(name);
-        let expected = self.index.files.get(name).ok_or("Setup resource is missing in the index.")?;
-        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() <= limit) {
-            return Err("A setup resource is missing, linked or too large. Extract a fresh private archive.".into());
-        }
-        let data = native::read(&path, limit).ok().flatten().ok_or("Could not read a setup resource.")?;
-        if sha(&data) != *expected {
-            return Err("A setup resource failed its SHA-256 check. Extract a fresh private archive.".into());
-        }
-        Ok(data)
-    }
-
     pub fn stage_firmware(&self, board: Board) -> Result<tempfile::TempDir, String> {
         let stage = tempfile::tempdir().map_err(|_| "Could not stage private firmware files.")?;
-        for (name, cap) in [("firmware.json", 8192), ("bootloader/bootloader.bin", 32768),
-            ("partition_table/partition-table.bin", 4096), ("pressense_bridge.bin", 1024 * 1024)]
+        for (name, cap) in crate::bundle::PAYLOADS
         {
             let data = self.checked(&format!("{}/{name}", board.target()), cap)?;
             let path = stage.path().join(name);
@@ -140,10 +88,6 @@ pub fn reset(root: &Path) -> Result<(), String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err("Setup tools could not be reset. Close other PresSense instances and retry.".into()),
     }
-}
-
-pub fn sha(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }
 
 fn python_in(venv: &Path) -> PathBuf {

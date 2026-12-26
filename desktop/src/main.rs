@@ -1,8 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-#[cfg(windows)]
 #[allow(dead_code)]
 mod control;
+mod profile_fields;
 #[cfg(windows)]
 mod owner;
 mod effects;
@@ -14,6 +14,7 @@ mod inputs;
 mod native;
 mod platform;
 mod shortcuts;
+mod bundle;
 mod setup_runtime;
 mod wizard;
 mod telemetry;

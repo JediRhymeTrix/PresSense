@@ -96,6 +96,7 @@ jobs:
           if ($IsWindows) {
             $helper = (Get-FileHash "build/Release/pressense.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
             "PRESSENSE_HELPER_SHA256=$helper" >> $env:GITHUB_ENV
+            "PRESSENSE_TEST_AGENT=$((Resolve-Path 'build/Release/pressense.exe').Path)" >> $env:GITHUB_ENV
           }
       - name: Test Rust desktop
         env:

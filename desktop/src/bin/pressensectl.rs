@@ -1,3 +1,5 @@
+#[path = "../bundle.rs"]
+mod bundle;
 #[path = "../control.rs"]
 #[allow(dead_code)]
 mod control;
@@ -5,6 +7,9 @@ mod control;
 mod effects;
 #[path = "../mcp.rs"]
 mod mcp;
+#[path = "../profile_fields.rs"]
+#[allow(dead_code)]
+mod profile_fields;
 use control::*;
 use serde_json::{json, Value};
 use std::{
@@ -13,7 +18,42 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn saved(cmd: Command) -> bool {
+    cfg!(unix)
+        && matches!(
+            cmd,
+            Command::Config | Command::Saver | Command::Camera | Command::Lock
+        )
+}
+
+fn saved_summary(root: &std::path::Path, cmd: Command) -> Answer {
+    use std::io::Read;
+    let path = root.join("presence.conf");
+    if !root.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || !path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= 8192)
+    {
+        return Err(Fault::Unavailable);
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .map_err(|_| Fault::Unavailable)?
+        .take(8193)
+        .read_to_string(&mut text)
+        .map_err(|_| Fault::Invalid)?;
+    if text.len() > 8192 {
+        return Err(Fault::Invalid);
+    }
+    let mut data = profile_fields::summary(&text, cmd)?;
+    data["source"] = json!("saved_default_profile");
+    Ok(data)
+}
+
 fn available(command: Command) -> bool {
+    if saved(command) {
+        return true;
+    }
     match command.kind() {
         Kind::Local => true,
         Kind::Review => false,
@@ -26,8 +66,11 @@ fn capabilities() -> Value {
         .map(|&cmd| {
             let (risk, requires) = match cmd.kind() {
                 Kind::Local => ("read", "local"),
+                Kind::Read if saved(cmd) => ("read", "saved_default_profile"),
                 Kind::Read => ("read", "paired_windows_desktop"),
                 Kind::Control => ("control", "paired_windows_desktop"),
+                Kind::Proposal => ("request_review", "paired_windows_desktop_confirmation"),
+                Kind::PlanOnly => ("read", "paired_windows_desktop"),
                 Kind::Review => ("attended", "desktop_ui"),
             };
             json!({
@@ -45,6 +88,11 @@ fn execute(req: Request) -> Answer {
         return Err(Fault::Unsupported);
     }
     match cmd {
+        _ if saved(cmd) => {
+            let dirs =
+                directories::ProjectDirs::from("", "", "PresSense").ok_or(Fault::Unavailable)?;
+            saved_summary(dirs.config_dir(), cmd)
+        }
         Command::Version => Ok(json!({"version":VERSION,"build":BUILD,"protocol":1})),
         Command::Capabilities => Ok(capabilities()),
         Command::Doctor => {
@@ -58,6 +106,22 @@ fn execute(req: Request) -> Answer {
                 json!({"desktop_present":present("pressense-desktop"),"helper_present":present("pressense"),"devices_probed":false}),
             )
         }
+        Command::Firmware | Command::Verify => {
+            let exe = std::env::current_exe().map_err(|_| Fault::Internal)?;
+            let assets = bundle::Assets::open(&exe).map_err(|_| Fault::Mismatch)?;
+            if cmd == Command::Firmware {
+                return Ok(json!({"index_verified":true,"board_probed":false}));
+            }
+            let targets = ["esp32s3", "esp32c3"];
+            for target in targets {
+                for (name, limit) in bundle::PAYLOADS {
+                    assets
+                        .checked(&format!("{target}/{name}"), limit)
+                        .map_err(|_| Fault::Mismatch)?;
+                }
+            }
+            Ok(json!({"payloads_verified":targets,"board_probed":false}))
+        }
         Command::Effects => Ok(json!({"effects":effects::OPTIONS})),
         Command::Tune => Ok(
             json!({"page":"Tune","steps":["Schedule posture changes before capture in a simulator or use a connected radar.","Keep Tune focused. Capture all four postures in the same preview session.","Fit a draft. Verify with a fresh sequence, ending seated after Return.","Review the verdict and wake requirements before applying."]}),
@@ -70,13 +134,15 @@ fn remote(req: Request) -> Answer {
     let pipe = pipe::Pipe::open(false)?;
     pipe.send(&req)?;
     let reply = pipe.read::<Answer>(4000).map_err(|e| {
-        if req.command.kind() == Kind::Control {
+        if matches!(req.command.kind(), Kind::Control | Kind::Proposal) {
             Fault::Unknown
         } else {
             e
         }
     })?;
-    let _ = pipe.send(&true);
+    if pipe.send(&true).is_err() && req.command == Command::Acquire && reply.is_ok() {
+        return Err(Fault::Unknown);
+    }
     reply
 }
 #[cfg(not(windows))]
@@ -86,8 +152,15 @@ fn remote(_: Request) -> Answer {
 
 fn usage() {
     println!("pressensectl COMMAND [--json]\npressensectl monitor watch --format ndjson [--count 1..60]\npressensectl display awake acquire --seconds 1..900\npressensectl display awake release --lease ID\npressensectl mcp serve --stdio [--policy read-only]");
+    #[cfg(windows)]
+    println!("config diff|plan|apply --absence-ms 1000..3600000\nalert plan|apply --lead-seconds 1..3600\ninput plan|scan|switch|cycle --slot 1..6\nreview status --request ID\nRequests marked [review] require explicit desktop confirmation.");
     for &cmd in Command::ALL.iter().filter(|&&cmd| available(cmd)) {
-        println!("  {:26} {}", cmd.name(), cmd.description())
+        let review = if cmd.kind() == Kind::Proposal {
+            "[review] "
+        } else {
+            ""
+        };
+        println!("  {:26} {review}{}", cmd.name(), cmd.description())
     }
 }
 fn parse(args: &[String]) -> Result<Request, Fault> {
@@ -107,6 +180,18 @@ fn parse(args: &[String]) -> Result<Request, Fault> {
         [key, value] if key == "--seconds" => {
             req.seconds = Some(value.parse().map_err(|_| Fault::Invalid)?)
         }
+        [key, value] if key == "--absence-ms" => {
+            req.edit = Some(Edit::AbsenceMs(value.parse().map_err(|_| Fault::Invalid)?))
+        }
+        [key, value] if key == "--lead-seconds" => {
+            req.edit = Some(Edit::LeadSeconds(
+                value.parse().map_err(|_| Fault::Invalid)?,
+            ))
+        }
+        [key, value] if key == "--slot" => {
+            req.edit = Some(Edit::Slot(value.parse().map_err(|_| Fault::Invalid)?))
+        }
+        [key, value] if key == "--request" => req.edit = Some(Edit::ReviewId(value.clone())),
         [key, value] if key == "--lease" => req.lease = Some(value.clone()),
         _ => return Err(Fault::Invalid),
     }
@@ -206,4 +291,25 @@ fn main() -> ExitCode {
             (e as u8).into()
         }
     }
+}
+
+#[test]
+fn saved_view_does_not_create_a_profile_or_follow_missing_files() {
+    let root = tempfile::tempdir().unwrap();
+    assert_eq!(
+        saved_summary(root.path(), Command::Config),
+        Err(Fault::Unavailable)
+    );
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    let path = root.path().join("presence.conf");
+    std::fs::write(&path, "camera_device=user-private\n").unwrap();
+    assert_eq!(
+        saved_summary(root.path(), Command::Camera).unwrap()["configured"],
+        true
+    );
+    std::fs::write(&path, vec![b'x'; 8193]).unwrap();
+    assert_eq!(
+        saved_summary(root.path(), Command::Config),
+        Err(Fault::Unavailable)
+    );
 }

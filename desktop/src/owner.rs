@@ -259,3 +259,98 @@ mod tests {
         assert_eq!(*calls.borrow(), [true, false, true, false, true, false]);
     }
 }
+
+pub(crate) fn run_bounded(
+    command: &mut std::process::Command,
+    job: &Pending,
+) -> Result<std::process::Output, String> {
+    use std::{io::Read, process::Stdio, time::Duration};
+    const LIMIT: u64 = 1024 * 1024;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|_| "launch")?;
+    let stdout = child.stdout.take().ok_or("stdout")?;
+    let (send, recv) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes);
+        let _ = send.send(result);
+    });
+    loop {
+        if job.expired() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("timeout".into());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = recv
+                    .recv_timeout(job.until.saturating_duration_since(Instant::now()))
+                    .map_err(|_| "timeout")?
+                    .map_err(|_| "read")?;
+                if !status.success() || bytes.len() > LIMIT as usize {
+                    return Err("invalid output".into());
+                }
+                return Ok(std::process::Output {
+                    status,
+                    stdout: bytes,
+                    stderr: Vec::new(),
+                });
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("wait".into());
+            }
+        }
+    }
+}
+
+#[test]
+fn read_deadline_and_cancel_stop_a_pending_child() {
+    use std::sync::atomic::Ordering;
+    const WAIT: &str = "PRESSENSE_TEST_CONTROL_DELAY";
+    if std::env::var_os(WAIT).is_some() {
+        std::thread::sleep(Duration::from_secs(8));
+        return;
+    }
+    for cancel in [false, true] {
+        let (reply, _) = mpsc::sync_channel(1);
+        let (_, delivered) = mpsc::sync_channel(1);
+        let start = Instant::now();
+        let job = Pending {
+            request: Request::new(Command::Replay),
+            reply,
+            delivered,
+            cancelled: Default::default(),
+            until: start
+                + if cancel {
+                    Duration::from_secs(6)
+                } else {
+                    Duration::from_millis(100)
+                },
+        };
+        let flag = job.cancelled.clone();
+        let signal = std::thread::spawn(move || {
+            if cancel {
+                std::thread::sleep(Duration::from_millis(100));
+                flag.store(true, Ordering::Release)
+            }
+        });
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.env(WAIT, "1").args([
+            "--exact",
+            "owner::read_deadline_and_cancel_stop_a_pending_child",
+        ]);
+        assert_eq!(run_bounded(&mut cmd, &job).unwrap_err(), "timeout");
+        signal.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+}

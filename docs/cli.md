@@ -8,7 +8,9 @@ Open a terminal in the extracted folder. Keep the console, desktop and helper to
 | macOS | `./PresSense.app/Contents/MacOS/pressensectl capabilities --json` |
 | Linux | `./pressensectl capabilities --json` |
 
-Use `--help` for supported commands. On all three platforms, `version`, `doctor`, `capabilities`, `effect list` and `tune guide` work offline. Doctor checks for sibling files only. A capability describes platform support and prerequisites. It does not promise that a desktop or device is available.
+Use `--help` for supported commands. On all three platforms, `version`, `doctor`, `capabilities`, `effect list` and `tune guide` work offline. Use `firmware inspect` to check the local setup index or `firmware verify` to check both packaged board payloads. Neither command queries a board.
+
+On macOS and Linux, `config show`, `camera status`, `lock status` and `saver status` summarize the saved default user profile. These commands cannot see a custom portable folder or identify the active session. Missing profiles return unavailable. Review the reported source before interpreting a result. Doctor checks for sibling files only. A capability describes platform support and prerequisites. It does not promise that a desktop or device is available.
 
 ## Windows monitor controls
 
@@ -27,7 +29,7 @@ Pause retains the port. Resume can allow configured actions again. Both commands
 
 The Windows endpoint accepts only local pipe connections under the same regular Windows account, session and package directory. Both sides check the peer executable path. A request must match the desktop version and build. The owner checks the active console before dispatch. A timed request expires if the client fails to acknowledge it. Use a trusted installation folder where other users cannot replace the executables. This protects against accidental cross-installation use. A process already controlling your account or replacing your software is outside this protection.
 
-Replay and validation check the packaged helper digest. These checks and bundled firmware inspection run off the window thread. If the client leaves or time runs out, PresSense cancels the read and discards late results.
+Replay and validation check the packaged helper digest. These checks run off the window thread. The console checks firmware files directly. If the client leaves or time runs out, PresSense cancels the read and discards late results.
 
 ## Request display availability for a short task
 
@@ -53,9 +55,31 @@ Keep the returned ID private. Only one timed request can be active in this deskt
 - `config show`, `alert list`, `camera status`, `lock status`, `saver status` and `input list` summarize loaded preferences. No camera permission check, capture or input scan runs.
 - `display status`, `display group list`, `display plan` and `display wake plan` report configuration or cached counts. Confirm current coverage in Settings.
 - `config validate` checks loaded profile syntax. `radar replay` runs a built-in synthetic timeline through the matching helper. Neither accepts file arguments.
-- `firmware inspect` checks the setup index. `firmware verify` also checks both packaged board payloads. Neither queries the attached board.
 
-Use the desktop for editing, tuning and applying changes, live device tests, switching inputs, notification previews and [firmware setup](FIRMWARE-START-HERE.md). These operations have no unattended approval flag.
+
+## Request a change on Windows
+
+Commands marked **[review]** in help ask for a decision in the paired desktop. Open PresSense, resolve pending edits and finish setup or tuning first. Requests expire in 30 seconds. Switch to the window, check the exact change and select **Allow once** or **Decline**. A request ID lets you check the latest decision. It cannot grant permission.
+
+Stop monitoring before changing saved timings. For example, review the absence delay before setting it to 45 seconds.
+
+```powershell
+.\pressensectl.exe config plan --absence-ms 45000
+$change = .\pressensectl.exe config apply --absence-ms 45000 --json | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw $change.error.message }
+# Review in PresSense, then check the result.
+.\pressensectl.exe review status --request $change.result.request
+```
+
+- `config diff` and `config plan` take the same argument from 1,000 to 3,600,000 ms. The desktop validates the actual save.
+- `alert plan --lead-seconds 10` checks the enabled timers. `alert apply --lead-seconds 10` requests the same lead for all those timers, replacing individual delays. Choose 1 to 3,600 seconds. Instant events and disabled rules are unchanged. Use `alert preview` to request a five-second preview.
+- `radar list` and `display list` request discovery. Check the count in review status. `monitor start` requires a specific saved port. Starting allows saved actions to run. `monitor stop` releases the port.
+- `camera list` requests discovery. Choose a camera in Settings. Pause monitoring before `camera test`. The test opens that camera briefly and shows the result in PresSense.
+- Use `input list` to find saved slot numbers. `input plan --slot 1` checks local configuration only. To request a read-only scan with `input scan --slot 1`, select that slot and list monitors in Monitors first. `input switch --slot 1` and `input cycle --slot 1` request the same guarded operations as desktop controls. Use the cycle owner slot. Switching can make the desktop disappear.
+
+**Pending** means the request reached the desktop. Only one request can wait at a time. **Saved** confirms a settings transaction. **Listed** reports discovery. **Dispatched** means the desktop issued the action. Check the desktop for the actual device result. Declined, expired or blocked requests do not imply success. Only the most recent review is available. No request has an unattended approval flag.
+
+Use the desktop for guided tuning, group selection and [firmware setup](FIRMWARE-START-HERE.md).
 
 ## JSON and errors
 

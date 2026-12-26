@@ -7,7 +7,7 @@ use eframe::egui;
 use serde_json::json;
 use std::time::Instant;
 
-fn verified_helper(path: &std::path::Path) -> Result<std::fs::File, Fault> {
+pub(super) fn verified_helper(path: &std::path::Path) -> Result<std::fs::File, Fault> {
     use sha2::{Digest, Sha256};
     use std::os::windows::fs::OpenOptionsExt;
     let expected = option_env!("PRESSENSE_HELPER_SHA256").ok_or(Fault::Mismatch)?;
@@ -46,14 +46,10 @@ impl Desktop {
             Err(Fault::Timeout)
         } else if !owner::active() || self.input_demo || self.closing {
             Err(Fault::Denied)
-        } else if matches!(
-            job.request.command,
-            Command::Validate | Command::Replay | Command::Verify | Command::Firmware
-        ) {
+        } else if matches!(job.request.command, Command::Validate | Command::Replay) {
             ReadTask {
                 job,
                 agent: self.paths.agent.clone(),
-                executable: self.executable.clone(),
                 profile: self
                     .profile_source
                     .clone()
@@ -62,7 +58,11 @@ impl Desktop {
             .submit();
             return;
         } else {
-            self.command(job.request.command, ctx)
+            use crate::control::Kind;
+            match job.request.command.kind() {
+                Kind::Proposal | Kind::PlanOnly => self.propose(job.request, ctx),
+                _ => self.command(job.request.command, ctx),
+            }
         };
         let _ = job.reply.send(answer);
     }
@@ -92,13 +92,18 @@ impl Desktop {
                 .clone()
                 .unwrap_or_else(|| DEFAULT_PROFILE.to_owned()),
         );
-        let number = |k| profile.value(k).parse::<u64>().ok();
-        let enabled = |k| profile.value(k) == "true";
         let prefs = &self.saved_prefs;
-        let action = match profile.value("away_action") {
-            a @ ("sleep" | "system_screensaver" | "software_shade" | "os_idle") => a,
-            _ => "other",
-        };
+        if matches!(command, Config | Camera | Saver | Lock) {
+            let mut summary = crate::profile_fields::summary(&profile.0, command)?;
+            summary["source"] = json!("loaded_profile");
+            if command == Config {
+                summary["dirty"] = json!(self.settings_changed())
+            }
+            if command == Lock {
+                summary["grace_ms"] = json!(prefs.lock_grace_ms)
+            }
+            return Ok(summary);
+        }
         Ok(match command {
             Status | Monitor | Radar | Pause | Resume => {
                 json!({"monitor":match self.monitoring_menu(){
@@ -106,20 +111,18 @@ impl Desktop {
         },"source":"desktop_request","saved_pause":prefs.paused})
             }
             Desktop => json!({"connected":true,"portable":self.paths.portable}),
-            Config => {
-                json!({"absence_ms":number("absence_ms"),"return_ms":number("return_ms"),"stale_ms":number("stale_ms"),"hysteresis":number("hysteresis"),"away_action":action,"dirty":self.settings_changed()})
-            }
             Alert => json!({"rules":prefs.notifications.rules(),"match_theme":self.match_theme}),
-            Camera => {
-                json!({"enabled":enabled("camera_master"),"configured":!profile.value("camera_device").is_empty(),"before_sleep":enabled("camera_pre_sleep"),"before_wake":enabled("camera_pre_wake")})
-            }
-            Lock => json!({"auto_lock_ms":number("auto_lock_ms"),"grace_ms":prefs.lock_grace_ms}),
-            Saver => json!({"away_action":action}),
             Display | Group => {
                 json!({"scope":if !prefs.groups.is_empty(){"group"}else if !prefs.overlay.is_empty(){"single"}else{"default"},"last_list_count":self.displays_checked.then_some(self.display_choices.len()),"live_verified":false})
             }
             Input => {
-                json!({"configured":self.input_targets.iter().filter(|target|target.active()).count()})
+                let slots: Vec<_> = self
+                    .input_targets
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, target)| target.active().then_some(i + 1))
+                    .collect();
+                json!({"configured":slots.len(),"slots":slots})
             }
             Plan | Wake => {
                 json!({"configured_policy":profile.display_policy(prefs,true),"sleep_route_configured":profile.screen_sleep(prefs),"live_verified":false})
@@ -179,63 +182,9 @@ fn paired_transport_fixture() {
     assert!(!super::local_preferences(&app.paths.prefs).unwrap().paused);
 }
 
-fn run_bounded(
-    command: &mut std::process::Command,
-    job: &owner::Pending,
-) -> Result<std::process::Output, String> {
-    use std::{io::Read, process::Stdio, time::Duration};
-    const LIMIT: u64 = 1024 * 1024;
-    let mut child = command
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|_| "launch")?;
-    let stdout = child.stdout.take().ok_or("stdout")?;
-    let (send, recv) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = stdout
-            .take(LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes);
-        let _ = send.send(result);
-    });
-    loop {
-        if job.expired() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("timeout".into());
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let bytes = recv
-                    .recv_timeout(job.until.saturating_duration_since(Instant::now()))
-                    .map_err(|_| "timeout")?
-                    .map_err(|_| "read")?;
-                if !status.success() || bytes.len() > LIMIT as usize {
-                    return Err("invalid output".into());
-                }
-                return Ok(std::process::Output {
-                    status,
-                    stdout: bytes,
-                    stderr: Vec::new(),
-                });
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("wait".into());
-            }
-        }
-    }
-}
-
 struct ReadTask {
     job: owner::Pending,
     agent: std::path::PathBuf,
-    executable: std::path::PathBuf,
     profile: String,
 }
 impl ReadTask {
@@ -267,21 +216,16 @@ impl ReadTask {
         let Self {
             job,
             agent,
-            executable,
             profile,
         } = self;
         if job.expired() {
             return Err(Fault::Timeout);
         }
-        let _helper = if matches!(job.request.command, Validate | Replay) {
-            Some(verified_helper(agent)?)
-        } else {
-            None
-        };
+        let _helper = verified_helper(agent)?;
         if job.expired() {
             return Err(Fault::Timeout);
         }
-        let run = |cmd: &mut std::process::Command| run_bounded(cmd, job);
+        let run = |cmd: &mut std::process::Command| owner::run_bounded(cmd, job);
         Ok(match job.request.command {
             Validate => {
                 super::native::with_profile(profile, |path| {
@@ -295,22 +239,6 @@ impl ReadTask {
                     super::native::replay_bounded(agent, run).map_err(|_| Fault::Unavailable)?;
                 json!({"source":"built_in","events":events.len(),"last_ms":events.last().map(|e|e.0)})
             }
-            Verify => {
-                let bundle =
-                    crate::setup_runtime::Assets::open(executable).map_err(|_| Fault::Mismatch)?;
-                for board in [crate::firmware::Board::S3, crate::firmware::Board::C3] {
-                    if job.expired() {
-                        return Err(Fault::Timeout);
-                    }
-                    bundle.stage_firmware(board).map_err(|_| Fault::Mismatch)?;
-                }
-                json!({"payloads_verified":["esp32s3","esp32c3"],"board_probed":false})
-            }
-            Firmware => {
-                crate::setup_runtime::Assets::open(executable).map_err(|_| Fault::Mismatch)?;
-                json!({"index_verified":true,"board_probed":false})
-            }
-
             _ => return Err(Fault::Unsupported),
         })
     }

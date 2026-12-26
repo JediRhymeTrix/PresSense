@@ -23,6 +23,8 @@ pub enum Kind {
     Local,
     Read,
     Control,
+    Proposal,
+    PlanOnly,
     Review,
 }
 commands! {
@@ -46,45 +48,46 @@ commands! {
  Group,"display group list",Read,"Read display group configuration and cached count.";
  Input,"input list",Read,"Count configured input targets without a DDC probe.";
  Radar,"radar health",Read,"Check monitor ownership without opening a sensor.";
- Firmware,"firmware inspect",Read,"Verify the bundled setup index without contacting a board.";
+ Firmware,"firmware inspect",Local,"Verify the bundled setup index without contacting a board.";
  Plan,"display plan",Read,"Explain the saved display policy without changing displays.";
  Wake,"display wake plan",Read,"Check saved wake prerequisites without asserting wake.";
- Verify,"firmware verify",Read,"Check both bundled firmware payloads against the setup index.";
+ Verify,"firmware verify",Local,"Check both bundled firmware payloads against the setup index.";
  Open,"desktop open",Control,"Request that the existing desktop window reopen.";
  Validate,"config validate",Read,"Validate saved profile syntax using the packaged engine.";
  Replay,"radar replay",Read,"Run the built-in synthetic timeline without a device.";
  Effects,"effect list",Local,"List built-in visual effects.";
  Tune,"tune guide",Local,"Show the posture capture and verification sequence.";
- RadarList,"radar list",Review,"Discover connected bridges in Devices.";
+ RadarList,"radar list",Proposal,"Discover connected bridges in Devices.";
  Record,"radar record",Review,"Record only with consent in Tune.";
- ConfigDiff,"config diff",Review,"Compare settings in the desktop.";
- ConfigPlan,"config plan",Review,"Review pending settings in the desktop.";
- ConfigApply,"config apply",Review,"Edit and validate preferences in Settings.";
+ Decision,"review status",PlanOnly,"Check a desktop review request by ID.";
+ ConfigDiff,"config diff",PlanOnly,"Compare a proposed absence delay with the loaded value.";
+ ConfigPlan,"config plan",PlanOnly,"Plan a change to the absence delay.";
+ ConfigApply,"config apply",Proposal,"Request a change to the absence delay.";
  ConfigRollback,"config rollback",Review,"Use the saved profile backup with the desktop closed.";
  Capture,"tune capture",Review,"Capture four postures in Tune.";
  Compare,"tune compare",Review,"Compare the saved profile with a draft in Tune.";
  Check,"tune verify",Review,"Use independent verification in Tune.";
  Apply,"tune apply",Review,"Review prerequisites before applying in Tune.";
- Displays,"display list",Review,"List connected displays in Settings.";
+ Displays,"display list",Proposal,"List connected displays in Settings.";
  GroupPlan,"display group plan",Review,"Review coverage in Settings.";
  GroupApply,"display group apply",Review,"Select displays in Settings.";
  EffectPreview,"effect preview",Review,"Preview a synthetic ramp in Effects.";
- Scan,"input scan",Review,"Scan a selected monitor in Monitors.";
- InputPlan,"input plan",Review,"Review advertised input sources in Monitors.";
+ Scan,"input scan",Proposal,"Scan a selected monitor in Monitors.";
+ InputPlan,"input plan",PlanOnly,"Check a saved input slot without probing hardware.";
  SaverPlan,"saver plan",Review,"Review saver availability in Settings.";
  LockPlan,"lock plan",Review,"Review lock timing in Settings.";
- AlertPlan,"alert plan",Review,"Review notification settings in Settings.";
- AlertApply,"alert apply",Review,"Edit notification preferences in Settings.";
- Cameras,"camera list",Review,"List cameras in Settings.";
+ AlertPlan,"alert plan",PlanOnly,"Check how many enabled timers would change.";
+ AlertApply,"alert apply",Proposal,"Request one lead time for enabled warnings.";
+ Cameras,"camera list",Proposal,"List cameras in Settings.";
  Identify,"firmware identify",Review,"Check board identity in Devices.";
  FirmwarePlan,"firmware plan",Review,"Review the firmware route in Devices.";
  Recover,"firmware recover",Review,"Confirm recovery in Devices.";
- Start,"monitor start",Review,"Start monitoring from Overview.";
- Stop,"monitor stop",Review,"Stop monitoring in Tune to release the device.";
- Preview,"alert preview",Review,"Review and preview the selected channels in Settings.";
- Test,"camera test",Review,"Review camera permissions and run a test in Settings.";
- Switch,"input switch",Review,"Review detected input targets and switch in the desktop.";
- Cycle,"input cycle",Review,"Use the configured desktop input cycle.";
+ Start,"monitor start",Proposal,"Start monitoring from Overview.";
+ Stop,"monitor stop",Proposal,"Stop monitoring in Tune to release the device.";
+ Preview,"alert preview",Proposal,"Review and preview the selected channels in Settings.";
+ Test,"camera test",Proposal,"Review camera permissions and run a test in Settings.";
+ Switch,"input switch",Proposal,"Review detected input targets and switch in the desktop.";
+ Cycle,"input cycle",Proposal,"Use the configured desktop input cycle.";
  Flash,"firmware flash",Review,"Confirm board identity and recovery in Devices.";
 }
 #[derive(Serialize, Deserialize, Debug)]
@@ -95,6 +98,15 @@ pub struct Request {
     pub version: String,
     pub seconds: Option<u16>,
     pub lease: Option<String>,
+    pub edit: Option<Edit>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Edit {
+    AbsenceMs(u32),
+    LeadSeconds(u16),
+    Slot(u8),
+    ReviewId(String),
 }
 impl Request {
     pub fn new(command: Command) -> Self {
@@ -104,11 +116,27 @@ impl Request {
             version: VERSION.into(),
             seconds: None,
             lease: None,
+            edit: None,
         }
     }
     pub fn validate(&self) -> Result<(), Fault> {
         if self.build != BUILD || self.version != VERSION {
             return Err(Fault::Mismatch);
+        }
+        use Command::*;
+        match (self.command, &self.edit) {
+            (ConfigPlan | ConfigDiff | ConfigApply, Some(Edit::AbsenceMs(1000..=3_600_000)))
+            | (AlertPlan | AlertApply, Some(Edit::LeadSeconds(1..=3600)))
+            | (InputPlan | Scan | Switch | Cycle, Some(Edit::Slot(1..=6))) => {}
+            (Decision, Some(Edit::ReviewId(id)))
+                if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) => {}
+            (
+                ConfigPlan | ConfigDiff | ConfigApply | AlertPlan | AlertApply | InputPlan | Scan
+                | Switch | Cycle | Decision,
+                _,
+            ) => return Err(Fault::Invalid),
+            (_, None) => {}
+            _ => return Err(Fault::Invalid),
         }
         if match self.command {
             Command::Acquire => !matches!(self.seconds, Some(1..=900)) || self.lease.is_some(),

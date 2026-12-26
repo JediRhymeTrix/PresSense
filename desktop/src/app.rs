@@ -229,25 +229,7 @@ struct Profile(String);
 
 impl Profile {
     fn value(&self, key: &str) -> &str {
-        let read = |text: &str| {
-            text.lines().any(|line| {
-                line.split_once('=')
-                    .is_some_and(|(name, _)| name.trim() == key)
-            })
-        };
-        let text = if read(&self.0) {
-            self.0.as_str()
-        } else if key == "away_action" {
-            return "os_idle";
-        } else {
-            DEFAULT_PROFILE
-        };
-        text.lines()
-            .filter_map(|line| line.split_once('='))
-            .find(|(name, _)| name.trim() == key)
-            .map_or("", |(_, value)| {
-                value.split('#').next().unwrap_or_default().trim()
-            })
+        crate::profile_fields::value(&self.0,key)
     }
 
     fn screen_sleep(&self, prefs: &Preferences) -> bool {
@@ -358,10 +340,15 @@ impl AutoSave {
 #[cfg(windows)]
 #[path = "desktop_control.rs"]
 mod desktop_control;
+#[cfg(windows)]
+#[path = "review.rs"]
+mod review;
 
 pub struct Desktop {
     #[cfg(windows)]
     control: Option<mpsc::Receiver<crate::owner::Pending>>,
+    #[cfg(windows)]
+    review: Option<review::Review>,
     autosave: AutoSave,
     match_theme: bool,
     alert_preview: Option<crate::alerts::Worker>,
@@ -937,6 +924,8 @@ impl Desktop {
         let mut app = Self {
             #[cfg(windows)]
             control: None,
+            #[cfg(windows)]
+            review: None,
             autosave: AutoSave::default(),
             match_theme,
             alert_preview: None,
@@ -1383,6 +1372,11 @@ impl Desktop {
         Ok(enabled)
     }
 
+    fn camera_blocker(&self) -> Option<&'static str> {
+        camera_test_blocker(self.camera_task.is_some(), self.live.is_some() && !self.prefs.paused,
+            !self.profile.value("camera_device").is_empty(), !self.cameras.is_empty())
+    }
+
     fn camera_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let heading = ui.strong("Camera presence checks");
         if self.jump_to_camera {
@@ -1394,8 +1388,7 @@ impl Desktop {
             return;
         }
         muted(ui, "The camera stays closed between checks. Test camera shows a result and timing without a video preview.");
-        let blocked = camera_test_blocker(self.camera_task.is_some(),
-            self.live.is_some() && !self.prefs.paused, !self.profile.value("camera_device").is_empty(), !self.cameras.is_empty());
+        let blocked = self.camera_blocker();
         if let Some(reason) = blocked {
             ui.label(RichText::new(reason).color(colors(ui).amber));
         }
@@ -1990,6 +1983,15 @@ impl Desktop {
         muted(ui, "Turn off for neutral colors. System alerts use your system theme.");
     }
 
+    fn request_alert_preview(&mut self, ctx: &egui::Context) -> Result<(),String> {
+        if self.preview_worker().is_none() {
+            self.alert_preview = Some(crate::alerts::Worker::preview_only(ctx.clone())?);
+        }
+        if let Some(worker) = self.preview_worker() { worker.preview(Some(self.alert_draft)); }
+        ctx.request_repaint();
+        Ok(())
+    }
+
     fn notification_preview(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.input_demo {
             muted(ui, "Notification previews are off in simulation.");
@@ -2008,14 +2010,7 @@ impl Desktop {
             }
             let ready = self.autosave.due.is_none() && self.alert_draft == self.saved_prefs.notifications;
             if ui.add_enabled(ready, egui::Button::new("Preview notification")).clicked() {
-                if self.preview_worker().is_none() {
-                    match crate::alerts::Worker::preview_only(ctx.clone()) {
-                        Ok(worker) => self.alert_preview = Some(worker),
-                        Err(error) => { self.notice = error; return; }
-                    }
-                }
-                if let Some(worker) = self.preview_worker() { worker.preview(Some(self.alert_draft)); }
-                ctx.request_repaint();
+                if let Err(error) = self.request_alert_preview(ctx) { self.notice = error; }
             }
         }
         if let Some(worker) = self.preview_worker() { worker.status(ui); }
@@ -3483,6 +3478,14 @@ impl Desktop {
         }
     }
 
+    fn scan_input(&mut self, ctx: &egui::Context) {
+        let draft = self.input_draft[self.input_slot].clone();
+        let path = draft.monitor.clone();
+        self.discovery.choices.clear();
+        self.input_job(ctx, move |agent| inputs::availability(agent, &draft));
+        if self.input_task.is_some() { self.discovery.pending = Some(path); }
+    }
+
     fn input_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.strong("Monitor inputs");
         if !platform::SUPPORTED {
@@ -3630,12 +3633,7 @@ impl Desktop {
                 ui.label(RichText::new(&self.autosave.input_error).color(colors(ui).amber));
             }
         }
-        if scan {
-            let draft = self.input_draft[self.input_slot].clone();
-            self.discovery.choices.clear();
-            self.input_job(ctx, move |agent| inputs::availability(agent, &draft));
-            if self.input_task.is_some() { self.discovery.pending = Some(path); }
-        }
+        if scan { self.scan_input(ctx); }
         ui.horizontal_wrapped(|ui| {
             if self.input_targets != self.input_draft && self.autosave.due.is_none() {
                 if ui.button("Retry input changes").clicked() { self.commit_inputs(ctx); }
@@ -4819,6 +4817,8 @@ impl eframe::App for Desktop {
             self.recorder.cancel();
         }
         let view = self.sync_view(ctx);
+        #[cfg(windows)]
+        if !view.hidden && !view.minimized && !view.closing { self.review_panel(ctx,view.focused); }
         if let Some(worker) = &self.alert_preview {
             if !worker.previewing() || self.live.as_ref().is_some_and(|l| l.alerts.is_some()) {
                 if worker.failed() { self.notice = "The notification preview could not be delivered.".into(); }

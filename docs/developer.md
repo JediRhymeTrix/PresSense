@@ -70,6 +70,8 @@ The console and desktop compile the same typed registry in desktop/src/control.r
 
 On Windows build the native helper first. Set PRESSENSE_HELPER_SHA256 to its lowercase SHA-256 and PRESSENSE_SETUP_INDEX to the staged setup index digest before building Rust. Use the same PRESSENSE_BUILD_ID for both binaries and the test fixture. Run Python tests/control_smoke.py with the extracted console path. A second argument pointing to the matching Rust desktop unit-test executable enables the isolated pipe test. It copies that test binary and the paired client into a temporary folder. It substitutes session and power adapters at compile time and uses a byte sink for monitoring. Never supply a production desktop as the fixture. The process must run as a regular local user. Check correct and mismatched binaries, unavailable and paused owners, request expiry, redaction and denied MCP calls before adding a capability.
 
+The pipe ACL is local to the current user. The transport checks the peer path, session, non-elevated identity and build. The owner bounds pending work and waits for delivery acknowledgement on a new timed request. Desktop proposals expire after 30 seconds. Review the device or setting in the visible desktop before the owner rechecks saved preferences, profile, input epoch, session, helper digest and command-specific requirements. Keep the console out of the grant path. The MCP transport never offers proposal commands. The local bundle reader and saved profile fields are shared across entry points. Run the full paired test in a standard user context, including the stale profile transaction with PRESSENSE_TEST_AGENT pointing to the exact helper.
+
 ## Documentation and delivery
 
 ```sh

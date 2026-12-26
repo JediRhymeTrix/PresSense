@@ -21,11 +21,21 @@ def invoke(exe, *args, code=0):
 def smoke(exe):
     version = invoke(exe, "version")
     assert version["protocol"] == 1
+    if (exe.parent / "setup").is_dir() or (sys.platform == "darwin" and (exe.parents[3] / "setup").is_dir()):
+        assert invoke(exe, "firmware", "inspect")["index_verified"]
+        assert invoke(exe, "firmware", "verify")["payloads_verified"] == ["esp32s3", "esp32c3"]
+    else:
+        invoke(exe, "firmware", "verify", code=9)
     assert invoke(exe, "doctor") == dict(desktop_present=True, helper_present=True, devices_probed=False)
     assert len(invoke(exe, "effect", "list")["effects"]) == 8
     commands = invoke(exe, "capabilities")["commands"]
     assert len(commands) == len({c["command"] for c in commands})
-    for args in (["display", "awake", "acquire", "--seconds", "901"],
+    for args in (["config", "apply", "--absence-ms", "999"],
+                 ["alert", "plan", "--lead-seconds", "3601"],
+                 ["input", "switch", "--slot", "7"],
+                 ["monitor", "start", "--yes"],
+                 ["review", "status", "--request", "none"],
+                 ["display", "awake", "acquire", "--seconds", "901"],
                  ["display", "awake", "release", "--lease", "x"],
                  ["monitor", "resume", "--yes"], ["mcp", "serve", "--stdio", "--policy", "write"]):
         assert invoke(exe, *args, code=2)["code"] == "invalid"
@@ -84,6 +94,15 @@ def paired(exe, fixture):
                 raise AssertionError("fixture unavailable")
             assert invoke(client, "monitor", "status")["monitor"] == "running"
             assert invoke(client, "config", "validate")["valid"]
+            plan = invoke(client, "config", "plan", "--absence-ms", "17000")
+            assert plan["proposed"] == 17000 and plan["changed"]
+            invoke(client, "config", "apply", "--absence-ms", "17000", code=5)
+            assert invoke(client, "config", "show")["absence_ms"] == plan["current"]
+            review = invoke(client, "monitor", "stop")
+            assert review["state"] == "pending"
+            assert invoke(client, "review", "status", "--request", review["request"]) == review
+            invoke(client, "camera", "list", code=5)
+            assert invoke(client, "monitor", "status")["monitor"] == "running"
             assert invoke(client, "radar", "replay")["events"] > 0
             original = root / "pressense.exe"
             original.rename(root / "engine.exe")

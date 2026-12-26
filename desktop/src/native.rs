@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::telemetry::{self, Event, Inbox};
 
-pub const DEFAULT_PROFILE: &str = include_str!("../../config.example.conf");
+pub use crate::profile_fields::DEFAULT_PROFILE;
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
