@@ -35,7 +35,7 @@
 </table>
 <p>Use <code>--help</code> for supported commands, <code>config --help</code> for a group or <code>config show --help</code> for one command. On all three platforms, <code>version</code>, <code>doctor</code>, <code>capabilities</code>, <code>effect list</code>, <code>firmware plan</code> and <code>tune guide</code> work offline. Use <code>firmware inspect</code> to check the local setup index or <code>firmware verify</code> to check both packaged board payloads. Neither command queries a board.</p>
 <p>On macOS and Linux, <code>config show</code>, <code>camera status</code>, <code>lock status</code> and <code>saver status</code> summarize the saved default user profile. These commands cannot see a custom portable folder or identify the active session. Missing profiles return unavailable. Review the reported source before interpreting a result.</p>
-<p>Doctor reports the desktop and helper files separately from <code>firmware_setup</code>. A host-only build reports <code>omitted</code> and returns unavailable (4) for firmware inspect and verify. An invalid setup folder or missing required index reports <code>invalid</code> and fails verification (9). The <code>index_verified</code> state checks only the index. Run <code>firmware verify</code> to check payloads. A capability describes platform support and prerequisites. It does not promise that a desktop or device is available.</p>
+<p>Doctor reports the desktop and helper files separately from <code>firmware_setup</code>. A host-only build reports <code>omitted</code> and returns unavailable (4) for firmware inspect and verify. Doctor exits successfully when it can report package health. An invalid setup folder or missing required index adds a warning, reports <code>invalid</code> and fails verification (9). The <code>index_verified</code> state checks only the index. Run <code>firmware verify</code> to check payloads. A capability describes platform support and prerequisites. It does not promise that a desktop or device is available.</p>
 <h2 id="windows-monitor-controls">Windows monitor controls</h2>
 <p>Open the matching desktop normally as a regular user in the same unlocked local console session. Use one desktop per extracted folder. Demo, replay and custom helper sessions do not provide control. Start monitoring in Overview. A status query never starts it. A single detected port is a temporary suggestion. Reviewing an OLED change does not save the port. If the detected port changes during review, request the action again.</p>
 <pre><code class="language-powershell">.\pressensectl.exe monitor status --json
@@ -105,7 +105,7 @@ try {
 </tr>
 <tr>
 <td><a href="oled.html">OLED protection</a></td>
-<td><code>oled status</code>, <code>oled options</code>, reviewed <code>oled edit --change JSON</code>, <code>oled setup</code>, <code>oled enable</code>, <code>oled disable</code></td>
+<td><code>oled status</code>, <code>oled options</code>, reviewed <code>oled edit --change JSON</code> for policy, apps, individual screen overrides and shortcuts, <code>oled setup</code>, <code>oled enable</code>, <code>oled disable</code></td>
 <td>Unavailable</td>
 </tr>
 <tr>
@@ -125,6 +125,7 @@ try {
 <li><code>firmware identify</code>, <code>firmware recover</code> and <code>firmware flash</code> open <a href="FIRMWARE-START-HERE.html">Devices setup</a>. Select the correct bridge. Identification can restart it. Review the board, eligibility and version before separately authorizing any write. Check readback in setup. The command itself cannot flash a board.</li>
 </ul>
 <h2 id="request-a-change-on-windows">Request a change on Windows</h2>
+<p>Use the 32 hexadecimal digits in the original response’s <code>request</code> field for review status. For an OLED edit, use one JSON object per command and get the current IDs from <code>oled options</code>.</p>
 <p>Commands marked <strong>[review]</strong> in help ask for a decision in the paired desktop. Open PresSense, resolve pending edits and finish setup or tuning first. Requests expire in 30 seconds. Switch to the window, check the exact change and select <strong>Allow once</strong> or <strong>Decline</strong>. Keep PresSense focused until the checks finish. A request ID lets you check the latest decision. It cannot grant permission.</p>
 <p>Stop monitoring before changing saved timings. For example, review the absence delay before setting it to 45 seconds.</p>
 <pre><code class="language-powershell">.\pressensectl.exe config plan --absence-ms 45000
@@ -146,7 +147,7 @@ if ($LASTEXITCODE -ne 0) { throw $change.error.message }
 <p>Add <code>--json</code> for one response. Watch emits one JSON object per line with sequence and elapsed_ms. Example response for a running monitor follows.</p>
 <pre><code class="language-json">{&quot;schema_version&quot;:1,&quot;command&quot;:&quot;monitor status&quot;,&quot;result&quot;:{&quot;monitor&quot;:&quot;running&quot;,&quot;source&quot;:&quot;desktop_request&quot;,&quot;saved_pause&quot;:false},&quot;warnings&quot;:[]}
 </code></pre>
-<p>An error replaces result with code, message and retryable. Exit codes are 0 success, 1 internal, 2 invalid, 3 unsupported, 4 unavailable, 5 conflict, 6 denied, 7 timeout, 8 unknown outcome and 9 verification mismatch. On conflict, check for pending edits or an existing request. On an unknown outcome inspect status before taking further action. Replace a mismatched package as a unit.</p>
+<p>An error replaces result with code, message and retryable. Exit codes are 0 success, 1 internal, 2 invalid, 3 unsupported, 4 unavailable, 5 conflict, 6 denied, 7 timeout, 8 unknown outcome, 9 verification mismatch and 10 response too large. For an oversized OLED options list, use Settings to view all overrides. On conflict, check for pending edits or an existing request. On an unknown outcome inspect status before taking further action. Replace a mismatched package as a unit.</p>
 <h2 id="local-mcp">Local MCP</h2>
 <p>Configure a trusted local MCP client to launch the absolute path to the console above with these arguments.</p>
 <pre><code class="language-json">[&quot;mcp&quot;,&quot;serve&quot;,&quot;--stdio&quot;,&quot;--policy&quot;,&quot;read-only&quot;]

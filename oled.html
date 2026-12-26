@@ -12,10 +12,11 @@
 <main id="content"><h1 id="darken-an-idle-screen-on-windows">Darken an idle screen on Windows</h1>
 <p>Keep a second screen dark while you work on the first. OLED protection is off by default and works without radar. Use the normal desktop on Windows, outside the replay demo. macOS and Linux do not offer this control.</p>
 <ol>
-<li>Open <strong>Settings → OLED protection → Find screens</strong>. Choose <strong>Add</strong> beside a screen. Start with one extended screen and <strong>Blackout</strong>. If the list changes, choose <strong>Refresh screens</strong>.</li>
-<li>Set the delay (1 second to 24 hours, default 30 seconds). Select at least one way to keep this screen active. Any selected condition restarts its timer.</li>
-<li>Turn on <strong>Protect idle screens</strong>. Move the pointer to the other screen and leave it there. Once the screen is dark, mouse or keyboard activity restores protected screens. Move the mouse before clicking. The cover lets clicks through, so a click may act on an app underneath. Hardware brightness can take longer to respond.</li>
-<li>Use <strong>OLED protection</strong> in the tray to turn it off or back on. In Settings you can assign <strong>Toggle OLED protection</strong> to an unused shortcut. Your screen selections stay saved.</li>
+<li>Open <strong>Settings → OLED protection → Find screens</strong>. Choose <strong>Add</strong> beside a screen. Start with one extended screen and <strong>Blackout</strong>. If the list changes, choose <strong>Refresh screens</strong>. After a timeout, check the Windows desktop and retry manually.</li>
+<li>Set the delay (1 second to 24 hours, default 30 seconds). Select at least one way to keep this screen active. Any selected condition restarts its timer.
+To type a delay, double-click the seconds value and press Enter after editing. Settings checks saved screens in the background when you return to the app or Windows reports a display change. If the check fails, choose <strong>Find screens</strong> or <strong>Refresh screens</strong> to retry. The status above the list reports live protection separately. A disconnected or inactive screen keeps its settings. Reconnect it and choose <strong>Refresh screens</strong>.</li>
+<li>Select <strong>Follow app rules</strong> and check <strong>Protect by default</strong>. Move the pointer to the other screen and leave it there. Each screen stays dark until one of its selected activities returns. Moving on another screen counts only with <strong>Using any screen</strong>. A focused window spanning both screens counts on both if <strong>Focused window overlaps</strong> is selected. Move the mouse before clicking. The cover lets clicks through, so a click may act on an app underneath. Hardware brightness can take longer to respond.</li>
+<li>To use the tray, turn on <strong>Settings → Background &amp; login → Keep monitoring in the tray when I close the window</strong>. Use <strong>OLED protection</strong> in the tray to turn protection off or back on. In Settings you can assign <strong>Toggle OLED protection</strong> to an unused shortcut. Use the tray or shortcut to restore every screen if the selected activity is hard to trigger. Your screen selections stay saved.</li>
 </ol>
 <table>
 <thead>
@@ -45,14 +46,21 @@
 <p>When PresSense detects a display or color mode change, it clears the affected cover and checks the new layout. An existing brightness rule waits for SDR instead of switching to Blackout automatically. A pending brightness restore also waits for the original screen to be verified in SDR. Choose <strong>Refresh screens</strong> to update the labels. If only one Advanced color screen remains, its saved row shows <strong>needs extended layout</strong>. PresSense keeps your choices and hides unsupported controls until the screen qualifies again.</p>
 <p>Run <code>pressense monitor-timings</code> to check the Windows classification without changing it. Advanced color alone cannot identify a particular HDR format. Exclusive fullscreen, protected video and secure desktops are outside this coverage. A dark layer offers no privacy guarantee. Windows power, security and monitor maintenance policies still apply. Pausing presence monitoring suspends protection. Stopping radar alone leaves this independent feature available.</p>
 <p>PresSense records the original brightness before a change. It restores only a matching target on the original route and leaves a different manual value alone. If a restore is pending, check that the same display is connected and accepts brightness changes over DDC/CI. Keep PresSense open and monitoring unpaused. Pending restores retry even if you removed the rule or turned protection off. Other PresSense profiles in the session cannot start a second OLED worker. An active software shade, OLED protection on a darkened screen and monitor input commands take turns. Wait for restoration or clear the shade before switching inputs. Check the monitor’s own brightness control if a restore remains pending.</p>
-<h2 id="make-an-exception">Make an exception</h2>
-<p>Expand <strong>App rules</strong>. While protection runs, switch briefly to another app and back, then choose <strong>Add recent app</strong>. Or select <strong>Choose running app</strong>. Rules match the executable name, so two programs with the same name share a rule. No titles or document names are used.</p>
+<h2 id="set-a-default-and-change-it-for-one-app">Set a default and change it for one app</h2>
+<p>Choose <strong>Follow app rules</strong>. Leave <strong>Protect by default</strong> on to protect the selected screens during normal use, or turn it off to protect them only for specific apps.</p>
+<p>Expand <strong>App rules</strong> and choose <strong>Choose running app</strong>. You can also switch to an app and back while rules are active and choose <strong>Add recent app</strong>. <strong>In front</strong> matches the focused app. <strong>Running</strong> keeps matching while the app runs in the background, even when minimized. Apps with the same executable name share a rule. PresSense never matches window titles or documents.</p>
 <ul>
-<li>Choose <strong>Pause for</strong> and <strong>In front</strong> to watch a film in the foreground without dimming. Switch away and the idle timer can start again.</li>
-<li>Choose <strong>Running</strong> to keep that exception while the app is minimized. Close background processes too if the rule still applies.</li>
-<li><strong>Only for</strong> limits protection to times when at least one such rule matches. A matching pause rule takes priority. Settings tells you whether an app in front or a running app paused protection, or no app matches <strong>Only for</strong>.</li>
+<li><strong>Use default</strong> keeps the usual on/off setting. Open <strong>Customize screens</strong> to adjust just one screen. Each saved display can follow its selection or switch on or off for this app. Change the delay, activity conditions or method independently. Changes to defaults still reach every setting you left alone. Reset any group to follow the default again.</li>
+<li><strong>On</strong> starts protection even if the default is off. For example, while a game is in front, select <strong>Off</strong> for your game screen and <strong>On</strong> with a 60-second <strong>Blackout</strong> for your second screen.</li>
+<li><strong>Off</strong> pauses all screens while the app matches. Use it for presentations. It replaces the old <strong>Pause for</strong> label and wins over matching On rules.</li>
+<li><strong>Only for</strong> restricts an enabled default to matching apps. An explicit <strong>On</strong> can still enable protection.</li>
 </ul>
-<p>Screen IDs and selected app names stay in the local profile’s <code>oled.json</code>. A temporary brightness record uses <code>oled-recovery.json</code>. Turning protection off stops background app sampling. Opening the app picker requests a current list.</p>
+<p>When an Off rule pauses protection, Settings names the first matching Off app in the saved list. The console and MCP report the pause without the app name.</p>
+<p>If multiple apps customize the same display, the first matching <strong>In front</strong> rule wins, then the first matching <strong>Running</strong> rule. That screen uses the winning rule over the display defaults. A changed screen starts a fresh delay. An app cannot bypass display or color mode checks.</p>
+<p><strong>Force on</strong> uses only the default screen selections and settings. <strong>Force off</strong> stops protection and background app checks. Both ignore all rules until you choose <strong>Follow app rules</strong> again. With app rules, the tray and shortcut can turn protection off for all apps and return to following rules. An unchecked default with an On rule still needs to watch for that app.</p>
+<p>Screen IDs and app names stay in the local profile’s <code>oled.json</code>. A temporary brightness record uses <code>oled-recovery.json</code>. Opening the app picker requests a current list.</p>
+<h2 id="upgrade-or-roll-back">Upgrade or roll back</h2>
+<p>Before upgrading, quit PresSense and back up the whole profile, including <code>oled.json</code>. Existing Pause for and Only for rules load in the new version. Older builds cannot read all new rules. Before the first OLED edit to an existing alpha.16 file, PresSense keeps a verified copy as <code>oled.before-alpha17.json</code> beside it. Keep your full backup too. To go back, quit, keep a separate copy of your newer profile and restore the original app and its matching profile backup together. Resolve pending brightness restoration first.</p>
 <h2 id="configure-from-powershell-or-mcp">Configure from PowerShell or MCP</h2>
 <p>Open the normal Windows desktop. In PowerShell 7.3 or later, use the console in the same folder. Each request needs a separate <strong>Allow once</strong> in PresSense within 30 seconds. <strong>Pending</strong> means the request is waiting. Check with <code>pressensectl review status --request ID</code>. A saved preference does not prove the physical effect.</p>
 <ol>
@@ -83,7 +91,7 @@ $change = @{ op='screen'; target=$screen.target; enabled=$true; seconds=60;
 </tr>
 <tr>
 <td><code>remove_screen</code></td>
-<td>Screen <code>target</code>. Removing or deselecting the last active row also turns protection off.</td>
+<td>Screen <code>target</code>. Removing a screen clears its app overrides. Deselecting the last default screen turns off the default.</td>
 </tr>
 <tr>
 <td><code>rule</code></td>
@@ -92,6 +100,18 @@ $change = @{ op='screen'; target=$screen.target; enabled=$true; seconds=60;
 <tr>
 <td><code>update_rule</code></td>
 <td>Rule <code>target</code>, <code>foreground</code> and <code>pause</code>. Set <code>foreground</code> to false for <strong>Running</strong> and <code>pause</code> to false for <strong>Only for</strong>.</td>
+</tr>
+<tr>
+<td><code>policy</code></td>
+<td><code>enabled</code> sets the normal default. Set <code>mode</code> to <code>follow</code>, <code>force_on</code> or <code>force_off</code>.</td>
+</tr>
+<tr>
+<td><code>app</code> / <code>app_mode</code></td>
+<td>Supply <code>exe</code> for an upsert or rule <code>target</code> for an existing rule, respectively. Include <code>foreground</code> and <code>action</code> (<code>inherit</code>, <code>on</code>, <code>off</code> or <code>only</code>). Existing screen overrides are kept.</td>
+</tr>
+<tr>
+<td><code>override</code></td>
+<td>Rule <code>target</code>, saved screen token <code>screen</code> and <code>settings</code>. This replaces one app’s overrides for that screen. Omit fields to inherit. Use <code>{}</code> to reset the screen.</td>
 </tr>
 <tr>
 <td><code>remove_rule</code></td>
@@ -103,6 +123,8 @@ $change = @{ op='screen'; target=$screen.target; enabled=$true; seconds=60;
 </tr>
 </tbody>
 </table>
+<p>For example, use <code>{&quot;op&quot;:&quot;override&quot;,&quot;target&quot;:&quot;RULE_TOKEN&quot;,&quot;screen&quot;:&quot;SCREEN_TOKEN&quot;,&quot;settings&quot;:{&quot;enabled&quot;:true,&quot;seconds&quot;:60,&quot;method&quot;:&quot;blackout&quot;,&quot;activity&quot;:{&quot;pointer&quot;:true,&quot;focus&quot;:false,&quot;input&quot;:false}}}</code>. Replace both tokens from <code>oled options</code>. Other method values are <code>&quot;minimum&quot;</code> and <code>{&quot;dim&quot;:20}</code> for SDR. The options response includes <code>default_enabled</code>, <code>mode</code> and the current rules with their overrides. The top-level <code>enabled</code> means protection is armed, including waiting for a matching On rule.</p>
+<p>Large rule sets that exceed the local reply limit return <code>too_large</code> in both CLI and MCP. Open Settings for the complete rules. No partial list is returned.</p>
 <p>The read-only MCP tools are <code>pressense_oled_status</code> and <code>pressense_oled_options</code>. With explicit <code>request-review</code> policy, use <code>pressense_display_list</code> to propose a refresh or <code>pressense_oled_edit</code> to propose an edit. For example, send <code>{&quot;change&quot;:{&quot;op&quot;:&quot;rule&quot;,&quot;exe&quot;:&quot;player.exe&quot;,&quot;foreground&quot;:true,&quot;pause&quot;:true}}</code> to request a foreground exception. The name you supply is visible in your command history or MCP client. Use Settings to keep it out of those channels.</p>
 <h2 id="turn-protection-on-or-off">Turn protection on or off</h2>
 <p>Run <code>pressensectl oled status</code> beside the running desktop. It returns counts without app or display names. Use <code>pressensectl oled setup</code> to request the settings panel, then choose screens and rules there. Use <code>pressensectl oled enable</code> or <code>pressensectl oled disable</code> to request a change. Each requires desktop approval. See <a href="cli.html">local control and MCP</a> for policy and review states.</p>
