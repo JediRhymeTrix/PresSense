@@ -5144,6 +5144,14 @@ impl Desktop {
         if previous_page != self.page && self.autosave.due.is_some() { self.flush_edits(ctx); }
         // Resolve the recorder before choosing the scroll area that owns the verdict.
         if self.page == Page::Tune && self.tuning.validation.active() {
+            if self.tuning.validation.pending() {
+                let available = !self.closing && !self.wizard.open && self.live.is_none()
+                    && self.camera_task.is_none() && !self.tuning.has_live()
+                    && !ctx.input(|i| i.viewport().close_requested());
+                let source = self.wizard.source(self.radar_port());
+                self.tuning.poll_handoff(&self.paths, &source, available);
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
             self.tuning.validation.poll(&self.paths.agent, self.tuning.baseline.as_ref());
             self.show_verdict = !self.tuning.validation.active();
         }

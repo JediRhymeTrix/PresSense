@@ -252,6 +252,12 @@ impl Tuning {
         self.setup.candidate_in_draft = true;
     }
 
+    pub fn poll_handoff(&mut self, paths: &Paths, source: &crate::validation::Source, available: bool) {
+        if !self.validation.pending() { return; }
+        let unchanged = available && native::read(&paths.profile, 8192).is_ok_and(|current| current == self.original);
+        self.validation.handoff(&paths.agent, source, self.draft.as_ref(), unchanged);
+    }
+
     pub fn based_on(&self, source: Option<&str>) -> bool {
         self.original.as_deref() == source.map(str::as_bytes)
     }

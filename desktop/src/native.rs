@@ -954,9 +954,7 @@ impl Live {
 
     fn start_internal(paths: &Paths, prefs: &Preferences, stale: Duration, display_policy: &'static str,
                       ctx: &egui::Context, capture_identity: Option<(&str, &str)>) -> Result<Self, String> {
-        if retiring() {
-            return Err("Monitoring is still stopping. Wait for the previous connection to close.".into());
-        }
+        serial_ready()?;
         if SIMULATION.load(Ordering::Acquire) {
             return Err("Simulation cannot start a live agent.".into());
         }
@@ -1087,6 +1085,16 @@ impl Live {
 static RETIRING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static STALLED: AtomicBool = AtomicBool::new(false);
 
+pub fn serial_ready() -> Result<(), String> {
+    if STALLED.load(Ordering::Acquire) {
+        Err("The previous helper could not close. Check the connection before reopening PresSense.".into())
+    } else if retiring() {
+        Err("Monitoring is still stopping. Wait for the previous connection to close.".into())
+    } else {
+        Ok(())
+    }
+}
+
 pub fn retiring() -> bool {
     RETIRING.load(Ordering::Acquire) != 0 || STALLED.load(Ordering::Acquire)
 }
@@ -1104,7 +1112,7 @@ pub fn retire_then(work: impl FnOnce() + Send + 'static, done: impl FnOnce() + S
     });
 }
 
-fn finish_child(child: &mut Child) {
+pub fn finish_child(child: &mut Child) {
     drop(child.stdin.take());
     for (terminate, wait) in [(false, 600), (true, 400)] {
         if terminate { let _ = child.kill(); }

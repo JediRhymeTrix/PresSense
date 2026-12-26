@@ -95,10 +95,7 @@ struct Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        native::finish_child(&mut self.child);
     }
 }
 
@@ -125,13 +122,16 @@ impl Drop for ReviewWorker {
     fn drop(&mut self) {
         let _ = self.stop.send(());
         if let Some(worker) = self.thread.take() {
-            let _ = worker.join();
+            if !worker.is_finished() {
+                native::retire(move || { let _ = worker.join(); });
+            }
         }
     }
 }
 
 #[derive(Default)]
 pub struct Validation {
+    pending: Option<(PathBuf, Instant)>,
     source: Option<Source>,
     capture: Option<Capture>,
     checking: Option<ReviewWorker>,
@@ -162,10 +162,13 @@ impl Validation {
         self.checking = Some(ReviewWorker { results, stop, thread: None });
     }
 
-    pub fn active(&self) -> bool { self.capture.is_some() || self.checking.is_some() }
+    pub fn active(&self) -> bool { self.pending.is_some() || self.capture.is_some() || self.checking.is_some() }
     pub fn learned_mode(&self) -> bool { self.frozen_learned.is_some() }
 
     pub fn cancel(&mut self) {
+        if let Some(capture) = self.capture.take() {
+            native::retire(move || drop(capture));
+        }
         *self = Self::default();
     }
 
@@ -218,11 +221,43 @@ impl Validation {
         self.cancel();
         if !source.concrete() { return Err("Select a specific bridge in Devices before verification.".into()); }
         if let Some(error) = freeze_budget_error(&draft) { return Err(error); }
+        self.source = Some(source);
+        self.frozen = Some(draft);
+        self.frozen_learned = learned;
+        self.pending = Some((agent.to_owned(), Instant::now() + Duration::from_secs(3)));
+        self.message = "Closing preview before recording. Stay seated.".into();
+        Ok(())
+    }
+
+    pub fn pending(&self) -> bool { self.pending.is_some() }
+
+    pub fn handoff(&mut self, agent: &Path, source: &Source, draft: Option<&Draft>, unchanged: bool) {
+        let Some((expected, deadline)) = &self.pending else { return };
+        let result = if expected != agent || self.source.as_ref() != Some(source)
+            || self.frozen.as_ref() != draft || !unchanged || native::simulation_active()
+        {
+            Err("The draft or bridge changed. Reconnect preview and verify again.".into())
+        } else if Instant::now() >= *deadline {
+            Err("Preview could not close in time. Check the connection and retry.".into())
+        } else if native::retiring() {
+            return;
+        } else {
+            self.pending = None;
+            self.launch_recorder(agent, source)
+        };
+        if let Err(error) = result {
+            self.cancel();
+            self.message = error;
+        }
+    }
+
+    fn launch_recorder(&mut self, agent: &Path, source: &Source) -> Result<(), String> {
+        native::serial_ready()?;
         // Keep the acquisition on an anonymous handle until the recorder finishes.
         let recording = tempfile::tempfile().map_err(|e| e.to_string())?;
         let output = recording.try_clone().map_err(|e| e.to_string())?;
         let mut command = native::command(agent);
-        let needs_proof = learned.is_some();
+        let needs_proof = self.learned_mode();
         if needs_proof {
             if !cfg!(windows) { return Err("Bridge-verified learned capture is unavailable on this platform build.".into()); }
             let (board, firmware) = source.verified.as_ref().ok_or("Validate the bridge first.")?;
@@ -230,13 +265,16 @@ impl Validation {
         } else {
             command.arg("record").arg(&source.port);
         }
+        #[cfg(test)]
+        if std::env::current_exe().as_deref().ok() == Some(agent) {
+            assert_eq!(command.get_args().next().unwrap(), if needs_proof { "record-verified" } else { "record" });
+            command = native::command(agent);
+            command.args(["--exact", "fake_recorder_no_devices"]);
+        }
         let child = command.stdout(output).stdin(Stdio::piped()).stderr(Stdio::null())
             .spawn().map_err(|e| format!("Cannot start continuous radar capture. {e}"))?;
         let started = Instant::now();
         self.capture = Some(Capture { child, recording, phase: 0, since: (!needs_proof).then_some(started), started, finishing: false });
-        self.source = Some(source);
-        self.frozen = Some(draft);
-        self.frozen_learned = learned;
         self.message = if needs_proof {
             "Checking the opened bridge and fresh radar reports. Stay seated; the timer will start after verification."
         } else { "Recording a fresh session." }.into();
@@ -706,6 +744,61 @@ fn review(agent: &Path, recording: &mut File, saved: &Draft, draft: &Draft, stop
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn recorder_handoff_waits_for_exclusive_release() {
+        let agent = std::env::current_exe().unwrap();
+        if std::env::var_os("PRESSENSE_TEST_RECORDER_HANDOFF").is_none() {
+            let output = std::process::Command::new(&agent)
+                .env("PRESSENSE_TEST_RECORDER_HANDOFF", "1")
+                .args(["--exact", "validation::tests::recorder_handoff_waits_for_exclusive_release"])
+                .output().unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
+        let source = Source { port: "fixture".into(), verified: Some(("board".into(), "test".into())) };
+        let mut v = Validation::default();
+        let wait = || {
+            let limit = Instant::now() + Duration::from_secs(3);
+            while native::retiring() {
+                assert!(Instant::now() < limit);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        for verified in [false, true] {
+            let (model, _, draft) = crate::posture_holdout::tests::learned_profile_fixture();
+            let (release, old) = mpsc::channel::<()>();
+            native::retire(move || { let _ = old.recv_timeout(Duration::from_secs(3)); });
+            if verified {
+                v.start_learned(&agent, source.clone(), draft.clone(), model).unwrap();
+            } else {
+                v.start(&agent, source.clone(), draft.clone()).unwrap();
+            }
+            v.handoff(&agent, &source, Some(&draft), true);
+            assert!(v.pending() && v.phase(Instant::now()).is_none() && v.capture.is_none());
+            drop(release);
+            wait();
+            let earliest = Instant::now();
+            v.handoff(&agent, &source, Some(&draft), true);
+            let c = v.capture.as_ref().unwrap();
+            assert!(c.started >= earliest && c.since.is_some() != verified);
+            v.cancel();
+            wait();
+            for case in 0..5 {
+                v.start(&agent, source.clone(), draft.clone()).unwrap();
+                match case {
+                    0 => v.cancel(),
+                    1 => v.pending.as_mut().unwrap().1 = Instant::now(),
+                    2 => v.check_source(&Source::default()),
+                    3 => v.frozen.as_mut().unwrap().stale += 1,
+                    _ => (),
+                }
+                v.handoff(&agent, &source, Some(&draft), case != 4);
+                assert!(!v.active() && v.capture.is_none());
+            }
+        }
+    }
     #[test]
     fn read_only_learned_review_cannot_authorize_legacy_apply_even_with_a_passing_score() {
         use crate::calibrated_model::{CalibratedModel, ModelRow, Timing};
