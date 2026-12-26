@@ -8,6 +8,8 @@ mod owner;
 mod effects;
 mod app;
 mod alerts;
+#[cfg(any(windows,test))]
+mod oled;
 mod brand;
 mod diagnostics;
 mod inputs;
