@@ -185,15 +185,18 @@ public:
 
     void invalidate_notification_scope() { alert_scope_.reset(); }
 
+    bool sleep_available() const {
+        return local_console() && healthy() && !operation_->task && access("/usr/bin/pmset", X_OK) == 0;
+    }
+
     bool notification_route(AwayAction action, std::span<const std::string> selected) const override {
-        if (action != AwayAction::sleep || !healthy() || operation_->task) return false;
+        if (action != AwayAction::sleep || !sleep_available()) return false;
         if (!alert_scope_) alert_scope_ = covers_console(selected);
         return *alert_scope_;
     }
 
     bool supports_sleep(std::span<const std::string> selected) const override {
-        if (!local_console() || !healthy() || operation_->task || access("/usr/bin/pmset", X_OK)) return false;
-        return covers_console(selected);
+        return sleep_available() && covers_console(selected);
     }
 
     static bool covers_console(std::span<const std::string> selected) {

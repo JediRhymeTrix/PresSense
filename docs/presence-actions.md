@@ -35,7 +35,7 @@ Set **s before** (1–3600 seconds) to change only the warning lead. For example
 
 **15 seconds · Your display may change** counts down to a camera check. Your screen stays active if the check finds you. To see **Camera check in 15 seconds** instead, turn on **Camera checks** for that channel. If both warnings cover the same check, you get one alert at the earlier time. Custom shade disables auto-lock.
 
-Warnings follow the next conditional decision. Fresh reports and the normal safety checks still control the action. A camera check, lock or active transition can leave little or no lead time for a later action. For animated sleep, the countdown uses the actual effect end. Camera warnings apply to timed departure checks and timed return checks during app-owned sleep or shade. Immediate actions, OS idle timers and checks without a known deadline have no advance warning. The app clears warnings on cancellation, a changed deadline, timeout or stop. OS banners are one-shot messages.
+Warnings follow the next conditional decision. A warning can disappear if the local session or display route becomes unavailable. PresSense checks the route again before acting. Fresh reports and the normal safety checks still control the action. A camera check, lock or active transition can leave little or no lead time for a later action. For animated sleep, the countdown uses the actual effect end. Camera warnings apply to timed departure checks and timed return checks during app-owned sleep or shade. Immediate actions, OS idle timers and checks without a known deadline have no advance warning. The app clears warnings on cancellation, a changed deadline, timeout or stop. OS banners are one-shot messages.
 
 ## Auto-lock and return
 

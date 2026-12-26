@@ -515,13 +515,16 @@ public:
         return true;
     }
     bool shade_supported = true;
-    bool supports_software_shade() const override { return shade_supported; }
-    bool notification_route(AwayAction, std::span<const std::string> selected) const override {
+    bool supports_software_shade() const override { return local && unlocked && shade_supported; }
+    bool local_scope(std::span<const std::string> selected) const {
         return local && enumerated && !clone && all_outputs_selected(active, selected);
+    }
+    bool notification_route(AwayAction action, std::span<const std::string> selected) const override {
+        return unlocked && (action == AwayAction::software_shade ? supports_software_shade() : local_scope(selected));
     }
     bool supports_sleep(std::span<const std::string> selected) const override {
         ++scope_checks;
-        return local && enumerated && !clone && all_outputs_selected(active, selected);
+        return local_scope(selected);
     }
     bool saver_running() const override { return saver; }
     bool saver_close_eligible(std::span<const std::string> selected) const override {
@@ -597,6 +600,31 @@ void slow_group_warning(const std::filesystem::path& fixtures) {
 }
 
 void alert_action_parity() {
+    for (const auto action : {AwayAction::sleep, AwayAction::system_screensaver, AwayAction::software_shade}) {
+        auto cfg = camera_config(true, false);
+        cfg.away_action = action;
+        CustomBench os;
+        FakeCamera camera;
+        DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk", &camera);
+        desk.session_display(SessionDisplay::on);
+        departure(desk, 0);
+        const auto slot = action == AwayAction::sleep ? 2 : action == AwayAction::system_screensaver ? 4 : 5;
+        const auto checks = os.scope_checks;
+        const auto pending = desk.notification_plan(1099);
+        check(pending[slot] == 1100 && pending[3] == 1100);
+        check(!desk.notification_plan(1098)[slot]); // before the latest report
+        check(!desk.notification_plan(1100)[slot]); // expired
+        check(!desk.notification_plan(1099 + cfg.stale_ms)[0]);
+        os.unlocked = false;
+        check(!desk.notification_plan(1099)[slot]);
+        os.unlocked = true;
+        check(desk.notification_plan(1099)[slot] == 1100);
+        os.local = false;
+        const auto blocked = desk.notification_plan(1099);
+        check(!blocked[slot] && !blocked[3] && os.scope_checks == checks);
+        desk.observe(1100, {});
+        check(!camera.starts && os.events.empty());
+    }
     {
         auto config = custom_config();
         CustomBench os;
@@ -604,6 +632,7 @@ void alert_action_parity() {
         desk.session_display(SessionDisplay::on);
         os.shade_supported = false;
         departure(desk, 0);
+        check(!desk.notification_plan(1099)[5]);
         desk.observe(1100, {});
         check(!desk.software_shading());
         os.shade_supported = true;

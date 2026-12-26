@@ -727,52 +727,77 @@ fn header(ui: &mut egui::Ui, page: Page, subtitle: &str) {
     ui.add_space(10.);
 }
 
+struct ProfileEdit<'a> {
+    draft: &'a str,
+    expected: Option<&'a str>,
+}
+
+impl ProfileEdit<'_> {
+    fn check_revision(&self, path: &Path) -> Result<(), String> {
+        if native::read(path, 8192)?.as_deref() != self.expected.map(str::as_bytes) {
+            return Err("The saved radar profile changed. Reopen PresSense and reapply your edits. No settings were saved.".into());
+        }
+        Ok(())
+    }
+
+    fn restore(&self, path: &Path) -> Result<(), String> {
+        match self.expected {
+            Some(old) => native::save_file(path, old.as_bytes()),
+            None => std::fs::remove_file(path).map_err(|e| e.to_string()),
+        }
+    }
+}
+
 fn save_settings(
     paths: &Paths,
-    profile: &str,
-    expected: Option<&str>,
+    profile: Option<ProfileEdit<'_>>,
     prefs: &Preferences,
     validate: impl FnOnce(&Path, &str) -> Result<(), String>,
     mut register: impl FnMut(bool) -> Result<(), String>,
 ) -> Result<(), String> {
-    if !prefs.overlay.is_empty() && !prefs.groups.is_empty() {
+    if profile.is_some() && !prefs.overlay.is_empty() && !prefs.groups.is_empty() {
         return Err("Choose a single display or a group manifest.".into());
     }
     let bytes = serde_json::to_vec_pretty(prefs).map_err(|e| e.to_string())?;
-    if bytes.len() > 4096 || profile.len() > 8192 {
+    if bytes.len() > 4096 || profile.as_ref().is_some_and(|edit| edit.draft.len() > 8192) {
         return Err("Settings exceed the profile size limit. Shorten paths or remove unused entries.".into());
     }
-    let conflict = || "The saved radar profile changed. Reopen PresSense and reapply your edits. No settings were saved.".to_string();
-    // Read the actual disk snapshot before reporting a calibration lock. Then
-    // validate without a lock and compare the same byte reference under lock
-    // before any shortcut registration or write.
-    let original = native::read(&paths.profile, 8192)?;
-    if original.as_deref() != expected.map(str::as_bytes) { return Err(conflict()); }
-    crate::posture_holdout::protect_ordinary_save(expected, profile)?;
-    native::with_profile(profile, |file| validate(file, &prefs.groups))?;
+    // Validate outside the lock, then recheck the original revision before registration.
+    if let Some(edit) = &profile {
+        edit.check_revision(&paths.profile)?;
+        crate::posture_holdout::protect_ordinary_save(edit.expected, edit.draft)?;
+        native::with_profile(edit.draft, |file| validate(file, &prefs.groups))?;
+    }
     let _writer = native::profile_writer(paths)?;
-    if native::read(&paths.profile, 8192)? != original { return Err(conflict()); }
+    if let Some(edit) = &profile { edit.check_revision(&paths.profile)?; }
     register(false)?;
-    let profile_dirty = original.as_deref() != Some(profile.as_bytes());
-    let saved = (if profile_dirty { native::save_file(&paths.profile, profile.as_bytes()) } else { Ok(()) }).and_then(|()| {
+    let changed = profile.filter(|edit| edit.expected != Some(edit.draft));
+    let saved = (|| {
+        if let Some(edit) = &changed {
+            native::save_file(&paths.profile, edit.draft.as_bytes())?;
+        }
         if paths.prefs.is_file() && local_preferences(&paths.prefs).is_ok_and(|old| old == *prefs) {
             return Ok(());
         }
         native::save_file(&paths.prefs, &bytes).map_err(|error| {
-            if !profile_dirty { return error; }
-            let undo = match original {
-                Some(old) => native::save_file(&paths.profile, &old),
-                None => std::fs::remove_file(&paths.profile).map_err(|e| e.to_string()),
-            };
-            match undo {
-                Ok(()) => error,
-                Err(reason) => format!("{error} Could not restore the profile. {reason}"),
+            if let Some(edit) = &changed {
+                if let Err(reason) = edit.restore(&paths.profile) {
+                    return format!("{error} Could not restore the profile. {reason}");
+                }
             }
+            error
         })
-    });
+    })();
     if let Err(error) = saved {
         register(true).map_err(|reason| format!("Save failed. {error} Could not restore shortcuts. {reason}"))?;
         return Err(format!("Settings were not saved. {error}"));
+    }
+    Ok(())
+}
+
+fn check_preferences_revision(path: &Path, saved: &Preferences) -> Result<(), String> {
+    if local_preferences(path)? != *saved {
+        return Err("Preferences changed elsewhere. Reopen PresSense to load them.".into());
     }
     Ok(())
 }
@@ -1583,9 +1608,7 @@ impl Desktop {
         prefs.paused = self.prefs.paused;
         if prefs == self.saved_prefs { return Ok(()); }
         let _writer = native::profile_writer(&self.paths)?;
-        if local_preferences(&self.paths.prefs)? != self.saved_prefs {
-            return Err("Preferences changed elsewhere. Reopen PresSense to load them.".into());
-        }
+        check_preferences_revision(&self.paths.prefs, &self.saved_prefs)?;
         let bytes = serde_json::to_vec_pretty(&prefs).map_err(|error| error.to_string())?;
         if bytes.len() > 4096 { return Err("Settings exceed the profile size limit.".into()); }
         native::save_file(&self.paths.prefs, &bytes)?;
@@ -1821,31 +1844,9 @@ impl Desktop {
         let keys_changed = prefs.shortcuts != self.saved_prefs.shortcuts;
         let alerts_changed = prefs.notifications != self.saved_prefs.notifications;
         let tray_changed = prefs.tray != self.saved_prefs.tray;
-        let saved = self.saved_prefs.clone();
-        let result = if !restart {
-            (|| -> Result<(), String> {
-                let bytes = serde_json::to_vec_pretty(&prefs).map_err(|e| e.to_string())?;
-                if bytes.len() > 4096 { return Err("Preferences are too large.".into()); }
-                let _writer = native::profile_writer(&paths)?;
-                if local_preferences(&paths.prefs)? != saved {
-                    return Err("Preferences changed elsewhere. Reopen PresSense to load them.".into());
-                }
-                if keys_changed {
-                    shortcuts::validate(&proposed)?;
-                    if !demo && !self.replace_shortcuts(proposed.clone(), self.input_epoch, ctx) {
-                        return Err(self.notice.clone());
-                    }
-                }
-                if let Err(error) = native::save_file(&paths.prefs, &bytes) {
-                    if keys_changed && !demo && !self.replace_shortcuts(previous.clone(), self.input_epoch, ctx) {
-                        return Err(format!("{error} Could not restore shortcuts. {}", self.notice));
-                    }
-                    return Err(error);
-                }
-                Ok(())
-            })()
-        } else { save_settings(
-            &paths, &profile, expected.as_deref(), &prefs,
+        let edit = restart.then_some(ProfileEdit { draft: &profile, expected: expected.as_deref() });
+        let result = save_settings(
+            &paths, edit, &prefs,
             |file, groups| {
                 let mut command = native::command(&paths.agent);
                 if demo || groups.is_empty() {
@@ -1856,9 +1857,7 @@ impl Desktop {
                 native::output(&mut command).map(|_| ())
             },
             |restore| {
-                if !restore && local_preferences(&paths.prefs)? != saved {
-                    return Err("Preferences changed elsewhere. Reopen PresSense to load them.".into());
-                }
+                if !restore { check_preferences_revision(&paths.prefs, &self.saved_prefs)?; }
                 if !keys_changed { return Ok(()); }
                 if demo { return shortcuts::validate(&proposed); }
                 let keys = if restore { &previous } else { &proposed };
@@ -1868,7 +1867,7 @@ impl Desktop {
                     Err(self.notice.clone())
                 }
             },
-        ) };
+        );
         match result {
             Ok(()) => {
                 if restart { self.profile_source = Some(profile); }
@@ -5524,7 +5523,7 @@ mod profile_tests {
             ] {
                 app.profile.set(key, value);
             }
-            save_settings(&paths, &app.profile.0, app.profile_source.as_deref(), &app.prefs, |file, groups| {
+            save_settings(&paths, Some(ProfileEdit { draft: &app.profile.0, expected: app.profile_source.as_deref() }), &app.prefs, |file, groups| {
                 assert!(groups.is_empty());
                 assert_eq!(std::fs::read_to_string(file).unwrap(), app.profile.0);
                 Ok(())
@@ -6015,7 +6014,7 @@ mod profile_tests {
         let keys = inputs::bindings(&prefs.shortcuts, &app.input_targets);
         let duplicate = "Toggle keep display awake conflicts with Pause / resume presence monitoring.";
         assert_eq!(shortcuts::validate(&keys).unwrap_err(), duplicate);
-        let error = save_settings(&paths, &app.profile.0.clone(), None, &prefs, |_, _| Ok(()), |restore| {
+        let error = save_settings(&paths, Some(ProfileEdit { draft: &app.profile.0.clone(), expected: None }), &prefs, |_, _| Ok(()), |restore| {
             assert!(!restore);
             assert!(!app.replace_shortcuts(keys.clone(), app.input_epoch, &ui.ctx));
             Err(app.notice.clone())
@@ -6136,7 +6135,7 @@ mod profile_tests {
         app.profile.set("wake_route_port","COM42");
         app.profile.set("away_action","sleep");
         let saved=app.profile.0.clone();
-        save_settings(&app.paths,&saved,None,&app.prefs,|_,_|Ok(()),|_|Ok(())).unwrap();
+        save_settings(&app.paths, Some(ProfileEdit { draft: &saved, expected: None }),&app.prefs,|_,_|Ok(()),|_|Ok(())).unwrap();
         app.profile_source=Some(saved.clone());
         app.saved_prefs=app.prefs.clone();
         app.navigate(Page::Tune);
@@ -6149,7 +6148,7 @@ mod profile_tests {
         app.navigate(Page::Settings);
         app.profile.set("wake_route_port","COM43");
         let changed=app.profile.0.clone();
-        save_settings(&app.paths,&changed,Some(&saved),&app.prefs,|_,_|Ok(()),|_|Ok(())).unwrap();
+        save_settings(&app.paths, Some(ProfileEdit { draft: &changed, expected: Some(&saved) }),&app.prefs,|_,_|Ok(()),|_|Ok(())).unwrap();
         app.profile_source=Some(changed.clone());
         app.navigate(Page::Tune);
         ui.draw(&mut app,vec![]);
@@ -6174,7 +6173,7 @@ mod profile_tests {
         }
         app.tuning.setup.finish_continuous(start+Duration::from_secs(10));
         app.navigate(Page::Settings);
-        save_settings(&app.paths,&saved,Some(&changed),&app.prefs,|_,_|Ok(()),|_|Ok(())).unwrap();
+        save_settings(&app.paths, Some(ProfileEdit { draft: &saved, expected: Some(&changed) }),&app.prefs,|_,_|Ok(()),|_|Ok(())).unwrap();
         app.profile_source=Some(saved.clone());
         app.navigate(Page::Tune);
         ui.draw(&mut app,vec![]);
@@ -6807,7 +6806,7 @@ mod profile_tests {
         let paths = Paths::new("unused".into(), dir.path().into(), true);
         std::fs::write(&paths.profile, "hysteresis=7\n").unwrap();
         std::fs::write(&paths.prefs, "{}").unwrap();
-        let err = save_settings(&paths, "hysteresis=7\nopacity=41\n", Some("hysteresis=7\n"),
+        let err = save_settings(&paths, Some(ProfileEdit { draft: "hysteresis=7\nopacity=41\n", expected: Some("hysteresis=7\n") }),
             &Preferences::default(), |_, _| {
                 let _competing = native::profile_writer(&paths)?;
                 native::save_file(&paths.profile, b"hysteresis=9\n")
@@ -6816,7 +6815,7 @@ mod profile_tests {
         assert_eq!(local_profile(&paths.profile).unwrap(), "hysteresis=9\n");
         assert_eq!(std::fs::read(&paths.prefs).unwrap(), b"{}");
         // A snapshot taken while absent must not overwrite a newly created file either.
-        assert!(save_settings(&paths, "new", None, &Preferences::default(),
+        assert!(save_settings(&paths, Some(ProfileEdit { draft: "new", expected: None }), &Preferences::default(),
             |_, _| Ok(()), |_| panic!("no registration")).is_err());
     }
 
@@ -6909,27 +6908,74 @@ mod profile_tests {
         assert!(native::save_profile(&paths, DEFAULT_PROFILE).is_err());
     }
     #[test]
+    fn invalid_shortcut_autosave_preserves_active_and_saved_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new("unused".into(), dir.path().into(), true);
+        let ctx = egui::Context::default();
+        let legacy = br#"{"tray":false,"start_monitoring":true}"#;
+        std::fs::write(&paths.prefs, legacy).unwrap();
+        let mut app = Desktop::new(&ctx, paths.clone(), PathBuf::new(), false, false);
+        app.input_demo = true;
+        let previous = app.saved_prefs.clone();
+        let active = app.active_keys.clone();
+        app.shortcut_draft.insert("pause".into(), "not a shortcut".into());
+        app.autosave.settings = true;
+        app.flush_edits(&ctx);
+        assert!(!app.autosave.error.is_empty());
+        assert!(app.saved_prefs == previous);
+        assert_eq!(app.active_keys, active);
+        assert_eq!(std::fs::read(&paths.prefs).unwrap(), legacy);
+        assert!(!paths.profile.exists());
+    }
+
+    #[test]
+    fn preferences_only_rollback_never_opens_or_rewrites_the_radar_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new("unused".into(), dir.path().into(), true);
+        std::fs::create_dir(&paths.profile).unwrap(); // even reading this as a profile fails
+        std::fs::create_dir(&paths.prefs).unwrap();
+        let mut calls = Vec::new();
+        let err = save_settings(&paths, None, &Preferences::default(),
+            |_, _| panic!("no profile validation"), |undo| {
+                assert!(native::profile_writer(&paths).is_err());
+                calls.push(undo);
+                Ok(())
+            }).unwrap_err();
+        assert!(err.contains("not saved"));
+        assert_eq!(calls, [false, true]);
+        assert!(paths.profile.is_dir());
+        assert!(native::profile_writer(&paths).is_ok());
+    }
+
+    #[test]
     fn rejected_settings_keep_shortcuts_and_profile() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new("unused".into(), dir.path().into(), true);
         let prefs = Preferences { groups: "invalid.groups".into(), ..Default::default() };
         std::fs::write(&paths.profile, "old").unwrap();
         let mut calls = vec![];
-        let error = save_settings(&paths, "new", Some("old"), &prefs,
+        let error = save_settings(&paths, Some(ProfileEdit { draft: "new", expected: Some("old") }), &prefs,
             |_, groups| { assert_eq!(groups, "invalid.groups"); Err("bad groups".into()) },
             |undo| { calls.push(undo); Ok(()) }).unwrap_err();
         assert_eq!(error, "bad groups");
         assert!(calls.is_empty());
         let prefs = Preferences::default();
-        assert!(save_settings(&paths, "new", Some("old"), &prefs, |_, _| Ok(()),
+        assert!(save_settings(&paths, Some(ProfileEdit { draft: "new", expected: Some("old") }), &prefs, |_, _| Ok(()),
             |_| Err("already registered".into())).is_err());
         assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), "old");
         // A directory at the preference path forces a real second-file save failure.
         std::fs::create_dir(&paths.prefs).unwrap();
-        assert!(save_settings(&paths, "new", Some("old"), &prefs, |_, _| Ok(()),
+        assert!(save_settings(&paths, Some(ProfileEdit { draft: "new", expected: Some("old") }), &prefs, |_, _| Ok(()),
             |undo| { calls.push(undo); Ok(()) }).is_err());
         assert_eq!(calls, [false, true]);
         assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), "old");
+
+        std::fs::remove_file(&paths.profile).unwrap();
+        calls.clear();
+        assert!(save_settings(&paths, Some(ProfileEdit { draft: "new", expected: None }), &prefs,
+            |_, _| Ok(()), |undo| { calls.push(undo); Ok(()) }).is_err());
+        assert_eq!(calls, [false, true]);
+        assert!(!paths.profile.exists());
     }
 
     #[test]

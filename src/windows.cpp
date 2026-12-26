@@ -255,16 +255,20 @@ public:
 
     bool notification_route(AwayAction action, std::span<const std::string> selected) const override {
         if (inactive_) return false;
-        if (action == AwayAction::software_shade) return shade_hotkey_;
-        if (action == AwayAction::os_idle) return false;
+        if (action == AwayAction::software_shade) return supports_software_shade();
+        if (action == AwayAction::os_idle || !active_console(false)) return false;
         if (!alert_scope_) alert_scope_ = covers_console(selected);
         return *alert_scope_;
     }
 
-    bool supports_software_shade() const override {
+    static bool active_console(bool allow_locked) {
         DWORD session = 0;
-        return shade_hotkey_ && !GetSystemMetrics(SM_REMOTESESSION) && session_unlocked() &&
+        return !GetSystemMetrics(SM_REMOTESESSION) && session_available(allow_locked) &&
                ProcessIdToSessionId(GetCurrentProcessId(), &session) && session == WTSGetActiveConsoleSessionId();
+    }
+
+    bool supports_software_shade() const override {
+        return shade_hotkey_ && active_console(false);
     }
 
     bool camera_session_unlocked() const override { return session_unlocked(); }
@@ -272,10 +276,7 @@ public:
     bool lock_session() override { return LockWorkStation() != FALSE; }
 
     bool supports_sleep(std::span<const std::string> selected) const override {
-        DWORD session = 0;
-        if (inactive_ || GetSystemMetrics(SM_REMOTESESSION) || !session_available(true) || !ProcessIdToSessionId(GetCurrentProcessId(), &session) ||
-            session != WTSGetActiveConsoleSessionId()) return false;
-        return covers_console(selected);
+        return !inactive_ && active_console(true) && covers_console(selected);
     }
 
     static bool covers_console(std::span<const std::string> selected) {

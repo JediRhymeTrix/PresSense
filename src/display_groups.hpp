@@ -174,7 +174,10 @@ private:
     void restore_custom(Millis now, WakeCause cause);
     bool camera_allows_return(Millis now, bool confirmed, bool quiet);
     CameraDecision check_departure(Millis now);
+    bool sleep_configured() const;
     bool sleep_eligible() const;
+    bool sleep_deferred() const;
+    bool outputs_ready() const;
     bool has_return_evidence() const;
     std::optional<CameraPhase> capturing_phase() const { return camera_.capturing_phase(); }
 

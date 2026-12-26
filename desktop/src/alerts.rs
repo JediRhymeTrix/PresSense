@@ -17,10 +17,22 @@ const PRESENCE: &[usize] = &[0, 1, 2, 3];
 
 impl Settings {
     pub fn is_default(&self) -> bool { *self == Self::default() }
+    fn groups() -> [(&'static str, &'static [usize]); 4] {
+        let display = if cfg!(windows) { DISPLAY } else { &DISPLAY[..1] };
+        [
+            ("Display changes", display),
+            ("Presence changes", PRESENCE),
+            ("Camera checks", &[6][..]),
+            ("Screen lock", if cfg!(target_os = "linux") { &[][..] } else { &[4][..] }),
+        ]
+    }
+
+    fn supported_rows() -> impl Iterator<Item = usize> {
+        Self::groups().into_iter().flat_map(|(_, rows)| rows.iter().copied())
+    }
+
     pub fn enabled(&self) -> bool {
-        self.0.iter().enumerate().any(|(i, _)| {
-            (i < 7 || cfg!(windows)) && (i != 4 || !cfg!(target_os = "linux")) && self.selected(i)
-        })
+        Self::supported_rows().any(|i| self.selected(i))
     }
 
     fn channel(&mut self, ui: &mut egui::Ui, rows: &[usize], label: &str,
@@ -93,14 +105,8 @@ impl Settings {
 
     pub fn settings(&mut self, ui: &mut egui::Ui, policy: &str, camera: bool, lock: bool) {
         ui.strong("Notifications");
-        let display = if cfg!(windows) { DISPLAY } else { &DISPLAY[..1] };
-        let groups = [
-            ("Display changes", display),
-            ("Presence changes", PRESENCE),
-            ("Camera checks", &[6][..]),
-            ("Screen lock", if cfg!(target_os = "linux") { &[][..] } else { &[4][..] }),
-        ];
-        let active_rows = |s: &Self| groups.iter().flat_map(|(_, rows)| rows.iter().copied())
+        let groups = Self::groups();
+        let active_rows = |s: &Self| Self::supported_rows()
             .filter(|&i| s.selected(i)).collect::<Vec<_>>();
         let active = active_rows(self);
         ui.group(|ui| {
@@ -134,7 +140,7 @@ impl Settings {
                 if active.iter().any(|&i| i < 4) { ui.weak("Presence alerts appear right away."); }
                 if active.contains(&6) && !camera { ui.weak("Camera checks are off."); }
                 if active.contains(&4) && !lock { ui.weak("Auto-lock is off."); }
-                if policy == "os_idle" && display.iter().any(|i| active.contains(i)) {
+                if policy == "os_idle" && DISPLAY.iter().any(|i| active.contains(i)) {
                     ui.weak("Your system controls the display timer. PresSense can’t warn you in advance.");
                 }
                 if active.iter().any(|&i| self.0[i].native) {
@@ -215,8 +221,7 @@ impl Engine {
  let changed=state!=self.state;
  if state==0{*self=Self::default();return(view,native)}
  let shared = if s.due[2] != 0 {
-     [5, 7, 8]
-         .into_iter().find(|&i| s.due[i - 4] == s.due[2])
+     DISPLAY.iter().copied().find(|&i| s.due[i - 4] == s.due[2])
  } else { None };
  let previous=self.state;
  self.state=state;
@@ -323,8 +328,8 @@ struct Preview {
 impl Preview {
     fn new(settings: Settings, now: Instant) -> Self {
         let mut channels = Rule::default();
-        for (i, rule) in settings.0.iter().enumerate() {
-            if (i >= 7 && !cfg!(windows)) || (i == 4 && cfg!(target_os = "linux")) { continue; }
+        for i in Settings::supported_rows() {
+            let rule = settings.0[i];
             channels.toast |= rule.toast;
             channels.screen |= rule.screen;
             channels.native |= rule.native;
