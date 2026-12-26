@@ -33,6 +33,8 @@ Wire with power disconnected. This is **3.3 V UART**, 256000 baud, 8N1. Keep 5 V
 
 ## Choose the desktop package
 
+[Per-screen OLED protection](oled.md) requires the Windows desktop and an extended SDR display. Blackout and physical dimming are unavailable when Windows reports Advanced color, including HDR, or cannot establish the color mode. Presence actions have separate requirements.
+
 | System | Install and initial connection | Current scope |
 | --- | --- | --- |
 | Windows x64 | Extract the ZIP fully and run `pressense-desktop.exe`. Select the COM port, with a direct USB data route first. | Live radar, local camera checks on Windows 11 x64, tray and delayed lock. Display control remains experimental. |

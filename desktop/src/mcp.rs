@@ -10,7 +10,9 @@ pub fn allowed(cmd: Command) -> bool {
         && !matches!(cmd, Command::Validate | Command::Replay | Command::Verify)
 }
 pub fn requestable(cmd: Command) -> bool {
-    available(cmd) && matches!(cmd, Command::ConfigApply | Command::AlertApply | Command::OledOn | Command::OledOff | Command::OledSetup)
+    available(cmd) && matches!(cmd,
+        Command::ConfigApply | Command::AlertApply | Command::OledOn | Command::OledOff
+        | Command::OledSetup | Command::OledEdit | Command::Displays)
 }
 fn exposed(cmd: Command, review: bool) -> bool {
     allowed(cmd) || (review && requestable(cmd))
@@ -27,6 +29,7 @@ fn field(cmd: Command) -> Option<(&'static str, Value)> {
             "lead_seconds",
             json!({"type":"integer","minimum":1,"maximum":3600}),
         )),
+        OledEdit => Some(("change",OledChange::schema())),
         InputPlan => Some(("slot", json!({"type":"integer","minimum":1,"maximum":6}))),
         Decision => Some((
             "request",
@@ -55,6 +58,7 @@ fn request(cmd: Command, args: Option<&Value>) -> Option<Request> {
         req.edit = Some(match key {
             "absence_ms" => Edit::AbsenceMs(value.as_u64()?.try_into().ok()?),
             "lead_seconds" => Edit::LeadSeconds(value.as_u64()?.try_into().ok()?),
+            "change" => Edit::Oled(serde_json::from_value(value.clone()).ok()?),
             "slot" => Edit::Slot(value.as_u64()?.try_into().ok()?),
             "request" => Edit::ReviewId(value.as_str()?.to_owned()),
             _ => return None,
@@ -199,10 +203,26 @@ mod tests {
     }
 
     #[test]
+    fn oled_edits_use_the_cli_shape_and_deny_extra_fields() {
+        let rule=json!({"op":"rule","exe":"player.exe","foreground":true,"pause":true});
+        let request_args=json!({"change":rule});
+        let edit=request(Command::OledEdit,Some(&request_args)).unwrap();
+        assert!(matches!(edit.edit,Some(Edit::Oled(OledChange::Rule{..}))));
+        assert!(!allowed(Command::OledEdit) && !allowed(Command::Displays));
+        for args in [
+            json!({"change":rule,"approve":true}),
+            json!({"change":{"op":"rule","exe":"app.exe","foreground":true,"pause":true,"run":true}}),
+            json!({"change":{"op":"rule","exe":"../private.exe","foreground":true,"pause":true}}),
+            json!({"change":{"op":"shortcut","chord":"Alt+K\nAllow once"}}),
+            json!({"change":{"op":"remove_screen","target":"1"}}),
+        ]{assert!(request(Command::OledEdit,Some(&args)).is_none());}
+    }
+
+    #[test]
     fn review_policy_uses_an_explicit_allowlist() {
         for &cmd in Command::ALL {
             if exposed(cmd, true) && !exposed(cmd, false) {
-                assert!(matches!(cmd, Command::ConfigApply | Command::AlertApply | Command::OledOn | Command::OledOff | Command::OledSetup));
+                assert!(matches!(cmd, Command::ConfigApply | Command::AlertApply | Command::OledOn | Command::OledOff | Command::OledSetup | Command::OledEdit | Command::Displays));
             }
         }
         for args in [

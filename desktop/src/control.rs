@@ -1,3 +1,6 @@
+#[path = "oled_change.rs"]
+mod oled_change;
+pub use oled_change::OledChange;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 pub const BUILD: &str = match option_env!("PRESSENSE_BUILD_ID") {
@@ -79,6 +82,8 @@ commands! {
  AlertPlan,"alert plan",PlanOnly,"Check how many enabled timers would change.";
  AlertApply,"alert apply",Proposal,"Request one lead time for enabled warnings.";
  OledStatus,"oled status",Read,"Show OLED protection and fallback counts without naming apps or screens.";
+ OledOptions,"oled options",Read,"Read cached screen and app-rule choices using session-only IDs, without names or paths.";
+ OledEdit,"oled edit",Proposal,"Propose one screen, app rule or shortcut change for desktop approval.";
  OledSetup,"oled setup",Handoff,"Open OLED settings to choose screens, timers and app rules.";
  OledOn,"oled enable",Proposal,"Request protection of previously selected screens after desktop confirmation.";
  OledOff,"oled disable",Proposal,"Request restoration and stop OLED protection after desktop confirmation.";
@@ -112,6 +117,7 @@ pub enum Edit {
     Slot(u8),
     ReviewId(String),
     Revision(u64),
+    Oled(OledChange),
 }
 impl Request {
     pub fn new(command: Command) -> Self {
@@ -134,11 +140,12 @@ impl Request {
             | (AlertPlan | AlertApply, Some(Edit::LeadSeconds(1..=3600)))
             | (InputPlan | Scan | Switch | Cycle, Some(Edit::Slot(1..=6))) => {}
             (ConfigRollback, Some(Edit::Revision(1..))) => {}
+            (OledEdit,Some(Edit::Oled(change))) if change.valid_shape()=>{}
             (Decision, Some(Edit::ReviewId(id)))
                 if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) => {}
             (
                 ConfigPlan | ConfigDiff | ConfigApply | AlertPlan | AlertApply | InputPlan | Scan
-                | Switch | Cycle | Decision | ConfigRollback,
+                | Switch | Cycle | Decision | ConfigRollback | OledEdit,
                 _,
             ) => return Err(Fault::Invalid),
             (_, None) => {}

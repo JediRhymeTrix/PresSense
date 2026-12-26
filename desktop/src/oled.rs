@@ -58,6 +58,11 @@ pub fn app_name(value: &str) -> Option<String> {
 }
 
 impl Settings {
+    pub fn turn_off_if_empty(&mut self, was_enabled: bool) {
+        if was_enabled && !self.screens.iter().any(|s| s.enabled) {
+            self.enabled = false;
+        }
+    }
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.screens.len() > 16 || self.apps.len() > 32 {
             return Err("Use up to 16 screens and 32 apps.");

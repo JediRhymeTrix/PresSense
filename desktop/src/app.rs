@@ -343,6 +343,9 @@ impl AutoSave {
 }
 
 #[cfg(windows)]
+#[path = "oled_control.rs"]
+mod oled_control;
+#[cfg(windows)]
 #[path = "desktop_control.rs"]
 mod desktop_control;
 #[cfg(windows)]

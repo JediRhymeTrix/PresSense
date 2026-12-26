@@ -17,7 +17,7 @@ Keep a second screen dark while you work on the first. OLED protection is off by
 
 **Blackout** places a black layer over the display. It does not turn off the monitor or lock the computer. Optionally lower physical brightness to minimum too. **Dim** requests a percentage of the monitor’s brightness range over DDC/CI. It never intentionally raises a lower setting. If the monitor cannot accept the change, PresSense attempts software shading and reports fallback or unavailability. Software shading leaves the actual brightness setting alone.
 
-Use extended SDR displays. Cloned, missing, ambiguous and unknown color routes are unavailable. Exclusive surfaces may remain visible. A dark layer offers no privacy guarantee. Windows power, security and monitor maintenance policies still apply. Pausing presence monitoring suspends protection. Stopping radar alone leaves this independent feature available.
+Use extended SDR displays. Both Blackout and Dim require Windows to report SDR. Advanced color (including HDR), unknown color, cloned, missing and ambiguous routes stay untouched. A screen can appear in the picker without qualifying. Run `pressense monitor-timings` to check the Windows classification without changing it. Advanced color alone cannot identify a particular HDR format. Exclusive surfaces may remain visible. A dark layer offers no privacy guarantee. Windows power, security and monitor maintenance policies still apply. Pausing presence monitoring suspends protection. Stopping radar alone leaves this independent feature available.
 
 PresSense records the original brightness before a change. It restores only a matching target on the original route and leaves a different manual value alone. If a restore is pending, check that the same display is connected and accepts brightness changes over DDC/CI. Keep PresSense open and monitoring unpaused. Pending restores retry even if you removed the rule or turned protection off. Other PresSense profiles in the session cannot start a second OLED worker. An active software shade, OLED protection on a darkened screen and monitor input commands take turns. Wait for restoration or clear the shade before switching inputs. Check the monitor’s own brightness control if a restore remains pending.
 
@@ -31,7 +31,38 @@ Expand **App rules**. While protection runs, switch briefly to another app and b
 
 Screen IDs and selected app names stay in the local profile’s `oled.json`. A temporary brightness record uses `oled-recovery.json`. Turning protection off stops background app sampling. Opening the app picker requests a current list.
 
-## Use the console
+## Configure from PowerShell or MCP
+
+Open the normal Windows desktop. In PowerShell 7.3 or later, use the console in the same folder. Each request needs a separate **Allow once** in PresSense within 30 seconds. **Pending** means the request is waiting. Check with `pressensectl review status --request ID`. A saved preference does not prove the physical effect.
+
+1. Run `.\pressensectl.exe display list` and approve the refresh. You can also use **Find screens** in Settings.
+2. Run `.\pressensectl.exe oled options --json`. Screen positions follow the last display list. Saved screens missing from that list have no list position. Rules follow the order in Settings. The targets are temporary IDs for this desktop session. No process inventory, window titles, screen paths, app names or actual key combinations are returned. Refresh the list after a connection or color change.
+3. Review a screen in Settings before choosing the corresponding target. This example proposes a 60-second software blackout for the first listed SDR display. It leaves the master switch alone.
+
+```powershell
+$ctl = '.\pressensectl.exe'
+$options = (& $ctl oled options --json | ConvertFrom-Json).result
+$screen = $options.screens | Where-Object listed_sdr | Select-Object -First 1
+if (!$screen) { throw 'List displays and check for an extended SDR screen.' }
+$change = @{ op='screen'; target=$screen.target; enabled=$true; seconds=60;
+             pointer=$true; focus=$false; input=$false; blackout=$true }
+& $ctl oled edit --change ($change | ConvertTo-Json -Compress) --json
+```
+
+Each edit changes one item. Run `oled options` again after approval. A screen edit replaces the entire selected row. To keep other values, start from that row’s settings.
+
+| Operation | Fields inside the change object |
+| --- | --- |
+| `screen` | `target`, `enabled`, `seconds` (1–86400), `pointer`, `focus`, `input`, `blackout`. Choose at least one activity flag. Omit `brightness` or set it to null for software blackout. A value of 0 with blackout requests minimum physical brightness. For dimming use `blackout: false` and `brightness` from 1 to 99. |
+| `remove_screen` | Screen `target`. Removing or deselecting the last active row also turns protection off. |
+| `rule` | `exe` (simple executable name such as `player.exe`), `foreground` and `pause`. Adds or replaces that rule. Use Settings for names outside the console’s limited character set. |
+| `update_rule` | Rule `target`, `foreground` and `pause`. Set `foreground` to false for **Running** and `pause` to false for **Only for**. |
+| `remove_rule` | Rule `target`. |
+| `shortcut` | `chord` such as `Ctrl+Alt+K`, or an empty string to clear. Reserved or conflicting shortcuts are refused. |
+
+The read-only MCP tools are `pressense_oled_status` and `pressense_oled_options`. With explicit `request-review` policy, use `pressense_display_list` to propose a refresh or `pressense_oled_edit` to propose an edit. For example, send `{"change":{"op":"rule","exe":"player.exe","foreground":true,"pause":true}}` to request a foreground exception. The name you supply is visible in your command history or MCP client. Use Settings to keep it out of those channels.
+
+## Turn protection on or off
 
 Run `pressensectl oled status` beside the running desktop. It returns counts without app or display names. Use `pressensectl oled setup` to request the settings panel, then choose screens and rules there. Use `pressensectl oled enable` or `pressensectl oled disable` to request a change. Each requires desktop approval. See [local control and MCP](cli.md) for policy and review states.
 

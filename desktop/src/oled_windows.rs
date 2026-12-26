@@ -784,9 +784,7 @@ impl Controller {
         if let Some(i) = remove {
             next.screens.remove(i);
         }
-        if !next.screens.iter().any(|s| s.enabled) && self.settings.enabled {
-            next.enabled = false;
-        }
+        next.turn_off_if_empty(self.settings.enabled);
         ui.horizontal_wrapped(|ui| {
             list = ui
                 .button(if displays.is_empty() {
@@ -803,7 +801,7 @@ impl Controller {
                 }
             }
         });
-        ui.label("Use extended SDR displays. A missing or cloned screen stays untouched.");
+        ui.label("Use extended SDR displays. HDR, advanced color, unknown, missing and cloned screens stay untouched, even for Blackout.");
         ui.collapsing("App rules",|ui|{
             ui.label("Only for limits protection to matching apps. Pause for always takes priority. Rules use executable names, never window titles.");
             let mut remove=None;

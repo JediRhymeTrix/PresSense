@@ -2,7 +2,7 @@
 
 ## v0.2.0-alpha.16
 
-- Protect individual Windows screens with per-screen timers, optional brightness control, app rules, a tray toggle and reviewed local control requests.
+- Protect individual Windows screens with per-screen timers, optional brightness control, app rules, a tray toggle and reviewed CLI and MCP edits. Both blackout and dimming require an extended SDR display.
 
 ## v0.2.0-alpha.15
 

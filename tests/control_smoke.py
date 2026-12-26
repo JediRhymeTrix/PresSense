@@ -96,12 +96,20 @@ def smoke(exe):
     review_rows = list(map(json.loads, opted.stdout.splitlines()))
     review_tools = review_rows[2]["result"]["tools"]
     writes = {t["name"] for t in review_tools if not t["annotations"]["readOnlyHint"]}
-    assert writes == ({"pressense_config_apply", "pressense_alert_apply", "pressense_oled_enable", "pressense_oled_disable", "pressense_oled_setup"} if sys.platform == "win32" else set())
+    assert writes == ({"pressense_config_apply", "pressense_alert_apply", "pressense_oled_enable", "pressense_oled_disable", "pressense_oled_setup", "pressense_oled_edit", "pressense_display_list"} if sys.platform == "win32" else set())
     assert review_rows[4]["error"]["code"] == -32602
+    if sys.platform == "win32":
+        names = {t["name"] for t in tools}
+        assert "pressense_oled_options" in names and "pressense_oled_edit" not in names
+        edit = next(t for t in review_tools if t["name"] == "pressense_oled_edit")
+        variants = edit["inputSchema"]["properties"]["change"]["oneOf"]
+        assert {item["properties"]["op"]["const"] for item in variants} == {
+            "screen", "remove_screen", "rule", "update_rule", "remove_rule", "shortcut"}
+        assert all(not item["additionalProperties"] for item in variants)
     print("CLI and MCP contract passed", version, len(tools), "read-only tools", len(writes), "optional proposals")
 
 
-def paired(exe, fixture):
+def paired(exe, fixture, oled=False):
     # A Rust test executable is the only permitted server. Never use the installed directory.
     assert sys.platform == "win32" and fixture.name.startswith("pressense_desktop-")
     with tempfile.TemporaryDirectory() as path:
@@ -126,6 +134,40 @@ def paired(exe, fixture):
                                      "processes use the same standard-user session, the build IDs "
                                      "match and the sandbox permits local named pipes.")
             assert invoke(client, "monitor", "status")["monitor"] == "running"
+            choices = invoke(client, "oled", "options")
+            assert not choices["live_verified"] and choices["screens"] == [] and choices["rules"] == []
+            assert not choices["shortcut_assigned"]
+            invoke(client, "oled", "edit", "--change", json.dumps({"op": "shortcut", "chord": "Alt+Tab"}), code=2)
+            invoke(client, "oled", "edit", "--change", json.dumps({"op": "shortcut", "chord": "Ctrl+Alt+K", "approve": True}), code=2)
+            if oled:
+                change = {"op": "rule", "exe": "player.exe", "foreground": True, "pause": True}
+                calls = [
+                    {"jsonrpc": "2.0", "method": "initialize", "id": 1,
+                     "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "local", "version": "1"}}},
+                    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                    {"jsonrpc": "2.0", "method": "tools/call", "id": 2,
+                     "params": {"name": "pressense_oled_edit", "arguments": {"change": change}}},
+                    {"jsonrpc": "2.0", "method": "tools/call", "id": 3,
+                     "params": {"name": "pressense_oled_options", "arguments": {}}},
+                ]
+                for policy in ("read-only", "request-review"):
+                    payload = "".join(json.dumps(call) + "\n" for call in calls)
+                    response = subprocess.check_output([client, "mcp", "serve", "--stdio", "--policy", policy],
+                                                       input=payload.encode(), timeout=12)
+                    assert b"player.exe" not in response
+                    _, edit, read = map(json.loads, response.splitlines())
+                    assert read["result"]["structuredContent"]["result"] == choices
+                    if policy == "read-only":
+                        assert edit["error"]["code"] == -32602
+                    else:
+                        pending = edit["result"]["structuredContent"]["result"]
+                        assert pending["state"] == "pending"
+                        assert invoke(client, "review", "status", "--request", pending["request"]) == pending
+                invoke(client, "oled", "edit", "--change", json.dumps(change), code=5)
+                assert invoke(client, "oled", "options") == choices
+                invoke(client, "monitor", "pause")
+                invoke(client, "monitor", "resume")
+                return
             summary = invoke(client, "oled", "status")
             assert not summary["enabled"] and not summary["monitoring"] and summary["rules"] == 0
             assert invoke(client, "config", "validate")["valid"]
@@ -166,7 +208,7 @@ def paired(exe, fixture):
         finally:
             (root / "finish").touch()
             proc.wait(timeout=10)
-        assert proc.returncode == 0
+            assert proc.returncode == 0
         print("Windows paired transport and fake display request passed")
 
 
@@ -178,6 +220,8 @@ if __name__ == "__main__":
         mode = subprocess.check_output([probe], text=True, timeout=10).strip()
         if mode == "standard":
             paired(binary, Path(sys.argv[2]).resolve())
+            paired(binary, Path(sys.argv[2]).resolve(), oled=True)
+            print("MCP OLED proposal awaited desktop consent and left the fixture untouched")
         elif mode == "elevated":
             # The native probe checked the actual endpoint guard. No owner runs here.
             with tempfile.TemporaryDirectory() as path:

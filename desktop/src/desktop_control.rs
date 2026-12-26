@@ -108,6 +108,7 @@ impl Desktop {
         }
         Ok(match command {
             OledStatus => self.oled.summary(),
+            OledOptions => return self.oled_options(),
             Status | Monitor | Radar | Pause | Resume => {
                 json!({"monitor":match self.monitoring_menu(){
             MonitoringMenu::Paused=>"paused",MonitoringMenu::Running=>"running",MonitoringMenu::Stopped=>"stopped"
