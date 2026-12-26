@@ -4,7 +4,7 @@ Keep a second screen dark while you work on the first. OLED protection is off by
 
 1. Open **Settings → OLED protection → Find screens**. Choose **Add** beside a screen. Start with one extended screen and **Blackout**. If the list changes, choose **Refresh screens**.
 2. Set the delay (1 second to 24 hours, default 30 seconds). Select at least one way to keep this screen active. Any selected condition restarts its timer.
-3. Turn on **Protect idle screens**. Move the pointer to the other screen and leave it there. Once the screen is dark, mouse or keyboard activity restores protected screens. Hardware brightness can take longer to respond.
+3. Turn on **Protect idle screens**. Move the pointer to the other screen and leave it there. Once the screen is dark, mouse or keyboard activity restores protected screens. Move the mouse before clicking. The cover lets clicks through, so a click may act on an app underneath. Hardware brightness can take longer to respond.
 4. Use **OLED protection** in the tray to turn it off or back on. In Settings you can assign **Toggle OLED protection** to an unused shortcut. Your screen selections stay saved.
 
 | Keep active when | What counts |

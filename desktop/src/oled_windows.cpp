@@ -114,16 +114,15 @@ extern "C" bool ps_oled_change(const char* id, const Route* expected, Level befo
 }
 
 extern "C" HWND ps_oled_cover(const char* id, const Route* route, BYTE opacity) {
-    const bool layered = opacity < 255;
-    if ((layered && !route->sdr) || !current(id, route)) return nullptr;
+    const DWORD style = pressense::oled_cover_style(route->sdr, opacity);
+    if (!style || !current(id, route)) return nullptr;
     static const ATOM atom = cover_class();
     if (!atom) return nullptr;
     const auto r = route->rect;
-    const DWORD style = WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW;
-    HWND window = CreateWindowExW(layered ? style | WS_EX_LAYERED : style,
+    HWND window = CreateWindowExW(style,
         reinterpret_cast<LPCWSTR>(static_cast<ULONG_PTR>(atom)), L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!window) return nullptr;
-    if ((layered && !SetLayeredWindowAttributes(window, 0, opacity, LWA_ALPHA)) ||
+    if (!SetLayeredWindowAttributes(window, 0, opacity, LWA_ALPHA) ||
         !current(id, route) ||
         !SetWindowPos(window, HWND_TOPMOST, r.left, r.top, r.right-r.left, r.bottom-r.top,
                       SWP_NOACTIVATE | SWP_SHOWWINDOW)) {

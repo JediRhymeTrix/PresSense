@@ -2124,6 +2124,12 @@ void verified_learned_fleet(const std::filesystem::path& fixtures) {
 int main(int argc, char** argv) {
 #ifdef _WIN32
     {
+        constexpr DWORD click_through = WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW;
+        for (unsigned alpha = 0; alpha <= 255; ++alpha) {
+            const auto opacity = static_cast<BYTE>(alpha);
+            check(pressense::oled_cover_style(true, opacity) == (alpha ? click_through : 0));
+            check(pressense::oled_cover_style(false, opacity) == (alpha == 255 ? click_through : 0));
+        }
         std::vector<pressense::Output> pair{{L"A", L"", L"first", false, false, {}, {}, true, true},
                                  {L"B", L"", L"second", true, false, {}, {}, true, true}};
         const auto allowed = [&] { return advanced_blackout(pair.front(), pair); };
