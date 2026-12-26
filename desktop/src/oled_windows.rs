@@ -60,6 +60,8 @@ extern "C" {
         level: Level,
         value: u32,
         until: u64,
+        allowed: unsafe extern "C" fn(*const std::ffi::c_void) -> bool,
+        context: *const std::ffi::c_void,
     ) -> bool;
     fn ps_oled_cover(route: *const Route, opacity: u8) -> usize;
     fn ps_oled_show(window: usize, route: *const Route) -> bool;
@@ -137,12 +139,14 @@ fn sample(need: bool) -> Option<Sample> {
     (active() && unsafe { ps_oled_sample(&mut s.pointer, &mut s.focus, &mut s.tick, need) })
         .then_some(s)
 }
-fn cover(id: &str, r: &Route, opacity: u8) -> usize {
+fn cover(id: &str, r: &Route, opacity: u8, permit: &Permit) -> usize {
     if route(id).as_ref() != Some(r) {
         return 0;
     }
     let window = unsafe { ps_oled_cover(r, opacity) };
-    if window != 0 && (route(id).as_ref() != Some(r) || !unsafe { ps_oled_show(window, r) }) {
+    if window != 0
+        && (route(id).as_ref() != Some(r) || !permit.fresh() || !unsafe { ps_oled_show(window, r) })
+    {
         unsafe { ps_oled_close(window) };
         return 0;
     }
@@ -162,7 +166,19 @@ fn read(claim: &Arc<Claim>, id: &str, r: &Route) -> Option<Level> {
         (active() && unsafe { ps_oled_read(id.as_ptr(), &r, &mut l) }).then_some(l)
     })
 }
-fn write(claim: &Arc<Claim>, id: &str, r: &Route, expected: Level, value: u32) -> bool {
+fn write(
+    claim: &Arc<Claim>,
+    id: &str,
+    r: &Route,
+    expected: Level,
+    value: u32,
+    permit: Option<Permit>,
+) -> bool {
+    // Invoked synchronously on the driver worker immediately before the physical write.
+    unsafe extern "C" fn allowed(data: *const std::ffi::c_void) -> bool {
+        let permit = unsafe { &*data.cast::<Option<Permit>>() };
+        permit.as_ref().is_none_or(Permit::fresh)
+    }
     let Ok(id) = CString::new(id) else {
         return false;
     };
@@ -174,7 +190,20 @@ fn write(claim: &Arc<Claim>, id: &str, r: &Route, expected: Level, value: u32) -
     let owner = claim.clone();
     driver(move || {
         let _owner = owner;
-        Some(active() && unsafe { ps_oled_change(id.as_ptr(), &r, expected, value, until) })
+        Some(
+            active()
+                && unsafe {
+                    ps_oled_change(
+                        id.as_ptr(),
+                        &r,
+                        expected,
+                        value,
+                        until,
+                        allowed,
+                        std::ptr::addr_of!(permit).cast(),
+                    )
+                },
+        )
     })
     .unwrap_or(false)
 }
@@ -237,7 +266,14 @@ impl Recovery {
         serde_json::to_vec(&self.held)
             .is_ok_and(|data| native::save_file(&self.path, &data).is_ok())
     }
-    fn dim(&mut self, claim: &Arc<Claim>, id: &str, r: &Route, percent: u8) -> bool {
+    fn dim(
+        &mut self,
+        claim: &Arc<Claim>,
+        id: &str,
+        r: &Route,
+        percent: u8,
+        permit: &Permit,
+    ) -> bool {
         if self.held.contains_key(id) || self.held.len() >= 16 {
             return false;
         }
@@ -255,7 +291,7 @@ impl Recovery {
             self.held.remove(id);
             return false;
         }
-        write(claim, id, r, before, next.target)
+        write(claim, id, r, before, next.target, Some(permit.clone()))
     }
     fn restore(&mut self, claim: Option<&Arc<Claim>>, id: &str) {
         let Some(claim) = claim else { return };
@@ -271,7 +307,7 @@ impl Recovery {
         };
         match held.restore(current) {
             Restore::Hold => return,
-            Restore::Set(value) if !write(claim, id, &r, current, value) => return,
+            Restore::Set(value) if !write(claim, id, &r, current, value, None) => return,
             _ => {}
         }
         self.held.remove(id);
@@ -312,7 +348,30 @@ impl Applied {
     }
 }
 
+#[derive(Clone)]
+struct Permit {
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+    screen: Screen,
+    route: Route,
+    tick: u32,
+}
+impl Permit {
+    fn valid(&self, current: Option<Sample>) -> bool {
+        current.is_some_and(|v| {
+            !self
+                .route
+                .rect
+                .activity(&v)
+                .matches(&self.screen, v.tick != self.tick)
+        }) && !self.stopped.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn fresh(&self) -> bool {
+        self.valid(sample(self.screen.focus))
+    }
+}
+
 struct Engine {
+    stopped: Arc<std::sync::atomic::AtomicBool>,
     verified_at: u64,
     running: Option<BTreeSet<String>>,
     next_apps: u64,
@@ -323,6 +382,18 @@ struct Engine {
     claim: Option<Arc<Claim>>,
 }
 impl Engine {
+    fn replace_routes(&mut self, routes: BTreeMap<String, Route>) {
+        if routes != self.routes {
+            for (id, old) in &self.routes {
+                if routes.get(id) != Some(old) {
+                    self.idle.last.remove(id);
+                    self.applied.remove(id);
+                    self.recovery.restore(self.claim.as_ref(), id);
+                }
+            }
+            self.routes = routes;
+        }
+    }
     fn clear(&mut self) {
         self.idle = Idle::default();
         self.routes.clear();
@@ -433,18 +504,7 @@ impl Engine {
                         .map(|r| (s.id.clone(), r))
                 })
                 .collect();
-            if routes != self.routes {
-                if refresh
-                    || !rules_changed
-                    || self
-                        .routes
-                        .iter()
-                        .any(|(id, r)| routes.get(id).is_some_and(|new| new != r))
-                {
-                    self.clear();
-                }
-                self.routes = routes;
-            }
+            self.replace_routes(routes);
         }
         state.unavailable =
             settings.screens.iter().filter(|s| s.enabled).count() - self.routes.len();
@@ -478,6 +538,10 @@ impl Engine {
             }
         }
         for i in desired {
+            if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+                self.clear();
+                return;
+            }
             let s = &settings.screens[i];
             let retry = if let Some(applied) = self.applied.get_mut(&s.id) {
                 if !applied.retry_due(now) {
@@ -493,6 +557,12 @@ impl Engine {
                 self.clear();
                 break;
             }
+            let permit = Permit {
+                stopped: self.stopped.clone(),
+                screen: s.clone(),
+                route: *r,
+                tick: input.tick,
+            };
             let fallback = retry.unwrap_or_else(|| {
                 s.brightness.is_some_and(|percent| {
                     !self.recovery.dim(
@@ -500,6 +570,7 @@ impl Engine {
                         &s.id,
                         r,
                         percent,
+                        &permit,
                     )
                 })
             });
@@ -508,10 +579,7 @@ impl Engine {
                 self.clear();
                 break;
             };
-            if r.rect
-                .activity(&current)
-                .matches(s, current.tick != input.tick)
-            {
+            if !permit.valid(Some(current)) {
                 self.recovery.restore(self.claim.as_ref(), &s.id);
                 self.applied.remove(&s.id);
                 self.idle.last.insert(s.id.clone(), now);
@@ -525,7 +593,7 @@ impl Engine {
                 0
             };
             let cover = if opacity > 0 {
-                Some(cover(&s.id, r, opacity as u8))
+                Some(cover(&s.id, r, opacity as u8, &permit))
                     .filter(|h| *h != 0)
                     .map(Cover)
             } else {
@@ -557,12 +625,15 @@ impl Drop for Engine {
 }
 
 struct Worker {
+    stopped: Arc<std::sync::atomic::AtomicBool>,
     stop: mpsc::Sender<()>,
     thread: Option<std::thread::JoinHandle<()>>,
     status: Arc<Mutex<Status>>,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
         let _ = self.stop.send(());
     }
 }
@@ -581,12 +652,15 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
     let recovery = Recovery::open(&root).ok_or("Check the saved brightness recovery file.")?;
     let (stop, rx) = mpsc::channel();
     let status = Arc::new(Mutex::new(Status::default()));
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel = stopped.clone();
     let shared = status.clone();
     let thread = std::thread::Builder::new()
         .name("OLED displays".into())
         .spawn(move || {
             let _lock = (lock, owner);
             let mut engine = Engine {
+                stopped: cancel,
                 verified_at: 0,
                 running: None,
                 next_apps: 0,
@@ -658,6 +732,7 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
         })
         .map_err(|_| "Cannot start OLED protection.")?;
     Ok(Worker {
+        stopped,
         stop,
         thread: Some(thread),
         status,
@@ -704,6 +779,28 @@ impl Controller {
         s.validate()?;
         Ok(s)
     }
+    fn preserve_legacy(paths: &Paths, next: &Settings) -> Result<(), String> {
+        if next.apps.is_empty() && next.mode == Mode::Follow {
+            return Ok(());
+        }
+        let Some(old) = native::read(&paths.root.join("oled.json"), 65536)? else {
+            return Ok(());
+        };
+        let value: serde_json::Value = serde_json::from_slice(&old)
+            .map_err(|_| "Cannot read prior OLED settings.")?;
+        if value.get("mode").is_some() || value["apps"].as_array()
+            .is_some_and(|rules| rules.iter().any(|rule| rule.get("pause").is_none())) {
+            return Ok(());
+        }
+        let backup = paths.root.join("oled.before-alpha17.json");
+        if native::read(&backup, 65536)?.is_none() {
+            native::save_file(&backup, &old)?;
+        }
+        if native::read(&backup, 65536)?.as_ref() != Some(&old) {
+            return Err("Back up your current OLED settings and move the older oled.before-alpha17.json aside before retrying.".into());
+        }
+        Ok(())
+    }
     fn request_stop(&mut self) {
         if let Some(mut worker) = self.worker.take() {
             self.draining = worker.thread.take();
@@ -749,6 +846,7 @@ impl Controller {
         if bytes.len() > 65536 {
             return Err("Too many display or app rules.".into());
         }
+        Self::preserve_legacy(paths, &next)?;
         native::save_file(&paths.root.join("oled.json"), &bytes)?;
         drop(guard);
         self.settings = next;
@@ -822,6 +920,27 @@ impl Controller {
 mod tests {
     use super::*;
     #[test]
+    fn legacy_rules_have_a_verified_rollback_before_migration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new("unused".into(), tmp.path().to_owned(), true);
+        let file = tmp.path().join("oled.json");
+        let backup = tmp.path().join("oled.before-alpha17.json");
+        let old = br#"{"enabled":false,"screens":[],"apps":[{"exe":"video.exe","foreground":true,"pause":true}]}"#;
+        std::fs::write(&file, old).unwrap();
+        let ctx = eframe::egui::Context::default();
+        let mut app = Controller::open(&paths, &ctx, true, true);
+        let mut next = app.settings.clone();
+        assert_eq!(next.apps[0].action, Action::Off);
+        next.apps[0].foreground = false;
+        std::fs::write(&backup, b"older").unwrap();
+        assert!(app.update(&paths, &ctx, next.clone()).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), old);
+        std::fs::rename(&backup, tmp.path().join("earlier")).unwrap();
+        app.update(&paths, &ctx, next.clone()).unwrap();
+        assert_eq!(Controller::load(&paths).unwrap(), next);
+        assert_eq!(std::fs::read(&backup).unwrap(), old);
+    }
+    #[test]
     fn cover_order_is_bounded_and_recovers_without_reapplying_brightness() {
         let mut applied = Applied {
             cover: Some(Cover(0)),
@@ -872,6 +991,7 @@ mod tests {
         });
         let mut c = Controller {
             worker: Some(Worker {
+                stopped: Default::default(),
                 stop,
                 thread: Some(thread),
                 status: Default::default(),
@@ -886,6 +1006,69 @@ mod tests {
         assert!(!job.is_finished());
         release.send(()).unwrap();
         job.join().unwrap().unwrap();
+    }
+    #[test]
+    fn changing_a_at_refresh_keeps_b_covered() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut engine = Engine {
+            stopped: Default::default(),
+            verified_at: 0,
+            running: None,
+            next_apps: 0,
+            claim: None,
+            idle: Idle::default(),
+            routes: BTreeMap::from([
+                ("A".into(), Route::default()),
+                ("B".into(), Route::default()),
+            ]),
+            applied: Default::default(),
+            recovery: Recovery::open(temp.path()).unwrap(),
+        };
+        engine.idle.last = BTreeMap::from([("A".into(), 0), ("B".into(), 300)]);
+        engine.applied.insert(
+            "B".into(),
+            Applied {
+                cover: Some(Cover(0)),
+                failed: false,
+                fallback: false,
+                next_raise: 2500,
+            },
+        );
+        engine.replace_routes(BTreeMap::from([("B".into(), Route::default())]));
+        assert_eq!(engine.idle.last, BTreeMap::from([("B".into(), 300)]));
+        assert!(engine.applied["B"].cover.is_some());
+    }
+    #[test]
+    fn pending_cover_rechecks_cancellation_and_selected_activity() {
+        let mut p = Permit {
+            stopped: Default::default(),
+            screen: Screen::new("A".into()),
+            route: Route {
+                rect: Rect {
+                    left: 0,
+                    top: 0,
+                    right: 100,
+                    bottom: 100,
+                },
+                ..Default::default()
+            },
+            tick: 2,
+        };
+        let elsewhere = || {
+            Some(Sample {
+                pointer: Point { x: 100, y: 40 },
+                tick: 3,
+                ..Default::default()
+            })
+        };
+        assert!(p.valid(elsewhere()));
+        assert!(!p.valid(None));
+        assert!(!p.valid(Some(Sample::default())));
+        p.screen.input = true;
+        assert!(!p.valid(elsewhere()));
+        p.screen.input = false;
+        p.stopped.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!p.valid(elsewhere()));
     }
     #[test]
     fn edges_and_overlap() {

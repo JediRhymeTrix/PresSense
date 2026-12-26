@@ -189,12 +189,12 @@ pub(super) struct Save {
     task: super::prepared::Running,
     draft: String,
     prefs: super::Preferences,
-    pub close: AfterSave,
 }
 
 impl Desktop {
     pub(super) fn begin_display_save(&mut self, ctx: &egui::Context) {
         self.display_scan = None;
+        self.display_start = None;
         match super::prepared::Running::launch(
             crate::control::Command::ConfigApply,
             self.paths.agent.clone(),
@@ -207,18 +207,28 @@ impl Desktop {
                     task,
                     draft: self.profile.0.clone(),
                     prefs: self.prefs.clone(),
-                    close: AfterSave::default(),
                 })
             }
             Err(_) => self.display_save_failed("Another check is running. Retry when it finishes."),
         }
     }
     fn display_save_failed(&mut self, message: &str) {
+        self.display_close = AfterSave::Stay;
         self.notice = format!("Settings not saved. {message}");
         self.autosave.error.clone_from(&self.notice);
     }
     pub(super) fn poll_display_save(&mut self, ctx: &egui::Context) {
         let Some(pending) = &self.display_save else {
+            if self.display_close != AfterSave::Stay
+                && !self.autosave.settings
+                && self.autosave.due.is_none()
+            {
+                let close = std::mem::take(&mut self.display_close);
+                if self.can_close_after_edits(ctx) {
+                    self.closing = close == AfterSave::Quit;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close)
+                }
+            }
             return;
         };
         if self.prefs != pending.prefs || self.profile.0 != pending.draft || self.autosave.settings
@@ -231,7 +241,7 @@ impl Desktop {
         let Some(result) = pending.task.poll() else {
             return;
         };
-        let close = pending.close;
+        let close = std::mem::take(&mut self.display_close);
         self.display_save = None;
         let Ok(mut proof) = result else {
             self.display_save_failed(
@@ -264,5 +274,285 @@ impl Desktop {
             self.closing = close == AfterSave::Quit;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+    }
+}
+pub(super) struct Start {
+    task: super::prepared::Running,
+    port: String,
+    prefs: super::Preferences,
+    draft: String,
+    source: Option<String>,
+}
+
+pub(super) enum Read {
+    Timing,
+    Saver,
+    Group(String),
+}
+pub(super) struct Detail {
+    read: Read,
+    rx: mpsc::Receiver<Result<Vec<u8>, String>>,
+    deadline: Instant,
+    stop: Arc<AtomicBool>,
+    profile: String,
+    groups: String,
+    overlay: String,
+}
+impl Drop for Detail {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release)
+    }
+}
+
+impl Desktop {
+    pub(super) fn begin_checked_start(&mut self, ctx: &egui::Context) {
+        if self.monitor_drain.is_some()
+            || self.display_start.is_some()
+            || self.display_save.is_some()
+        {
+            self.notice = "Finish the current check first.".into();
+            return;
+        }
+        self.display_scan = None;
+        let active = self
+            .profile_source
+            .as_ref()
+            .unwrap_or(&self.profile.0)
+            .clone();
+        match super::prepared::Running::launch(
+            crate::control::Command::Start,
+            self.paths.agent.clone(),
+            super::Profile(active),
+            self.prefs.clone(),
+            ctx.clone(),
+        ) {
+            Ok(task) => {
+                self.display_start = Some(Start {
+                    task,
+                    port: self.radar_port().into(),
+                    prefs: self.prefs.clone(),
+                    draft: self.profile.0.clone(),
+                    source: self.profile_source.clone(),
+                });
+                self.notice = "Checking monitoring settings…".into();
+            }
+            Err(_) => self.notice = "Another check is running. Try starting again shortly.".into(),
+        }
+    }
+
+    pub(super) fn poll_checked_start(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.display_start else {
+            return;
+        };
+        if self.closing
+            || self.wizard.open
+            || self.live.is_some()
+            || self.replay.is_some()
+            || self.tuning.validation.active()
+            || self.tuning.has_live()
+            || self.input_task.is_some()
+            || job.port != self.radar_port()
+            || job.prefs != self.prefs
+            || job.draft != self.profile.0
+            || job.source != self.profile_source
+        {
+            self.display_start = None;
+            self.notice = "Start canceled because the settings or device changed.".into();
+            return;
+        }
+        let Some(reply) = job.task.poll() else { return };
+        self.display_start = None;
+        let result = (|| {
+            let mut proof = reply.map_err(|_| {
+                "Monitoring could not start. Check the profile and display setup, then retry."
+            })?;
+            proof
+                .check_scope(self)
+                .map_err(|_| "Check display coverage before starting.")?;
+            if self.profile_source.is_none() {
+                self.store_checked(&proof)
+                    .map_err(|_| "The profile changed. Reopen PresSense.")?;
+            }
+            if super::local_profile(&self.paths.profile)? != proof.profile.0 {
+                return Err("The saved profile changed. Reopen PresSense.".into());
+            }
+            self.launch_monitor(ctx)
+        })();
+        self.attach_monitor(result);
+        self.refresh_tray();
+    }
+
+    pub(super) fn request_detail(&mut self, ctx: &egui::Context, read: Read) {
+        if self.input_demo || native::simulation_active() || self.closing {
+            return;
+        }
+        if self.display_detail.is_some() {
+            self.notice = "Another display check is running.".into();
+            return;
+        }
+        let agent = self.paths.agent.clone();
+        let profile = self.profile.0.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = stop.clone();
+        let repaint = ctx.clone();
+        let operation = match &read {
+            Read::Timing => "monitor-timings",
+            Read::Saver => "screensaver-status",
+            Read::Group(_) => "display-plan",
+        };
+        let group = match &read {
+            Read::Group(file) => Some(file.clone()),
+            _ => None,
+        };
+        if owner::enqueue(move || {
+            let run = |cmd: &mut std::process::Command| {
+                owner::run_bounded(cmd, deadline, &cancel).map(|o| o.stdout)
+            };
+            let output = match group {
+                Some(file) => native::with_profile(&profile, |path| {
+                    run(&mut super::profile_check(&agent, path, &file))
+                }),
+                None => run(native::command(&agent).arg(operation)),
+            };
+            let _ = tx.send(output);
+            repaint.request_repaint();
+        })
+        .is_err()
+        {
+            self.notice = "Another check is running. Retry shortly.".into();
+            return;
+        }
+        self.display_detail = Some(Detail {
+            read,
+            rx,
+            deadline,
+            stop,
+            profile: self.profile.0.clone(),
+            groups: self.prefs.groups.clone(),
+            overlay: self.prefs.overlay.clone(),
+        });
+        ctx.request_repaint_after(Duration::from_secs(4));
+    }
+
+    pub(super) fn poll_display_detail(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.display_detail else {
+            return;
+        };
+        let result = if Instant::now() >= job.deadline {
+            Err(TIMEOUT.into())
+        } else {
+            match job.rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return,
+                Ok(Ok(bytes)) => Ok(bytes),
+                _ => Err(FAILURE.to_string()),
+            }
+        };
+        let job = self.display_detail.take().unwrap();
+        if self.closing {
+            return;
+        }
+        let data = match result {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                self.notice = reason;
+                return;
+            }
+        };
+        match &job.read {
+            Read::Timing => {
+                self.monitor_timing = String::from_utf8_lossy(&data).trim().into();
+                self.refresh_tray();
+            }
+            Read::Saver => ctx.data_mut(|d| {
+                d.insert_temp(
+                    egui::Id::new("system_screensaver_status"),
+                    String::from_utf8_lossy(&data).into_owned(),
+                )
+            }),
+            Read::Group(name) => {
+                if job.groups != self.prefs.groups
+                    || job.profile != self.profile.0
+                    || job.overlay != self.prefs.overlay
+                {
+                    self.notice = "Display settings changed. Choose the group again.".into();
+                    return;
+                }
+                if let Err(error) = self.install_group(data) {
+                    self.notice = error;
+                    return;
+                }
+                self.prefs.groups.clone_from(name);
+                self.prefs.overlay.clear();
+                self.autosave.settings = true;
+                self.flush_edits(ctx);
+            }
+        }
+    }
+}
+pub(super) struct Drain {
+    done: mpsc::Receiver<()>,
+    until: Instant,
+    port: String,
+    pub resume: bool,
+}
+impl Desktop {
+    pub(super) fn retire_monitor(&mut self, ctx: &egui::Context) {
+        let port = self.radar_port().to_owned();
+        let Some(live) = self.live.take() else { return };
+        let (tx, done) = mpsc::sync_channel(1);
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            drop(live);
+            let _ = tx.send(());
+            repaint.request_repaint();
+        });
+        self.monitor_drain = Some(Drain {
+            done,
+            port,
+            until: Instant::now() + Duration::from_secs(3),
+            resume: true,
+        });
+        self.notice = "Settings saved. Restarting monitoring…".into();
+        self.refresh_tray();
+        ctx.request_repaint_after(Duration::from_secs(3));
+    }
+    pub(super) fn poll_monitor_drain(&mut self, ctx: &egui::Context) {
+        let Some(job) = &mut self.monitor_drain else {
+            return;
+        };
+        if self.closing
+            || self.wizard.open
+            || self.tuning.validation.active()
+            || self.tuning.has_live()
+            || self.replay.is_some()
+        {
+            job.resume = false;
+        }
+        let ready = match job.done.try_recv() {
+            Ok(()) => true,
+            Err(mpsc::TryRecvError::Disconnected) => false,
+            Err(mpsc::TryRecvError::Empty) => {
+                if job.resume && Instant::now() >= job.until {
+                    job.resume = false;
+                    self.notice =
+                        "Monitoring is still stopping. Wait before starting again.".into();
+                }
+                return;
+            }
+        };
+        let job = self.monitor_drain.take().unwrap();
+        if ready
+            && job.resume
+            && job.port == self.radar_port()
+            && !self.settings_changed()
+            && self.display_save.is_none()
+        {
+            self.start(ctx);
+        } else if !self.closing {
+            self.notice = "Monitoring stopped. Check settings before starting again.".into();
+        }
+        self.refresh_tray();
     }
 }

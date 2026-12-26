@@ -421,7 +421,7 @@ impl Desktop {
         Ok(())
     }
 
-    fn store_checked(&mut self, proof: &Prepared) -> Result<(), Fault> {
+    pub(super) fn store_checked(&mut self, proof: &Prepared) -> Result<(), Fault> {
         let text = &proof.profile.0;
         let edit = super::ProfileEdit {
             draft: text,
@@ -723,6 +723,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn oled_large_saved_rule_set_returns_a_specific_fault() {
+        let temp=tempfile::tempdir().unwrap();
+        let paths=crate::native::Paths::new("unused".into(),temp.path().to_owned(),true);
+        let ctx=eframe::egui::Context::default();
+        let mut app=Desktop::new_inner(&ctx,paths.clone(),"unused".into(),true,false,true);
+        let mut settings=crate::oled::Settings::default();
+        settings.screens=(0..16).map(|i|crate::oled::Screen::new(format!("{i:060}"))).collect();
+        let overrides=settings.screens.iter().map(|s|(s.id.clone(),crate::oled::Overrides{seconds:Some(60),..Default::default()})).collect::<std::collections::BTreeMap<_,_>>();
+        settings.apps=(0..32).map(|i|crate::oled::Rule{exe:format!("a{i}.exe"),foreground:true,action:crate::oled::Action::Inherit,overrides:overrides.clone()}).collect();
+        app.oled.update(&paths,&ctx,settings).unwrap();
+        assert_eq!(app.oled_options(),Err(crate::control::Fault::TooLarge));
+    }
     #[test]
     fn oled_changes_are_opaque_reviewed_and_revalidated() {
         use crate::control::OledChange;

@@ -117,7 +117,7 @@ Add `--json` for one response. Watch emits one JSON object per line with sequenc
 {"schema_version":1,"command":"monitor status","result":{"monitor":"running","source":"desktop_request","saved_pause":false},"warnings":[]}
 ```
 
-An error replaces result with code, message and retryable. Exit codes are 0 success, 1 internal, 2 invalid, 3 unsupported, 4 unavailable, 5 conflict, 6 denied, 7 timeout, 8 unknown outcome and 9 verification mismatch. On conflict, check for pending edits or an existing request. On an unknown outcome inspect status before taking further action. Replace a mismatched package as a unit.
+An error replaces result with code, message and retryable. Exit codes are 0 success, 1 internal, 2 invalid, 3 unsupported, 4 unavailable, 5 conflict, 6 denied, 7 timeout, 8 unknown outcome, 9 verification mismatch and 10 response too large. For an oversized OLED options list, use Settings to view all overrides. On conflict, check for pending edits or an existing request. On an unknown outcome inspect status before taking further action. Replace a mismatched package as a unit.
 
 ## Local MCP
 

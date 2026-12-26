@@ -73,11 +73,15 @@ impl Desktop {
             }
             rules.push(json!({"target":token("rule",&rule.exe)?,"foreground":rule.foreground,"pause":rule.action==Action::Off,"action":rule.action,"overrides":overrides}));
         }
-        Ok(
+        let options=
             json!({"screens":screens,"rules":rules,"enabled":self.oled.settings.armed(),"default_enabled":self.oled.settings.enabled,"mode":self.oled.settings.mode,
             "shortcut_assigned":self.saved_prefs.shortcuts.get("oled").is_some_and(|s|!s.is_empty()),
-            "source":"loaded_settings_and_last_display_list","live_verified":false}),
-        )
+            "source":"loaded_settings_and_last_display_list","live_verified":false});
+        // Leave space for the versioned response envelope in the 32 KiB pipe.
+        if serde_json::to_vec(&options).map_err(|_|Fault::Internal)?.len()>31*1024 {
+            return Err(Fault::TooLarge);
+        }
+        Ok(options)
     }
 
     pub(super) fn oled_proposal(&self, change: &OledChange) -> Result<Proposal, Fault> {

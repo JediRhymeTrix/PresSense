@@ -178,6 +178,7 @@ pub enum Fault {
     Timeout = 7,
     Unknown = 8,
     Mismatch = 9,
+    TooLarge = 10,
 }
 pub type Answer = Result<Value, Fault>;
 impl Fault {
@@ -195,6 +196,7 @@ impl Fault {
  Self::Conflict=>"State changed or another request is active. Check status.",
  Self::Denied=>"This operation is blocked by policy or session state.",
  Self::Timeout=>"No reply before the deadline.",Self::Unknown=>"Outcome unknown. Check status before retrying.",
+ Self::TooLarge=>"OLED settings exceed the local reply limit. Use Settings to review the complete rules.",
  Self::Mismatch=>"Package verification failed. Check the paired build."}
     }
 }

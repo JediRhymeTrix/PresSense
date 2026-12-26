@@ -99,20 +99,10 @@ pub fn output(command: &mut Command) -> Result<Output, String> {
     if SIMULATION.load(Ordering::Acquire) && !allowed_offline(command) {
         return Err("This operation is unavailable in simulation.".into());
     }
-    // Explicit start/save checks require fresh results before committing. Keep the
-    // wait finite even if Windows does not complete termination of a stuck child.
     #[cfg(windows)]
     if matches!(command.get_args().next().and_then(|v|v.to_str()),
         Some("monitors" | "monitor-timings" | "display-plan" | "screensaver-status")) {
-        let mut read = self::command(Path::new(command.get_program()));
-        read.args(command.get_args());
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let limit = std::time::Duration::from_secs(2);
-        let until = std::time::Instant::now() + limit;
-        crate::owner::enqueue(move || {
-            let _ = tx.send(crate::owner::run_bounded(&mut read, until, &Default::default()));
-        }).map_err(|_| "Display check busy. Retry after the current check.")?;
-        return rx.recv_timeout(limit).map_err(|_| "Display check timed out. Check the desktop session.")?;
+        return Err("Display queries require a background check.".into());
     }
     let result = command
         .output()

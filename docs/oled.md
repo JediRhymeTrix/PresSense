@@ -42,6 +42,10 @@ If multiple apps customize the same display, the first matching **In front** rul
 
 Screen IDs and app names stay in the local profile’s `oled.json`. A temporary brightness record uses `oled-recovery.json`. Opening the app picker requests a current list.
 
+## Upgrade or roll back
+
+Before upgrading, quit PresSense and back up the whole profile, including `oled.json`. Existing Pause for and Only for rules load in the new version. Older builds cannot read all new rules. Before writing incompatible rules over an existing alpha.16 file, PresSense keeps a verified copy as `oled.before-alpha17.json` beside it. Keep your full backup too. To go back, quit, keep a separate copy of your newer profile and restore the original app and its matching profile backup together. Resolve pending brightness restoration first.
+
 ## Configure from PowerShell or MCP
 
 Open the normal Windows desktop. In PowerShell 7.3 or later, use the console in the same folder. Each request needs a separate **Allow once** in PresSense within 30 seconds. **Pending** means the request is waiting. Check with `pressensectl review status --request ID`. A saved preference does not prove the physical effect.
@@ -75,6 +79,8 @@ Each edit changes one item. Run `oled options` again after approval. A screen ed
 | `shortcut` | `chord` such as `Ctrl+Alt+K`, or an empty string to clear. Reserved or conflicting shortcuts are refused. |
 
 For example, use `{"op":"override","target":"RULE_TOKEN","screen":"SCREEN_TOKEN","settings":{"enabled":true,"seconds":60,"method":"blackout","activity":{"pointer":true,"focus":false,"input":false}}}`. Replace both tokens from `oled options`. Other method values are `"minimum"` and `{"dim":20}` for SDR. The options response includes `default_enabled`, `mode` and the current rules with their overrides. The top-level `enabled` means protection is armed, including waiting for a matching On rule.
+
+Large rule sets that exceed the local reply limit return `too_large` in both CLI and MCP. Open Settings for the complete rules. No partial list is returned.
 
 The read-only MCP tools are `pressense_oled_status` and `pressense_oled_options`. With explicit `request-review` policy, use `pressense_display_list` to propose a refresh or `pressense_oled_edit` to propose an edit. For example, send `{"change":{"op":"rule","exe":"player.exe","foreground":true,"pause":true}}` to request a foreground exception. The name you supply is visible in your command history or MCP client. Use Settings to keep it out of those channels.
 
