@@ -240,8 +240,18 @@ public:
         }
         if (percent == 0) {
             ShowWindow(window_.value, SW_HIDE);
+            ownership_.reset();
             shaded_ = false;
             return true;
+        }
+        // The screens of a single shade animation share one session claim.
+        static thread_local std::weak_ptr<void> group;
+        auto claim = group.lock();
+        if (!claim) {
+            auto h = try_output_owner();
+            if (!h) return false;
+            claim = std::shared_ptr<void>(h, CloseHandle);
+            group = claim;
         }
         if (!shaded_) {
             try {
@@ -258,6 +268,7 @@ public:
         if (!shaded_ && !SetWindowPos(window_.value, HWND_TOPMOST, bounds_.left, bounds_.top,
                                      bounds_.right - bounds_.left, bounds_.bottom - bounds_.top,
                                      SWP_NOACTIVATE | SWP_SHOWWINDOW)) return false;
+        ownership_ = std::move(claim);
         shaded_ = true;
         return true;
     }
@@ -328,6 +339,7 @@ private:
     std::wstring path_;
     Window window_{nullptr};
     RECT bounds_{};
+    std::shared_ptr<void> ownership_;
     bool shaded_ = false;
     int coverage_ = 1000;
     Animation pattern_ = Animation::instant;
@@ -639,6 +651,9 @@ int monitor_timings() {
 }
 
 int monitor_input(const char* monitor_path, const char* requested, bool cycle) {
+    auto claim = try_output_owner();
+    if (!claim) throw std::runtime_error("Display busy. Finish shading or OLED restoration before changing inputs.");
+    std::unique_ptr<void, decltype(&CloseHandle)> operation(claim, CloseHandle);
     const auto order = cycle ? input_order(requested) : InputOrder{};
     const auto input = requested && !cycle ? input_code(requested) : std::nullopt;
     if (requested && !cycle && !input) throw std::runtime_error("enter a two-digit hexadecimal input value");

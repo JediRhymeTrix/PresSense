@@ -19,7 +19,7 @@ Keep a second screen dark while you work on the first. OLED protection is off by
 
 Use extended SDR displays. Cloned, missing, ambiguous and unknown color routes are unavailable. Exclusive surfaces may remain visible. A dark layer offers no privacy guarantee. Windows power, security and monitor maintenance policies still apply. Pausing presence monitoring suspends protection. Stopping radar alone leaves this independent feature available.
 
-PresSense records the original brightness before a change. It restores only a matching target on the original route and leaves a different manual value alone. If interrupted, reconnect the same display and re-enable its protection to retry. Check the monitor’s own brightness control if a restore remains pending.
+PresSense records the original brightness before a change. It restores only a matching target on the original route and leaves a different manual value alone. If interrupted, reconnect the same display with PresSense open and monitoring unpaused. Pending restores retry even if you removed the rule or turned protection off. Other PresSense profiles in the session cannot start a second OLED worker. An active software shade, OLED protection on a darkened screen and monitor input commands take turns. Wait for restoration or clear the shade before switching inputs. Check the monitor’s own brightness control if a restore remains pending.
 
 ## Make an exception
 

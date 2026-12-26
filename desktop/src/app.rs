@@ -1186,10 +1186,16 @@ impl Desktop {
         }
         #[cfg(windows)]
         self.oled.suspend(&self.paths,ctx,true);
+        #[cfg(windows)]
+        let barrier=self.oled.input_barrier(self.paths.root.clone());
+        #[cfg(windows)]
+        { self.input_report="Waiting for OLED restoration and monitor access…".into(); }
         let agent = self.paths.agent.clone();
         let repaint = ctx.clone();
         let (send, result) = mpsc::channel();
         match std::thread::Builder::new().name("pressense-input".into()).spawn(move || {
+            #[cfg(windows)]
+            if let Err(e)=barrier(){let _=send.send(Err(e));repaint.request_repaint();return;}
             let _ = send.send(job(&agent));
             repaint.request_repaint();
         }) {
@@ -4846,6 +4852,16 @@ impl eframe::App for Desktop {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.hide(ctx);
             } else {
+                #[cfg(windows)]
+                {
+                    self.oled.suspend(&self.paths,ctx,true);
+                    if self.oled.restoring() || self.input_task.is_some() {
+                        ctx.request_repaint_after(Duration::from_millis(100));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                        self.notice="Finishing display changes before closing…".into();
+                        return;
+                    }
+                }
                 self.restore();
             }
         }

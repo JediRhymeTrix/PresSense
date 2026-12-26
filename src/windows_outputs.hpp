@@ -6,6 +6,17 @@
 #include <stdexcept>
 
 namespace pressense {
+// A kernel object exists only while an owner has the handle, including after a crash.
+inline HANDLE try_output_owner(bool oled_worker = false) {
+    HANDLE h = CreateEventW(nullptr, TRUE, FALSE, oled_worker ?
+        L"Local\\PresSense.OLED.owner.v1" : L"Local\\PresSense.display.operation.v1");
+    if (h && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(h);
+        return nullptr;
+    }
+    return h;
+}
+
 struct Output {
     std::wstring source;
     std::wstring label;

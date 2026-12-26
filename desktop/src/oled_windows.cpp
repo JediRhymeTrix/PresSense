@@ -33,6 +33,9 @@ bool level(HANDLE h, Level& l) {
 }
 }
 
+extern "C" HANDLE ps_oled_claim(bool worker) { return try_output_owner(worker); }
+extern "C" void ps_oled_release(HANDLE owner) { CloseHandle(owner); }
+
 extern "C" bool ps_oled_route(const char* id, Route* out) noexcept {
     try {
         const auto m=resolve_monitor(parse_monitor_path(id),true);

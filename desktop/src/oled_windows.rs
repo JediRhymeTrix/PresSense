@@ -48,6 +48,8 @@ impl Rect {
 }
 
 extern "C" {
+    fn ps_oled_claim(worker: bool) -> usize;
+    fn ps_oled_release(handle: usize);
     fn ps_oled_route(id: *const i8, out: *mut Route) -> bool;
     fn ps_oled_sample(cursor: *mut Point, focus: *mut Rect, tick: *mut u32, need: bool) -> bool;
     fn ps_oled_read(route: *const Route, level: *mut Level) -> bool;
@@ -111,6 +113,19 @@ struct Cover(usize);
 impl Drop for Cover {
     fn drop(&mut self) {
         unsafe { ps_oled_close(self.0) }
+    }
+}
+
+struct Claim(usize);
+impl Claim {
+    fn take(worker: bool) -> Option<Self> {
+        let handle = unsafe { ps_oled_claim(worker) };
+        (handle != 0).then(|| Self(handle))
+    }
+}
+impl Drop for Claim {
+    fn drop(&mut self) {
+        unsafe { ps_oled_release(self.0) }
     }
 }
 
@@ -186,6 +201,7 @@ struct Engine {
     routes: BTreeMap<String, Route>,
     applied: BTreeMap<String, Applied>,
     recovery: Recovery,
+    claim: Option<Claim>,
 }
 impl Engine {
     fn clear(&mut self) {
@@ -197,8 +213,38 @@ impl Engine {
         for id in ids {
             self.recovery.restore(&id)
         }
+        self.claim = None;
+    }
+    fn restore_pending(&mut self) {
+        let ids = self
+            .recovery
+            .held
+            .keys()
+            .filter(|id| !self.applied.contains_key(*id))
+            .cloned()
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            return;
+        }
+        let _claim = if self.claim.is_none() {
+            let Some(token) = Claim::take(false) else {
+                return;
+            };
+            Some(token)
+        } else {
+            None
+        };
+        for id in ids {
+            self.recovery.restore(&id)
+        }
     }
     fn run(&mut self, settings: &Settings, now: u64, state: &mut Status, refresh: bool) {
+        if refresh {
+            self.restore_pending()
+        }
+        if !settings.enabled {
+            return;
+        }
         let need = settings.screens.iter().any(|s| s.enabled && s.focus);
         let Some(input) = sample(need) else {
             self.clear();
@@ -227,19 +273,6 @@ impl Engine {
         }
         let changed = refresh || (self.routes.is_empty() && self.idle.sample.is_none());
         if changed {
-            for id in self
-                .recovery
-                .held
-                .keys()
-                .filter(|id| {
-                    !self.applied.contains_key(*id)
-                        && settings.screens.iter().any(|s| s.enabled && &s.id == *id)
-                })
-                .cloned()
-                .collect::<Vec<_>>()
-            {
-                self.recovery.restore(&id)
-            }
             let routes: BTreeMap<_, _> = settings
                 .screens
                 .iter()
@@ -271,6 +304,16 @@ impl Engine {
         }
         for id in remove {
             self.recovery.restore(&id);
+        }
+        if desired.is_empty() {
+            self.claim = None
+        } else if self.claim.is_none() {
+            self.claim = Claim::take(false);
+            if self.claim.is_none() {
+                state.paused = true;
+                self.idle = Idle::default();
+                return;
+            }
         }
         for i in desired {
             let s = &settings.screens[i];
@@ -336,9 +379,6 @@ struct Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.stop.send(());
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
     }
 }
 
@@ -351,6 +391,8 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
         .share_mode(0)
         .open(root.join(".oled-owner.lock"))
         .map_err(|_| "Another window owns OLED protection or the profile is read-only.")?;
+    let owner = Claim::take(true)
+        .ok_or("OLED protection is busy in another window. Use one PresSense profile at a time.")?;
     let recovery = Recovery::open(&root).ok_or("Check the saved brightness recovery file.")?;
     let (stop, rx) = mpsc::channel();
     let status = Arc::new(Mutex::new(Status::default()));
@@ -358,7 +400,7 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
     let thread = std::thread::Builder::new()
         .name("OLED displays".into())
         .spawn(move || {
-            let _lock = lock;
+            let _lock = (lock, owner);
             let mut engine = Engine {
                 running: None,
                 next_apps: 0,
@@ -366,6 +408,7 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
                 routes: Default::default(),
                 applied: Default::default(),
                 recovery,
+                claim: None,
             };
             let start = Instant::now();
             let mut next_route = 0;
@@ -405,7 +448,13 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
                 if changed {
                     ctx.request_repaint()
                 }
-                let delay = if status.paused {
+                if !settings.enabled && status.pending == 0 {
+                    ctx.request_repaint();
+                    break;
+                }
+                let delay = if !settings.enabled {
+                    5000
+                } else if status.paused {
                     500
                 } else if engine.applied.is_empty() {
                     250
@@ -437,6 +486,7 @@ pub struct Controller {
     pub error: String,
     available: bool,
     worker: Option<Worker>,
+    draining: Option<std::thread::JoinHandle<()>>,
     choices: Vec<String>,
     filter: String,
 }
@@ -467,10 +517,27 @@ impl Controller {
         s.validate()?;
         Ok(s)
     }
+    fn request_stop(&mut self) {
+        if let Some(mut worker) = self.worker.take() {
+            self.draining = worker.thread.take();
+        }
+    }
     fn refresh(&mut self, paths: &Paths, ctx: &eframe::egui::Context) {
-        self.worker = None;
-        self.pending = Recovery::open(&paths.root).map_or(0, |r| r.held.len());
-        if self.settings.enabled && self.available && !self.suspended {
+        self.request_stop();
+        if self.draining.as_ref().is_some_and(|h| !h.is_finished()) {
+            ctx.request_repaint_after(Duration::from_millis(80));
+            return;
+        }
+        self.draining = None;
+        if !self.available {
+            return;
+        }
+        let Some(recovery) = Recovery::open(&paths.root) else {
+            self.error = "Check the saved brightness recovery file.".into();
+            return;
+        };
+        self.pending = recovery.held.len();
+        if (self.settings.enabled || self.pending > 0) && !self.suspended {
             match start(paths.root.clone(), self.settings.clone(), ctx.clone()) {
                 Ok(w) => self.worker = Some(w),
                 Err(e) => self.error = e,
@@ -503,9 +570,37 @@ impl Controller {
         Ok(())
     }
     pub fn suspend(&mut self, paths: &Paths, ctx: &eframe::egui::Context, blocked: bool) {
-        if self.suspended != blocked {
+        if self.suspended != blocked
+            || self.draining.is_some()
+            || self
+                .worker
+                .as_ref()
+                .is_some_and(|w| w.thread.as_ref().is_some_and(|h| h.is_finished()))
+        {
             self.suspended = blocked;
             self.refresh(paths, ctx);
+        }
+    }
+    pub fn restoring(&self) -> bool {
+        self.draining.is_some()
+    }
+    pub fn input_barrier(
+        &mut self,
+        root: PathBuf,
+    ) -> impl FnOnce() -> Result<(), String> + Send + 'static {
+        let wait = self.draining.take();
+        move || {
+            if let Some(h) = wait {
+                h.join()
+                    .map_err(|_| "Check OLED protection before switching inputs.")?;
+            }
+            if Recovery::open(&root).is_none_or(|r| !r.held.is_empty()) {
+                return Err(
+                    "Brightness restoration pending. Reconnect the screen before switching inputs."
+                        .into(),
+                );
+            }
+            Ok(())
         }
     }
     pub fn set_enabled(
@@ -529,7 +624,7 @@ impl Controller {
     }
     pub fn summary(&self) -> serde_json::Value {
         let s = self.status();
-        serde_json::json!({"enabled":self.settings.enabled,"monitoring":self.worker.is_some(),"paused":s.paused || self.suspended,
+        serde_json::json!({"enabled":self.settings.enabled,"restoring":self.restoring(),"monitoring":self.settings.enabled && self.worker.is_some(),"paused":s.paused || self.suspended,
         "screens":self.settings.screens.iter().filter(|x|x.enabled).count(),"rules":self.settings.apps.len(),
         "protected":s.covered,"fallback":s.fallback,"unavailable":s.unavailable,"restore_pending":s.pending,
         "settings_error":!self.error.is_empty()})
@@ -539,6 +634,30 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn slow_adapter_drains_off_the_ui_thread() {
+        let (release, work) = mpsc::channel();
+        let (stop, _) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _ = work.recv_timeout(Duration::from_secs(3));
+        });
+        let mut c = Controller {
+            worker: Some(Worker {
+                stop,
+                thread: Some(thread),
+                status: Default::default(),
+            }),
+            ..Default::default()
+        };
+        c.request_stop();
+        assert!(!c.draining.as_ref().unwrap().is_finished());
+        let tmp = tempfile::tempdir().unwrap();
+        let wait = c.input_barrier(tmp.path().into());
+        let job = std::thread::spawn(wait);
+        assert!(!job.is_finished());
+        release.send(()).unwrap();
+        job.join().unwrap().unwrap();
+    }
     #[test]
     fn edges_and_overlap() {
         let r = Rect {
@@ -604,12 +723,17 @@ impl Controller {
         if !self.error.is_empty() {
             ui.colored_label(ui.visuals().warn_fg_color, &self.error);
         }
+        if self.restoring() {
+            ui.label("Restoring screens before the next change…");
+        }
         if status.pending > 0 {
             ui.label("Brightness restore pending. Reconnect the original screen and check its brightness.");
         }
         if next.enabled {
             if status.paused || self.suspended {
-                ui.label("Protection paused by an app rule or unavailable desktop.");
+                ui.label(
+                    "Protection paused. Check app rules, monitoring and other display actions.",
+                );
             } else if self.worker.is_some() {
                 ui.label(format!(
                     "{} protected now · {} using software fallback · {} unavailable",
