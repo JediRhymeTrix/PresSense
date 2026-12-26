@@ -148,7 +148,28 @@ pub struct Validation {
     pub message: String,
 }
 
+#[cfg(all(windows, test))]
+#[test]
+fn slow_recording_sink() {
+    if std::env::var_os("PRESSENSE_TEST_RECORDER_SINK").is_some() {
+        std::thread::sleep(Duration::from_secs(12));
+    }
+}
+
 impl Validation {
+    #[cfg(all(windows, test))]
+    pub fn slow_test_capture(&mut self) -> std::os::windows::io::OwnedHandle {
+        use std::os::windows::io::AsHandle;
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("PRESSENSE_TEST_RECORDER_SINK", "1")
+            .args(["--exact", "validation::slow_recording_sink"])
+            .stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let handle = child.as_handle().try_clone_to_owned().unwrap();
+        self.capture = Some(Capture { child, recording: tempfile::tempfile().unwrap(),
+            phase: 0, since: None, started: Instant::now(), finishing: false });
+        handle
+    }
+
     #[cfg(test)]
     pub fn queue_test_review(&mut self, passed: bool) {
         let (send, results) = mpsc::channel();

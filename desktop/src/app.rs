@@ -440,6 +440,7 @@ pub struct Desktop {
     tray_probe: Option<TrayProbe>,
     feedback_until: Option<Instant>,
     closing: bool,
+    retire_deadline: Option<Instant>,
     login: bool,
     notice: String,
     preview: Vec<Vec<Vec<u8>>>,
@@ -1021,6 +1022,7 @@ impl Desktop {
             tray_probe: None,
             feedback_until: None,
             closing: false,
+            retire_deadline: None,
             ports: Vec::new(),
             display_choices: Vec::new(),
             displays_checked: false,
@@ -1670,7 +1672,37 @@ impl Desktop {
     }
 
     #[cfg(not(windows))]
-    fn stop_transport(&mut self) { self.live = None; }
+    fn stop_transport(&mut self) {
+        if let Some(live) = self.live.take() { native::retire(move || drop(live)); }
+    }
+
+    fn request_validated_close(&mut self, ctx: &egui::Context) {
+        if !self.closing || !self.wait_for_transport_close(ctx) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn wait_for_transport_close(&mut self, ctx: &egui::Context) -> bool {
+        self.tuning.stop();
+        self.stop_transport();
+        if !native::retiring() {
+            self.retire_deadline = None;
+            return false;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        let until = self.retire_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(3));
+        if Instant::now() >= *until {
+            self.closing = false;
+            self.retire_deadline = None;
+            self.pending_tray_reopen = self.hidden;
+            self.notice = "Could not confirm the radar helper closed. Quit canceled. Check the connection and retry.".into();
+        } else {
+            self.closing = true;
+            ctx.request_repaint_after(Duration::from_millis(50));
+            self.notice = "Waiting for the radar helper to close…".into();
+        }
+        true
+    }
 
     fn restore(&mut self) {
         #[cfg(windows)]
@@ -1681,7 +1713,11 @@ impl Desktop {
         self.stop_transport();
         self.replay = None;
         self.playing = None;
-        self.notice = "Monitoring stopped. PresSense cleared its display action.".into();
+        self.notice = if native::retiring() {
+            "Waiting for the radar helper to close…"
+        } else {
+            "Monitoring stopped. PresSense cleared its display action."
+        }.into();
         self.refresh_tray();
     }
 
@@ -4889,7 +4925,7 @@ impl eframe::App for Desktop {
         self.drain_tray(ctx, false);
         #[cfg(windows)]
         self.oled.suspend(&self.paths,ctx,self.input_task.is_some() || self.closing || self.wizard.open || self.prefs.paused || self.tuning.validation.active() || self.replay.is_some());
-        if self.closing { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+        if self.closing { self.request_validated_close(ctx); }
         let reopen = std::mem::take(&mut self.pending_tray_reopen);
         if let Some(result) = self.input_task.as_ref().and_then(|task| match task.try_recv() {
             Ok(result) => Some(result),
@@ -4989,11 +5025,11 @@ impl eframe::App for Desktop {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.hide(ctx);
             } else {
+                if self.wait_for_transport_close(ctx) { return; }
                 #[cfg(windows)]
                 {
-                    self.stop_transport();
                     self.oled.suspend(&self.paths,ctx,true);
-                    if self.monitor_drain.as_ref().is_some_and(display_scan::Drain::waiting) || self.oled.restoring() || self.input_task.is_some() {
+                    if self.oled.restoring() || self.input_task.is_some() {
                         ctx.request_repaint_after(Duration::from_millis(100));
                         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                         self.notice="Finishing display changes before closing…".into();
@@ -5177,7 +5213,7 @@ impl Desktop {
                                 && ui.button("Quit without failed changes").clicked() {
                                 self.closing = true;
                                 self.restore();
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                self.request_validated_close(ctx);
                             }
                         });
                     });
@@ -6882,6 +6918,44 @@ mod profile_tests {
         assert!(!reopened.match_theme);
         assert_eq!(std::fs::read(&paths.prefs).unwrap(),b"{}");
         assert!(!paths.profile.exists() && !app.alert_draft.enabled());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quit_waits_for_real_recorder_exit_and_cancels_pending_handoff() {
+        use std::os::windows::io::AsRawHandle;
+        extern "system" { fn WaitForSingleObject(handle: *mut std::ffi::c_void, ms: u32) -> u32; }
+        let exe = std::env::current_exe().unwrap();
+        if std::env::var_os("PRESSENSE_TEST_QUIT_OWNER").is_none() {
+            let output = std::process::Command::new(&exe)
+                .env("PRESSENSE_TEST_QUIT_OWNER", "1")
+                .args(["--exact", "app::profile_tests::quit_waits_for_real_recorder_exit_and_cancels_pending_handoff"])
+                .output().unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(exe.clone(), tmp.path().to_owned(), true);
+        let ctx = egui::Context::default();
+        let mut app = Desktop::new_inner(&ctx, paths, PathBuf::new(), false, false, true);
+        app.closing = true;
+        let source = crate::validation::Source { port: "fixture".into(), verified: None };
+        app.tuning.validation.start(&exe, source, crate::tuning_model::Draft::load("")).unwrap();
+        assert!(app.tuning.validation.pending());
+        assert!(!app.wait_for_transport_close(&ctx));
+        assert!(!app.tuning.validation.active());
+        let child = app.tuning.validation.slow_test_capture();
+        assert_eq!(unsafe { WaitForSingleObject(child.as_raw_handle(), 0) }, 258);
+        assert!(app.wait_for_transport_close(&ctx));
+        assert!(native::retiring());
+        let limit = Instant::now() + Duration::from_secs(4);
+        while app.wait_for_transport_close(&ctx) {
+            assert!(app.closing && Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(unsafe { WaitForSingleObject(child.as_raw_handle(), 0) }, 0);
+        assert!(native::serial_ready().is_ok());
     }
 
     #[cfg(windows)]

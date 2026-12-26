@@ -226,7 +226,7 @@ impl Desktop {
                 let close = std::mem::take(&mut self.display_close);
                 if self.can_close_after_edits(ctx) {
                     self.closing = close == AfterSave::Quit;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close)
+                    self.request_validated_close(ctx)
                 }
             }
             return;
@@ -272,7 +272,7 @@ impl Desktop {
         }
         if close != AfterSave::Stay && self.can_close_after_edits(ctx) {
             self.closing = close == AfterSave::Quit;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.request_validated_close(ctx);
         }
     }
 }
@@ -516,9 +516,6 @@ pub(super) struct Drain {
     pub resume: bool,
 }
 impl Drain {
-    pub(super) fn waiting(&self) -> bool {
-        self.done.is_some() && Instant::now() < self.until
-    }
     #[cfg(test)]
     pub(super) fn finished(port: String) -> Self {
         Self { done: None, until: Instant::now(), port, resume: true }
@@ -578,7 +575,17 @@ impl Desktop {
             }
         };
         let mut job = self.monitor_drain.take().unwrap();
-        if !job.resume { self.refresh_tray(); return; }
+        if !job.resume {
+            if self.notice == "Waiting for the radar helper to close…" {
+                self.notice = if ready && !native::retiring() {
+                    "Monitoring stopped."
+                } else {
+                    "Could not confirm that monitoring stopped. Check the connection."
+                }.into();
+            }
+            self.refresh_tray();
+            return;
+        }
         job.done = None;
         if ready && !native::retiring() && job.port == self.radar_port()
             && self.live.is_none() && self.input_task.is_none()
