@@ -15,7 +15,7 @@
 #include <highlevelmonitorconfigurationapi.h>
 #include <lowlevelmonitorconfigurationapi.h>
 #include <physicalmonitorenumerationapi.h>
-#include <wtsapi32.h>
+#include "windows_request.hpp"
 
 #include <algorithm>
 #include <array>
@@ -194,42 +194,6 @@ LRESULT CALLBACK shade_proc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     return DefWindowProcW(window, message, wparam, lparam);
 }
 
-class NativeRequest {
-public:
-    explicit NativeRequest(POWER_REQUEST_TYPE kind) : kind_(kind) {}
-    ~NativeRequest() { (void)set(false); }
-    NativeRequest(const NativeRequest&) = delete;
-    NativeRequest& operator=(const NativeRequest&) = delete;
-
-    bool set(bool enabled) {
-        if (!enabled) {
-            if (handle_ != INVALID_HANDLE_VALUE) {
-                (void)PowerClearRequest(handle_, kind_);
-                CloseHandle(handle_);
-                handle_ = INVALID_HANDLE_VALUE;
-            }
-            return true;
-        }
-        if (handle_ != INVALID_HANDLE_VALUE) return true;
-        wchar_t description[] = L"PresSense detected presence";
-        REASON_CONTEXT context{};
-        context.Version = POWER_REQUEST_CONTEXT_VERSION;
-        context.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
-        context.Reason.SimpleReasonString = description;
-        handle_ = PowerCreateRequest(&context);
-        if (handle_ == INVALID_HANDLE_VALUE) return false;
-        if (PowerSetRequest(handle_, kind_)) return true;
-        CloseHandle(handle_);
-        handle_ = INVALID_HANDLE_VALUE;
-        return false;
-    }
-
-private:
-    const POWER_REQUEST_TYPE kind_;
-    HANDLE handle_ = INVALID_HANDLE_VALUE;
-};
-
-bool session_available(bool allow_locked);
 bool session_unlocked() { return session_available(false); }
 
 class NativePresenceActions final : public ActionBackend, public ConsoleDisplayPower {
@@ -720,20 +684,6 @@ LRESULT CALLBACK control_proc(HWND window, UINT message, WPARAM wparam, LPARAM l
         return 0;
     }
     return DefWindowProcW(window, message, wparam, lparam);
-}
-
-bool session_available(bool allow_locked) {
-    WCHAR* bytes = nullptr;
-    DWORD length = 0;
-    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
-                                     WTSSessionInfoEx, &bytes, &length)) return false;
-    const auto* info = reinterpret_cast<const WTSINFOEXW*>(bytes);
-    const bool available = info && length >= sizeof(*info) && info->Level == 1 &&
-                          info->Data.WTSInfoExLevel1.SessionState == WTSActive &&
-                          (info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_UNLOCK ||
-                           (allow_locked && info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK));
-    WTSFreeMemory(bytes);
-    return available;
 }
 
 struct Notifications {

@@ -2928,13 +2928,14 @@ dependencies = [
 
 [[package]]
 name = "pressense-desktop"
-version = "0.2.0-alpha.14"
+version = "0.2.0-alpha.15"
 dependencies = [
  "cc",
  "directories",
  "ed25519-dalek",
  "eframe",
  "embed-resource",
+ "getrandom 0.2.17",
  "hex",
  "raw-window-handle",
  "rustix 1.1.6",

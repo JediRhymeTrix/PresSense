@@ -215,6 +215,13 @@ if(BUILD_TESTING)
 endif()
 
 if(WIN32 AND BUILD_TESTING)
+  add_executable(pressense_control_identity_tests tests/windows_control_identity.cpp)
+  target_compile_features(pressense_control_identity_tests PRIVATE cxx_std_20)
+  target_include_directories(pressense_control_identity_tests PRIVATE src)
+  target_compile_definitions(pressense_control_identity_tests PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00)
+  target_link_libraries(pressense_control_identity_tests PRIVATE user32 wtsapi32 advapi32)
+  add_test(NAME control-identity COMMAND pressense_control_identity_tests)
+
   add_executable(pressense_saver_close_tests tests/windows_saver_close_policy.cpp)
   target_compile_features(pressense_saver_close_tests PRIVATE cxx_std_20)
   target_include_directories(pressense_saver_close_tests PRIVATE src)

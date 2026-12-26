@@ -12,7 +12,7 @@ DOCS = ROOT / "docs"
 GUIDES = """START-HERE desktop desktop-tuning FIRMWARE-START-HERE compatibility
 camera-presence display-controls display-groups monitor-inputs linux-plasma
 presence-adapters protocol presence-actions animation-presets validation releases
-host-handoff hardware""".split()
+host-handoff hardware cli""".split()
 REPO = "https://github.com/JediRhymeTrix/PresSense"
 LINK = re.compile(r"\]\(([^)\s]+)\)")
 

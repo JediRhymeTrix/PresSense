@@ -4,7 +4,7 @@ set -euo pipefail
 package="$1"
 app="$package/PresSense.app"
 mkdir -p "$app/Contents/MacOS"
-mv "$package/pressense" "$package/pressense-desktop" "$app/Contents/MacOS/"
+mv "$package/pressense" "$package/pressense-desktop" "$package/pressensectl" "$app/Contents/MacOS/"
 cp desktop/resources/Info.plist "$app/Contents/Info.plist"
 icon_temp="$(mktemp -d)"
 trap 'rm -rf "$icon_temp"' EXIT
@@ -21,6 +21,7 @@ done
 iconutil -c icns "$icon_temp/PresSense.iconset" -o "$app/Contents/Resources/PresSense.icns"
 test -s "$app/Contents/Resources/PresSense.icns"
 plutil -lint "$app/Contents/Info.plist" src/CameraUsage.plist
+codesign --force --sign - --identifier local.pressense.control "$app/Contents/MacOS/pressensectl"
 codesign --force --sign - --identifier local.pressense.agent "$app/Contents/MacOS/pressense"
 if [[ -f "$package/pressense-tune" ]]; then
     mv "$package/pressense-tune" "$app/Contents/MacOS/"

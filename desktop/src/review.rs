@@ -1,0 +1,714 @@
+use super::prepared::{Prepared, Running};
+
+pub(super) struct Undo {
+    revision: u64,
+    before: String,
+    after: String,
+    consumed: bool,
+}
+
+fn guide(command: Command) -> &'static str {
+    use Command::*;
+    match command {
+        GroupApply => "choose a display group in Settings",
+        Capture => "connect preview and start a capture",
+        Compare => "fit the captures and choose Compare as draft",
+        Check => "run a new independent verification",
+        Apply => "review the verification result and apply an eligible draft",
+        Identify => "identify and check the board",
+        Recover => "review advanced recovery eligibility",
+        Flash => "verify board identity and review the firmware installation",
+        _ => "continue in the desktop",
+    }
+}
+
+use super::{inputs, native, platform::MonitoringMenu, CameraSetup, Desktop, Preferences};
+use crate::{
+    control::{Answer, Command, Edit, Fault, Kind, Request},
+    owner,
+};
+use eframe::egui;
+use serde_json::json;
+use std::time::{Duration, Instant};
+
+pub(super) struct Review {
+    id: String,
+    request: Request,
+    expires: Instant,
+    text: String,
+    snapshot: Snapshot,
+    monitor_owner: Option<std::sync::Weak<std::sync::atomic::AtomicBool>>,
+    state: &'static str,
+    visible_since: Option<Instant>,
+    listed: Option<usize>,
+    running: Option<Running>,
+    revision: Option<u64>,
+}
+
+#[derive(PartialEq)]
+struct Snapshot {
+    profile: Option<String>,
+    prefs: Preferences,
+    epoch: u64,
+    monitoring: MonitoringMenu,
+    cameras: Vec<(String, String)>,
+}
+
+impl Review {
+    fn expire(&mut self) {
+        if matches!(self.state, "pending" | "checking") && self.expires <= Instant::now() {
+            self.running = None;
+            self.state = "expired"
+        }
+    }
+    fn response(&self) -> Answer {
+        Ok(
+            json!({"request":self.id,"state":self.state,"operation":self.request.command.name(),"count":self.listed,"rollback_revision":self.revision}),
+        )
+    }
+}
+
+impl Desktop {
+    fn snapshot_for_review(&self) -> Result<Snapshot, Fault> {
+        if self.input_demo
+            || self.closing
+            || self.wizard.open
+            || self.tuning.has_live()
+            || self.tuning.validation.active()
+            || self.replay.is_some()
+            || self.camera_task.is_some()
+            || self.input_task.is_some()
+            || self.input_targets != self.input_draft
+            || self.autosave.due.is_some()
+            || !self.autosave.error.is_empty()
+            || self.settings_changed()
+            || self.prefs != self.saved_prefs
+            || !owner::active()
+        {
+            return Err(Fault::Conflict);
+        }
+        Ok(Snapshot {
+            profile: self.profile_source.clone(),
+            prefs: self.saved_prefs.clone(),
+            epoch: self.input_epoch,
+            monitoring: self.monitoring_menu(),
+            cameras: self.cameras.clone(),
+        })
+    }
+
+    pub(super) fn propose(&mut self, request: Request, ctx: &egui::Context) -> Answer {
+        use Command::*;
+        request.validate()?;
+        if let Some(last) = &mut self.review {
+            last.expire()
+        }
+        if let Some(Edit::ReviewId(ref id)) = request.edit {
+            return self
+                .review
+                .as_ref()
+                .filter(|last| last.id == *id)
+                .ok_or(Fault::Unavailable)?
+                .response();
+        }
+        let snapshot = self.snapshot_for_review()?;
+        let text = match (&request.command, &request.edit) {
+            (ConfigRollback,Some(Edit::Revision(number)))=>{
+                if self.live.is_some() || self.rollback_revision()!=Some(*number){return Err(Fault::Conflict)}
+                let undo=self.undo.as_ref().ok_or(Fault::Unavailable)?;
+                format!("Restore your previous absence delay of {} ms? This consumes the last console backup.",super::Profile(undo.before.clone()).number("absence_ms"))
+            }
+            (Record,None) if self.monitoring_menu()==MonitoringMenu::Running && self.page==super::Page::Live =>
+                "Trace local radar reports for 15 seconds? Stay on Overview. Leaving clears the trace, and no readings go to the console.".into(),
+            (Capture|Compare|Check|Apply,None) if self.live.is_none()=>format!("Open Tune to {}? Complete the steps in PresSense. Nothing will be captured or applied automatically.",guide(request.command)),
+            (GroupApply,None) if self.live.is_none()=> "Open display selection in Settings? Review the connected screens and choose the group there.".into(),
+            (Identify|Recover|Flash,None) if self.live.is_none()=>format!("Open Devices to {}? This only opens setup. Identification and firmware changes require separate choices.",guide(request.command)),
+            (EffectPreview,None)=>"Show the saved effect on a synthetic ramp in Effects?".into(),
+            (ConfigPlan | ConfigDiff | ConfigApply, Some(Edit::AbsenceMs(ms))) => {
+                let current = self.profile.number("absence_ms");
+                if request.command != ConfigApply {
+                    return Ok(
+                        json!({"field":"absence_ms","current":current,"proposed":ms,"changed":current!=u64::from(*ms),"requires_stopped_monitor":true}),
+                    );
+                }
+                if self.live.is_some() || current == u64::from(*ms) {
+                    return Err(Fault::Conflict);
+                }
+                format!("Change the absence delay from {current} ms to {ms} ms? This affects future display and lock timing.")
+            }
+            (AlertPlan | AlertApply, Some(Edit::LeadSeconds(value))) => {
+                let (next, count) = self
+                    .alert_draft
+                    .with_lead(*value)
+                    .ok_or(Fault::Unavailable)?;
+                if request.command == AlertPlan {
+                    return Ok(
+                        json!({"enabled_timers":count,"seconds":value,"changed":next!=self.alert_draft}),
+                    );
+                }
+                if next == self.alert_draft || self.live.is_some() {
+                    return Err(Fault::Conflict);
+                }
+                format!("Set all {count} enabled warnings to {value} seconds? This replaces individual warning times.")
+            }
+            (Switch | Cycle | Scan | InputPlan, Some(Edit::Slot(number))) => {
+                let slot = usize::from(*number) - 1;
+                let target = inputs::selected(
+                    &self.input_targets,
+                    self.input_epoch,
+                    self.input_epoch,
+                    slot,
+                )
+                .ok_or(Fault::Unavailable)?;
+                let cycle = inputs::cycle_owner(&self.input_targets, slot) == Some(slot);
+                let blocked = self.discovery.blocks_switch(target.monitor.trim());
+                if request.command == InputPlan {
+                    return Ok(
+                        json!({"slot":number,"cycle_owner":cycle,"scan_blocked":blocked,"live_verified":false}),
+                    );
+                }
+                if request.command == Scan {
+                    if self.input_slot != slot || !self.discovery.has_monitor(&target.monitor) {
+                        return Err(Fault::Unavailable);
+                    }
+                    format!("Read monitor input codes for slot {number} · {}? This will not switch inputs.",target.label)
+                } else {
+                    if blocked || (request.command == Cycle && !cycle) {
+                        return Err(Fault::Denied);
+                    }
+                    let label = if request.command == Cycle {
+                        inputs::cycle_label(&self.input_targets, slot).ok_or(Fault::Denied)?
+                    } else {
+                        format!("{} ({})", target.label, target.destination)
+                    };
+                    format!("Use saved monitor input {number} · {label}? You could lose the picture on this computer.")
+                }
+            }
+            (Start, None)
+                if self.live.is_none()
+                    && self.can_start_from_menu()
+                    && self.prefs.port != "auto" =>
+            {
+                format!(
+                    "Start monitoring on {}? Saved camera, lock and display actions may run.",
+                    self.prefs.port
+                )
+            }
+            (Stop, None) if self.live.is_some() => {
+                "Stop monitoring, clear active display actions and release the radar?".into()
+            }
+            (Preview, None) if !self.preview_worker().is_some_and(|w| w.previewing()) => {
+                "Show a five-second notification preview? A system notification may remain visible."
+                    .into()
+            }
+            (Displays, None) => "Refresh the list of connected displays?".into(),
+            (RadarList, None) => "Refresh the list of available radar ports?".into(),
+            (Cameras, None) => "Find available cameras? Windows may ask for camera access.".into(),
+            (Test, None) => {
+                let selected = self.profile.value("camera_device");
+                let (_, label) = self
+                    .cameras
+                    .iter()
+                    .find(|(id, _)| id == selected)
+                    .ok_or(Fault::Unavailable)?;
+                if self.camera_blocker().is_some() {
+                    return Err(Fault::Conflict);
+                }
+                format!("Open {label} briefly for a local presence check? No image will be sent to the console.")
+            }
+            _ => return Err(Fault::Conflict),
+        };
+        if !matches!(request.command.kind(), Kind::Proposal | Kind::Handoff) {
+            return Err(Fault::Unsupported);
+        }
+        if self
+            .review
+            .as_ref()
+            .is_some_and(|r| r.state == "pending" || r.running.is_some())
+        {
+            return Err(Fault::Conflict);
+        }
+        let mut nonce = [0; 16];
+        getrandom::getrandom(&mut nonce).map_err(|_| Fault::Internal)?;
+        let review = Review {
+            id: hex::encode(nonce),
+            request,
+            expires: Instant::now() + Duration::from_secs(30),
+            text,
+            snapshot,
+            monitor_owner: self
+                .live
+                .as_ref()
+                .map(|live| std::sync::Arc::downgrade(&live.finished)),
+            state: "pending",
+            visible_since: None,
+            listed: None,
+            running: None,
+            revision: None,
+        };
+        let result = review.response();
+        self.review = Some(review);
+        ctx.request_repaint();
+        result
+    }
+
+    pub(super) fn review_panel(&mut self, ctx: &egui::Context, focused: bool) {
+        let Some(review) = &mut self.review else {
+            return;
+        };
+        review.expire();
+        if review.state != "pending" {
+            return;
+        }
+        if !focused {
+            review.visible_since = None;
+        }
+        let ready = focused
+            && review
+                .visible_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                >= Duration::from_secs(1);
+        let mut allow = false;
+        let mut deny = false;
+        egui::TopBottomPanel::top("local-control-review").show(ctx, |ui| {
+            ui.strong("Local request from the console or MCP");
+            ui.label(&review.text);
+            ui.horizontal_wrapped(|ui| {
+                deny = ui.button("Decline").clicked();
+                allow = ui
+                    .add_enabled(ready, egui::Button::new("Allow once"))
+                    .clicked();
+                ui.weak(format!(
+                    "Expires in {} s",
+                    review
+                        .expires
+                        .saturating_duration_since(Instant::now())
+                        .as_secs()
+                        + 1
+                ));
+            });
+        });
+        ctx.request_repaint_after(Duration::from_secs(1));
+        if !allow && !deny {
+            return;
+        }
+        let mut decision = self.review.take().unwrap();
+        decision.state = if deny || !focused {
+            "declined"
+        } else {
+            match self.queue_review(&decision, ctx) {
+                Ok(task) => {
+                    decision.running = Some(task);
+                    "checking"
+                }
+                Err(_) => "blocked",
+            }
+        };
+        self.notice = format!("Command line request {}.", decision.state);
+        self.review = Some(decision);
+    }
+
+    pub(super) fn rollback_revision(&self) -> Option<u64> {
+        self.undo
+            .as_ref()
+            .filter(|u| !u.consumed && self.profile_source.as_ref() == Some(&u.after))
+            .map(|u| u.revision)
+    }
+
+    fn draft_for_review(&self, r: &Review) -> Result<super::Profile, Fault> {
+        let mut draft = self.profile.clone();
+        match (r.request.command, &r.request.edit) {
+            (Command::ConfigApply, Some(Edit::AbsenceMs(value))) => draft.set("absence_ms", value),
+            (Command::ConfigRollback, Some(Edit::Revision(revision))) => {
+                if self.rollback_revision() != Some(*revision) {
+                    return Err(Fault::Conflict);
+                }
+                draft.0 = self.undo.as_ref().ok_or(Fault::Unavailable)?.before.clone();
+            }
+            _ => {}
+        }
+        Ok(draft)
+    }
+    fn queue_review(&self, r: &Review, ctx: &egui::Context) -> Result<Running, Fault> {
+        self.check_review(r)?;
+        Running::launch(
+            r.request.command,
+            self.paths.agent.clone(),
+            self.draft_for_review(r)?,
+            r.snapshot.prefs.clone(),
+            ctx.clone(),
+        )
+    }
+
+    pub(super) fn finish_review(&mut self, ctx: &egui::Context) {
+        let Some(task) = self.review.as_ref().and_then(|r| r.running.as_ref()) else {
+            return;
+        };
+        let Some(result) = task.poll() else { return };
+        let mut r = self.review.take().unwrap();
+        r.running = None;
+        let result = result.and_then(|proof| {
+            if self.hidden || !ctx.input(|i| i.viewport().focused.unwrap_or(i.focused)) {
+                return Err(Fault::Denied);
+            }
+            self.commit_checked(&r, ctx, proof)
+        });
+        r.state = match result {
+            Ok(state) => state,
+            Err(Fault::Timeout) => "expired",
+            Err(_) => "blocked",
+        };
+        if r.state == "listed" {
+            r.listed = Some(if r.request.command == Command::Displays {
+                self.display_choices.len()
+            } else {
+                self.ports.len()
+            });
+        }
+        if r.state == "saved" {
+            r.revision = self.rollback_revision()
+        }
+        self.notice = match r.state {
+            "blocked" => "Request blocked. Review the current settings and device state.".into(),
+            "handed_off" => format!(
+                "Continue in PresSense to {}. No changes were applied.",
+                guide(r.request.command)
+            ),
+            _ => format!("Command line request {}.", r.state),
+        };
+        self.review = Some(r);
+    }
+
+    #[cfg(test)]
+    fn commit_review(&mut self, r: &Review, ctx: &egui::Context) -> Result<&'static str, Fault> {
+        self.check_review(r)?;
+        let proof = Prepared::load(
+            r.request.command,
+            self.paths.agent.clone(),
+            self.draft_for_review(r)?,
+            self.prefs.clone(),
+            r.expires,
+            &Default::default(),
+        )?;
+        self.commit_checked(r, ctx, proof)
+    }
+
+    fn check_review(&self, r: &Review) -> Result<(), Fault> {
+        let same_owner = match (&r.monitor_owner, &self.live) {
+            (None, None) => true,
+            (Some(owner), Some(live)) => owner.ptr_eq(&std::sync::Arc::downgrade(&live.finished)),
+            _ => false,
+        };
+        if !same_owner
+            || !matches!(r.state, "pending" | "checking")
+            || r.expires <= Instant::now()
+            || self.snapshot_for_review()? != r.snapshot
+        {
+            return Err(Fault::Conflict);
+        }
+        Ok(())
+    }
+
+    fn store_checked(&mut self, proof: &Prepared) -> Result<(), Fault> {
+        let text = &proof.profile.0;
+        let edit = super::ProfileEdit {
+            draft: text,
+            expected: self.profile_source.as_deref(),
+        };
+        super::save_settings(
+            &self.paths,
+            Some(edit),
+            &self.saved_prefs,
+            |path, groups| proof.check_draft(path, groups),
+            |_| super::check_preferences_revision(&self.paths.prefs, &self.saved_prefs),
+        )
+        .map_err(|_| Fault::Conflict)?;
+        self.profile_source = Some(text.clone());
+        self.profile = proof.profile.clone();
+        Ok(())
+    }
+
+    fn commit_checked(
+        &mut self,
+        r: &Review,
+        ctx: &egui::Context,
+        mut proof: Prepared,
+    ) -> Result<&'static str, Fault> {
+        use Command::*;
+        self.check_review(r)?;
+        super::check_preferences_revision(&self.paths.prefs, &r.snapshot.prefs)
+            .map_err(|_| Fault::Conflict)?;
+        if super::profile_source(&self.paths.profile).map_err(|_| Fault::Conflict)?
+            != r.snapshot.profile
+        {
+            return Err(Fault::Conflict);
+        }
+        if !owner::active() || r.expires <= Instant::now() {
+            return Err(Fault::Denied);
+        }
+        proof.check_scope(self)?;
+        match (r.request.command, &r.request.edit) {
+            (ConfigApply, Some(Edit::AbsenceMs(_))) if self.live.is_none() => {
+                let before = self.profile.0.clone();
+                let revision = self
+                    .undo
+                    .as_ref()
+                    .map_or(1, |u| u.revision.saturating_add(1));
+                self.store_checked(&proof)?;
+                self.undo = Some(Undo {
+                    revision,
+                    before,
+                    after: self.profile.0.clone(),
+                    consumed: false,
+                });
+                return Ok("saved");
+            }
+            (ConfigRollback, Some(Edit::Revision(revision)))
+                if self.live.is_none() && self.rollback_revision() == Some(*revision) =>
+            {
+                self.store_checked(&proof)?;
+                self.undo.as_mut().unwrap().consumed = true;
+                return Ok("saved");
+            }
+            (Record, None)
+                if self.page == super::Page::Live
+                    && self.monitoring_menu() == MonitoringMenu::Running =>
+            {
+                let live = self.live.as_ref().ok_or(Fault::Unavailable)?;
+                let mut inbox = live.inbox.lock().map_err(|_| Fault::Unavailable)?;
+                if inbox.trace.recording(Instant::now()) {
+                    return Err(Fault::Conflict);
+                }
+                inbox.trace.begin(Instant::now());
+                return Ok("recording");
+            }
+            (Capture | Compare | Check | Apply, None) if self.live.is_none() => {
+                self.open_tuning();
+                return Ok("handed_off");
+            }
+            (GroupApply, None) if self.live.is_none() => {
+                self.navigate(super::Page::Settings);
+                return Ok("handed_off");
+            }
+            (Identify | Recover | Flash, None) if self.live.is_none() => {
+                self.ports = proof.ports.take().ok_or(Fault::Unavailable)?;
+                self.navigate(super::Page::Devices);
+                self.begin_setup();
+                return Ok("handed_off");
+            }
+            (EffectPreview, None) => {
+                self.navigate(super::Page::Effects);
+                self.play_effect(proof.preview.take().ok_or(Fault::Unavailable)?);
+                return Ok("previewing");
+            }
+            (AlertApply, Some(Edit::LeadSeconds(value))) if self.live.is_none() => {
+                self.alert_draft = self
+                    .alert_draft
+                    .with_lead(*value)
+                    .ok_or(Fault::Unavailable)?
+                    .0;
+                self.save(ctx);
+                if self.saved_prefs.notifications != self.alert_draft {
+                    self.alert_draft = self.saved_prefs.notifications;
+                    return Err(Fault::Conflict);
+                }
+                return Ok("saved");
+            }
+            (Start, None) if self.live.is_none() && self.can_start_from_menu() => {
+                if self.profile_source.is_none() {
+                    self.store_checked(&proof)?
+                }
+                let was_paused = self.prefs.paused;
+                self.prefs.paused = false;
+                let result = self.launch_monitor(ctx);
+                self.attach_monitor(result);
+                if self.live.is_none() {
+                    self.prefs.paused = was_paused;
+                    let _ = self.save_preferences();
+                }
+                if self.live.is_none() {
+                    return Err(Fault::Unavailable);
+                }
+            }
+            (Stop, None) if self.live.is_some() => self.restore(),
+            (Displays, None) => {
+                return Ok("listed");
+            }
+            (RadarList, None) => {
+                self.ports = proof.ports.take().ok_or(Fault::Unavailable)?;
+                return Ok("listed");
+            }
+            (Preview, None) if !self.preview_worker().is_some_and(|w| w.previewing()) => self
+                .request_alert_preview(ctx)
+                .map_err(|_| Fault::Unavailable)?,
+            (Cameras, None) => self.begin_camera_task(ctx, CameraSetup::Find),
+            (Test, None)
+                if self.camera_blocker().is_none()
+                    && self
+                        .cameras
+                        .iter()
+                        .any(|(id, _)| id == self.profile.value("camera_device")) =>
+            {
+                self.begin_camera_task(ctx, CameraSetup::Test)
+            }
+            (Scan, Some(Edit::Slot(number))) => {
+                if self.input_slot != usize::from(*number) - 1
+                    || !self
+                        .discovery
+                        .has_monitor(&self.input_targets[self.input_slot].monitor)
+                {
+                    return Err(Fault::Conflict);
+                }
+                self.scan_input(ctx);
+                if self.input_task.is_none() {
+                    return Err(Fault::Unavailable);
+                }
+            }
+            (Switch | Cycle, Some(Edit::Slot(number))) => {
+                if !inputs::load(&self.input_path).is_ok_and(|saved| saved == self.input_targets) {
+                    return Err(Fault::Conflict);
+                }
+                let slot = usize::from(*number) - 1
+                    + if r.request.command == Cycle {
+                        inputs::SLOTS
+                    } else {
+                        0
+                    };
+                self.switch_input(r.snapshot.epoch, slot, ctx);
+                if self.input_task.is_none() {
+                    return Err(Fault::Denied);
+                }
+            }
+            _ => return Err(Fault::Denied),
+        }
+        if matches!(r.request.command, Test | Cameras) && self.camera_task.is_none() {
+            return Err(Fault::Unavailable);
+        }
+        Ok("dispatched")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn edit(cmd: Command, ms: u32) -> Request {
+        let mut request = Request::new(cmd);
+        request.edit = Some(Edit::AbsenceMs(ms));
+        request
+    }
+    #[test]
+    fn preview_is_inert_and_changed_or_expired_requests_are_blocked() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let paths = native::Paths::new("absent".into(), root.path().to_owned(), true);
+        let mut app = Desktop::new_inner(&ctx, paths.clone(), "unused".into(), true, false, true);
+        app.input_demo = false;
+        let plan = app.propose(edit(Command::ConfigPlan, 16000), &ctx).unwrap();
+        assert_eq!(plan["proposed"], 16000);
+        assert!(app.review.is_none());
+        let proposed = app
+            .propose(edit(Command::ConfigApply, 16000), &ctx)
+            .unwrap();
+        assert_eq!(proposed["state"], "pending");
+        assert_eq!(
+            app.propose(Request::new(Command::Cameras), &ctx),
+            Err(Fault::Conflict)
+        );
+        let mut review = app.review.take().unwrap();
+        app.input_epoch += 1;
+        assert_eq!(app.commit_review(&review, &ctx), Err(Fault::Conflict));
+        app.input_epoch -= 1;
+        review.expires = Instant::now();
+        review.expire();
+        assert_eq!(review.state, "expired");
+        assert_eq!(app.commit_review(&review, &ctx), Err(Fault::Conflict));
+        assert!(!paths.prefs.exists() && !paths.profile.exists() && app.camera_task.is_none());
+    }
+
+    #[test]
+    fn guided_actions_open_the_existing_route_without_producing_evidence() {
+        let Some(agent) = std::env::var_os("PRESSENSE_TEST_AGENT") else {
+            return;
+        };
+        if option_env!("PRESSENSE_HELPER_SHA256").is_none() {
+            return;
+        }
+        use Command::*;
+        for (cmd, dest) in [
+            (Capture, super::super::Page::Tune),
+            (Compare, super::super::Page::Tune),
+            (Check, super::super::Page::Tune),
+            (Apply, super::super::Page::Tune),
+            (GroupApply, super::super::Page::Settings),
+            (Identify, super::super::Page::Devices),
+            (Recover, super::super::Page::Devices),
+            (Flash, super::super::Page::Devices),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let paths = native::Paths::new(agent.clone().into(), root.path().to_owned(), true);
+            let ctx = egui::Context::default();
+            let mut app =
+                super::Desktop::new_inner(&ctx, paths.clone(), "unused".into(), true, false, true);
+            app.input_demo = false;
+            app.propose(Request::new(cmd), &ctx).unwrap();
+            assert!(app.page == super::super::Page::Live && !app.wizard.open);
+            let r = app.review.take().unwrap();
+            assert_eq!(app.commit_review(&r, &ctx), Ok("handed_off"));
+            assert!(app.page == dest && app.wizard.open == (dest == super::super::Page::Devices));
+            assert!(
+                !app.wizard.busy() && !app.tuning.has_live() && !app.tuning.validation.active()
+            );
+            assert!(app.live.is_none() && !paths.profile.exists() && !paths.prefs.exists());
+        }
+    }
+
+    #[test]
+    fn approved_settings_use_real_transaction_and_reject_external_edits() {
+        let Some(agent) = std::env::var_os("PRESSENSE_TEST_AGENT") else {
+            return;
+        };
+        if option_env!("PRESSENSE_HELPER_SHA256").is_none() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let paths = native::Paths::new(agent.into(), root.path().to_owned(), true);
+        let ctx = egui::Context::default();
+        let legacy = "# retained\nabsence_ms=25000\nanimation=crt\n";
+        std::fs::write(&paths.profile, legacy).unwrap();
+        let mut app = Desktop::new_inner(&ctx, paths.clone(), "unused".into(), true, false, true);
+        app.input_demo = false;
+        app.propose(edit(Command::ConfigApply, 16000), &ctx)
+            .unwrap();
+        let review = app.review.take().unwrap();
+        std::fs::write(&paths.profile, "# newer\n").unwrap();
+        assert_eq!(app.commit_review(&review, &ctx), Err(Fault::Conflict));
+        assert_eq!(
+            std::fs::read_to_string(&paths.profile).unwrap(),
+            "# newer\n"
+        );
+        std::fs::write(&paths.profile, legacy).unwrap();
+        app.propose(edit(Command::ConfigApply, 17000), &ctx)
+            .unwrap();
+        let review = app.review.take().unwrap();
+        assert_eq!(app.commit_review(&review, &ctx), Ok("saved"));
+        let saved = std::fs::read_to_string(&paths.profile).unwrap();
+        assert!(
+            saved.contains("# retained")
+                && saved.contains("animation=crt")
+                && saved.contains("absence_ms=17000")
+        );
+        assert_eq!(app.commit_review(&review, &ctx), Err(Fault::Conflict));
+        assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), saved);
+        let mut restore = Request::new(Command::ConfigRollback);
+        let revision = app.rollback_revision().unwrap();
+        restore.edit = Some(Edit::Revision(revision + 1));
+        assert_eq!(app.propose(restore.clone(), &ctx), Err(Fault::Conflict));
+        restore.edit = Some(Edit::Revision(revision));
+        app.propose(restore.clone(), &ctx).unwrap();
+        let consent = app.review.take().unwrap();
+        assert_eq!(app.commit_review(&consent, &ctx), Ok("saved"));
+        assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), legacy);
+        assert_eq!(app.rollback_revision(), None);
+        assert_eq!(app.propose(restore, &ctx), Err(Fault::Conflict));
+    }
+}

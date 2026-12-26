@@ -1,0 +1,218 @@
+use super::{available, control::*, execute};
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Read, Write};
+const MAX: u64 = 65536;
+const PROTOCOL: &str = "2025-06-18";
+
+pub fn allowed(cmd: Command) -> bool {
+    available(cmd)
+        && (matches!(cmd.kind(), Kind::Read | Kind::Local | Kind::PlanOnly))
+        && !matches!(cmd, Command::Validate | Command::Replay | Command::Verify)
+}
+pub fn requestable(cmd: Command) -> bool {
+    available(cmd) && matches!(cmd, Command::ConfigApply | Command::AlertApply)
+}
+fn exposed(cmd: Command, review: bool) -> bool {
+    allowed(cmd) || (review && requestable(cmd))
+}
+
+fn field(cmd: Command) -> Option<(&'static str, Value)> {
+    use Command::*;
+    match cmd {
+        ConfigPlan | ConfigDiff | ConfigApply => Some((
+            "absence_ms",
+            json!({"type":"integer","minimum":1000,"maximum":3600000}),
+        )),
+        AlertPlan | AlertApply => Some((
+            "lead_seconds",
+            json!({"type":"integer","minimum":1,"maximum":3600}),
+        )),
+        InputPlan => Some(("slot", json!({"type":"integer","minimum":1,"maximum":6}))),
+        Decision => Some((
+            "request",
+            json!({"type":"string","pattern":"^[0-9A-Fa-f]{32}$"}),
+        )),
+        _ => None,
+    }
+}
+fn args_schema(cmd: Command) -> Value {
+    let mut input = json!({"type":"object","properties":{},"additionalProperties":false});
+    if let Some((key, schema)) = field(cmd) {
+        input["properties"][key] = schema;
+        input["required"] = json!([key]);
+    }
+    input
+}
+fn request(cmd: Command, args: Option<&Value>) -> Option<Request> {
+    let mut req = Request::new(cmd);
+    let empty = json!({});
+    let values = args.unwrap_or(&empty).as_object()?;
+    if let Some((key, _)) = field(cmd) {
+        if values.len() != 1 {
+            return None;
+        }
+        let value = values.get(key)?;
+        req.edit = Some(match key {
+            "absence_ms" => Edit::AbsenceMs(value.as_u64()?.try_into().ok()?),
+            "lead_seconds" => Edit::LeadSeconds(value.as_u64()?.try_into().ok()?),
+            "slot" => Edit::Slot(value.as_u64()?.try_into().ok()?),
+            "request" => Edit::ReviewId(value.as_str()?.to_owned()),
+            _ => return None,
+        });
+    } else if !values.is_empty() {
+        return None;
+    }
+    req.validate().ok()?;
+    Some(req)
+}
+fn name(cmd: Command) -> String {
+    format!("pressense_{}", cmd.name().replace(' ', "_"))
+}
+fn tools(review: bool) -> Vec<Value> {
+    Command::ALL.iter().copied().filter(|cmd|exposed(*cmd,review)).map(|cmd|json!({
+ "name":name(cmd),"description":cmd.description(),
+ "annotations":{"readOnlyHint":allowed(cmd),"openWorldHint":false},
+ "inputSchema":args_schema(cmd),
+ "outputSchema":{"type":"object","required":["schema_version","command","warnings"],"properties":{
+ "schema_version":{"const":1},"command":{"const":cmd.name()},"warnings":{"type":"array","items":{"type":"string"}},
+ "result":{"type":"object"},"error":{"type":"object","required":["message","code","retryable"]}
+ },"oneOf":[{"required":["result"]},{"required":["error"]}],"additionalProperties":false}
+ })).collect()
+}
+fn error(id: &Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+#[derive(Default, PartialEq)]
+enum State {
+    #[default]
+    New,
+    Initialized,
+    Ready,
+}
+impl State {
+    fn dispatch(&mut self, input: Value, review: bool) -> Option<Value> {
+        let id = &input["id"];
+        let method = input["method"].as_str().unwrap_or("");
+        if input["jsonrpc"] != "2.0"
+            || method.is_empty()
+            || (input.get("id").is_some() && !(id.is_string() || id.is_i64() || id.is_u64()))
+        {
+            return Some(error(&Value::Null, -32600, "Invalid request"));
+        }
+        if input.get("id").is_none() {
+            if method == "notifications/initialized" && *self == Self::Initialized {
+                *self = Self::Ready
+            }
+            return None;
+        }
+        let params = &input["params"];
+        let invalid = || Some(error(id, -32602, "Invalid parameters"));
+        if input.get("params").is_some() && !params.is_object() {
+            return invalid();
+        }
+        let result = match method {
+            "initialize" if *self == Self::New => {
+                if !params["protocolVersion"].is_string()
+                    || !params["capabilities"].is_object()
+                    || !params["clientInfo"]["name"].is_string()
+                    || !params["clientInfo"]["version"].is_string()
+                {
+                    return invalid();
+                }
+                *self = Self::Initialized;
+                json!({"protocolVersion":PROTOCOL,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"pressense","version":VERSION}})
+            }
+            "ping" => json!({}),
+            _ if *self != Self::Ready => return Some(error(id, -32002, "Initialize first")),
+            "tools/list" => json!({"tools":tools(review)}),
+            "tools/call" => {
+                if params.as_object().is_some_and(|args| {
+                    args.keys()
+                        .any(|k| !matches!(k.as_str(), "name" | "arguments" | "_meta"))
+                }) {
+                    return invalid();
+                }
+                let Some(cmd) = Command::ALL
+                    .iter()
+                    .copied()
+                    .find(|&c| exposed(c, review) && params["name"] == name(c))
+                else {
+                    return invalid();
+                };
+                let Some(req) = request(cmd, params.get("arguments")) else {
+                    return invalid();
+                };
+                let response = execute(req);
+                let failed = response.is_err();
+                let body = envelope(cmd.name(), response);
+                json!({"isError":failed,"structuredContent":body,"content":[{"type":"text","text":body.to_string()}]})
+            }
+            _ => return Some(error(id, -32601, "Method not found")),
+        };
+        Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+    }
+}
+pub fn serve(mut input: impl BufRead, mut output: impl Write, review: bool) -> io::Result<()> {
+    let mut state = State::default();
+    loop {
+        let mut buf = Vec::new();
+        if input.by_ref().take(MAX + 1).read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        if buf.len() > MAX as usize {
+            writeln!(
+                output,
+                "{}",
+                error(&Value::Null, -32600, "Request too large")
+            )?;
+            output.flush()?;
+            break;
+        }
+        let response = match serde_json::from_slice(&buf) {
+            Ok(value) => state.dispatch(value, review),
+            Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
+        };
+        if let Some(reply) = response {
+            writeln!(output, "{reply}")?;
+            output.flush()?
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn no_mutations_or_arbitrary_arguments() {
+        let mut state = State::Ready;
+        for &cmd in Command::ALL {
+            let call = json!({"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"name":name(cmd),"arguments":{"path":"x"}}});
+            assert_eq!(
+                state.dispatch(call, false).unwrap()["error"]["code"],
+                -32602
+            );
+            if !matches!(cmd.kind(), Kind::Read | Kind::Local | Kind::PlanOnly) {
+                assert!(!allowed(cmd));
+                assert_eq!(state.dispatch(json!({"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"name":name(cmd)}}),false).unwrap()["error"]["code"],-32602);
+            }
+        }
+    }
+
+    #[test]
+    fn review_policy_has_only_two_request_types() {
+        for &cmd in Command::ALL {
+            if exposed(cmd, true) && !exposed(cmd, false) {
+                assert!(matches!(cmd, Command::ConfigApply | Command::AlertApply));
+            }
+        }
+        for args in [
+            json!({}),
+            json!({"absence_ms":1}),
+            json!({"absence_ms":1000,"approve":true}),
+            json!({"absence_ms":"1000"}),
+        ] {
+            assert!(request(Command::ConfigApply, Some(&args)).is_none());
+        }
+        assert!(request(Command::ConfigApply, Some(&json!({"absence_ms":1000}))).is_some());
+    }
+}

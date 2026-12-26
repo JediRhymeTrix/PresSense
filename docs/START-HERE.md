@@ -1,5 +1,7 @@
 # PresSense portable preview
 
+For terminal use, see [Command line and local MCP](cli.md).
+
 Extract the entire archive. Open `pressense-desktop.exe` on Windows or `PresSense.app` in Finder on macOS. To try the built-in demo, open a terminal in the unpacked folder.
 
 | Platform | Try the built-in demo |

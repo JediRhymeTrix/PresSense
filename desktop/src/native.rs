@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::telemetry::{self, Event, Inbox};
 
-pub const DEFAULT_PROFILE: &str = include_str!("../../config.example.conf");
+pub use crate::profile_fields::DEFAULT_PROFILE;
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -408,6 +408,17 @@ fn recording_import_requires_a_bounded_regular_file() {
 }
 
 pub fn recorded_replay(agent: &Path, data: &[u8], config: &str) -> Result<Vec<(u64, Event)>, String> {
+    replay_using(agent, data, config, output)
+}
+
+#[cfg(windows)]
+pub fn replay_bounded(agent: &Path, run: impl FnOnce(&mut Command) -> Result<Output, String>)
+    -> Result<Vec<(u64, Event)>, String> {
+    replay_using(agent, include_bytes!("../../tests/fixtures/room.replay"), DEMO_PROFILE, run)
+}
+
+fn replay_using(agent: &Path, data: &[u8], config: &str,
+                run: impl FnOnce(&mut Command) -> Result<Output, String>) -> Result<Vec<(u64, Event)>, String> {
     if data.is_empty() || data.len() > 8_000_000 || data.split(|b| *b == b'\n').count() > 32_768 {
         return Err("Choose a nonempty local replay of at most 8 MB and 32,768 lines.".into());
     }
@@ -415,7 +426,7 @@ pub fn recorded_replay(agent: &Path, data: &[u8], config: &str) -> Result<Vec<(u
     // Replay needs only thresholds and timing, even when callers supply a full profile.
     let safe = crate::tuning_model::Draft::load(config).preview_profile();
     let profile = temporary(safe.as_bytes())?;
-    let out = output(
+    let out = run(
         command(agent)
             .arg("replay")
             .arg(fixture.path())
@@ -439,8 +450,12 @@ pub fn recorded_replay(agent: &Path, data: &[u8], config: &str) -> Result<Vec<(u
 }
 
 pub fn preview(agent: &Path, profile: &str) -> Result<Vec<Vec<Vec<u8>>>, String> {
+    preview_using(agent,profile,output)
+}
+
+pub fn preview_using(agent:&Path,profile:&str,run:impl FnOnce(&mut Command)->Result<Output,String>) -> Result<Vec<Vec<Vec<u8>>>,String>{
     let temp = temporary(profile.as_bytes())?;
-    let out = output(command(agent).arg("preview-strip").arg(temp.path()))?;
+    let out = run(command(agent).arg("preview-strip").arg(temp.path()))?;
     let mut frames = Vec::new();
     for line in out.stdout.split(|byte| *byte == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -895,9 +910,14 @@ impl Live {
         &self.launch_route
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub fn control_fixture(prefs: &Preferences, display_policy: &'static str, log: &Path) -> Self {
         // An inert pipe sink records control bytes without running a device backend.
+        #[cfg(windows)]
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "native::control_sink"]).env("PRESSENSE_TEST_SINK", log)
+            .stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        #[cfg(unix)]
         let child = Command::new("/bin/cat").stdin(Stdio::piped())
             .stdout(fs::File::create(log).unwrap()).spawn().unwrap();
         Self {
@@ -1145,4 +1165,13 @@ fn review_rapid_resubscribe_discards_buffered_frames() {
     let data = inbox.lock().unwrap();
     assert_eq!(data.pending_alert_stops, 0);
     assert_eq!(data.alerts.len(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn control_sink() {
+    let Some(path) = std::env::var_os("PRESSENSE_TEST_SINK") else { return };
+    let mut bytes = Vec::new();
+    std::io::stdin().take(256).read_to_end(&mut bytes).unwrap();
+    std::fs::write(path, bytes).unwrap();
 }

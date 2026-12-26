@@ -16,6 +16,12 @@ const DISPLAY: &[usize] = &[5, 7, 8];
 const PRESENCE: &[usize] = &[0, 1, 2, 3];
 
 impl Settings {
+    #[cfg(windows)]
+    pub(crate) fn rules(&self) -> serde_json::Value {
+        serde_json::Value::Array(Self::supported_rows().map(|i|
+            serde_json::json!({"event": LABELS[i], "rule": self.0[i]})).collect())
+    }
+
     pub fn is_default(&self) -> bool { *self == Self::default() }
     fn groups() -> [(&'static str, &'static [usize]); 4] {
         let display = if cfg!(windows) { DISPLAY } else { &DISPLAY[..1] };
@@ -99,6 +105,18 @@ impl Settings {
         }
     }
 
+    fn enabled_timers(&self) -> Vec<usize> {
+        Self::supported_rows().filter(|&i| i >= 4 && self.selected(i)).collect()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn with_lead(mut self, lead:u16) -> Option<(Self,usize)> {
+        let rows = self.enabled_timers();
+        if rows.is_empty() {return None}
+        self.set_lead(&rows,lead);
+        Some((self,rows.len()))
+    }
+
     fn set_lead(&mut self, rows: &[usize], lead: u16) {
         for &i in rows { self.0[i].lead = lead.clamp(1, 3600); }
     }
@@ -130,7 +148,7 @@ impl Settings {
                 ui.strong("Show as");
                 self.channels(ui, &active);
                 let active = active_rows(self);
-                let timed: Vec<_> = active.iter().copied().filter(|&i| i >= 4).collect();
+                let timed = self.enabled_timers();
                 if !timed.is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong("Warn me");

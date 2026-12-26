@@ -64,6 +64,14 @@ For a rollback, quit PresSense, keep a separate copy of the current profile and 
 - Check keyboard access, narrow and wide layouts, first use, old profiles and cancellation. Run `cargo test --locked first_run_page_matrix` in `desktop` and the tests for the changed controls. Headless tests cannot establish live hardware behavior or OS delivery.
 - Update the same controls in the canonical guides, packaged docs and Pages. Preserve internal settings identifiers even when user-facing wording changes.
 
+## Local control contract
+
+The console and desktop compile the same typed registry in desktop/src/control.rs. Review the [CLI and MCP contract](cli.md) alongside it. Treat an unimplemented command as unsupported. Keep the stdio allowlist read-only. Device work stays with the existing desktop owner. A command must never start a second reader or interpret helper prose.
+
+On Windows build the native helper first. Set PRESSENSE_HELPER_SHA256 to its lowercase SHA-256 and PRESSENSE_SETUP_INDEX to the staged setup index digest before building Rust. Use the same PRESSENSE_BUILD_ID for both binaries and the test fixture. Run Python tests/control_smoke.py with the extracted console path. A second argument pointing to the matching Rust desktop unit-test executable enables the isolated pipe test. It copies that test binary and the paired client into a temporary folder. It substitutes session and power adapters at compile time and uses a byte sink for monitoring. Never supply a production desktop as the fixture. The process must run as a regular local user. Check correct and mismatched binaries, unavailable and paused owners, request expiry, redaction and denied MCP calls before adding a capability.
+
+The pipe ACL is local to the current user. The transport checks the peer path, session, non-elevated identity and build. The owner bounds pending work and waits for delivery acknowledgement on a new timed request. Desktop proposals expire after 30 seconds. Review the device or setting in the visible desktop before the owner rechecks saved preferences, profile, input epoch, session, helper digest and command-specific requirements. Keep the console out of the grant path. The default MCP policy exposes no proposal commands. The explicit request-review policy can propose only the two timing changes. The desktop owns the decision. The console records a single reversible absence-delay revision in the desktop session. The shared background queue checks the helper, profile, groups and display coverage before returning to the desktop for revalidation and commit. A timeout, focus change or stale selection can block the request. Guided handoffs are separately classified and never stand in for calibration or firmware consent. The local bundle reader and saved profile fields are shared across entry points. Run the full paired test in a standard user context, including the stale profile transaction with PRESSENSE_TEST_AGENT pointing to the exact helper.
+
 ## Documentation and delivery
 
 ```sh
@@ -77,7 +85,7 @@ Open the loopback preview. Test keyboard traversal, narrow and wide screens, anc
 
 CI runs documentation, both board builds and three desktop jobs. Check the actual job names and SHA using `gh pr checks NUMBER --watch`. Require passing jobs on the reviewed commit. A new runner or renamed check needs a successful run before making it required. Preserve an administrator recovery path. Record synthetic and physical results separately.
 
-For a prerelease follow [the release guide](releases.md#cut-an-experimental-release). From reviewed main, rehearse with `gh workflow run release.yml --ref main -f tag=v0.2.0-alpha.14 -f publish=false`, substituting the matching unused version. Review the run with `gh run view RUN_ID`. Only with release approval repeat with `-f publish=true`. Never reuse a published tag. A rehearsal builds no downloadable release.
+For a prerelease follow [the release guide](releases.md#cut-an-experimental-release). From reviewed main, rehearse with `gh workflow run release.yml --ref main -f tag=v0.2.0-alpha.15 -f publish=false`, substituting the matching unused version. Review the run with `gh run view RUN_ID`. Only with release approval repeat with `-f publish=true`. Never reuse a published tag. A rehearsal builds no downloadable release.
 
 ## Roll back safely
 
