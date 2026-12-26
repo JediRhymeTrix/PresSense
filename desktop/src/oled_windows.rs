@@ -1,0 +1,724 @@
+use super::*;
+use crate::native::{self, Paths};
+use std::{
+    ffi::CString,
+    path::{Path, PathBuf},
+    sync::{mpsc, Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+struct Route {
+    rect: Rect,
+    monitor: usize,
+    sdr: bool,
+}
+#[repr(C)]
+#[derive(Default)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+#[derive(Default)]
+struct Sample {
+    pointer: Point,
+    focus: Rect,
+    tick: u32,
+}
+impl Rect {
+    fn activity(self, s: &Sample) -> Activity {
+        Activity {
+            pointer: (self.left..self.right).contains(&s.pointer.x)
+                && (self.top..self.bottom).contains(&s.pointer.y),
+            focus: self.left < s.focus.right
+                && self.right > s.focus.left
+                && self.top < s.focus.bottom
+                && self.bottom > s.focus.top,
+        }
+    }
+}
+
+extern "C" {
+    fn ps_oled_route(id: *const i8, out: *mut Route) -> bool;
+    fn ps_oled_sample(cursor: *mut Point, focus: *mut Rect, tick: *mut u32, need: bool) -> bool;
+    fn ps_oled_read(route: *const Route, level: *mut Level) -> bool;
+    fn ps_oled_change(id: *const i8, route: *const Route, level: Level, value: u32) -> bool;
+    fn ps_oled_cover(route: *const Route, opacity: u8) -> usize;
+    fn ps_oled_close(window: usize);
+    fn ps_oled_foreground(name: *mut u16) -> bool;
+    fn ps_oled_apps(
+        data: *mut std::ffi::c_void,
+        callback: unsafe extern "C" fn(*mut std::ffi::c_void, *const u16, usize),
+    ) -> bool;
+}
+
+fn active() -> bool {
+    !cfg!(test) && crate::owner::active()
+}
+fn route(id: &str) -> Option<Route> {
+    let id = CString::new(id).ok()?;
+    let mut r = Route::default();
+    (active() && unsafe { ps_oled_route(id.as_ptr(), &mut r) } && r.sdr).then_some(r)
+}
+fn sample(need: bool) -> Option<Sample> {
+    let mut s = Sample::default();
+    (active() && unsafe { ps_oled_sample(&mut s.pointer, &mut s.focus, &mut s.tick, need) })
+        .then_some(s)
+}
+fn read(r: &Route) -> Option<Level> {
+    let mut l = Level {
+        low: 0,
+        value: 0,
+        high: 0,
+    };
+    (active() && unsafe { ps_oled_read(r, &mut l) }).then_some(l)
+}
+fn write(id: &str, r: &Route, expected: Level, value: u32) -> bool {
+    CString::new(id)
+        .is_ok_and(|id| active() && unsafe { ps_oled_change(id.as_ptr(), r, expected, value) })
+}
+fn foreground() -> Option<String> {
+    let mut name = [0u16; 260];
+    if !active() || !unsafe { ps_oled_foreground(name.as_mut_ptr()) } {
+        return None;
+    }
+    let end = name.iter().position(|c| *c == 0)?;
+    Some(String::from_utf16(&name[..end]).ok()?.to_lowercase())
+}
+fn apps() -> Option<BTreeSet<String>> {
+    unsafe extern "C" fn receive(names: *mut std::ffi::c_void, ptr: *const u16, len: usize) {
+        if let Ok(exe) = String::from_utf16(std::slice::from_raw_parts(ptr, len)) {
+            if let Some(name) = app_name(&exe) {
+                (*names.cast::<BTreeSet<String>>()).insert(name);
+            }
+        }
+    }
+    let mut names = BTreeSet::new();
+    (active() && unsafe { ps_oled_apps(std::ptr::addr_of_mut!(names).cast(), receive) })
+        .then_some(names)
+}
+
+struct Cover(usize);
+impl Drop for Cover {
+    fn drop(&mut self) {
+        unsafe { ps_oled_close(self.0) }
+    }
+}
+
+type Ledger = BTreeMap<String, Held>;
+struct Recovery {
+    path: PathBuf,
+    held: Ledger,
+}
+impl Recovery {
+    fn open(root: &Path) -> Option<Self> {
+        let path = root.join("oled-recovery.json");
+        let held = match native::read(&path, 32768).ok()? {
+            Some(b) => serde_json::from_slice::<Ledger>(&b).ok()?,
+            None => Ledger::new(),
+        };
+        (held.len() <= 16).then_some(Self { path, held })
+    }
+    fn save(&self) -> bool {
+        serde_json::to_vec(&self.held)
+            .is_ok_and(|data| native::save_file(&self.path, &data).is_ok())
+    }
+    fn dim(&mut self, id: &str, r: &Route, percent: u8) -> bool {
+        if self.held.contains_key(id) || self.held.len() >= 16 {
+            return false;
+        }
+        let Some(before) = read(r) else { return false };
+        let Some(next) = Held::new(before, percent) else {
+            return true;
+        };
+        self.held.insert(id.into(), next);
+        if !self.save() {
+            self.held.remove(id);
+            return false;
+        }
+        write(id, r, before, next.target)
+    }
+    fn restore(&mut self, id: &str) {
+        let Some(&held) = self.held.get(id) else {
+            return;
+        };
+        let Some(r) = route(id) else { return };
+        let Some(current) = read(&r) else { return };
+        match held.restore(current) {
+            Restore::Hold => return,
+            Restore::Set(value) if !write(id, &r, current, value) => return,
+            _ => {}
+        }
+        self.held.remove(id);
+        if !self.save() {
+            self.held.insert(id.into(), held);
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+struct Status {
+    covered: usize,
+    fallback: usize,
+    unavailable: usize,
+    pending: usize,
+    paused: bool,
+    recent: Option<String>,
+}
+struct Applied {
+    _cover: Option<Cover>,
+    fallback: bool,
+    failed: bool,
+}
+struct Engine {
+    running: Option<BTreeSet<String>>,
+    next_apps: u64,
+    idle: Idle,
+    routes: BTreeMap<String, Route>,
+    applied: BTreeMap<String, Applied>,
+    recovery: Recovery,
+}
+impl Engine {
+    fn clear(&mut self) {
+        self.idle = Idle::default();
+        self.routes.clear();
+        let ids = std::mem::take(&mut self.applied)
+            .into_keys()
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.recovery.restore(&id)
+        }
+    }
+    fn run(&mut self, settings: &Settings, now: u64, state: &mut Status, refresh: bool) {
+        let need = settings.screens.iter().any(|s| s.enabled && s.focus);
+        let Some(input) = sample(need) else {
+            self.clear();
+            state.paused = true;
+            return;
+        };
+        let active = if refresh || settings.apps.iter().any(|r| r.foreground) {
+            foreground()
+        } else {
+            None
+        };
+        if let Some(name) = active.as_deref().and_then(app_name) {
+            state.recent = Some(name)
+        }
+        if settings.apps.iter().any(|r| !r.foreground) && now >= self.next_apps {
+            self.running = apps().map(|mut names| {
+                names.retain(|n| settings.apps.iter().any(|r| r.exe == *n));
+                names
+            });
+            self.next_apps = now + 500;
+        }
+        if !settings.applies(active.as_deref(), self.running.as_ref()) {
+            self.clear();
+            state.paused = true;
+            return;
+        }
+        let changed = refresh || (self.routes.is_empty() && self.idle.sample.is_none());
+        if changed {
+            for id in self
+                .recovery
+                .held
+                .keys()
+                .filter(|id| {
+                    !self.applied.contains_key(*id)
+                        && settings.screens.iter().any(|s| s.enabled && &s.id == *id)
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+            {
+                self.recovery.restore(&id)
+            }
+            let routes: BTreeMap<_, _> = settings
+                .screens
+                .iter()
+                .filter(|s| s.enabled)
+                .filter_map(|s| route(&s.id).map(|r| (s.id.clone(), r)))
+                .collect();
+            if routes != self.routes {
+                self.clear();
+                self.routes = routes;
+            }
+        }
+        state.unavailable =
+            settings.screens.iter().filter(|s| s.enabled).count() - self.routes.len();
+        let screens = self
+            .routes
+            .iter()
+            .map(|(id, r)| (id.clone(), r.rect.activity(&input)))
+            .collect();
+        let desired = self.idle.step(settings, now, input.tick, &screens);
+        let keep: Vec<_> = desired.iter().map(|&i| &settings.screens[i].id).collect();
+        let remove: Vec<_> = self
+            .applied
+            .keys()
+            .filter(|id| !keep.contains(id))
+            .cloned()
+            .collect();
+        for id in &remove {
+            self.applied.remove(id);
+        }
+        for id in remove {
+            self.recovery.restore(&id);
+        }
+        for i in desired {
+            let s = &settings.screens[i];
+            if self.applied.contains_key(&s.id) {
+                continue;
+            }
+            let r = &self.routes[&s.id];
+            if route(&s.id).as_ref() != Some(r) {
+                self.clear();
+                break;
+            }
+            let fallback = s
+                .brightness
+                .is_some_and(|percent| !self.recovery.dim(&s.id, r, percent));
+            if sample(need).is_none_or(|current| current.tick != input.tick) {
+                self.recovery.restore(&s.id);
+                self.clear();
+                break;
+            }
+            let opacity = if s.blackout {
+                255
+            } else if fallback {
+                (100 - u32::from(s.brightness.unwrap_or(15))) * 255 / 100
+            } else {
+                0
+            };
+            let cover = if opacity > 0 {
+                Some(unsafe { ps_oled_cover(r, opacity as u8) })
+                    .filter(|h| *h != 0)
+                    .map(Cover)
+            } else {
+                None
+            };
+            self.applied.insert(
+                s.id.clone(),
+                Applied {
+                    failed: opacity > 0 && cover.is_none(),
+                    _cover: cover,
+                    fallback,
+                },
+            );
+        }
+        state.covered = self.applied.values().filter(|a| !a.failed).count();
+        state.fallback = self
+            .applied
+            .values()
+            .filter(|a| a.fallback && !a.failed)
+            .count();
+        state.unavailable += self.applied.values().filter(|a| a.failed).count();
+    }
+}
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+struct Worker {
+    stop: mpsc::Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    status: Arc<Mutex<Status>>,
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Result<Worker, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(root.join(".oled-owner.lock"))
+        .map_err(|_| "Another window owns OLED protection or the profile is read-only.")?;
+    let recovery = Recovery::open(&root).ok_or("Check the saved brightness recovery file.")?;
+    let (stop, rx) = mpsc::channel();
+    let status = Arc::new(Mutex::new(Status::default()));
+    let shared = status.clone();
+    let thread = std::thread::Builder::new()
+        .name("OLED displays".into())
+        .spawn(move || {
+            let _lock = lock;
+            let mut engine = Engine {
+                running: None,
+                next_apps: 0,
+                idle: Idle::default(),
+                routes: Default::default(),
+                applied: Default::default(),
+                recovery,
+            };
+            let start = Instant::now();
+            let mut next_route = 0;
+            let mut status = Status::default();
+            loop {
+                let now = start.elapsed().as_millis() as u64;
+                let refresh = now >= next_route;
+                if refresh {
+                    next_route = now + 2000;
+                }
+                let mut next = Status {
+                    recent: status.recent.take(),
+                    ..Default::default()
+                };
+                engine.run(&settings, now, &mut next, refresh);
+                next.pending = engine
+                    .recovery
+                    .held
+                    .keys()
+                    .filter(|id| !engine.applied.contains_key(*id))
+                    .count();
+                let changed = (
+                    status.covered,
+                    status.fallback,
+                    status.unavailable,
+                    status.paused,
+                    status.pending,
+                ) != (
+                    next.covered,
+                    next.fallback,
+                    next.unavailable,
+                    next.paused,
+                    next.pending,
+                );
+                status = next;
+                *shared.lock().unwrap() = status.clone();
+                if changed {
+                    ctx.request_repaint()
+                }
+                let delay = if status.paused {
+                    500
+                } else if engine.applied.is_empty() {
+                    250
+                } else {
+                    50
+                };
+                if !matches!(
+                    rx.recv_timeout(Duration::from_millis(delay)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    break;
+                }
+            }
+        })
+        .map_err(|_| "Cannot start OLED protection.")?;
+    Ok(Worker {
+        stop,
+        thread: Some(thread),
+        status,
+    })
+}
+
+#[derive(Default)]
+pub struct Controller {
+    pub focus: bool,
+    pending: usize,
+    suspended: bool,
+    pub settings: Settings,
+    pub error: String,
+    available: bool,
+    worker: Option<Worker>,
+    choices: Vec<String>,
+    filter: String,
+}
+impl Controller {
+    pub fn open(paths: &Paths, ctx: &eframe::egui::Context, live: bool, paused: bool) -> Self {
+        let mut this = Self {
+            suspended: paused,
+            available: live && !cfg!(test),
+            ..Default::default()
+        };
+        if live {
+            match Self::load(paths) {
+                Ok(s) => {
+                    this.settings = s;
+                    this.refresh(paths, ctx);
+                }
+                Err(e) => this.error = e,
+            }
+        }
+        this
+    }
+    fn load(paths: &Paths) -> Result<Settings, String> {
+        let Some(data) = native::read(&paths.root.join("oled.json"), 65536)? else {
+            return Ok(Settings::default());
+        };
+        let s: Settings = serde_json::from_slice(&data)
+            .map_err(|_| "Check oled.json before editing OLED protection.")?;
+        s.validate()?;
+        Ok(s)
+    }
+    fn refresh(&mut self, paths: &Paths, ctx: &eframe::egui::Context) {
+        self.worker = None;
+        self.pending = Recovery::open(&paths.root).map_or(0, |r| r.held.len());
+        if self.settings.enabled && self.available && !self.suspended {
+            match start(paths.root.clone(), self.settings.clone(), ctx.clone()) {
+                Ok(w) => self.worker = Some(w),
+                Err(e) => self.error = e,
+            }
+        }
+    }
+    pub fn update(
+        &mut self,
+        paths: &Paths,
+        ctx: &eframe::egui::Context,
+        next: Settings,
+    ) -> Result<(), String> {
+        if self.settings == next {
+            return Ok(());
+        }
+        next.validate()?;
+        let guard = native::profile_writer(paths)?;
+        if Self::load(paths)? != self.settings {
+            return Err("OLED settings changed in another window. Reopen PresSense.".into());
+        }
+        let bytes = serde_json::to_vec_pretty(&next).map_err(|_| "Cannot encode OLED settings.")?;
+        if bytes.len() > 65536 {
+            return Err("Too many display or app rules.".into());
+        }
+        native::save_file(&paths.root.join("oled.json"), &bytes)?;
+        drop(guard);
+        self.settings = next;
+        self.error.clear();
+        self.refresh(paths, ctx);
+        Ok(())
+    }
+    pub fn suspend(&mut self, paths: &Paths, ctx: &eframe::egui::Context, blocked: bool) {
+        if self.suspended != blocked {
+            self.suspended = blocked;
+            self.refresh(paths, ctx);
+        }
+    }
+    pub fn set_enabled(
+        &mut self,
+        paths: &Paths,
+        ctx: &eframe::egui::Context,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let mut next = self.settings.clone();
+        next.enabled = enabled;
+        self.update(paths, ctx, next)
+    }
+    fn status(&self) -> Status {
+        self.worker
+            .as_ref()
+            .map(|w| w.status.lock().unwrap().clone())
+            .unwrap_or_else(|| Status {
+                pending: self.pending,
+                ..Default::default()
+            })
+    }
+    pub fn summary(&self) -> serde_json::Value {
+        let s = self.status();
+        serde_json::json!({"enabled":self.settings.enabled,"monitoring":self.worker.is_some(),"paused":s.paused || self.suspended,
+        "screens":self.settings.screens.iter().filter(|x|x.enabled).count(),"rules":self.settings.apps.len(),
+        "protected":s.covered,"fallback":s.fallback,"unavailable":s.unavailable,"restore_pending":s.pending,
+        "settings_error":!self.error.is_empty()})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn edges_and_overlap() {
+        let r = Rect {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let mut s = Sample {
+            pointer: Point { x: -1920, y: 0 },
+            focus: Rect {
+                left: 0,
+                top: 0,
+                right: 50,
+                bottom: 50,
+            },
+            tick: 0,
+        };
+        assert!(r.activity(&s).pointer && !r.activity(&s).focus);
+        s.pointer.x = 0;
+        s.focus.left = -1;
+        assert!(!r.activity(&s).pointer && r.activity(&s).focus);
+    }
+    #[test]
+    fn opt_in_roundtrip_and_revision_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new("unused".into(), tmp.path().into(), true);
+        let ctx = eframe::egui::Context::default();
+        let mut app = Controller::open(&paths, &ctx, true, false);
+        let mut stale = Controller::open(&paths, &ctx, true, false);
+        assert!(!app.settings.enabled && !paths.root.join("oled.json").exists());
+        let mut next = app.settings.clone();
+        next.screens.push(Screen::new("A".into()));
+        app.update(&paths, &ctx, next.clone()).unwrap();
+        next.enabled = true;
+        assert!(stale.update(&paths, &ctx, next.clone()).is_err());
+        app.update(&paths, &ctx, next.clone()).unwrap();
+        assert_eq!(Controller::load(&paths).unwrap(), next);
+        assert!(app.worker.is_none());
+        assert!(!paths.prefs.exists() && !paths.profile.exists());
+    }
+}
+
+impl Controller {
+    pub fn panel(
+        &mut self,
+        ui: &mut eframe::egui::Ui,
+        paths: &Paths,
+        displays: &[(String, String)],
+    ) -> bool {
+        use eframe::egui;
+        let status = self.status();
+        let mut next = self.settings.clone();
+        let mut list = false;
+        if std::mem::take(&mut self.focus) {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("OLED protection");
+            ui.checkbox(&mut next.enabled, "Protect idle screens");
+        });
+        ui.label("Choose a screen and when to darken it. Mouse or keyboard input restores protected screens.");
+        if !self.error.is_empty() {
+            ui.colored_label(ui.visuals().warn_fg_color, &self.error);
+        }
+        if status.pending > 0 {
+            ui.label("Brightness restore pending. Reconnect the original screen and check its brightness.");
+        }
+        if next.enabled {
+            if status.paused || self.suspended {
+                ui.label("Protection paused by an app rule or unavailable desktop.");
+            } else if self.worker.is_some() {
+                ui.label(format!(
+                    "{} protected now · {} using software fallback · {} unavailable",
+                    status.covered, status.fallback, status.unavailable
+                ));
+            }
+        }
+        let mut remove = None;
+        for (i, s) in next.screens.iter_mut().enumerate() {
+            let label = displays
+                .iter()
+                .find(|(_, id)| *id == s.id)
+                .map(|(label, _)| label.clone())
+                .unwrap_or_else(|| format!("Saved screen {} · refresh to check", i + 1));
+            ui.push_id(("oled",i),|ui|{
+                ui.separator();
+                ui.horizontal_wrapped(|ui|{
+                    ui.checkbox(&mut s.enabled,label);
+                    if ui.small_button("Remove").clicked(){remove=Some(i)}
+                });
+                ui.add_enabled_ui(s.enabled,|ui|{
+                    ui.horizontal_wrapped(|ui|{
+                        ui.label("After");
+                        ui.add(egui::DragValue::new(&mut s.seconds).range(1..=86400).suffix(" s"));
+                        if ui.selectable_label(s.blackout,"Blackout").clicked() && !s.blackout {s.blackout=true;s.brightness=None;}
+                        if ui.selectable_label(!s.blackout,"Dim").clicked() && s.blackout{s.blackout=false;s.brightness=Some(15);}
+                    });
+                    ui.horizontal_wrapped(|ui|{
+                        ui.label("Keep active while");
+                        ui.checkbox(&mut s.pointer,"Pointer is here");
+                        ui.checkbox(&mut s.focus,"Focused window overlaps");
+                        ui.checkbox(&mut s.input,"Using any screen");
+                    });
+                    if s.blackout{
+                        let mut lower=s.brightness.is_some();
+                        if ui.checkbox(&mut lower,"Also lower monitor brightness to minimum (DDC/CI)").changed(){s.brightness=lower.then_some(0);}
+                    }else if let Some(value)=&mut s.brightness{
+                        ui.horizontal_wrapped(|ui|{ui.label("Brightness");ui.add(egui::DragValue::new(value).range(1..=99).suffix("%"));});
+                    }
+                    if s.brightness.is_some(){
+                        ui.label("Changes the monitor’s brightness. If DDC/CI is unavailable, PresSense uses a software overlay. Check brightness manually after an interruption.");
+                    }
+                });
+            });
+        }
+        if let Some(i) = remove {
+            next.screens.remove(i);
+        }
+        if !next.screens.iter().any(|s| s.enabled) && self.settings.enabled {
+            next.enabled = false;
+        }
+        ui.horizontal_wrapped(|ui| {
+            list = ui
+                .button(if displays.is_empty() {
+                    "Find screens"
+                } else {
+                    "Refresh screens"
+                })
+                .clicked();
+            for (label, id) in displays {
+                if !next.screens.iter().any(|s| &s.id == id)
+                    && ui.button(format!("Add {label}")).clicked()
+                {
+                    next.screens.push(Screen::new(id.clone()));
+                }
+            }
+        });
+        ui.label("Use extended SDR displays. A missing or cloned screen stays untouched.");
+        ui.collapsing("App rules",|ui|{
+            ui.label("Only for limits protection to matching apps. Pause for always takes priority. Rules use executable names, never window titles.");
+            let mut remove=None;
+            for (i,r) in next.apps.iter_mut().enumerate(){
+                ui.horizontal_wrapped(|ui|{
+                    ui.strong(&r.exe);
+                    ui.selectable_value(&mut r.pause,true,"Pause for");
+                    ui.selectable_value(&mut r.pause,false,"Only for");
+                    ui.selectable_value(&mut r.foreground,true,"In front");
+                    ui.selectable_value(&mut r.foreground,false,"Running");
+                    if ui.small_button("Remove rule").clicked(){remove=Some(i)}
+                });
+            }
+            if let Some(i)=remove{next.apps.remove(i);}
+            let mut add=None;
+            if let Some(name)=status.recent.filter(|name|!next.apps.iter().any(|r|r.exe==*name)){
+                if ui.button(format!("Add recent app · {name}")).clicked(){add=Some(name)}
+            }
+            ui.horizontal_wrapped(|ui|{
+                if ui.button("Choose running app").clicked(){
+                    self.choices=if self.available{apps().unwrap_or_default().into_iter().collect()}else{vec!["editor.exe".into(),"movie.exe".into()]};
+                    if self.choices.is_empty(){self.error="No apps available. Retry from the local desktop.".into();}
+                }
+                if !self.choices.is_empty() && ui.button("Close list").clicked(){self.choices.clear();self.filter.clear();}
+            });
+            if !self.choices.is_empty(){
+                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter by app name"));
+                let query=self.filter.to_lowercase();
+                egui::ScrollArea::vertical().max_height(140.).id_salt("oled-picker").show(ui,|ui|{
+                    for name in self.choices.iter().filter(|n|n.contains(&query) && !next.apps.iter().any(|r|r.exe==**n)){
+                        if ui.selectable_label(false,name).clicked(){add=Some(name.clone())}
+                    }
+                });
+            }
+            if let Some(exe)=add{next.apps.push(Rule{exe,foreground:true,pause:true});self.choices.clear();self.filter.clear();}
+        });
+        if next != self.settings {
+            if let Err(reason) = self.update(paths, ui.ctx(), next) {
+                self.error = reason
+            }
+        }
+        list
+    }
+}

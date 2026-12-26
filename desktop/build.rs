@@ -15,11 +15,15 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-changed=../src/windows_request.hpp");
         println!("cargo:rerun-if-changed=src/control_windows.cpp");
+        println!("cargo:rerun-if-changed=src/oled_windows.cpp");
+        println!("cargo:rerun-if-changed=../src/windows_outputs.hpp");
+        println!("cargo:rustc-link-lib=dxva2");
+        println!("cargo:rustc-link-lib=gdi32");
         println!("cargo:rustc-link-lib=user32");
         println!("cargo:rustc-link-lib=wtsapi32");
         println!("cargo:rustc-link-lib=advapi32");
         cc::Build::new().cpp(true).std("c++20").include("../src")
-            .file("src/control_windows.cpp").compile("pressense_control");
+            .file("src/control_windows.cpp").file("src/oled_windows.cpp").compile("pressense_control");
         embed_icon();
     }
 }

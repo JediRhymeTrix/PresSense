@@ -249,6 +249,8 @@ pub struct Tray {
     monitoring_label: tray_icon::menu::MenuItem,
     pause: tray_icon::menu::MenuItem,
     camera: tray_icon::menu::CheckMenuItem,
+    #[cfg(windows)]
+    oled: tray_icon::menu::CheckMenuItem,
     inputs: tray_icon::menu::Submenu,
     feedback: std::cell::Cell<bool>,
     configured_rate: std::cell::RefCell<String>,
@@ -257,6 +259,8 @@ pub struct Tray {
 pub struct Tray;
 
 impl Tray {
+    #[cfg(windows)]
+    pub fn oled(&self,enabled:bool){self.oled.set_checked(enabled);}
     #[cfg(any(windows, target_os = "macos"))]
     pub fn bind(ctx: &egui::Context, send: Sender<Action>, route: WindowRoute) {
         let repaint = ctx.clone();
@@ -281,6 +285,8 @@ impl Tray {
                     "pressense.camera.settings" => Action::CameraSettings,
                     "pressense.inputs.settings" => Action::InputSettings,
                     "pressense.quit" => Action::Quit,
+                    #[cfg(windows)]
+                    "pressense.oled" => Action::Shortcut(crate::shortcuts::OLED),
                     id => match crate::inputs::menu_action(id) {
                         Some((epoch, slot)) => Action::Input(epoch, slot),
                         None => return,
@@ -322,6 +328,10 @@ impl Tray {
             &MenuItem::with_id("pressense.quit", "Quit PresSense", true, None),
         ])
         .map_err(|error| error.to_string())?;
+        #[cfg(windows)]
+        let oled=CheckMenuItem::with_id("pressense.oled","OLED protection",true,false,None);
+        #[cfg(windows)]
+        menu.insert(&oled,3).map_err(|error|error.to_string())?;
         let status = TrayStatus::default();
         let icon = Self::icon(status)?;
         TrayIconBuilder::new()
@@ -335,6 +345,8 @@ impl Tray {
                 native,
                 status: std::cell::Cell::new(status),
                 monitoring_label,
+                #[cfg(windows)]
+                oled,
                 pause,
                 camera,
                 inputs,

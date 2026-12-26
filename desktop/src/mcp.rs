@@ -10,7 +10,7 @@ pub fn allowed(cmd: Command) -> bool {
         && !matches!(cmd, Command::Validate | Command::Replay | Command::Verify)
 }
 pub fn requestable(cmd: Command) -> bool {
-    available(cmd) && matches!(cmd, Command::ConfigApply | Command::AlertApply)
+    available(cmd) && matches!(cmd, Command::ConfigApply | Command::AlertApply | Command::OledOn | Command::OledOff | Command::OledSetup)
 }
 fn exposed(cmd: Command, review: bool) -> bool {
     allowed(cmd) || (review && requestable(cmd))
@@ -199,10 +199,10 @@ mod tests {
     }
 
     #[test]
-    fn review_policy_has_only_two_request_types() {
+    fn review_policy_uses_an_explicit_allowlist() {
         for &cmd in Command::ALL {
             if exposed(cmd, true) && !exposed(cmd, false) {
-                assert!(matches!(cmd, Command::ConfigApply | Command::AlertApply));
+                assert!(matches!(cmd, Command::ConfigApply | Command::AlertApply | Command::OledOn | Command::OledOff | Command::OledSetup));
             }
         }
         for args in [

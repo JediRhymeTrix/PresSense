@@ -47,6 +47,7 @@ pub(super) struct Review {
 
 #[derive(PartialEq)]
 struct Snapshot {
+    oled: crate::oled::Settings,
     profile: Option<String>,
     prefs: Preferences,
     epoch: u64,
@@ -88,6 +89,7 @@ impl Desktop {
             return Err(Fault::Conflict);
         }
         Ok(Snapshot {
+            oled: self.oled.settings.clone(),
             profile: self.profile_source.clone(),
             prefs: self.saved_prefs.clone(),
             epoch: self.input_epoch,
@@ -112,6 +114,13 @@ impl Desktop {
         }
         let snapshot = self.snapshot_for_review()?;
         let text = match (&request.command, &request.edit) {
+            (OledSetup,None)=>"Open OLED protection in Settings? Choose your screens, timing and app rules there.".into(),
+            (OledOn,None) if !self.oled.settings.enabled && self.oled.settings.screens.iter().any(|s|s.enabled)=>{
+                let screens=self.oled.settings.screens.iter().filter(|s|s.enabled).count();
+                let hardware=self.oled.settings.screens.iter().any(|s|s.enabled && s.brightness.is_some());
+                format!("Enable OLED protection on {screens} selected screen(s)? Idle screens can go black. {}",if hardware{"This includes hardware brightness changes via DDC/CI."}else{""})
+            }
+            (OledOff,None) if self.oled.settings.enabled=>"Turn off OLED protection and restore the affected screens?".into(),
             (ConfigRollback,Some(Edit::Revision(number)))=>{
                 if self.live.is_some() || self.rollback_revision()!=Some(*number){return Err(Fault::Conflict)}
                 let undo=self.undo.as_ref().ok_or(Fault::Unavailable)?;
@@ -448,6 +457,16 @@ impl Desktop {
         }
         proof.check_scope(self)?;
         match (r.request.command, &r.request.edit) {
+            (OledSetup,None)=>{
+                self.navigate(super::Page::Settings);
+                self.oled.focus=true;
+                return Ok("handed_off")
+            }
+            (OledOn|OledOff,None)=>{
+                self.oled.set_enabled(&self.paths,ctx,r.request.command==OledOn).map_err(|_|Fault::Conflict)?;
+                self.refresh_tray();
+                return Ok("saved")
+            }
             (ConfigApply, Some(Edit::AbsenceMs(_))) if self.live.is_none() => {
                 let before = self.profile.0.clone();
                 let revision = self
@@ -596,6 +615,32 @@ mod tests {
         request.edit = Some(Edit::AbsenceMs(ms));
         request
     }
+    #[test]
+    fn oled_review_is_explicit_and_bound_to_the_selected_screens(){
+        let Some(agent)=std::env::var_os("PRESSENSE_TEST_AGENT") else{return};
+        let dir=tempfile::tempdir().unwrap();
+        let ctx=egui::Context::default();
+        let paths=native::Paths::new(agent.into(),dir.path().to_owned(),true);
+        let mut app=Desktop::new_inner(&ctx,paths.clone(),"unused".into(),true,false,true);
+        app.input_demo=false;
+        let mut settings=crate::oled::Settings::default();
+        settings.screens.push(crate::oled::Screen::new("A".into()));
+        app.oled.update(&paths,&ctx,settings.clone()).unwrap();
+        let pending=app.propose(Request::new(Command::OledOn),&ctx).unwrap();
+        assert_eq!(pending["state"],"pending");
+        assert!(!app.oled.settings.enabled);
+        let stale=app.review.take().unwrap();
+        settings.screens[0].seconds=120;
+        app.oled.update(&paths,&ctx,settings).unwrap();
+        assert_eq!(app.commit_review(&stale,&ctx),Err(Fault::Conflict));
+        for (cmd,expected) in [(Command::OledOn,true),(Command::OledOff,false)]{
+            app.propose(Request::new(cmd),&ctx).unwrap();
+            let review=app.review.take().unwrap();
+            assert_eq!(app.commit_review(&review,&ctx),Ok("saved"));
+            assert_eq!(app.oled.settings.enabled,expected);
+        }
+    }
+
     #[test]
     fn preview_is_inert_and_changed_or_expired_requests_are_blocked() {
         let root = tempfile::tempdir().unwrap();

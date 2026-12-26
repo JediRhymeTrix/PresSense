@@ -354,6 +354,8 @@ mod prepared;
 
 pub struct Desktop {
     #[cfg(windows)]
+    oled: crate::oled::Controller,
+    #[cfg(windows)]
     control: Option<mpsc::Receiver<crate::owner::Pending>>,
     #[cfg(windows)]
     review: Option<review::Review>,
@@ -942,6 +944,8 @@ impl Desktop {
             #[cfg(windows)]
             control: None,
             #[cfg(windows)]
+            oled: crate::oled::Controller::open(&paths,ctx,!demo && !scratch && !cfg!(test),prefs.paused),
+            #[cfg(windows)]
             review: None,
             #[cfg(windows)]
             undo: None,
@@ -1180,6 +1184,8 @@ impl Desktop {
         if self.input_task.is_some() || self.input_demo || self.closing {
             return;
         }
+        #[cfg(windows)]
+        self.oled.suspend(&self.paths,ctx,true);
         let agent = self.paths.agent.clone();
         let repaint = ctx.clone();
         let (send, result) = mpsc::channel();
@@ -1257,6 +1263,8 @@ impl Desktop {
             let profile = Profile(
                 local_profile(&self.paths.profile).unwrap_or_else(|_| DEFAULT_PROFILE.into()),
             );
+            #[cfg(windows)]
+            tray.oled(self.oled.settings.enabled);
             tray.status(
                 self.monitoring_menu(),
                 self.can_start_from_menu(),
@@ -1318,6 +1326,15 @@ impl Desktop {
 
     fn toggle_feature(&mut self, index: usize, ctx: &egui::Context) {
         if !shortcuts::supported(index) {
+            return;
+        }
+        #[cfg(windows)]
+        if index == shortcuts::OLED {
+            if !self.input_demo {
+                let enabled=!self.oled.settings.enabled;
+                if let Err(e)=self.oled.set_enabled(&self.paths,ctx,enabled){ self.notice=e; }
+                self.refresh_tray();
+            }
             return;
         }
         if index == 0 {
@@ -3720,6 +3737,16 @@ impl Desktop {
             Page::Settings,
             "Configure radar, presence actions, camera checks and shortcuts. Valid changes save automatically.",
         );
+        #[cfg(windows)]
+        card(ui,|ui|{
+            let before=self.oled.settings.enabled;
+            if self.oled.panel(ui,&self.paths,&self.display_choices){
+                if self.input_demo{
+                    self.install_displays(vec![("Desk display · simulated".into(),"simulation".into())]);
+                }else if let Err(error)=self.scan_displays(){self.notice=error}
+            }
+            if before!=self.oled.settings.enabled{self.refresh_tray()}
+        });
         card(ui, |ui| {
             ui.strong("Presence timing");
             muted(ui, "How long should PresSense wait before reporting you away?");
@@ -4717,6 +4744,8 @@ impl eframe::App for Desktop {
             banner_style(ctx, appearance, self.match_theme);
         }
         self.drain_tray(ctx, false);
+        #[cfg(windows)]
+        self.oled.suspend(&self.paths,ctx,self.input_task.is_some() || self.closing || self.wizard.open || self.prefs.paused || self.tuning.validation.active() || self.replay.is_some());
         if self.closing { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
         let reopen = std::mem::take(&mut self.pending_tray_reopen);
         if let Some(result) = self.input_task.as_ref().and_then(|task| match task.try_recv() {
@@ -4725,6 +4754,7 @@ impl eframe::App for Desktop {
             Err(mpsc::TryRecvError::Empty) => None,
         }) {
             self.input_task = None;
+            ctx.request_repaint();
             self.input_report = match self.discovery.pending.take() {
                 Some(path) if path.is_empty() && cfg!(windows) => {
                     self.discovery.finish_monitors(result);
@@ -6688,6 +6718,23 @@ mod profile_tests {
         assert!(!reopened.match_theme);
         assert_eq!(std::fs::read(&paths.prefs).unwrap(),b"{}");
         assert!(!paths.profile.exists() && !app.alert_draft.enabled());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn oled_setup_from_scratch_saves_only_screen_preferences() {
+        let temp=tempfile::tempdir().unwrap();
+        let paths=Paths::new("unused".into(),temp.path().to_owned(),true);
+        let mut ui=Workspace{ctx:Default::default(),size:egui::vec2(600.,800.),time:0.};
+        let mut app=Desktop::new(&ui.ctx,paths.clone(),PathBuf::new(),true,false);
+        app.page=Page::Settings;
+        assert!(ui.visible(&mut app,"Protect idle screens"));
+        ui.click(&mut app,"Find screens");
+        ui.click(&mut app,"Add Desk display · simulated");
+        ui.click(&mut app,"Protect idle screens");
+        assert!(app.oled.settings.enabled && app.oled.settings.screens.len()==1);
+        assert!(paths.root.join("oled.json").exists());
+        assert!(!paths.prefs.exists() && !paths.profile.exists());
     }
 
     #[test]

@@ -265,3 +265,78 @@ mod tests {
         assert!(p.validate().is_err());
     }
 }
+
+#[cfg(windows)]
+#[path = "oled_windows.rs"]
+mod windows;
+#[cfg(windows)]
+pub use windows::Controller;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[repr(C)]
+struct Level {
+    low: u32,
+    value: u32,
+    high: u32,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Held {
+    original: Level,
+    target: u32,
+}
+impl Held {
+    fn new(original: Level, percent: u8) -> Option<Self> {
+        let range = original.high.checked_sub(original.low)?;
+        let target = original.low.checked_add(
+            (u64::from(range) * u64::from(percent) / 100)
+                .try_into()
+                .ok()?,
+        )?;
+        (percent < 100 && target < original.value && original.value <= original.high)
+            .then_some(Self { original, target })
+    }
+    fn restore(self, current: Level) -> Restore {
+        if self.original.low != current.low
+            || self.original.high != current.high
+            || self.target < current.low
+            || self.target >= self.original.value
+            || self.original.value > current.high
+        {
+            Restore::Hold
+        } else if self.target == current.value {
+            Restore::Set(self.original.value)
+        } else {
+            Restore::Leave
+        }
+    }
+}
+#[derive(Debug, PartialEq)]
+enum Restore {
+    Hold,
+    Leave,
+    Set(u32),
+}
+
+#[test]
+fn dim_never_brightens_or_overwrites_a_manual_change() {
+    let start = Level {
+        low: 5,
+        value: 75,
+        high: 105,
+    };
+    let held = Held::new(start, 15).unwrap();
+    assert_eq!(held.target, 20);
+    assert!(Held::new(start, 90).is_none());
+    assert_eq!(held.restore(Level { value: 20, ..start }), Restore::Set(75));
+    assert_eq!(held.restore(Level { value: 60, ..start }), Restore::Leave);
+    assert_eq!(
+        held.restore(Level {
+            high: 200,
+            value: 20,
+            ..start
+        }),
+        Restore::Hold
+    );
+}

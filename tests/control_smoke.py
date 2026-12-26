@@ -96,7 +96,7 @@ def smoke(exe):
     review_rows = list(map(json.loads, opted.stdout.splitlines()))
     review_tools = review_rows[2]["result"]["tools"]
     writes = {t["name"] for t in review_tools if not t["annotations"]["readOnlyHint"]}
-    assert writes == ({"pressense_config_apply", "pressense_alert_apply"} if sys.platform == "win32" else set())
+    assert writes == ({"pressense_config_apply", "pressense_alert_apply", "pressense_oled_enable", "pressense_oled_disable", "pressense_oled_setup"} if sys.platform == "win32" else set())
     assert review_rows[4]["error"]["code"] == -32602
     print("CLI and MCP contract passed", version, len(tools), "read-only tools", len(writes), "optional proposals")
 
@@ -126,6 +126,8 @@ def paired(exe, fixture):
                                      "processes use the same standard-user session, the build IDs "
                                      "match and the sandbox permits local named pipes.")
             assert invoke(client, "monitor", "status")["monitor"] == "running"
+            summary = invoke(client, "oled", "status")
+            assert not summary["enabled"] and not summary["monitoring"] and summary["rules"] == 0
             assert invoke(client, "config", "validate")["valid"]
             plan = invoke(client, "config", "plan", "--absence-ms", "17000")
             assert plan["proposed"] == 17000 and plan["changed"]

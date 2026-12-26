@@ -12,7 +12,8 @@ pub fn action_label(label: &str, keys: &BTreeMap<String, String>, action: &str) 
     }
 }
 
-pub const FEATURES: [(&str, &str); 8] = [
+pub const OLED:usize=8;
+pub const FEATURES: [(&str, &str); 9] = [
     ("pause", "Pause / resume presence monitoring"),
     ("camera_master", "Toggle camera use"),
     ("camera_pre_sleep", "Toggle camera check when I step away"),
@@ -21,6 +22,7 @@ pub const FEATURES: [(&str, &str); 8] = [
     ("keep_awake_system", "Toggle keep system awake"),
     ("auto_lock_ms", "Toggle lock on absence"),
     ("away_action", "Toggle presence display sleep"),
+    ("oled", "Toggle OLED protection"),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -212,7 +214,7 @@ fn recorder_accepts_shift_tab_and_escape_discards_a_draft() {
 }
 
 pub fn supported(index: usize) -> bool {
-    crate::platform::SUPPORTED && index < FEATURES.len()
+    crate::platform::SUPPORTED && index < FEATURES.len() && (index != OLED || cfg!(windows))
 }
 
 const ACTION_COUNT: usize = FEATURES.len() + inputs::BINDINGS.len();
@@ -229,7 +231,7 @@ fn validate_impl(
     let mut bindings = Vec::new();
     for index in 0..ACTION_COUNT {
         let (key, title) = action_item(index);
-        if platform_only && !crate::platform::SUPPORTED {
+        if platform_only && (!crate::platform::SUPPORTED || (index==OLED && !cfg!(windows))) {
             continue;
         }
         let Some(value) = values
@@ -621,6 +623,18 @@ mod tests {
         let bindings = validate_impl(&decoded, false).unwrap();
         assert!(matches!(activation(bindings[0].0, 42), Action::Shortcut(0)));
         assert!(matches!(activation(bindings[1].0, 42), Action::Input(42, 0)));
+    }
+
+    #[test]
+    fn oled_respects_input_and_monitor_shortcuts() {
+        let mut keys=BTreeMap::from([("oled".into(),"Ctrl+Alt+K".into())]);
+        let index=validate_impl(&keys,false).unwrap()[0].0;
+        assert!(matches!(activation(index,0),Action::Shortcut(OLED)));
+        for other in ["pause","input_1","input_cycle_1"] {
+            keys.insert(other.into(),"Ctrl+Alt+K".into());
+            assert!(validate_impl(&keys,false).unwrap_err().contains("conflicts"));
+            keys.remove(other);
+        }
     }
 
     #[test]

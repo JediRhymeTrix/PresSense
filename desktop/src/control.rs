@@ -78,6 +78,10 @@ commands! {
  LockPlan,"lock plan",Read,"Review lock timing in Settings.";
  AlertPlan,"alert plan",PlanOnly,"Check how many enabled timers would change.";
  AlertApply,"alert apply",Proposal,"Request one lead time for enabled warnings.";
+ OledStatus,"oled status",Read,"Show OLED protection and fallback counts without naming apps or screens.";
+ OledSetup,"oled setup",Handoff,"Open OLED settings to choose screens, timers and app rules.";
+ OledOn,"oled enable",Proposal,"Request protection of previously selected screens after desktop confirmation.";
+ OledOff,"oled disable",Proposal,"Request restoration and stop OLED protection after desktop confirmation.";
  Cameras,"camera list",Proposal,"List cameras in Settings.";
  Identify,"firmware identify",Handoff,"Check board identity in Devices.";
  FirmwarePlan,"firmware plan",Local,"Show supported targets and required board-identification steps.";
