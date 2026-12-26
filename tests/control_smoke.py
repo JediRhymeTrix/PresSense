@@ -161,6 +161,7 @@ def paired(exe, fixture, oled=False):
                     print("Skipped executable reparse test. Link unavailable", exc.winerror)
                 else:
                     assert invoke(alias, "status", code=4)["code"] == "unavailable"
+                    print("Executable-level redirect rejected.")
                 if str(launch) != str(server):
                     print("Mixed-case package paired.")
                 print("Adjacent installation and renamed client rejected.")

@@ -14,7 +14,8 @@ int main() {
     const bool elevated = state.TokenIsElevated != 0;
     constexpr auto self = L"pressense_control_identity_tests.exe";
     const auto folder = local_directory(self);
-    if (folder.empty() || !local_directory(L"pressensectl.exe").empty() ||
+    if (folder.empty() || package_directory(folder + self, self) != folder ||
+        !local_directory(L"pressensectl.exe").empty() ||
         !package_directory(folder + L"missing-test-image", L"missing-test-image").empty()) {
         std::cerr << "Package image or directory validation failed.\n";
         return 1;

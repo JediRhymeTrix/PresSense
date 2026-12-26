@@ -47,7 +47,10 @@ std::wstring normalized_path(const wchar_t* path, bool directory) {
 std::wstring package_directory(std::wstring image, const wchar_t* expected) {
     const auto slash = image.find_last_of(L'\\');
     if (slash == std::wstring::npos) return {};
-    auto parent = normalized_path((image.substr(0, slash + 1) + L".").c_str(), true);
+    // Extended paths do not normalize a trailing dot. Keep the separator
+    // for drive roots (including extended drive paths), not ordinary folders.
+    const bool drive_root = slash > 0 && image[slash - 1] == L':';
+    auto parent = normalized_path(image.substr(0, slash + (drive_root ? 1 : 0)).c_str(), true);
     if (parent.empty()) return {};
     if (parent.back() != L'\\') parent += L'\\';
     if (normalized_path(image.c_str(), false) != parent + expected) return {};
