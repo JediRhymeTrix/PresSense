@@ -984,6 +984,28 @@ mod tests {
         assert_eq!(screen.seconds, 3);
     }
     #[test]
+    fn only_a_checked_list_offers_add_screen() {
+        use eframe::egui;
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new("unused".into(), tmp.path().to_owned(), true);
+        let ctx = egui::Context::default();
+        let mut app = Controller::default();
+        let screens = [("Office  SDR".to_string(), "A".to_string())];
+        let names = std::collections::HashMap::from([("a".to_string(), "Office  SDR".to_string())]);
+        for checked in [true, false] {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.panel(ui, &paths, &screens, &names, checked);
+                });
+            });
+            let has = |label: &str| output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == label)
+            });
+            assert_eq!(has("Add Office  SDR"), checked);
+            assert!(has("Refresh screens"));
+        }
+    }
+    #[test]
     fn saved_screen_requires_current_exact_id_and_retains_only_a_label() {
         let mut names = std::collections::HashMap::new();
         let row = screen_row("A", 1, &[], &names, false);
@@ -1325,12 +1347,13 @@ impl Controller {
         next.turn_off_if_empty(self.settings.enabled);
         ui.horizontal_wrapped(|ui| {
             list = ui
-                .button(if displays.is_empty() {
+                .button(if displays.is_empty() && names.is_empty() {
                     "Find screens"
                 } else {
                     "Refresh screens"
                 })
                 .clicked();
+            if !checked { return; }
             for (label, id) in displays {
                 if !next.screens.iter().any(|s| &s.id == id)
                     && ui.button(format!("Add {label}")).clicked()
