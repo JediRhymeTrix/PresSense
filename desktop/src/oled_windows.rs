@@ -54,7 +54,13 @@ extern "C" {
     fn ps_oled_route(id: *const i8, out: *mut Route) -> bool;
     fn ps_oled_sample(cursor: *mut Point, focus: *mut Rect, tick: *mut u32, need: bool) -> bool;
     fn ps_oled_read(id: *const i8, route: *const Route, level: *mut Level) -> bool;
-    fn ps_oled_change(id: *const i8, route: *const Route, level: Level, value: u32) -> bool;
+    fn ps_oled_change(
+        id: *const i8,
+        route: *const Route,
+        level: Level,
+        value: u32,
+        until: u64,
+    ) -> bool;
     fn ps_oled_cover(route: *const Route, opacity: u8) -> usize;
     fn ps_oled_show(window: usize, route: *const Route) -> bool;
     fn ps_oled_raise(window: usize) -> bool;
@@ -142,10 +148,12 @@ fn cover(id: &str, r: &Route, opacity: u8) -> usize {
     }
     window
 }
-fn read(id: &str, r: &Route) -> Option<Level> {
+fn read(claim: &Arc<Claim>, id: &str, r: &Route) -> Option<Level> {
     let id = CString::new(id).ok()?;
     let r = *r;
+    let owner = claim.clone();
     driver(move || {
+        let _owner = owner;
         let mut l = Level {
             low: 0,
             value: 0,
@@ -154,13 +162,21 @@ fn read(id: &str, r: &Route) -> Option<Level> {
         (active() && unsafe { ps_oled_read(id.as_ptr(), &r, &mut l) }).then_some(l)
     })
 }
-fn write(id: &str, r: &Route, expected: Level, value: u32) -> bool {
+fn write(claim: &Arc<Claim>, id: &str, r: &Route, expected: Level, value: u32) -> bool {
     let Ok(id) = CString::new(id) else {
         return false;
     };
     let r = *r;
-    driver(move || Some(active() && unsafe { ps_oled_change(id.as_ptr(), &r, expected, value) }))
-        .unwrap_or(false)
+    extern "system" {
+        fn GetTickCount64() -> u64;
+    }
+    let until = unsafe { GetTickCount64() }.saturating_add(400);
+    let owner = claim.clone();
+    driver(move || {
+        let _owner = owner;
+        Some(active() && unsafe { ps_oled_change(id.as_ptr(), &r, expected, value, until) })
+    })
+    .unwrap_or(false)
 }
 fn foreground() -> Option<String> {
     let mut name = [0u16; 260];
@@ -221,14 +237,14 @@ impl Recovery {
         serde_json::to_vec(&self.held)
             .is_ok_and(|data| native::save_file(&self.path, &data).is_ok())
     }
-    fn dim(&mut self, id: &str, r: &Route, percent: u8) -> bool {
+    fn dim(&mut self, claim: &Arc<Claim>, id: &str, r: &Route, percent: u8) -> bool {
         if self.held.contains_key(id) || self.held.len() >= 16 {
             return false;
         }
         if !r.sdr {
             return false;
         }
-        let Some(before) = read(id, r) else {
+        let Some(before) = read(claim, id, r) else {
             return false;
         };
         let Some(next) = Held::new(before, percent) else {
@@ -239,9 +255,10 @@ impl Recovery {
             self.held.remove(id);
             return false;
         }
-        write(id, r, before, next.target)
+        write(claim, id, r, before, next.target)
     }
-    fn restore(&mut self, id: &str) {
+    fn restore(&mut self, claim: Option<&Arc<Claim>>, id: &str) {
+        let Some(claim) = claim else { return };
         let Some(&held) = self.held.get(id) else {
             return;
         };
@@ -249,10 +266,12 @@ impl Recovery {
         if !r.sdr {
             return;
         }
-        let Some(current) = read(id, &r) else { return };
+        let Some(current) = read(claim, id, &r) else {
+            return;
+        };
         match held.restore(current) {
             Restore::Hold => return,
-            Restore::Set(value) if !write(id, &r, current, value) => return,
+            Restore::Set(value) if !write(claim, id, &r, current, value) => return,
             _ => {}
         }
         self.held.remove(id);
@@ -301,7 +320,7 @@ struct Engine {
     routes: BTreeMap<String, Route>,
     applied: BTreeMap<String, Applied>,
     recovery: Recovery,
-    claim: Option<Claim>,
+    claim: Option<Arc<Claim>>,
 }
 impl Engine {
     fn clear(&mut self) {
@@ -311,7 +330,7 @@ impl Engine {
             .into_keys()
             .collect::<Vec<_>>();
         for id in ids {
-            self.recovery.restore(&id)
+            self.recovery.restore(self.claim.as_ref(), &id)
         }
         self.claim = None;
     }
@@ -326,16 +345,15 @@ impl Engine {
         if ids.is_empty() {
             return;
         }
-        let _claim = if self.claim.is_none() {
-            let Some(token) = Claim::take(false) else {
-                return;
-            };
-            Some(token)
-        } else {
-            None
+        let Some(claim) = self
+            .claim
+            .clone()
+            .or_else(|| Claim::take(false).map(Arc::new))
+        else {
+            return;
         };
         for id in ids {
-            self.recovery.restore(&id)
+            self.recovery.restore(Some(&claim), &id)
         }
     }
     fn run(
@@ -447,12 +465,12 @@ impl Engine {
             self.applied.remove(id);
         }
         for id in remove {
-            self.recovery.restore(&id);
+            self.recovery.restore(self.claim.as_ref(), &id);
         }
         if desired.is_empty() {
             self.claim = None
         } else if self.claim.is_none() {
-            self.claim = Claim::take(false);
+            self.claim = Claim::take(false).map(Arc::new);
             if self.claim.is_none() {
                 state.pause_reason = Some("Paused while another display action is active.");
                 self.idle = Idle::default();
@@ -476,11 +494,17 @@ impl Engine {
                 break;
             }
             let fallback = retry.unwrap_or_else(|| {
-                s.brightness
-                    .is_some_and(|percent| !self.recovery.dim(&s.id, r, percent))
+                s.brightness.is_some_and(|percent| {
+                    !self.recovery.dim(
+                        self.claim.as_ref().expect("active display claim"),
+                        &s.id,
+                        r,
+                        percent,
+                    )
+                })
             });
             let Some(current) = sample(need) else {
-                self.recovery.restore(&s.id);
+                self.recovery.restore(self.claim.as_ref(), &s.id);
                 self.clear();
                 break;
             };
@@ -488,7 +512,7 @@ impl Engine {
                 .activity(&current)
                 .matches(s, current.tick != input.tick)
             {
-                self.recovery.restore(&s.id);
+                self.recovery.restore(self.claim.as_ref(), &s.id);
                 self.applied.remove(&s.id);
                 self.idle.last.insert(s.id.clone(), now);
                 continue;

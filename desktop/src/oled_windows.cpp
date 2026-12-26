@@ -103,8 +103,7 @@ extern "C" bool ps_oled_read(const char* id, const Route* target, Level* result)
     return current(id, target) && level(h, *result);
 }
 
-extern "C" bool ps_oled_change(const char* id, const Route* expected, Level before, DWORD value) {
-    const auto started = GetTickCount64();
+extern "C" bool ps_oled_change(const char* id, const Route* expected, Level before, DWORD value, ULONGLONG until) {
     if (!expected->sdr || value < before.low || value > before.high || !current(id, expected)) return false;
     Physical physical;
     auto h = physical.open(expected->monitor);
@@ -112,7 +111,7 @@ extern "C" bool ps_oled_change(const char* id, const Route* expected, Level befo
     if (!current(id, expected) || !level(h, now) || now.low != before.low ||
         now.high != before.high || now.value != before.value) return false;
     // A slow read must not initiate a late write after the owner has timed out.
-    return current(id, expected) && GetTickCount64() - started < 400 &&
+    return current(id, expected) && GetTickCount64() < until &&
            SetMonitorBrightness(h, value) &&
            current(id, expected) && level(h, now) && now.value == value;
 }

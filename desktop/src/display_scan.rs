@@ -157,11 +157,39 @@ impl Desktop {
     }
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) enum AfterSave {
+    #[default]
+    Stay,
+    CloseWindow,
+    Quit,
+}
+
+impl AfterSave {
+    pub fn request(&mut self, quit: bool) {
+        if quit {
+            *self = Self::Quit;
+        } else if *self == Self::Stay {
+            *self = Self::CloseWindow;
+        }
+    }
+}
+
+#[test]
+fn a_second_close_does_not_downgrade_an_explicit_quit() {
+    let mut intent = AfterSave::default();
+    intent.request(false);
+    assert_eq!(intent, AfterSave::CloseWindow);
+    intent.request(true);
+    intent.request(false);
+    assert_eq!(intent, AfterSave::Quit);
+}
+
 pub(super) struct Save {
     task: super::prepared::Running,
     draft: String,
     prefs: super::Preferences,
-    pub close: bool,
+    pub close: AfterSave,
 }
 
 impl Desktop {
@@ -179,7 +207,7 @@ impl Desktop {
                     task,
                     draft: self.profile.0.clone(),
                     prefs: self.prefs.clone(),
-                    close: false,
+                    close: AfterSave::default(),
                 })
             }
             Err(_) => self.display_save_failed("Another check is running. Retry when it finishes."),
@@ -221,17 +249,20 @@ impl Desktop {
             );
             return;
         }
+        self.closing = close == AfterSave::Quit;
         self.save_ready(ctx, Some(&proof));
+        self.closing = false;
         if self.settings_changed() || self.prefs.port != self.saved_prefs.port {
             self.autosave.error.clone_from(&self.notice);
         } else {
             self.autosave.error.clear();
-            if close {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
         }
         if self.autosave.inputs {
             self.flush_edits(ctx);
+        }
+        if close != AfterSave::Stay && self.can_close_after_edits(ctx) {
+            self.closing = close == AfterSave::Quit;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 }

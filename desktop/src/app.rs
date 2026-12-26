@@ -2073,7 +2073,7 @@ impl Desktop {
         self.flush_edits(ctx);
         #[cfg(windows)]
         if let Some(pending)=&mut self.display_save {
-            pending.close=true;
+            pending.close.request(self.closing);
             self.closing=false;
             self.notice="Checking displays before saving…".into();
             return false;
