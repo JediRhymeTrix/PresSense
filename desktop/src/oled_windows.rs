@@ -50,11 +50,12 @@ impl Rect {
 extern "C" {
     fn ps_oled_claim(worker: bool) -> usize;
     fn ps_oled_release(handle: usize);
+    fn ps_oled_desktop() -> bool;
     fn ps_oled_route(id: *const i8, out: *mut Route) -> bool;
     fn ps_oled_sample(cursor: *mut Point, focus: *mut Rect, tick: *mut u32, need: bool) -> bool;
-    fn ps_oled_read(route: *const Route, level: *mut Level) -> bool;
+    fn ps_oled_read(id: *const i8, route: *const Route, level: *mut Level) -> bool;
     fn ps_oled_change(id: *const i8, route: *const Route, level: Level, value: u32) -> bool;
-    fn ps_oled_cover(route: *const Route, opacity: u8) -> usize;
+    fn ps_oled_cover(id: *const i8, route: *const Route, opacity: u8) -> usize;
     fn ps_oled_close(window: usize);
     fn ps_oled_foreground(name: *mut u16) -> bool;
     fn ps_oled_apps(
@@ -64,25 +65,29 @@ extern "C" {
 }
 
 fn active() -> bool {
-    !cfg!(test) && crate::owner::active()
+    !cfg!(test) && unsafe { ps_oled_desktop() }
 }
 fn route(id: &str) -> Option<Route> {
     let id = CString::new(id).ok()?;
     let mut r = Route::default();
-    (active() && unsafe { ps_oled_route(id.as_ptr(), &mut r) } && r.sdr).then_some(r)
+    (active() && unsafe { ps_oled_route(id.as_ptr(), &mut r) }).then_some(r)
 }
 fn sample(need: bool) -> Option<Sample> {
     let mut s = Sample::default();
     (active() && unsafe { ps_oled_sample(&mut s.pointer, &mut s.focus, &mut s.tick, need) })
         .then_some(s)
 }
-fn read(r: &Route) -> Option<Level> {
+fn cover(id: &str, r: &Route, opacity: u8) -> usize {
+    std::ffi::CString::new(id).map_or(0, |id| unsafe { ps_oled_cover(id.as_ptr(), r, opacity) })
+}
+fn read(id: &str, r: &Route) -> Option<Level> {
+    let id = std::ffi::CString::new(id).ok()?;
     let mut l = Level {
         low: 0,
         value: 0,
         high: 0,
     };
-    (active() && unsafe { ps_oled_read(r, &mut l) }).then_some(l)
+    (active() && unsafe { ps_oled_read(id.as_ptr(), r, &mut l) }).then_some(l)
 }
 fn write(id: &str, r: &Route, expected: Level, value: u32) -> bool {
     CString::new(id)
@@ -151,7 +156,12 @@ impl Recovery {
         if self.held.contains_key(id) || self.held.len() >= 16 {
             return false;
         }
-        let Some(before) = read(r) else { return false };
+        if !r.sdr {
+            return false;
+        }
+        let Some(before) = read(id, r) else {
+            return false;
+        };
         let Some(next) = Held::new(before, percent) else {
             return true;
         };
@@ -167,7 +177,10 @@ impl Recovery {
             return;
         };
         let Some(r) = route(id) else { return };
-        let Some(current) = read(&r) else { return };
+        if !r.sdr {
+            return;
+        }
+        let Some(current) = read(id, &r) else { return };
         match held.restore(current) {
             Restore::Hold => return,
             Restore::Set(value) if !write(id, &r, current, value) => return,
@@ -277,7 +290,11 @@ impl Engine {
                 .screens
                 .iter()
                 .filter(|s| s.enabled)
-                .filter_map(|s| route(&s.id).map(|r| (s.id.clone(), r)))
+                .filter_map(|s| {
+                    route(&s.id)
+                        .filter(|r| r.sdr || s.software_only())
+                        .map(|r| (s.id.clone(), r))
+                })
                 .collect();
             if routes != self.routes {
                 self.clear();
@@ -341,7 +358,7 @@ impl Engine {
                 0
             };
             let cover = if opacity > 0 {
-                Some(unsafe { ps_oled_cover(r, opacity as u8) })
+                Some(cover(&s.id, r, opacity as u8))
                     .filter(|h| *h != 0)
                     .map(Cover)
             } else {
@@ -727,7 +744,7 @@ impl Controller {
             ui.label("Restoring screens before the next change…");
         }
         if status.pending > 0 {
-            ui.label("Brightness restore pending. Check the screen connection and make sure the monitor allows brightness changes over DDC/CI.");
+            ui.label("Brightness restore pending. Check the screen connection, SDR mode and DDC/CI brightness support.");
         }
         if next.enabled {
             if self.suspended {
@@ -750,6 +767,7 @@ impl Controller {
                 .find(|(_, id)| *id == s.id)
                 .map(|(label, _)| label.clone())
                 .unwrap_or_else(|| format!("Saved screen {} · refresh to check", i + 1));
+            let advanced = label.ends_with(crate::oled::ADVANCED_BLACKOUT);
             ui.push_id(("oled",i),|ui|{
                 ui.separator();
                 ui.horizontal_wrapped(|ui|{
@@ -760,8 +778,8 @@ impl Controller {
                     ui.horizontal_wrapped(|ui|{
                         ui.label("After");
                         ui.add(egui::DragValue::new(&mut s.seconds).range(1..=86400).suffix(" s"));
-                        if ui.selectable_label(s.blackout,"Blackout").clicked() && !s.blackout {s.blackout=true;s.brightness=None;}
-                        if ui.selectable_label(!s.blackout,"Dim").clicked() && s.blackout{s.blackout=false;s.brightness=Some(15);}
+                        if ui.selectable_label(s.blackout,"Blackout").clicked() && (!s.blackout || advanced) {s.blackout=true;s.brightness=None;}
+                        if !advanced && ui.selectable_label(!s.blackout,"Dim").clicked() && s.blackout{s.blackout=false;s.brightness=Some(15);}
                     });
                     ui.horizontal_wrapped(|ui|{
                         ui.label("Keep active while");
@@ -769,13 +787,17 @@ impl Controller {
                         ui.checkbox(&mut s.focus,"Focused window overlaps");
                         ui.checkbox(&mut s.input,"Using any screen");
                     });
-                    if s.blackout{
+                    if advanced {
+                        if !s.software_only() {
+                            ui.label("Brightness control is paused. Choose Blackout to use this screen without changing its brightness.");
+                        }
+                    }else if s.blackout{
                         let mut lower=s.brightness.is_some();
                         if ui.checkbox(&mut lower,"Also lower monitor brightness to minimum (DDC/CI)").changed(){s.brightness=lower.then_some(0);}
                     }else if let Some(value)=&mut s.brightness{
                         ui.horizontal_wrapped(|ui|{ui.label("Brightness");ui.add(egui::DragValue::new(value).range(1..=99).suffix("%"));});
                     }
-                    if s.brightness.is_some(){
+                    if !advanced && s.brightness.is_some(){
                         ui.label("Changes the monitor’s brightness. If DDC/CI is unavailable, PresSense uses a software overlay. Check brightness manually after an interruption.");
                     }
                 });
@@ -801,7 +823,7 @@ impl Controller {
                 }
             }
         });
-        ui.label("Use extended SDR displays. HDR, advanced color, unknown, missing and cloned screens stay untouched, even for Blackout.");
+        ui.label("Advanced color supports Blackout only on identified extended screens. Dim and monitor brightness require SDR. Unknown or mirrored screens stay untouched.");
         ui.collapsing("App rules",|ui|{
             ui.label("Only for limits protection to matching apps. Pause for always takes priority. Rules use executable names, never window titles.");
             let mut remove=None;

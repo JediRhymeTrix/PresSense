@@ -61,6 +61,7 @@ impl Desktop {
             let saved = self.oled.settings.screens.iter().find(|s| s.id == id);
             screens.push(json!({"target":token("screen",id)?,"list_position":label.map(|_|i+1),
                 "listed_sdr":label.map(|l|l.ends_with("  SDR")),
+                "software_blackout_only":label.map(|l|l.ends_with(crate::oled::ADVANCED_BLACKOUT)),
                 "settings":saved.map(|s|json!({"enabled":s.enabled,"seconds":s.seconds,"pointer":s.pointer,
                     "input":s.input,"focus":s.focus,"blackout":s.blackout,"brightness":s.brightness}))}));
         }
@@ -116,9 +117,6 @@ impl Desktop {
                     ..
                 } = change
                 {
-                    if *enabled && !label.is_some_and(|l| l.ends_with("  SDR")) {
-                        return Err(Fault::Unavailable);
-                    }
                     let screen = crate::oled::Screen {
                         id: id.into(),
                         enabled: *enabled,
@@ -129,6 +127,15 @@ impl Desktop {
                         blackout: *blackout,
                         brightness: *brightness,
                     };
+                    if *enabled
+                        && !label.is_some_and(|l| {
+                            l.ends_with("  SDR")
+                                || (screen.software_only()
+                                    && l.ends_with(crate::oled::ADVANCED_BLACKOUT))
+                        })
+                    {
+                        return Err(Fault::Unavailable);
+                    }
                     if let Some(i) = pos {
                         next.screens[i] = screen
                     } else {
@@ -160,6 +167,10 @@ impl Desktop {
                 foreground,
                 pause,
             } => {
+                // At capacity even an upsert would reveal membership before consent.
+                if next.apps.len() >= crate::oled::MAX_APPS {
+                    return Err(Fault::Conflict);
+                }
                 let name = app_name(exe).ok_or(Fault::Invalid)?;
                 let updated = crate::oled::Rule {
                     exe: name.clone(),

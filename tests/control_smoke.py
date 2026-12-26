@@ -120,8 +120,11 @@ def paired(exe, fixture, oled=False):
         shutil.copyfile(exe, client)
         shutil.copyfile(exe.with_name("pressense.exe"), root / "pressense.exe")
         invoke(client, "monitor", "status", code=4)
+        env = dict(os.environ, PRESSENSE_TEST_CONTROL="1")
+        if oled == "full":
+            env["PRESSENSE_TEST_OLED_FULL"] = "1"
         proc = subprocess.Popen([server, "--exact", "app::desktop_control::paired_transport_fixture",
-                                 "--nocapture"], cwd=root, env=dict(os.environ, PRESSENSE_TEST_CONTROL="1"))
+                                 "--nocapture"], cwd=root, env=env)
         try:
             for _ in range(100):
                 if proc.poll() is not None:
@@ -135,7 +138,8 @@ def paired(exe, fixture, oled=False):
                                      "match and the sandbox permits local named pipes.")
             assert invoke(client, "monitor", "status")["monitor"] == "running"
             choices = invoke(client, "oled", "options")
-            assert not choices["live_verified"] and choices["screens"] == [] and choices["rules"] == []
+            assert not choices["live_verified"] and choices["screens"] == [] and len(choices["rules"]) == (32 if oled == "full" else 0)
+            assert "private" not in json.dumps(choices)
             assert not choices["shortcut_assigned"]
             invoke(client, "oled", "edit", "--change", json.dumps({"op": "shortcut", "chord": "Alt+Tab"}), code=2)
             invoke(client, "oled", "edit", "--change", json.dumps({"op": "shortcut", "chord": "Ctrl+Alt+K", "approve": True}), code=2)
@@ -157,7 +161,21 @@ def paired(exe, fixture, oled=False):
                     assert b"player.exe" not in response
                     _, edit, read = map(json.loads, response.splitlines())
                     assert read["result"]["structuredContent"]["result"] == choices
-                    if policy == "read-only":
+                    if oled == "full":
+                        responses = []
+                        for name in ("private0.exe", "unknown0.exe"):
+                            issue = dict(change, exe=name)
+                            error = invoke(client, "oled", "edit", "--change", json.dumps(issue), code=5)
+                            assert name not in json.dumps(error)
+                            reply = subprocess.check_output([client, "mcp", "serve", "--stdio", "--policy", policy],
+                                input=payload.replace("player.exe", name).encode(), timeout=12)
+                            assert name.encode() not in reply
+                            _, denied, unchanged = map(json.loads, reply.splitlines())
+                            assert unchanged["result"]["structuredContent"]["result"] == choices
+                            assert "error" in denied or denied["result"]["isError"]
+                            responses.append((error, denied))
+                        assert responses[0] == responses[1]
+                    elif policy == "read-only":
                         assert edit["error"]["code"] == -32602
                     else:
                         pending = edit["result"]["structuredContent"]["result"]
@@ -221,6 +239,7 @@ if __name__ == "__main__":
         if mode == "standard":
             paired(binary, Path(sys.argv[2]).resolve())
             paired(binary, Path(sys.argv[2]).resolve(), oled=True)
+            paired(binary, Path(sys.argv[2]).resolve(), oled="full")
             print("MCP OLED proposal awaited desktop consent and left the fixture untouched")
         elif mode == "elevated":
             # The native probe checked the actual endpoint guard. No owner runs here.

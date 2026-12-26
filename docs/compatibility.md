@@ -33,7 +33,7 @@ Wire with power disconnected. This is **3.3 V UART**, 256000 baud, 8N1. Keep 5 V
 
 ## Choose the desktop package
 
-[Per-screen OLED protection](oled.md) requires the Windows desktop and an extended SDR display. Blackout and physical dimming are unavailable when Windows reports Advanced color, including HDR, or cannot establish the color mode. Presence actions have separate requirements.
+[Per-screen OLED protection](oled.md) requires the local unlocked Windows desktop. Known Advanced color displays in an identified extended layout support opaque Blackout only. Dimming and brightness restoration require verified SDR. Unknown color modes are unavailable. Presence actions have separate requirements.
 
 | System | Install and initial connection | Current scope |
 | --- | --- | --- |

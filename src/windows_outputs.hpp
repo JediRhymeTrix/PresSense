@@ -26,6 +26,7 @@ struct Output {
     DISPLAYCONFIG_RATIONAL configured_rate;
     DISPLAYCONFIG_2DREGION active_size;
     bool color_known;
+    bool available;
 };
 
 inline std::vector<Output> active_outputs() {
@@ -54,7 +55,7 @@ inline std::vector<Output> active_outputs() {
             if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) {
                 throw std::runtime_error("could not identify every active display source");
             }
-            DisplayConfigGetDeviceInfo(&target.header);
+            const bool identified = DisplayConfigGetDeviceInfo(&target.header) == ERROR_SUCCESS;
             DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO color{};
             color.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, sizeof(color),
                             path.targetInfo.adapterId, path.targetInfo.id};
@@ -73,7 +74,8 @@ inline std::vector<Output> active_outputs() {
             const bool cloned = std::count_if(paths.begin(), paths.end(), same_source) > 1;
             outputs.push_back({source.viewGdiDeviceName, target.monitorFriendlyDeviceName,
                                target.monitorDevicePath, sdr, cloned,
-                               path.targetInfo.targetAvailable ? path.targetInfo.refreshRate : DISPLAYCONFIG_RATIONAL{}, size, color_known});
+                               path.targetInfo.targetAvailable ? path.targetInfo.refreshRate : DISPLAYCONFIG_RATIONAL{}, size, color_known,
+                               identified && path.targetInfo.targetAvailable != FALSE});
         }
         return outputs;
     }
@@ -110,21 +112,41 @@ inline std::wstring parse_monitor_path(const char* argument) {
     return path;
 }
 
-inline MonitorRect resolve_monitor(const std::wstring& path, bool require_sdr) {
-    const auto outputs = active_outputs();
+inline bool advanced_blackout(const Output& target, const std::vector<Output>& outputs) {
+    if (!target.color_known || target.known_sdr || outputs.size() < 2) return false;
+    return std::all_of(outputs.begin(), outputs.end(), [&](const Output& out) {
+        return out.available && !out.cloned && !out.path.empty() && !out.source.empty() &&
+            std::none_of(outputs.begin(), outputs.end(), [&](const Output& other) {
+                return &out != &other && (!_wcsicmp(out.path.c_str(), other.path.c_str()) ||
+                                          !_wcsicmp(out.source.c_str(), other.source.c_str()));
+            });
+    });
+}
+
+inline const Output& unique_output(const std::wstring& path, const std::vector<Output>& outputs) {
     const auto matches = [&](const Output& out) { return _wcsicmp(path.c_str(), out.path.c_str()) == 0; };
     const auto match = std::find_if(outputs.begin(), outputs.end(), matches);
     if (match == outputs.end() || match->cloned ||
         std::count_if(outputs.begin(), outputs.end(), matches) != 1) {
         throw std::runtime_error("select one matching, non-cloned monitor");
     }
-    if (require_sdr && !match->known_sdr) throw std::runtime_error("overlay requires known SDR mode");
-    MonitorRect target{match->source};
+    return *match;
+}
+
+inline MonitorRect monitor_bounds(const Output& output) {
+    MonitorRect target{output.source};
     EnumDisplayMonitors(nullptr, nullptr, find_rect, reinterpret_cast<LPARAM>(&target));
     if (!target.monitor || target.rect.right <= target.rect.left || target.rect.bottom <= target.rect.top) {
         throw std::runtime_error("monitor bounds unavailable");
     }
     return target;
+}
+
+inline MonitorRect resolve_monitor(const std::wstring& path, bool require_sdr) {
+    const auto outputs = active_outputs();
+    const auto& match = unique_output(path, outputs);
+    if (require_sdr && !match.known_sdr) throw std::runtime_error("overlay requires known SDR mode");
+    return monitor_bounds(match);
 }
 
 } // namespace pressense

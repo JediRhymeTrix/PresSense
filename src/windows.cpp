@@ -629,9 +629,11 @@ DWORD timeout(const DisplayFleet& agent, const std::optional<Calibration>& calib
 } // namespace
 
 int monitors() {
-    for (const auto& output : active_outputs()) {
+    const auto outputs = active_outputs();
+    for (const auto& output : outputs) {
         std::wcout << output.label << L"  " << output.source
-                   << (output.known_sdr ? L"  SDR  " : L"  advanced color or unknown  ")
+                   << (output.known_sdr ? L"  SDR  " : advanced_blackout(output, outputs)
+                       ? L"  Advanced color (blackout only)  " : L"  advanced color or unknown  ")
                    << (output.cloned ? L"cloned  " : L"") << output.path << L'\n';
     }
     return 0;

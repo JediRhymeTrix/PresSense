@@ -6,7 +6,48 @@
 #include <array>
 #include <cwchar>
 
+extern "C" bool ps_local_session();
+extern "C" bool ps_oled_desktop() {
+    if (!ps_local_session()) return false;
+    const auto desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!desktop) return false;
+    wchar_t name[64]{};
+    DWORD length = 0;
+    const bool ok = GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &length) &&
+                    !_wcsicmp(name, L"Default");
+    CloseDesktop(desktop);
+    return ok;
+}
+
 namespace {
+thread_local bool display_changed = false;
+LRESULT CALLBACK cover_proc(HWND window, UINT message, WPARAM w, LPARAM l) {
+    switch (message) {
+    case WM_DISPLAYCHANGE:
+    case WM_POWERBROADCAST:
+        display_changed = true;
+        break;
+    case WM_NCHITTEST: return HTTRANSPARENT;
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        const auto dc = BeginPaint(window, &paint);
+        FillRect(dc, &paint.rcPaint, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        EndPaint(window, &paint);
+        return 0;
+    }
+    }
+    return DefWindowProcW(window, message, w, l);
+}
+
+ATOM cover_class() {
+    WNDCLASSW cls{};
+    cls.lpfnWndProc = cover_proc;
+    cls.hInstance = GetModuleHandleW(nullptr);
+    cls.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+    cls.lpszClassName = L"PresSense.OLED.Blackout";
+    return RegisterClassW(&cls);
+}
 using namespace pressense;
 struct Route {
     RECT rect;
@@ -38,41 +79,58 @@ extern "C" void ps_oled_release(HANDLE owner) { CloseHandle(owner); }
 
 extern "C" bool ps_oled_route(const char* id, Route* out) noexcept {
     try {
-        const auto m=resolve_monitor(parse_monitor_path(id),true);
-        *out={m.rect,m.monitor,true};
+        if (!ps_oled_desktop()) return false;
+        const auto outputs = active_outputs();
+        const auto& match = unique_output(parse_monitor_path(id), outputs);
+        if (!match.available || (!match.known_sdr && !advanced_blackout(match, outputs))) return false;
+        const auto m = monitor_bounds(match);
+        *out = {m.rect, m.monitor, match.known_sdr};
         return true;
     } catch (...) {return false;}
 }
 
-extern "C" bool ps_oled_read(const Route* target, Level* result) {
+static bool current(const char* id, const Route* expected) {
+    Route actual{};
+    return ps_oled_route(id, &actual) && actual.sdr == expected->sdr &&
+           actual.monitor == expected->monitor && EqualRect(&actual.rect, &expected->rect);
+}
+
+extern "C" bool ps_oled_read(const char* id, const Route* target, Level* result) {
+    if (!target->sdr || !current(id, target)) return false;
     Physical physical;
-    return level(physical.open(target->monitor),*result);
+    auto h = physical.open(target->monitor);
+    return current(id, target) && level(h, *result);
 }
 
 extern "C" bool ps_oled_change(const char* id, const Route* expected, Level before, DWORD value) {
-    Route actual{};
-    if (!ps_oled_route(id,&actual) || !actual.sdr || actual.monitor!=expected->monitor ||
-        !EqualRect(&actual.rect,&expected->rect) || value<before.low || value>before.high) return false;
+    if (!expected->sdr || value < before.low || value > before.high || !current(id, expected)) return false;
     Physical physical;
-    auto h=physical.open(actual.monitor);
+    auto h = physical.open(expected->monitor);
     Level now{};
-    if(!level(h,now) || now.low!=before.low || now.high!=before.high || now.value!=before.value)
-        return false;
-    return SetMonitorBrightness(h,value) && level(h,now) && now.value==value;
+    if (!current(id, expected) || !level(h, now) || now.low != before.low ||
+        now.high != before.high || now.value != before.value) return false;
+    return current(id, expected) && SetMonitorBrightness(h, value) &&
+           current(id, expected) && level(h, now) && now.value == value;
 }
 
-extern "C" HWND ps_oled_cover(const Route* route, BYTE opacity) {
-    if (!route->sdr) return nullptr;
-    auto r=route->rect;
-    HWND window=CreateWindowExW(WS_EX_LAYERED|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW,
-        L"STATIC",L"",WS_POPUP|SS_BLACKRECT,0,0,0,0,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+extern "C" HWND ps_oled_cover(const char* id, const Route* route, BYTE opacity) {
+    const bool layered = opacity < 255;
+    if ((layered && !route->sdr) || !current(id, route)) return nullptr;
+    static const ATOM atom = cover_class();
+    if (!atom) return nullptr;
+    const auto r = route->rect;
+    const DWORD style = WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW;
+    HWND window = CreateWindowExW(layered ? style | WS_EX_LAYERED : style,
+        reinterpret_cast<LPCWSTR>(static_cast<ULONG_PTR>(atom)), L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!window) return nullptr;
-    if (!SetLayeredWindowAttributes(window,0,opacity,LWA_ALPHA) ||
-        !SetWindowPos(window,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,
-                      SWP_NOACTIVATE|SWP_SHOWWINDOW)) {
+    if ((layered && !SetLayeredWindowAttributes(window, 0, opacity, LWA_ALPHA)) ||
+        !current(id, route) ||
+        !SetWindowPos(window, HWND_TOPMOST, r.left, r.top, r.right-r.left, r.bottom-r.top,
+                      SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
         DestroyWindow(window);
         return nullptr;
     }
+    UpdateWindow(window);
     return window;
 }
 
@@ -122,6 +180,7 @@ extern "C" bool ps_oled_sample(POINT* cursor, RECT* focus, DWORD* tick, bool nee
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if (display_changed) { display_changed = false; return false; }
     LASTINPUTINFO input{sizeof(input),0};
     if(!stable || !GetCursorPos(cursor) || !GetLastInputInfo(&input))return false;
     *tick=input.dwTime;

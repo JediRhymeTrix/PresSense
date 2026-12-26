@@ -23,7 +23,13 @@ pub struct Screen {
     pub brightness: Option<u8>,
 }
 
+pub const ADVANCED_BLACKOUT: &str = "  Advanced color (blackout only)";
+pub const MAX_APPS: usize = 32;
+
 impl Screen {
+    pub fn software_only(&self) -> bool {
+        self.blackout && self.brightness.is_none()
+    }
     pub fn new(id: String) -> Self {
         Self {
             id,
@@ -64,7 +70,7 @@ impl Settings {
         }
     }
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.screens.len() > 16 || self.apps.len() > 32 {
+        if self.screens.len() > 16 || self.apps.len() > MAX_APPS {
             return Err("Use up to 16 screens and 32 apps.");
         }
         let mut ids = BTreeSet::new();

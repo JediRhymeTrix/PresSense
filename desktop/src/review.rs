@@ -621,6 +621,61 @@ mod tests {
         request
     }
     #[test]
+    fn oled_capacity_hides_names_and_preserves_targeted_review() {
+        use crate::control::OledChange;
+        let Some(agent)=std::env::var_os("PRESSENSE_TEST_AGENT") else{return};
+        let dir=tempfile::tempdir().unwrap();
+        let ctx=egui::Context::default();
+        let paths=native::Paths::new(agent.into(),dir.path().to_owned(),true);
+        let mut app=Desktop::new_inner(&ctx,paths.clone(),"unused".into(),true,false,true);
+        app.input_demo=false;
+        let path=paths.root.join("oled.json");
+        let mut settings=crate::oled::Settings::default();
+        settings.apps=(0..32).map(|i|crate::oled::Rule{
+            exe:format!("private{i}.exe"),foreground:true,pause:true
+        }).collect();
+        app.oled.update(&paths,&ctx,settings.clone()).unwrap();
+        let before=std::fs::read(&path).unwrap();
+        let request=|op|{
+            let mut r=Request::new(Command::OledEdit);
+            r.edit=Some(Edit::Oled(op));r
+        };
+        let by_name=|name:&str|request(OledChange::Rule{exe:name.into(),foreground:false,pause:false});
+        for name in ["private0.exe","unknown0.exe"] {
+            assert_eq!(app.propose(by_name(name),&ctx),Err(Fault::Conflict));
+            assert!(app.review.is_none());
+        }
+        let options=app.oled_options().unwrap();
+        assert!(!options.to_string().contains("private"));
+        let target=options["rules"][7]["target"].as_str().unwrap().to_owned();
+        let change=request(OledChange::UpdateRule{target,foreground:false,pause:false});
+        let reply=app.propose(change.clone(),&ctx).unwrap();
+        assert!(!reply.to_string().contains("private"));
+        let mut denied=app.review.take().unwrap();
+        denied.state="declined";
+        assert!(app.commit_review(&denied,&ctx).is_err());
+        assert_eq!(before,std::fs::read(&path).unwrap());
+        app.propose(change,&ctx).unwrap();
+        let approved=app.review.take().unwrap();
+        assert!(approved.text.contains("private7.exe"));
+        assert_eq!(app.commit_review(&approved,&ctx),Ok("saved"));
+        settings.apps[7].foreground=false;
+        settings.apps[7].pause=false;
+        assert_eq!(app.oled.settings,settings);
+        assert_eq!(serde_json::from_slice::<crate::oled::Settings>(&std::fs::read(&path).unwrap()).unwrap(),settings);
+        settings.apps.pop();
+        app.oled.update(&paths,&ctx,settings).unwrap();
+        let prior=std::fs::read(&path).unwrap();
+        for name in ["private0.exe","unknown0.exe"] {
+            let reply=app.propose(by_name(name),&ctx).unwrap();
+            assert_eq!(reply["state"],"pending");
+            assert!(!reply.to_string().contains(name));
+            app.review=None;
+            assert_eq!(prior,std::fs::read(&path).unwrap());
+        }
+    }
+
+    #[test]
     fn oled_changes_are_opaque_reviewed_and_revalidated() {
         use crate::control::OledChange;
         let Some(agent)=std::env::var_os("PRESSENSE_TEST_AGENT") else{return};
@@ -630,7 +685,8 @@ mod tests {
         let mut app=Desktop::new_inner(&ctx,paths.clone(),"unused".into(),true,false,true);
         app.input_demo=false;
         let path=paths.root.join("oled.json");
-        let listed=vec![("Private screen  SDR".into(),"Private-id".into()),("Second  advanced color or unknown".into(),"B".into())];
+        let listed=vec![("Private screen  SDR".into(),"Private-id".into()),("Second  advanced color or unknown".into(),"B".into()),
+            ("Third  Advanced color (blackout only)".into(),"C".into())];
         app.install_displays(listed.clone());
         let choices=app.oled_options().unwrap();
         assert!(!choices.to_string().contains("Private"));
@@ -643,6 +699,15 @@ mod tests {
         let screen=|i:usize,seconds:u32|req(json!({"op":"screen","target":choices["screens"][i]["target"],"enabled":true,"seconds":seconds,
                 "pointer":true,"focus":true,"input":false,"blackout":false,"brightness":15}));
         assert_eq!(app.propose(screen(1,5),&ctx),Err(Fault::Unavailable));
+        assert_eq!(choices["screens"][2]["software_blackout_only"],true);
+        assert_eq!(app.propose(screen(2,5),&ctx),Err(Fault::Unavailable));
+        let blackout=|i:usize,brightness:Option<u8>|req(json!({"op":"screen","target":choices["screens"][i]["target"],"enabled":true,"seconds":5,
+                "pointer":true,"focus":true,"input":false,"blackout":true,"brightness":brightness}));
+        assert_eq!(app.propose(blackout(1,None),&ctx),Err(Fault::Unavailable));
+        assert_eq!(app.propose(blackout(2,Some(0)),&ctx),Err(Fault::Unavailable));
+        assert_eq!(app.propose(blackout(2,None),&ctx).unwrap()["state"],"pending");
+        app.review=None;
+        assert!(!path.exists());
         assert_eq!(app.propose(screen(0,0),&ctx),Err(Fault::Invalid));
         app.propose(screen(0,5),&ctx).unwrap();
         let stale=app.review.take().unwrap();
