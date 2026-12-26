@@ -1087,7 +1087,7 @@ static STALLED: AtomicBool = AtomicBool::new(false);
 
 pub fn serial_ready() -> Result<(), String> {
     if STALLED.load(Ordering::Acquire) {
-        Err("The previous helper could not close. Check the connection before reopening PresSense.".into())
+        Err("The previous helper could not close. Close PresSense through Windows, confirm its radar helper has exited, then reopen PresSense.".into())
     } else if retiring() {
         Err("Monitoring is still stopping. Wait for the previous connection to close.".into())
     } else {

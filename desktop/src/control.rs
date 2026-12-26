@@ -189,6 +189,13 @@ impl Fault {
         if self.missing_setup(name) {
             return "Firmware setup is unavailable in this host-only package. Use a complete PresSense archive.";
         }
+        if self == Self::Invalid {
+            match name {
+                "oled edit" => return "Use --change with one OLED JSON edit. Run pressensectl oled options for screen and app IDs. See oled.md for examples.",
+                "review status" => return "Use --request with the 32 hexadecimal digits returned by the original review request.",
+                _ => (),
+            }
+        }
         match self {
  Self::Internal=>"Internal error.",Self::Invalid=>"Invalid command or arguments. Run pressensectl --help.",
  Self::Unsupported=>"Unavailable here. Use the desktop for attended actions.",
@@ -200,10 +207,20 @@ impl Fault {
  Self::Mismatch=>"Package verification failed. Check the paired build."}
     }
 }
+pub fn setup_warning(value: &Value) -> Option<&'static str> {
+    (value.get("firmware_setup").and_then(Value::as_str) == Some("invalid"))
+        .then_some("Firmware setup is invalid. Run pressensectl firmware verify and extract a complete matching archive.")
+}
+
 pub fn envelope(name: &str, result: Answer) -> Value {
     let mut data = json!({"schema_version":1,"command":name,"warnings":[]});
     match result {
-        Ok(value) => data["result"] = value,
+        Ok(value) => {
+            if let Some(warning) = setup_warning(&value) {
+                data["warnings"] = json!([warning]);
+            }
+            data["result"] = value;
+        }
         Err(e) => {
             data["error"] = json!({"code":e,"message":e.message(name),"retryable":!e.missing_setup(name) && matches!(e,Fault::Unavailable|Fault::Timeout)})
         }

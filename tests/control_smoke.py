@@ -27,6 +27,12 @@ def smoke(exe):
         help_text = subprocess.check_output([exe, *scope.split(), "--help"], timeout=5, text=True)
         assert expected in help_text and "camera list" not in help_text
     assert subprocess.run([exe, "unknown", "--help"], capture_output=True, timeout=5).returncode == 2
+    for args, guidance in [(("oled", "edit", "--change", "{invalid"), "oled options"),
+                           (("review", "status", "--request", "bogus"), "32")]:
+        error = invoke(exe, *args, code=2)
+        assert error["code"] == "invalid" and guidance in error["message"], error
+        text = subprocess.run([exe, *args], capture_output=True, text=True, timeout=10)
+        assert text.returncode == 2 and guidance in text.stderr and args[-1] not in text.stderr
     plan = invoke(exe, "firmware", "plan")
     assert plan["targets"] == ["esp32s3", "esp32c3"] and not plan["automatic_write"] and not plan["board_identified"]
     doctor = invoke(exe, "doctor")
@@ -36,7 +42,9 @@ def smoke(exe):
         shutil.copyfile(exe, copy)
         copy.chmod(0o700)
         (copy.parent / "setup").mkdir()
-        assert invoke(copy, "doctor")["firmware_setup"] == "invalid"
+        report = json.loads(subprocess.check_output([copy, "doctor", "--json"], timeout=10))
+        assert report["result"]["firmware_setup"] == "invalid"
+        assert len(report["warnings"]) == 1 and "firmware verify" in report["warnings"][0]
         for action in ("inspect", "verify"):
             assert invoke(copy, "firmware", action, code=9)["code"] == "mismatch"
     if (exe.parent / "setup").is_dir() or (sys.platform == "darwin" and (exe.parents[3] / "setup").is_dir()):

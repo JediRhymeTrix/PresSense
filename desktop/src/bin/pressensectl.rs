@@ -331,15 +331,27 @@ fn run() -> Result<u8, Fault> {
     if args == ["--version"] {
         args[0] = "version".into()
     }
-    let req = parse(&args)?;
-    let name = req.command.name();
-    let answer = execute(req);
+    let (name, answer) = match parse(&args) {
+        Ok(req) => (req.command.name(), execute(req)),
+        Err(Fault::Invalid) => {
+            let name = match args.as_slice() {
+                [group, op, ..] if group == "oled" && op == "edit" => Command::OledEdit.name(),
+                [group, op, ..] if group == "review" && op == "status" => Command::Decision.name(),
+                _ => return Err(Fault::Invalid),
+            };
+            (name, Err(Fault::Invalid))
+        }
+        Err(error) => return Err(error),
+    };
     let code = answer.as_ref().err().map_or(0, |e| *e as u8);
     if structured {
         println!("{}", envelope(name, answer))
     } else {
         match answer {
             Ok(value) => {
+                if let Some(warning) = setup_warning(&value) {
+                    eprintln!("{warning}");
+                }
                 for (key, v) in value.as_object().ok_or(Fault::Internal)? {
                     println!(
                         "{}: {}",

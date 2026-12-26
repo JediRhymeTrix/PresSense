@@ -1695,7 +1695,7 @@ impl Desktop {
             self.closing = false;
             self.retire_deadline = None;
             self.pending_tray_reopen = self.hidden;
-            self.notice = "Could not confirm the radar helper closed. Quit canceled. Check the connection and retry.".into();
+            self.notice = "Could not confirm the radar helper closed. Quit canceled. If it remains blocked, close PresSense through Windows, check the helper has exited, then reopen PresSense.".into();
         } else {
             self.closing = true;
             ctx.request_repaint_after(Duration::from_millis(50));
