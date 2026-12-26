@@ -56,6 +56,7 @@ extern "C" {
     fn ps_oled_read(id: *const i8, route: *const Route, level: *mut Level) -> bool;
     fn ps_oled_change(id: *const i8, route: *const Route, level: Level, value: u32) -> bool;
     fn ps_oled_cover(id: *const i8, route: *const Route, opacity: u8) -> usize;
+    fn ps_oled_raise(window: usize) -> bool;
     fn ps_oled_close(window: usize);
     fn ps_oled_foreground(name: *mut u16) -> bool;
     fn ps_oled_apps(
@@ -203,10 +204,24 @@ struct Status {
     recent: Option<String>,
 }
 struct Applied {
-    _cover: Option<Cover>,
+    cover: Option<Cover>,
+    next_raise: u64,
     fallback: bool,
     failed: bool,
 }
+impl Applied {
+    // Windows can reorder visible covers. Follow OLED Sleeper's one-second cadence
+    // only while the existing idle and session checks still want this cover.
+    fn maintain(&mut self, now: u64, raise: impl FnOnce(usize) -> bool) {
+        if let Some(cover) = &self.cover {
+            if now >= self.next_raise {
+                self.next_raise = now + 1000;
+                self.failed = !raise(cover.0);
+            }
+        }
+    }
+}
+
 struct Engine {
     running: Option<BTreeSet<String>>,
     next_apps: u64,
@@ -334,7 +349,8 @@ impl Engine {
         }
         for i in desired {
             let s = &settings.screens[i];
-            if self.applied.contains_key(&s.id) {
+            if let Some(applied) = self.applied.get_mut(&s.id) {
+                applied.maintain(now, |window| unsafe { ps_oled_raise(window) });
                 continue;
             }
             let r = &self.routes[&s.id];
@@ -368,7 +384,8 @@ impl Engine {
                 s.id.clone(),
                 Applied {
                     failed: opacity > 0 && cover.is_none(),
-                    _cover: cover,
+                    cover,
+                    next_raise: now + 1000,
                     fallback,
                 },
             );
@@ -651,6 +668,24 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cover_order_is_bounded_and_recovers_without_reapplying_brightness() {
+        let mut applied = Applied {
+            cover: Some(Cover(0)),
+            next_raise: 1000,
+            fallback: false,
+            failed: false,
+        };
+        applied.maintain(999, |_| panic!("early"));
+        applied.maintain(1000, |_| false);
+        assert!(applied.failed);
+        applied.maintain(1999, |_| panic!("busy retry"));
+        applied.maintain(2000, |_| true);
+        assert!(!applied.failed);
+        applied.cover = None;
+        applied.maintain(3000, |_| panic!("no window"));
+    }
+
     #[test]
     fn slow_adapter_drains_off_the_ui_thread() {
         let (release, work) = mpsc::channel();

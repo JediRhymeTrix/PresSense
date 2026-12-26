@@ -112,10 +112,12 @@ inline std::wstring parse_monitor_path(const char* argument) {
     return path;
 }
 
+inline constexpr UINT oled_raise_flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
+
 inline DWORD oled_cover_style(bool sdr, BYTE opacity) {
     if (!opacity || (!sdr && opacity != 255)) return 0;
     // Layered + transparent lets mouse events reach windows in other processes even at 255.
-    return WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+    return WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
 }
 
 inline bool advanced_blackout(const Output& target, const std::vector<Output>& outputs) {

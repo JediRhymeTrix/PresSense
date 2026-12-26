@@ -113,6 +113,11 @@ extern "C" bool ps_oled_change(const char* id, const Route* expected, Level befo
            current(id, expected) && level(h, now) && now.value == value;
 }
 
+extern "C" bool ps_oled_raise(HWND window) {
+    return SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, pressense::oled_raise_flags) &&
+           (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+}
+
 extern "C" HWND ps_oled_cover(const char* id, const Route* route, BYTE opacity) {
     const DWORD style = pressense::oled_cover_style(route->sdr, opacity);
     if (!style || !current(id, route)) return nullptr;
@@ -125,7 +130,8 @@ extern "C" HWND ps_oled_cover(const char* id, const Route* route, BYTE opacity) 
     if (!SetLayeredWindowAttributes(window, 0, opacity, LWA_ALPHA) ||
         !current(id, route) ||
         !SetWindowPos(window, HWND_TOPMOST, r.left, r.top, r.right-r.left, r.bottom-r.top,
-                      SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
+                      SWP_NOACTIVATE | SWP_SHOWWINDOW) ||
+        !ps_oled_raise(window)) {
         DestroyWindow(window);
         return nullptr;
     }
