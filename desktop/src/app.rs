@@ -389,6 +389,7 @@ pub struct Desktop {
     group_ids: Vec<String>,
     live_ids: Vec<String>,
     display_names: std::collections::HashMap<String, String>,
+    #[cfg(windows)]
     display_view: Option<Page>,
     #[cfg(windows)]
     display_scan: Option<display_scan::Scan>,
@@ -1029,6 +1030,7 @@ impl Desktop {
             group_ids: Vec::new(),
             live_ids: Vec::new(),
             display_names: Default::default(),
+            #[cfg(windows)]
             display_view: None,
             #[cfg(windows)]
             display_scan: None,
@@ -1929,20 +1931,39 @@ impl Desktop {
         Ok(())
     }
 
-    fn refresh_display_view(&mut self, focused: bool, _ctx: &egui::Context) {
-        if !cfg!(windows) || self.input_demo { return; }
-        let page = (focused && matches!(self.page, Page::Live | Page::Settings | Page::Devices))
-            .then_some(self.page);
-        if self.display_view == page { return; }
-        self.display_view = page;
-        if !self.displays_checked && self.prefs.overlay.is_empty() && self.prefs.groups.is_empty()
-            && (self.live.is_none() || self.live_ids.is_empty()) { return; }
+    #[cfg(windows)]
+    fn invalidate_display_view(&mut self) {
+        self.display_view = None;
         self.displays_checked = false;
-        #[cfg(windows)]
-        if page.is_none() {
-            self.display_scan = None;
-        } else {
-            self.request_displays(_ctx, false);
+        self.display_scan = None;
+    }
+
+    #[cfg(windows)]
+    fn display_refresh_due(&mut self, focused: bool) -> bool {
+        if !focused {
+            if self.display_view.is_some() { self.invalidate_display_view(); }
+            return false;
+        }
+        if self.input_task.is_some() { return false; }
+        if self.display_view == Some(self.page) { return false; }
+        self.display_view = Some(self.page);
+        if !matches!(self.page, Page::Live | Page::Settings | Page::Devices) { return false; }
+
+        // Recheck presence coverage on entry. OLED-only navigation keeps the
+        // last verified list until focus loss or a display-change notification.
+        let coverage = !self.prefs.overlay.is_empty() || !self.prefs.groups.is_empty()
+            || (self.live.is_some() && !self.live_ids.is_empty());
+        if coverage { self.displays_checked = false; }
+        let screens = self.page == Page::Settings
+            && (!self.oled.settings.screens.is_empty() || !self.display_names.is_empty());
+        !self.displays_checked && (coverage || screens) && !self.display_retry_required
+            && self.display_scan.is_none()
+    }
+
+    #[cfg(windows)]
+    fn refresh_display_view(&mut self, focused: bool, ctx: &egui::Context) {
+        if !self.input_demo && self.display_refresh_due(focused) {
+            self.request_displays(ctx, false);
         }
     }
 
@@ -4822,8 +4843,7 @@ pub(crate) fn run_window(
                         if let Some(state) = hook_slot.try_borrow().ok().and_then(|slot| slot.upgrade()) {
                             if state.route.owns_window(message.hwnd) {
                                 state.run(|app| {
-                                    app.display_view = None;
-                                    app.displays_checked = false;
+                                    app.invalidate_display_view();
                                     state.ctx.request_repaint_of(egui::ViewportId::ROOT);
                                 });
                             }
@@ -5098,6 +5118,7 @@ impl eframe::App for Desktop {
         if let Some(alerts) = self.preview_worker() {
             alerts.render(ctx, !view.hidden && !view.minimized);
         }
+        #[cfg(windows)]
         self.refresh_display_view(view.focused && !view.hidden && !view.minimized && !view.closing, ctx);
         #[cfg(windows)]
         self.poll_displays();
@@ -7051,6 +7072,52 @@ mod profile_tests {
         assert!(!ui.draw(&mut app,vec![]).is_empty());
         assert!(!paths.profile.exists());
         drop(release_tx);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn oled_navigation_keeps_verified_rows_until_focus_or_topology_changes() {
+        let tmp=tempfile::tempdir().unwrap();
+        let paths=Paths::new("unused".into(),tmp.path().to_owned(),true);
+        let ctx=egui::Context::default();
+        let mut app=Desktop::new(&ctx,paths,PathBuf::new(),true,false);
+        app.input_demo=false;
+        app.page=Page::Settings;
+        app.display_view=Some(Page::Settings);
+        app.install_displays(vec![("Desk  SDR".into(),"desk".into())]);
+        for page in [Page::Live,Page::Devices,Page::Tune,Page::Settings] {
+            app.page=page;
+            app.refresh_display_view(true,&ctx);
+            assert!(app.displays_checked,"navigation invalidated a checked screen");
+            assert_eq!(app.display_choices[0].1,"desk");
+            assert!(app.display_scan.is_none());
+        }
+        app.refresh_display_view(false,&ctx);
+        assert!(!app.displays_checked);
+        assert!(app.display_refresh_due(true));
+        assert!(!app.display_refresh_due(true));
+        app.install_displays(vec![("Desk  SDR".into(),"desk".into())]);
+        assert!(app.displays_checked);
+
+        // A WM_DISPLAYCHANGE must discard an old reply, even if already queued.
+        app.queue_scan(&ctx,false,Duration::from_secs(2),|_,_,_,_|{
+            Ok((vec![("Desk  SDR".into(),"desk".into())],None))
+        });
+        app.invalidate_display_view();
+        app.poll_displays();
+        assert!(app.display_scan.is_none() && !app.displays_checked);
+        assert!(app.display_refresh_due(true));
+        app.install_displays(vec![("Office  SDR".into(),"office".into())]);
+        assert!(!app.display_choices.iter().any(|(_,id)| id=="desk"));
+        app.invalidate_display_view();
+        app.display_retry_required=true;
+        assert!(!app.display_refresh_due(true));
+        app.display_retry_required=false;
+        app.invalidate_display_view();
+        app.display_names.clear();
+        app.oled.settings.screens.push(crate::oled::Screen::new("desk".into()));
+        assert!(app.display_refresh_due(true),"a saved OLED-only profile needs an initial check");
+        app.input_demo=true;
     }
 
     #[cfg(windows)]

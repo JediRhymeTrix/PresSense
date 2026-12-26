@@ -137,6 +137,9 @@ impl Desktop {
             || self.profile.0 != scan.profile
             || self.input_task.is_some()
         {
+            if !self.closing && !self.displays_checked {
+                self.display_view = None;
+            }
             self.display_scan = None;
             return;
         }
