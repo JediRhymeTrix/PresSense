@@ -7076,6 +7076,61 @@ mod profile_tests {
 
     #[cfg(windows)]
     #[test]
+    fn oled_failed_scan_is_not_a_disconnected_screen() {
+        let temp=tempfile::tempdir().unwrap();
+        let paths=Paths::new("unused".into(),temp.path().to_owned(),true);
+        let mut ui=Workspace{ctx:Default::default(),size:egui::vec2(900.,2400.),time:0.};
+        let mut app=Desktop::new(&ui.ctx,paths.clone(),PathBuf::new(),true,false);
+        app.page=Page::Settings;
+        let a=("Studio  SDR".to_owned(),"A".to_owned());
+        let b=("Office  SDR".to_owned(),"B".to_owned());
+        app.oled.settings.screens=vec![crate::oled::Screen::new(a.1.clone()),crate::oled::Screen::new(b.1.clone())];
+        app.oled.settings.screens[1].seconds=17;
+        let saved=app.oled.settings.clone();
+        let file=paths.root.join("oled.json");
+        let original=serde_json::to_vec(&saved).unwrap();
+        std::fs::write(&file,&original).unwrap();
+
+        for (result,count,offline) in [
+            (Ok(vec![a.clone(),b.clone()]),2,false),
+            (Err("Display discovery denied.".to_owned()),0,false),
+            (Ok(vec![a.clone(),b]),2,false),
+            (Ok(vec![a]),1,true),
+        ] {
+            let checked=result.is_ok();
+            app.invalidate_display_view();
+            app.queue_scan(&ui.ctx,true,Duration::from_secs(3),move |_,_,_,_| {
+                result.map(|screens|(screens,None))
+            });
+            let deadline=Instant::now()+Duration::from_secs(4);
+            while app.display_scan.is_some() && Instant::now()<deadline {
+                app.poll_displays();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(app.display_scan.is_none());
+            assert_eq!(app.displays_checked,checked);
+            assert_eq!(app.display_retry_required,!checked);
+            let labels=ui.draw(&mut app,vec![]);
+            let has=|fragment:&str|labels.iter().any(|(text,_)|text.contains(fragment));
+            assert!(has("Studio") && has("Office"));
+            assert_eq!(has("Screen list out of date"),!checked);
+            assert_eq!(has("Disconnected or inactive"),offline);
+            for control in ["Dim","Blackout","Also lower monitor brightness to minimum (DDC/CI)"] {
+                assert_eq!(labels.iter().filter(|(text,_)|text==control).count(),count,"{control}");
+            }
+            if !checked {
+                assert!(!app.all_displays_selected());
+                assert!(app.select_all_displays().is_err());
+            }
+            assert_eq!(app.oled.settings,saved);
+            assert_eq!(std::fs::read(&file).unwrap(),original);
+        }
+        assert_eq!(app.display_choices.len(),1);
+        assert_eq!(app.display_choices[0].1,"A");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn oled_navigation_keeps_verified_rows_until_focus_or_topology_changes() {
         let tmp=tempfile::tempdir().unwrap();
         let paths=Paths::new("unused".into(),tmp.path().to_owned(),true);
