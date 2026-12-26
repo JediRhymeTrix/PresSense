@@ -3,6 +3,7 @@
 #define NOMINMAX
 #endif
 #include "windows_outputs.hpp"
+#undef near
 #endif
 #include "saver_status.hpp"
 #include "display_groups.hpp"
