@@ -201,6 +201,7 @@ fn usage(scope: &[String]) -> Result<(), Fault> {
             Release => " --lease ID",
             ConfigDiff | ConfigPlan | ConfigApply => " --absence-ms 1000..3600000",
             AlertPlan | AlertApply => " --lead-seconds 1..3600",
+            OledEdit => " --change JSON (screen, remove_screen, rule, update_rule, remove_rule or shortcut; see oled options and oled.md)",
             InputPlan | Scan | Switch | Cycle => " --slot 1..6",
             ConfigRollback => " --revision NUMBER",
             Decision => " --request ID",
@@ -249,6 +250,9 @@ fn parse(args: &[String]) -> Result<Request, Fault> {
             req.edit = Some(Edit::LeadSeconds(
                 value.parse().map_err(|_| Fault::Invalid)?,
             ))
+        }
+        [key,value] if key=="--change" && value.len()<=2048=>{
+            req.edit=Some(Edit::Oled(serde_json::from_str(value).map_err(|_|Fault::Invalid)?))
         }
         [key, value] if key == "--slot" => {
             req.edit = Some(Edit::Slot(value.parse().map_err(|_| Fault::Invalid)?))

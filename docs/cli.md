@@ -16,7 +16,7 @@ Doctor reports the desktop and helper files separately from `firmware_setup`. A 
 
 ## Windows monitor controls
 
-Open the matching desktop normally as a regular user in the same unlocked local console session. Use one desktop per extracted folder. Demo, replay and custom helper sessions do not provide control. Start monitoring in Overview. A status query never starts it.
+Open the matching desktop normally as a regular user in the same unlocked local console session. Use one desktop per extracted folder. Demo, replay and custom helper sessions do not provide control. Start monitoring in Overview. A status query never starts it. A single detected port is a temporary suggestion. Reviewing an OLED change does not save the port. If the detected port changes during review, request the action again.
 
 ```powershell
 .\pressensectl.exe monitor status --json
@@ -29,7 +29,7 @@ Pause retains the port. Resume can allow configured actions again. Both commands
 
 ### Local trust boundary
 
-The Windows endpoint accepts only local pipe connections under the same regular Windows account, session and package directory. Both sides check the peer executable path. A request must match the desktop version and build. The owner checks the active console before dispatch. A timed request expires if the client fails to acknowledge it. Use a trusted installation folder where other users cannot replace the executables. This protects against accidental cross-installation use. A process already controlling your account or replacing your software is outside this protection.
+The Windows endpoint accepts only local pipe connections under the same regular Windows account, session and package directory. Both sides check the Windows-resolved package folder and exact sibling filenames. Capitalization differences in a normal Windows folder are fine. Keep both executables together. Renamed files, links to individual executables and paths Windows cannot resolve are refused. A request must match the desktop version and build. The owner checks the active console before dispatch. A timed request expires if the client fails to acknowledge it. Use a trusted installation folder where other users cannot replace the executables. This protects against accidental cross-installation use. A process already controlling your account or replacing your software is outside this protection.
 
 Replay and validation check the packaged helper digest. These checks run off the window thread. The console checks firmware files directly. If the client leaves or time runs out, PresSense cancels the read and discards late results.
 
@@ -70,7 +70,8 @@ The console reads the installed build's registry. Check the supported, class and
 | Monitoring, radar trace, displays, inputs, alerts and camera tests | Paired desktop with controls described below | Use desktop |
 | Guided capture, comparison, verification, Apply and group selection | Desktop handoff | Use desktop where supported |
 | Board identification, installation and recovery | Setup handoff with separate consent | Use Devices where supported |
-| MCP | Read-only or optional timing proposals | Read-only |
+| [OLED protection](oled.md) | `oled status`, `oled options`, reviewed `oled edit --change JSON`, `oled setup`, `oled enable`, `oled disable` | Unavailable |
+| MCP | Read-only or optional timing, display-list and OLED proposals | Read-only |
 
 ### Guided actions and plans
 
@@ -126,6 +127,6 @@ Configure a trusted local MCP client to launch the absolute path to the console 
 ["mcp","serve","--stdio","--policy","read-only"]
 ```
 
-Read-only is the default. On Windows you may explicitly launch with `--policy request-review` instead. That adds only `pressense_config_apply` with one integer absence_ms and `pressense_alert_apply` with one integer lead_seconds. These create proposals. You must separately approve each one in the paired desktop. No MCP argument changes policy, grants consent or initiates a device command. The server uses [MCP stdio](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) with protocol 2025-06-18. Each UTF-8 JSON line including its newline must fit in 65,536 bytes. An oversized request ends the session. There is no network listener.
+Read-only is the default. On Windows you may explicitly launch with `--policy request-review` instead. That adds `pressense_config_apply` with one integer absence_ms, `pressense_alert_apply` with one integer lead_seconds plus the [OLED configuration tools](oled.md) (`pressense_oled_edit` takes one change object and `pressense_display_list`, `pressense_oled_setup`, `pressense_oled_enable`, `pressense_oled_disable` take empty objects). These create proposals. You must separately approve each one in the paired desktop. No MCP argument changes policy, grants consent or initiates a device command. The server uses [MCP stdio](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) with protocol 2025-06-18. Each UTF-8 JSON line including its newline must fit in 65,536 bytes. An oversized request ends the session. There is no network listener.
 
-Ask the client to call `pressense_capabilities` with an empty object. Entries marked mcp are available in read-only mode. Additional request tools are marked mcp_request_review. Use the input schema returned by tools/list. For example, call `pressense_config_plan` with `{"absence_ms":45000}` on Windows. For example, on Windows ask for `pressense_monitor_status`. Review what you share with your client. Saved timings, alert rules and feature selections may be sensitive. Tools do not return occupancy, camera images, raw frames, file paths, serial numbers or lease IDs. MCP cannot pause, resume, acquire a request, launch a helper, apply a profile or operate a device.
+Ask the client to call `pressense_capabilities` with an empty object. Entries marked mcp are available in read-only mode. Additional request tools are marked mcp_request_review. Use the input schema returned by tools/list. For example, call `pressense_config_plan` with `{"absence_ms":45000}` on Windows. For example, on Windows ask for `pressense_monitor_status`. Review what you share with your client. Saved timings, alert rules and feature selections may be sensitive. Tools do not return occupancy, camera images, raw frames, file paths, serial numbers or lease IDs. MCP cannot independently pause, resume, acquire a request, launch a helper, apply a profile or operate a device. Approved OLED settings can change brightness when protection runs.

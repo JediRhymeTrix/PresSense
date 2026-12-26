@@ -12,7 +12,15 @@ int main() {
         return 1;
     }
     const bool elevated = state.TokenIsElevated != 0;
-    if (identity(GetCurrentProcess()).empty() != elevated || endpoint().empty() != elevated) {
+    constexpr auto self = L"pressense_control_identity_tests.exe";
+    const auto folder = local_directory(self);
+    if (folder.empty() || package_directory(folder + self, self) != folder ||
+        !local_directory(L"pressensectl.exe").empty() ||
+        !package_directory(folder + L"missing-test-image", L"missing-test-image").empty()) {
+        std::cerr << "Package image or directory validation failed.\n";
+        return 1;
+    }
+    if (identity(GetCurrentProcess()).empty() != elevated || endpoint(self).empty() != elevated) {
         std::cerr << "Control identity or endpoint disagrees with Windows token elevation.\n";
         return 1;
     }

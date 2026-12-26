@@ -1,0 +1,73 @@
+# Darken an idle screen on Windows
+
+Keep a second screen dark while you work on the first. OLED protection is off by default and works without radar. Use the normal desktop on Windows, outside the replay demo. macOS and Linux do not offer this control.
+
+1. Open **Settings → OLED protection → Find screens**. Choose **Add** beside a screen. Start with one extended screen and **Blackout**. If the list changes, choose **Refresh screens**.
+2. Set the delay (1 second to 24 hours, default 30 seconds). Select at least one way to keep this screen active. Any selected condition restarts its timer.
+3. Turn on **Protect idle screens**. Move the pointer to the other screen and leave it there. Once the screen is dark, mouse or keyboard activity restores protected screens. Move the mouse before clicking. The cover lets clicks through, so a click may act on an app underneath. Hardware brightness can take longer to respond.
+4. Use **OLED protection** in the tray to turn it off or back on. In Settings you can assign **Toggle OLED protection** to an unused shortcut. Your screen selections stay saved.
+
+| Keep active when | What counts |
+| --- | --- |
+| Pointer is here | The pointer is inside the screen, even when stationary. |
+| Focused window overlaps | The foreground window occupies any part of the screen. A window spanning two screens can keep both active. |
+| Using any screen | Keyboard or pointer activity anywhere in this Windows session. |
+
+## Choose how to darken each display
+
+**Blackout** places a black layer over the display. It does not turn off the monitor or lock the computer. Optionally lower physical brightness to minimum too. **Dim** requests a percentage of the monitor’s brightness range over DDC/CI. It never intentionally raises a lower setting. If the monitor cannot accept the change, PresSense attempts software shading and reports fallback or unavailability. Software shading leaves the actual brightness setting alone.
+
+On an **Advanced color (blackout only)** screen, select **Blackout** without lowering brightness. PresSense uses an opaque black window over the ordinary Windows desktop. This requires at least two identified, active screens in extended mode. A single Advanced color screen, mirrored or missing displays and unknown or ambiguous targets are unavailable. **Dim**, software shading fallback and all brightness operations require verified SDR.
+
+When PresSense detects a display or color mode change, it clears the affected cover and checks the new layout. An existing brightness rule waits for SDR instead of switching to Blackout automatically. A pending brightness restore also waits for the original screen to be verified in SDR. Choose **Refresh screens** to update the labels. If only one Advanced color screen remains, its saved row shows **needs extended layout**. PresSense keeps your choices and hides unsupported controls until the screen qualifies again.
+
+Run `pressense monitor-timings` to check the Windows classification without changing it. Advanced color alone cannot identify a particular HDR format. Exclusive fullscreen, protected video and secure desktops are outside this coverage. A dark layer offers no privacy guarantee. Windows power, security and monitor maintenance policies still apply. Pausing presence monitoring suspends protection. Stopping radar alone leaves this independent feature available.
+
+PresSense records the original brightness before a change. It restores only a matching target on the original route and leaves a different manual value alone. If a restore is pending, check that the same display is connected and accepts brightness changes over DDC/CI. Keep PresSense open and monitoring unpaused. Pending restores retry even if you removed the rule or turned protection off. Other PresSense profiles in the session cannot start a second OLED worker. An active software shade, OLED protection on a darkened screen and monitor input commands take turns. Wait for restoration or clear the shade before switching inputs. Check the monitor’s own brightness control if a restore remains pending.
+
+## Make an exception
+
+Expand **App rules**. While protection runs, switch briefly to another app and back, then choose **Add recent app**. Or select **Choose running app**. Rules match the executable name, so two programs with the same name share a rule. No titles or document names are used.
+
+- Choose **Pause for** and **In front** to watch a film in the foreground without dimming. Switch away and the idle timer can start again.
+- Choose **Running** to keep that exception while the app is minimized. Close background processes too if the rule still applies.
+- **Only for** limits protection to times when at least one such rule matches. A matching pause rule takes priority. Settings tells you whether an app in front or a running app paused protection, or no app matches **Only for**.
+
+Screen IDs and selected app names stay in the local profile’s `oled.json`. A temporary brightness record uses `oled-recovery.json`. Turning protection off stops background app sampling. Opening the app picker requests a current list.
+
+## Configure from PowerShell or MCP
+
+Open the normal Windows desktop. In PowerShell 7.3 or later, use the console in the same folder. Each request needs a separate **Allow once** in PresSense within 30 seconds. **Pending** means the request is waiting. Check with `pressensectl review status --request ID`. A saved preference does not prove the physical effect.
+
+1. Run `.\pressensectl.exe display list` and approve the refresh. You can also use **Find screens** in Settings.
+2. Run `.\pressensectl.exe oled options --json`. Screen positions follow the last display list. Saved screens missing from that list have no list position. Rules follow the order in Settings. The targets are temporary IDs for this desktop session. No process inventory, window titles, screen paths, app names or actual key combinations are returned. Refresh the list after a connection or color change.
+3. Review a screen in Settings before choosing the corresponding target. In `oled options`, `software_blackout_only` identifies a listed Advanced color target. Use `blackout: true` with `brightness: null` there. The list is a snapshot. PresSense checks the route again before acting. This example proposes a 60-second software blackout for the first listed SDR display. It leaves the master switch alone.
+
+```powershell
+$ctl = '.\pressensectl.exe'
+$options = (& $ctl oled options --json | ConvertFrom-Json).result
+$screen = $options.screens | Where-Object listed_sdr | Select-Object -First 1
+if (!$screen) { throw 'List displays and check for an extended SDR screen.' }
+$change = @{ op='screen'; target=$screen.target; enabled=$true; seconds=60;
+             pointer=$true; focus=$false; input=$false; blackout=$true }
+& $ctl oled edit --change ($change | ConvertTo-Json -Compress) --json
+```
+
+Each edit changes one item. Run `oled options` again after approval. A screen edit replaces the entire selected row. To keep other values, start from that row’s settings.
+
+| Operation | Fields inside the change object |
+| --- | --- |
+| `screen` | `target`, `enabled`, `seconds` (1–86400), `pointer`, `focus`, `input`, `blackout`. Choose at least one activity flag. Omit `brightness` or set it to null for software blackout. A value of 0 with blackout requests minimum physical brightness. For dimming use `blackout: false` and `brightness` from 1 to 99. |
+| `remove_screen` | Screen `target`. Removing or deselecting the last active row also turns protection off. |
+| `rule` | `exe` (simple executable name such as `player.exe`), `foreground` and `pause`. Adds or replaces that rule. At 32 rules, all edits by name are refused. Use the opaque target with `update_rule` or remove a rule first. Use Settings for names outside the console’s limited character set. |
+| `update_rule` | Rule `target`, `foreground` and `pause`. Set `foreground` to false for **Running** and `pause` to false for **Only for**. |
+| `remove_rule` | Rule `target`. |
+| `shortcut` | `chord` such as `Ctrl+Alt+K`, or an empty string to clear. Reserved or conflicting shortcuts are refused. |
+
+The read-only MCP tools are `pressense_oled_status` and `pressense_oled_options`. With explicit `request-review` policy, use `pressense_display_list` to propose a refresh or `pressense_oled_edit` to propose an edit. For example, send `{"change":{"op":"rule","exe":"player.exe","foreground":true,"pause":true}}` to request a foreground exception. The name you supply is visible in your command history or MCP client. Use Settings to keep it out of those channels.
+
+## Turn protection on or off
+
+Run `pressensectl oled status` beside the running desktop. It returns counts without app or display names. Use `pressensectl oled setup` to request the settings panel, then choose screens and rules there. Use `pressensectl oled enable` or `pressensectl oled disable` to request a change. Each requires desktop approval. See [local control and MCP](cli.md) for policy and review states.
+
+The idle controls were inspired by Diego Demétrio’s [OLED Sleeper v2.3.0](https://github.com/Quorthon13/OLED-Sleeper/tree/c8ae4e3b3364acd92c4eb430778a5ee1d203469c). PresSense implements them independently in its Windows desktop. No companion download or background service is required.

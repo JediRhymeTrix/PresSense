@@ -47,8 +47,10 @@ pub(super) struct Review {
 
 #[derive(PartialEq)]
 struct Snapshot {
+    oled: crate::oled::Settings,
     profile: Option<String>,
     prefs: Preferences,
+    radar_port: String,
     epoch: u64,
     monitoring: MonitoringMenu,
     cameras: Vec<(String, String)>,
@@ -88,8 +90,10 @@ impl Desktop {
             return Err(Fault::Conflict);
         }
         Ok(Snapshot {
+            oled: self.oled.settings.clone(),
             profile: self.profile_source.clone(),
             prefs: self.saved_prefs.clone(),
+            radar_port: self.radar_port().to_owned(),
             epoch: self.input_epoch,
             monitoring: self.monitoring_menu(),
             cameras: self.cameras.clone(),
@@ -112,6 +116,14 @@ impl Desktop {
         }
         let snapshot = self.snapshot_for_review()?;
         let text = match (&request.command, &request.edit) {
+            (OledEdit,Some(Edit::Oled(change)))=>self.oled_proposal(change)?.text,
+            (OledSetup,None)=>"Open OLED protection in Settings? Choose your screens, timing and app rules there.".into(),
+            (OledOn,None) if !self.oled.settings.enabled && self.oled.settings.screens.iter().any(|s|s.enabled)=>{
+                let screens=self.oled.settings.screens.iter().filter(|s|s.enabled).count();
+                let hardware=self.oled.settings.screens.iter().any(|s|s.enabled && s.brightness.is_some());
+                format!("Enable OLED protection on {screens} selected screen(s)? Idle screens can go black. {}",if hardware{"This includes hardware brightness changes via DDC/CI."}else{""})
+            }
+            (OledOff,None) if self.oled.settings.enabled=>"Turn off OLED protection and restore the affected screens?".into(),
             (ConfigRollback,Some(Edit::Revision(number)))=>{
                 if self.live.is_some() || self.rollback_revision()!=Some(*number){return Err(Fault::Conflict)}
                 let undo=self.undo.as_ref().ok_or(Fault::Unavailable)?;
@@ -186,11 +198,11 @@ impl Desktop {
             (Start, None)
                 if self.live.is_none()
                     && self.can_start_from_menu()
-                    && self.prefs.port != "auto" =>
+                    && self.radar_port() != "auto" =>
             {
                 format!(
                     "Start monitoring on {}? Saved camera, lock and display actions may run.",
-                    self.prefs.port
+                    self.radar_port()
                 )
             }
             (Stop, None) if self.live.is_some() => {
@@ -448,6 +460,20 @@ impl Desktop {
         }
         proof.check_scope(self)?;
         match (r.request.command, &r.request.edit) {
+            (OledEdit,Some(Edit::Oled(change)))=> {
+                self.commit_oled(change,&r.text,ctx)?;
+                return Ok("saved")
+            }
+            (OledSetup,None)=>{
+                self.navigate(super::Page::Settings);
+                self.oled.focus=true;
+                return Ok("handed_off")
+            }
+            (OledOn|OledOff,None)=>{
+                self.oled.set_enabled(&self.paths,ctx,r.request.command==OledOn).map_err(|_|Fault::Conflict)?;
+                self.refresh_tray();
+                return Ok("saved")
+            }
             (ConfigApply, Some(Edit::AbsenceMs(_))) if self.live.is_none() => {
                 let before = self.profile.0.clone();
                 let revision = self
@@ -596,6 +622,212 @@ mod tests {
         request.edit = Some(Edit::AbsenceMs(ms));
         request
     }
+    #[test]
+    fn one_port_suggestion_does_not_dirty_or_persist_during_oled_review() {
+        let dir=tempfile::tempdir().unwrap();
+        let ctx=egui::Context::default();
+        let agent=std::env::var_os("PRESSENSE_TEST_AGENT");
+        let paths=native::Paths::new(agent.clone().unwrap_or_default().into(),dir.path().to_owned(),true);
+        let mut app=Desktop::new_inner(&ctx,paths.clone(),"unused".into(),false,false,false);
+        app.ports=vec!["COM42".into()];
+        assert_eq!(app.radar_port(),"COM42");
+        assert!(app.prefs.port.is_empty() && app.saved_prefs.port.is_empty());
+        assert!(!app.settings_changed() && app.autosave.due.is_none());
+        let mut request=Request::new(Command::OledEdit);
+        request.edit=Some(Edit::Oled(crate::control::OledChange::Rule{
+            exe:"player.exe".into(),foreground:true,pause:true,
+        }));
+        app.prefs.port="COM42".into();
+        assert_eq!(app.propose(request.clone(),&ctx),Err(Fault::Conflict));
+        app.prefs.port.clear();
+        app.prefs.tray=!app.prefs.tray;
+        assert_eq!(app.propose(request.clone(),&ctx),Err(Fault::Conflict));
+        app.prefs.tray=app.saved_prefs.tray;
+        assert_eq!(app.propose(request.clone(),&ctx).unwrap()["state"],"pending");
+        let mut denied=app.review.take().unwrap();
+        denied.state="declined";
+        assert!(app.commit_review(&denied,&ctx).is_err());
+        assert!(!paths.root.join("oled.json").exists() && !paths.prefs.exists() && !paths.profile.exists());
+        assert_eq!(app.propose(request.clone(),&ctx).unwrap()["state"],"pending");
+        let stale=app.review.take().unwrap();
+        app.ports.push("COM43".into());
+        assert!(app.radar_port().is_empty());
+        assert!(app.commit_review(&stale,&ctx).is_err());
+        app.ports.pop();
+        if agent.is_none() { return; } // Commit requires the paired helper digest.
+        app.propose(request,&ctx).unwrap();
+        let approved=app.review.take().unwrap();
+        assert_eq!(app.commit_review(&approved,&ctx),Ok("saved"));
+        assert_eq!(app.oled.settings.apps.len(),1);
+        assert!(paths.root.join("oled.json").exists());
+        assert!(!paths.prefs.exists() && !paths.profile.exists());
+        app.prefs.port="COM42".into();
+        app.save_preferences().unwrap();
+        app.ports=vec!["COM43".into()];
+        assert_eq!(app.radar_port(),"COM42");
+        assert_eq!(super::super::local_preferences(&paths.prefs).unwrap().port,"COM42");
+    }
+
+    #[test]
+    fn oled_capacity_hides_names_and_preserves_targeted_review() {
+        use crate::control::OledChange;
+        let Some(agent)=std::env::var_os("PRESSENSE_TEST_AGENT") else{return};
+        let dir=tempfile::tempdir().unwrap();
+        let ctx=egui::Context::default();
+        let paths=native::Paths::new(agent.into(),dir.path().to_owned(),true);
+        let mut app=Desktop::new_inner(&ctx,paths.clone(),"unused".into(),true,false,true);
+        app.input_demo=false;
+        let path=paths.root.join("oled.json");
+        let mut settings=crate::oled::Settings::default();
+        settings.apps=(0..32).map(|i|crate::oled::Rule{
+            exe:format!("private{i}.exe"),foreground:true,pause:true
+        }).collect();
+        app.oled.update(&paths,&ctx,settings.clone()).unwrap();
+        let before=std::fs::read(&path).unwrap();
+        let request=|op|{
+            let mut r=Request::new(Command::OledEdit);
+            r.edit=Some(Edit::Oled(op));r
+        };
+        let by_name=|name:&str|request(OledChange::Rule{exe:name.into(),foreground:false,pause:false});
+        for name in ["private0.exe","unknown0.exe"] {
+            assert_eq!(app.propose(by_name(name),&ctx),Err(Fault::Conflict));
+            assert!(app.review.is_none());
+        }
+        let options=app.oled_options().unwrap();
+        assert!(!options.to_string().contains("private"));
+        let target=options["rules"][7]["target"].as_str().unwrap().to_owned();
+        let change=request(OledChange::UpdateRule{target,foreground:false,pause:false});
+        let reply=app.propose(change.clone(),&ctx).unwrap();
+        assert!(!reply.to_string().contains("private"));
+        let mut denied=app.review.take().unwrap();
+        denied.state="declined";
+        assert!(app.commit_review(&denied,&ctx).is_err());
+        assert_eq!(before,std::fs::read(&path).unwrap());
+        app.propose(change,&ctx).unwrap();
+        let approved=app.review.take().unwrap();
+        assert!(approved.text.contains("private7.exe"));
+        assert_eq!(app.commit_review(&approved,&ctx),Ok("saved"));
+        settings.apps[7].foreground=false;
+        settings.apps[7].pause=false;
+        assert_eq!(app.oled.settings,settings);
+        assert_eq!(serde_json::from_slice::<crate::oled::Settings>(&std::fs::read(&path).unwrap()).unwrap(),settings);
+        settings.apps.pop();
+        app.oled.update(&paths,&ctx,settings).unwrap();
+        let prior=std::fs::read(&path).unwrap();
+        for name in ["private0.exe","unknown0.exe"] {
+            let reply=app.propose(by_name(name),&ctx).unwrap();
+            assert_eq!(reply["state"],"pending");
+            assert!(!reply.to_string().contains(name));
+            app.review=None;
+            assert_eq!(prior,std::fs::read(&path).unwrap());
+        }
+    }
+
+    #[test]
+    fn oled_changes_are_opaque_reviewed_and_revalidated() {
+        use crate::control::OledChange;
+        let Some(agent)=std::env::var_os("PRESSENSE_TEST_AGENT") else{return};
+        let dir=tempfile::tempdir().unwrap();
+        let ctx=egui::Context::default();
+        let paths=native::Paths::new(agent.into(),dir.path().to_owned(),true);
+        let mut app=Desktop::new_inner(&ctx,paths.clone(),"unused".into(),true,false,true);
+        app.input_demo=false;
+        let path=paths.root.join("oled.json");
+        let listed=vec![("Private screen  SDR".into(),"Private-id".into()),("Second  advanced color or unknown".into(),"B".into()),
+            ("Third  Advanced color (blackout only)".into(),"C".into())];
+        app.install_displays(listed.clone());
+        let choices=app.oled_options().unwrap();
+        assert!(!choices.to_string().contains("Private"));
+        assert_eq!(choices["screens"][1]["listed_sdr"],false);
+        let req=|payload:serde_json::Value|{
+            let mut r=Request::new(Command::OledEdit);
+            r.edit=Some(Edit::Oled(serde_json::from_value::<OledChange>(payload).unwrap()));
+            r
+        };
+        let screen=|i:usize,seconds:u32|req(json!({"op":"screen","target":choices["screens"][i]["target"],"enabled":true,"seconds":seconds,
+                "pointer":true,"focus":true,"input":false,"blackout":false,"brightness":15}));
+        assert_eq!(app.propose(screen(1,5),&ctx),Err(Fault::Unavailable));
+        assert_eq!(choices["screens"][2]["software_blackout_only"],true);
+        assert_eq!(app.propose(screen(2,5),&ctx),Err(Fault::Unavailable));
+        let blackout=|i:usize,brightness:Option<u8>|req(json!({"op":"screen","target":choices["screens"][i]["target"],"enabled":true,"seconds":5,
+                "pointer":true,"focus":true,"input":false,"blackout":true,"brightness":brightness}));
+        assert_eq!(app.propose(blackout(1,None),&ctx),Err(Fault::Unavailable));
+        assert_eq!(app.propose(blackout(2,Some(0)),&ctx),Err(Fault::Unavailable));
+        assert_eq!(app.propose(blackout(2,None),&ctx).unwrap()["state"],"pending");
+        app.review=None;
+        assert!(!path.exists());
+        assert_eq!(app.propose(screen(0,0),&ctx),Err(Fault::Invalid));
+        app.propose(screen(0,5),&ctx).unwrap();
+        let stale=app.review.take().unwrap();
+        assert!(stale.text.contains("DDC/CI") && !path.exists());
+        app.install_displays(vec![]);
+        assert!(app.commit_review(&stale,&ctx).is_err());
+        assert!(!path.exists());
+        app.install_displays(listed);
+        let commit=|app:&mut Desktop,r:Request|{
+            assert_eq!(app.propose(r,&ctx).unwrap()["state"],"pending");
+            let decision=app.review.take().unwrap();
+            assert_eq!(app.commit_review(&decision,&ctx),Ok("saved"));
+        };
+        commit(&mut app,screen(0,7));
+        assert!(!app.oled.settings.enabled);
+        assert_eq!(app.oled.settings.screens[0].seconds,7);
+        commit(&mut app,req(json!({"op":"rule","exe":"Player.exe","foreground":true,"pause":true})));
+        let summary=app.oled_options().unwrap();
+        assert!(!summary.to_string().contains("player"));
+        let id=&summary["rules"][0]["target"];
+        commit(&mut app,req(json!({"op":"update_rule","target":id,"foreground":false,"pause":false})));
+        let disk:crate::oled::Settings=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(!disk.apps[0].foreground && !disk.apps[0].pause);
+        commit(&mut app,req(json!({"op":"remove_rule","target":id})));
+        commit(&mut app,req(json!({"op":"remove_screen","target":choices["screens"][0]["target"]})));
+        assert!(app.oled.settings.apps.is_empty() && app.oled.settings.screens.is_empty());
+        let key=req(json!({"op":"shortcut","chord":"Ctrl+Alt+K"}));
+        app.propose(key.clone(),&ctx).unwrap();
+        let pending=app.review.take().unwrap();
+        assert!(pending.text.contains("Ctrl+Alt+K"));
+        assert!(!paths.prefs.exists());
+        app.shortcut_draft.insert("pause".into(),"Ctrl+Alt+K".into());
+        assert_eq!(app.commit_review(&pending,&ctx),Err(Fault::Conflict));
+        assert!(matches!(app.oled_proposal(&OledChange::Shortcut{chord:"Ctrl+Alt+K".into()}),Err(Fault::Invalid)));
+        assert!(!paths.prefs.exists());
+        // Exercise the existing simulation save adapter, never register a real shortcut.
+        app.input_demo=true;
+        app.shortcut_draft.clear();
+        app.commit_oled(&OledChange::Shortcut{chord:"Ctrl+Alt+K".into()},&pending.text,&ctx).unwrap();
+        assert_eq!(super::super::local_preferences(&paths.prefs).unwrap().shortcuts["oled"],"Ctrl+Alt+K");
+        let clear=OledChange::Shortcut{chord:String::new()};
+        let text=app.oled_proposal(&clear).unwrap().text;
+        app.commit_oled(&clear,&text,&ctx).unwrap();
+        assert_eq!(super::super::local_preferences(&paths.prefs).unwrap().shortcuts["oled"],"");
+    }
+
+    #[test]
+    fn oled_review_is_explicit_and_bound_to_the_selected_screens(){
+        let Some(agent)=std::env::var_os("PRESSENSE_TEST_AGENT") else{return};
+        let dir=tempfile::tempdir().unwrap();
+        let ctx=egui::Context::default();
+        let paths=native::Paths::new(agent.into(),dir.path().to_owned(),true);
+        let mut app=Desktop::new_inner(&ctx,paths.clone(),"unused".into(),true,false,true);
+        app.input_demo=false;
+        let mut settings=crate::oled::Settings::default();
+        settings.screens.push(crate::oled::Screen::new("A".into()));
+        app.oled.update(&paths,&ctx,settings.clone()).unwrap();
+        let pending=app.propose(Request::new(Command::OledOn),&ctx).unwrap();
+        assert_eq!(pending["state"],"pending");
+        assert!(!app.oled.settings.enabled);
+        let stale=app.review.take().unwrap();
+        settings.screens[0].seconds=120;
+        app.oled.update(&paths,&ctx,settings).unwrap();
+        assert_eq!(app.commit_review(&stale,&ctx),Err(Fault::Conflict));
+        for (cmd,expected) in [(Command::OledOn,true),(Command::OledOff,false)]{
+            app.propose(Request::new(cmd),&ctx).unwrap();
+            let review=app.review.take().unwrap();
+            assert_eq!(app.commit_review(&review,&ctx),Ok("saved"));
+            assert_eq!(app.oled.settings.enabled,expected);
+        }
+    }
+
     #[test]
     fn preview_is_inert_and_changed_or_expired_requests_are_blocked() {
         let root = tempfile::tempdir().unwrap();

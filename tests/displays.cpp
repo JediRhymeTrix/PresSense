@@ -1,3 +1,10 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "windows_outputs.hpp"
+#undef near
+#endif
 #include "saver_status.hpp"
 #include "display_groups.hpp"
 #include "desktop_bridge.hpp"
@@ -2115,6 +2122,40 @@ void verified_learned_fleet(const std::filesystem::path& fixtures) {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    {
+        constexpr DWORD click_through = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW;
+        check(pressense::oled_raise_flags == (SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER));
+        for (unsigned alpha = 0; alpha <= 255; ++alpha) {
+            const auto opacity = static_cast<BYTE>(alpha);
+            check(pressense::oled_cover_style(true, opacity) == (alpha ? click_through : 0));
+            check(pressense::oled_cover_style(false, opacity) == (alpha == 255 ? click_through : 0));
+        }
+        std::vector<pressense::Output> pair{{L"A", L"", L"first", false, false, {}, {}, true, true},
+                                 {L"B", L"", L"second", true, false, {}, {}, true, true}};
+        const auto allowed = [&] { return advanced_blackout(pair.front(), pair); };
+        check(allowed());
+        check(!advanced_blackout(pair.back(), pair));
+        pair.back().known_sdr = false;
+        check(allowed());
+        pair.front().color_known = false;
+        check(!allowed());
+        pair.front().color_known = true;
+        pair.front().available = false;
+        check(!allowed());
+        pair.front().available = true;
+        pair.back().cloned = true;
+        check(!allowed());
+        pair.back().cloned = false;
+        pair.back().path = L"FIRST";
+        check(!allowed());
+        pair.back().path = L"second";
+        pair.back().source = L"A";
+        check(!allowed());
+        pair.pop_back();
+        check(!allowed());
+    }
+#endif
     check(argc == 2);
     verified_learned_fleet(argv[1]);
     independent_outputs(argv[1]);

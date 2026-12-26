@@ -16,6 +16,7 @@
 #include <lowlevelmonitorconfigurationapi.h>
 #include <physicalmonitorenumerationapi.h>
 #include "windows_request.hpp"
+#include "windows_outputs.hpp"
 
 #include <algorithm>
 #include <array>
@@ -77,116 +78,6 @@ struct ConsoleStop {
     }
     bool registered;
 };
-
-struct Output {
-    std::wstring source;
-    std::wstring label;
-    std::wstring path;
-    bool known_sdr;
-    bool cloned;
-    DISPLAYCONFIG_RATIONAL configured_rate;
-    DISPLAYCONFIG_2DREGION active_size;
-    bool color_known;
-};
-
-std::vector<Output> active_outputs() {
-    constexpr auto flags = QDC_ONLY_ACTIVE_PATHS;
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        UINT32 paths_count = 0;
-        UINT32 modes_count = 0;
-        if (GetDisplayConfigBufferSizes(flags, &paths_count, &modes_count) != ERROR_SUCCESS) break;
-        std::vector<DISPLAYCONFIG_PATH_INFO> paths(paths_count);
-        std::vector<DISPLAYCONFIG_MODE_INFO> modes(modes_count);
-        const auto result = QueryDisplayConfig(flags, &paths_count, paths.data(),
-                                               &modes_count, modes.data(), nullptr);
-        if (result == ERROR_INSUFFICIENT_BUFFER) continue;
-        if (result != ERROR_SUCCESS) break;
-        paths.resize(paths_count);
-        modes.resize(modes_count);
-
-        std::vector<Output> outputs;
-        for (const auto& path : paths) {
-            DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
-            source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source),
-                             path.sourceInfo.adapterId, path.sourceInfo.id};
-            DISPLAYCONFIG_TARGET_DEVICE_NAME target{};
-            target.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof(target),
-                             path.targetInfo.adapterId, path.targetInfo.id};
-            if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) {
-                throw std::runtime_error("could not identify every active display source");
-            }
-            DisplayConfigGetDeviceInfo(&target.header);
-            DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO color{};
-            color.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, sizeof(color),
-                            path.targetInfo.adapterId, path.targetInfo.id};
-            const bool color_known = DisplayConfigGetDeviceInfo(&color.header) == ERROR_SUCCESS;
-            const bool sdr = color_known && !color.advancedColorEnabled;
-            DISPLAYCONFIG_2DREGION size{};
-            const auto index = path.targetInfo.modeInfoIdx;
-            if (index < modes.size() && modes[index].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
-                size = modes[index].targetMode.targetVideoSignalInfo.activeSize;
-            }
-            const auto same_source = [&](const DISPLAYCONFIG_PATH_INFO& other) {
-                return path.sourceInfo.id == other.sourceInfo.id &&
-                       path.sourceInfo.adapterId.LowPart == other.sourceInfo.adapterId.LowPart &&
-                       path.sourceInfo.adapterId.HighPart == other.sourceInfo.adapterId.HighPart;
-            };
-            const bool cloned = std::count_if(paths.begin(), paths.end(), same_source) > 1;
-            outputs.push_back({source.viewGdiDeviceName, target.monitorFriendlyDeviceName,
-                               target.monitorDevicePath, sdr, cloned,
-                               path.targetInfo.targetAvailable ? path.targetInfo.refreshRate : DISPLAYCONFIG_RATIONAL{}, size, color_known});
-        }
-        return outputs;
-    }
-    throw std::runtime_error("could not query active display paths");
-}
-
-struct MonitorRect {
-    std::wstring source;
-    RECT rect{};
-    HMONITOR monitor = nullptr;
-};
-
-BOOL CALLBACK find_rect(HMONITOR monitor, HDC, LPRECT, LPARAM opaque) {
-    auto& target = *reinterpret_cast<MonitorRect*>(opaque);
-    MONITORINFOEXW info{};
-    info.cbSize = sizeof(info);
-    if (GetMonitorInfoW(monitor, reinterpret_cast<MONITORINFO*>(&info)) && target.source == info.szDevice) {
-        target.rect = info.rcMonitor;
-        target.monitor = monitor;
-        return FALSE;
-    }
-    return TRUE;
-}
-
-std::wstring parse_monitor_path(const char* argument) {
-    std::wstring path;
-    for (; *argument != '\0'; ++argument) {
-        if (static_cast<unsigned char>(*argument) > 127) {
-            throw std::runtime_error("copy the ASCII monitor path from pressense monitors");
-        }
-        path += static_cast<wchar_t>(*argument);
-    }
-    if (path.empty()) throw std::runtime_error("empty monitor path");
-    return path;
-}
-
-MonitorRect resolve_monitor(const std::wstring& path, bool require_sdr) {
-    const auto outputs = active_outputs();
-    const auto matches = [&](const Output& out) { return _wcsicmp(path.c_str(), out.path.c_str()) == 0; };
-    const auto match = std::find_if(outputs.begin(), outputs.end(), matches);
-    if (match == outputs.end() || match->cloned ||
-        std::count_if(outputs.begin(), outputs.end(), matches) != 1) {
-        throw std::runtime_error("select one matching, non-cloned monitor");
-    }
-    if (require_sdr && !match->known_sdr) throw std::runtime_error("overlay requires known SDR mode");
-    MonitorRect target{match->source};
-    EnumDisplayMonitors(nullptr, nullptr, find_rect, reinterpret_cast<LPARAM>(&target));
-    if (!target.monitor || target.rect.right <= target.rect.left || target.rect.bottom <= target.rect.top) {
-        throw std::runtime_error("monitor bounds unavailable");
-    }
-    return target;
-}
 
 LRESULT CALLBACK shade_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_NCHITTEST) return HTTRANSPARENT;
@@ -349,8 +240,18 @@ public:
         }
         if (percent == 0) {
             ShowWindow(window_.value, SW_HIDE);
+            ownership_.reset();
             shaded_ = false;
             return true;
+        }
+        // The screens of a single shade animation share one session claim.
+        static thread_local std::weak_ptr<void> group;
+        auto claim = group.lock();
+        if (!claim) {
+            auto h = try_output_owner();
+            if (!h) return false;
+            claim = std::shared_ptr<void>(h, CloseHandle);
+            group = claim;
         }
         if (!shaded_) {
             try {
@@ -367,6 +268,7 @@ public:
         if (!shaded_ && !SetWindowPos(window_.value, HWND_TOPMOST, bounds_.left, bounds_.top,
                                      bounds_.right - bounds_.left, bounds_.bottom - bounds_.top,
                                      SWP_NOACTIVATE | SWP_SHOWWINDOW)) return false;
+        ownership_ = std::move(claim);
         shaded_ = true;
         return true;
     }
@@ -437,6 +339,7 @@ private:
     std::wstring path_;
     Window window_{nullptr};
     RECT bounds_{};
+    std::shared_ptr<void> ownership_;
     bool shaded_ = false;
     int coverage_ = 1000;
     Animation pattern_ = Animation::instant;
@@ -726,9 +629,13 @@ DWORD timeout(const DisplayFleet& agent, const std::optional<Calibration>& calib
 } // namespace
 
 int monitors() {
-    for (const auto& output : active_outputs()) {
+    const auto outputs = active_outputs();
+    for (const auto& output : outputs) {
         std::wcout << output.label << L"  " << output.source
-                   << (output.known_sdr ? L"  SDR  " : L"  advanced color or unknown  ")
+                   << (output.known_sdr ? L"  SDR  " : advanced_blackout(output, outputs)
+                       ? L"  Advanced color (blackout only)  "
+                       : output.color_known && output.available && outputs.size() == 1
+                           ? L"  Advanced color (needs extended layout)  " : L"  advanced color or unknown  ")
                    << (output.cloned ? L"cloned  " : L"") << output.path << L'\n';
     }
     return 0;
@@ -748,6 +655,9 @@ int monitor_timings() {
 }
 
 int monitor_input(const char* monitor_path, const char* requested, bool cycle) {
+    auto claim = try_output_owner();
+    if (!claim) throw std::runtime_error("Display busy. Finish shading or OLED restoration before changing inputs.");
+    std::unique_ptr<void, decltype(&CloseHandle)> operation(claim, CloseHandle);
     const auto order = cycle ? input_order(requested) : InputOrder{};
     const auto input = requested && !cycle ? input_code(requested) : std::nullopt;
     if (requested && !cycle && !input) throw std::runtime_error("enter a two-digit hexadecimal input value");

@@ -107,6 +107,8 @@ impl Desktop {
             return Ok(summary);
         }
         Ok(match command {
+            OledStatus => self.oled.summary(),
+            OledOptions => return self.oled_options(),
             Status | Monitor | Radar | Pause | Resume => {
                 json!({"monitor":match self.monitoring_menu(){
             MonitoringMenu::Paused=>"paused",MonitoringMenu::Running=>"running",MonitoringMenu::Stopped=>"stopped"
@@ -176,6 +178,11 @@ fn paired_transport_fixture() {
     let ctx = egui::Context::default();
     let mut app = Desktop::new_inner(&ctx, paths, exe, true, false, true);
     app.input_demo = false;
+    if std::env::var_os("PRESSENSE_TEST_OLED_FULL").is_some() {
+        app.oled.settings.apps = (0..32).map(|i| crate::oled::Rule {
+            exe: format!("private{i}.exe"), foreground: true, pause: true,
+        }).collect();
+    }
     let log = root.path().join("sink");
     app.live = Some(super::native::Live::control_fixture(
         &app.prefs, "OS idle", &log,
@@ -189,6 +196,7 @@ fn paired_transport_fixture() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     app.live = None;
+    assert!(!root.path().join("oled.json").exists());
     assert_eq!(std::fs::read_to_string(log).unwrap(), "P\nR\n");
     assert!(!super::local_preferences(&app.paths.prefs).unwrap().paused);
 }

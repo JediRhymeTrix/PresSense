@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.0-alpha.16
+
+- Protect individual Windows screens with per-screen timers, optional brightness control, app rules, a tray toggle and reviewed CLI and MCP edits. Protection is off by default.
+- Software Blackout also works on identified Advanced Color screens in an extended Windows desktop with at least two active displays. Dimming and brightness controls require verified SDR. Move the pointer before clicking because clicks can pass through the cover.
+
 ## v0.2.0-alpha.15
 
 - Query PresSense from the packaged console or a local read-only MCP client. Review optional configuration proposals in the Windows desktop.
