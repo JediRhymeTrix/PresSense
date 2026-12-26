@@ -70,7 +70,8 @@ The console reads the installed build's registry. Check the supported, class and
 | Monitoring, radar trace, displays, inputs, alerts and camera tests | Paired desktop with controls described below | Use desktop |
 | Guided capture, comparison, verification, Apply and group selection | Desktop handoff | Use desktop where supported |
 | Board identification, installation and recovery | Setup handoff with separate consent | Use Devices where supported |
-| MCP | Read-only or optional timing proposals | Read-only |
+| [OLED protection](oled.md) | `oled status`, reviewed `oled setup`, `oled enable`, `oled disable` | Unavailable |
+| MCP | Read-only or optional timing and OLED proposals | Read-only |
 
 ### Guided actions and plans
 
@@ -126,6 +127,6 @@ Configure a trusted local MCP client to launch the absolute path to the console 
 ["mcp","serve","--stdio","--policy","read-only"]
 ```
 
-Read-only is the default. On Windows you may explicitly launch with `--policy request-review` instead. That adds only `pressense_config_apply` with one integer absence_ms and `pressense_alert_apply` with one integer lead_seconds. These create proposals. You must separately approve each one in the paired desktop. No MCP argument changes policy, grants consent or initiates a device command. The server uses [MCP stdio](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) with protocol 2025-06-18. Each UTF-8 JSON line including its newline must fit in 65,536 bytes. An oversized request ends the session. There is no network listener.
+Read-only is the default. On Windows you may explicitly launch with `--policy request-review` instead. That adds `pressense_config_apply` with one integer absence_ms, `pressense_alert_apply` with one integer lead_seconds and three empty-object requests for previously configured screen protection or its settings (`pressense_oled_setup`, `pressense_oled_enable`, `pressense_oled_disable`). These create proposals. You must separately approve each one in the paired desktop. No MCP argument changes policy, grants consent or initiates a device command. The server uses [MCP stdio](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) with protocol 2025-06-18. Each UTF-8 JSON line including its newline must fit in 65,536 bytes. An oversized request ends the session. There is no network listener.
 
 Ask the client to call `pressense_capabilities` with an empty object. Entries marked mcp are available in read-only mode. Additional request tools are marked mcp_request_review. Use the input schema returned by tools/list. For example, call `pressense_config_plan` with `{"absence_ms":45000}` on Windows. For example, on Windows ask for `pressense_monitor_status`. Review what you share with your client. Saved timings, alert rules and feature selections may be sensitive. Tools do not return occupancy, camera images, raw frames, file paths, serial numbers or lease IDs. MCP cannot pause, resume, acquire a request, launch a helper, apply a profile or operate a device.

@@ -17,6 +17,7 @@ No sensor is needed for the demo. For live setup, launch the desktop without the
 ## Find a feature
 
 - **Overview** shows live reports. A single detected port can be selected automatically. To check an existing bridge, keep the radar connected and follow [the validation guide](FIRMWARE-START-HERE.md). Use the separate installation instructions for a blank board or firmware recovery.
+- **Settings → OLED protection** lets Windows [darken one idle display](oled.md) without a radar. Use the normal desktop outside demo mode.
 - **Tune** offers [guided capture, comparison and independent verification](desktop-tuning.md). Choose a threshold draft or, on Windows, learned posture bands.
 - For optional warnings, open **Settings → Notifications** just below **Camera presence checks**. Select a topic under **Notify me about**, choose **Show as** and set **Warn me** for timed alerts. Use **Advanced** for exceptions. Leave **Match PresSense theme** on to follow your app colors. Try **Preview notification** for a five-second sample. Valid edits save automatically. See [notification timing](presence-actions.md#notifications).
 - In **Settings**, use **List displays** to check your selection. For multiple Windows screens, choose **Use all detected displays** and review **Display plan**. See [display groups](display-groups.md) for multiple screens and [display controls](display-controls.md) for sleep and screensavers. In **Effects**, choose **Preview effect** to see a transition.

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Protect individual Windows screens with per-screen timers, optional brightness control, app rules, a tray toggle and reviewed local control requests.
+
 ## v0.2.0-alpha.15
 
 - Query PresSense from the packaged console or a local read-only MCP client. Review optional configuration proposals in the Windows desktop.

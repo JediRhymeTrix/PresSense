@@ -24,7 +24,7 @@ Windows uses [`SC_MONITORPOWER`](https://learn.microsoft.com/en-us/windows/win32
 
 Select an [animation](animation-presets.md) to briefly shade eligible SDR outputs. A fixed or last stable distance target can set the effect intensity. The overlay clears before sleep, and cancels on return, pause, topology change, stale data or handoff. Its opacity and black point apply to the effect. Permanent display calibration remains independent.
 
-The current power requests cover the desktop session. DDC/CI is read-only on Windows via `pressense probe MONITOR_PATH`. A future per-monitor sleep backend needs documented control, an independently validated wake path and proof that another output stays lit. Keep OLED maintenance under the monitor’s built-in schedule. KVM and AW3926QW behavior are [bench checks](validation.md#display-sleep-bench-sequence).
+The current power requests cover the desktop session. The Windows command `pressense probe MONITOR_PATH` only reads DDC/CI. [OLED protection](oled.md) can optionally change brightness independently of presence actions. A future per-monitor sleep backend needs documented control, an independently validated wake path and proof that another output stays lit. Keep OLED maintenance under the monitor’s built-in schedule. KVM and AW3926QW behavior are [bench checks](validation.md#display-sleep-bench-sequence).
 
 ## Software dim or blank on Windows
 
