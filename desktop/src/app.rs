@@ -6979,19 +6979,26 @@ mod profile_tests {
         assert!(native::serial_ready().is_ok());
     }
 
+    // A blocked display read occupies the process-wide queue. Give each
+    // contention test its own real owner so parallel tests cannot fill it.
+    #[cfg(windows)]
+    fn in_isolated_owner(name: &str) -> bool {
+        if std::env::var("PRESSENSE_TEST_ISOLATED_QUEUE").as_deref() == Ok(name) {
+            return true;
+        }
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("PRESSENSE_TEST_ISOLATED_QUEUE", name)
+            .arg("--exact").arg(format!("app::profile_tests::{name}"))
+            .output().unwrap();
+        let log = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && log.contains("1 passed"), "{log} {}", String::from_utf8_lossy(&result.stderr));
+        false
+    }
+
     #[cfg(windows)]
     #[test]
     fn oled_wedged_child_does_not_block_start_autosave_or_quit_intent(){
-        // This test intentionally occupies the process-wide owner queue.
-        if std::env::var_os("PRESSENSE_TEST_ISOLATED_QUEUE").is_none() {
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .env("PRESSENSE_TEST_ISOLATED_QUEUE", "1")
-                .args(["--exact", "app::profile_tests::oled_wedged_child_does_not_block_start_autosave_or_quit_intent"])
-                .output().unwrap();
-            let log = String::from_utf8_lossy(&result.stdout);
-            assert!(result.status.success() && log.contains("1 passed"), "{log}");
-            return;
-        }
+        if !in_isolated_owner("oled_wedged_child_does_not_block_start_autosave_or_quit_intent") { return; }
         use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
         let tmp=tempfile::tempdir().unwrap();
         let paths=Paths::new("unused".into(),tmp.path().to_owned(),true);
@@ -7178,6 +7185,7 @@ mod profile_tests {
     #[cfg(windows)]
     #[test]
     fn oled_slow_display_read_never_blocks_frames_or_retries_in_background() {
+        if !in_isolated_owner("oled_slow_display_read_never_blocks_frames_or_retries_in_background") { return; }
         let tmp=tempfile::tempdir().unwrap();
         let paths=Paths::new("unused".into(),tmp.path().to_owned(),true);
         let mut ui=Workspace{ctx:Default::default(),size:egui::vec2(780.,1100.),time:0.};
@@ -7217,7 +7225,7 @@ mod profile_tests {
             app.poll_displays();
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(!app.display_retry_required && app.displays_checked);
+        assert!(!app.display_retry_required && app.displays_checked, "{}", app.notice);
         assert_eq!(app.display_choices[0].1,"fresh");
     }
 

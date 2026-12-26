@@ -10,7 +10,7 @@
 
 A USB radar senses movement and stillness at your desk. PresSense processes the readings locally. Choose how long to wait before the displays sleep, preview a transition, or leave power management to your operating system.
 
-The native Rust desktop opens when you need controls. A separate local helper owns the radar connection and display actions. A camera is optional.
+Built in Rust to stay lightweight and out of the way, PresSense can keep monitoring from the tray while you work. A local helper handles the radar and display actions. A camera is optional.
 
 You can also [protect an idle OLED screen on Windows](docs/oled.md) without radar or [switch between saved monitor inputs](docs/monitor-inputs.md) on Windows and macOS.
 

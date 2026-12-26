@@ -988,7 +988,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn validation_cancel_joins_replay_before_returning() {
+    fn validation_cancel_deactivates_immediately_and_reaps_replay_in_background() {
         let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
         let (stop, rx) = mpsc::channel();
         let (_tx, results) = mpsc::channel();
@@ -1002,8 +1002,9 @@ mod tests {
             ..Default::default()
         };
         validation.cancel();
-        let (result, exited) = receipt.try_recv().unwrap();
-        assert!(exited && result.unwrap_err().contains("cancelled") && !validation.active());
+        assert!(!validation.active());
+        let (result, exited) = receipt.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(exited && result.unwrap_err().contains("cancelled"));
     }
 
     #[test]
