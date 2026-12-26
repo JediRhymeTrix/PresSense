@@ -42,7 +42,7 @@ pub struct Assets {
 }
 
 impl Assets {
-    pub fn open(executable: &Path) -> Result<Self, String> {
+    pub(crate) fn directory(executable: &Path) -> Result<PathBuf, String> {
         let base = if cfg!(target_os = "macos")
             && executable
                 .ancestors()
@@ -53,9 +53,13 @@ impl Assets {
         } else {
             executable.parent()
         };
-        let root = base
+        Ok(base
             .ok_or("Could not locate the portable setup bundle.")?
-            .join("setup");
+            .join("setup"))
+    }
+
+    pub fn open(executable: &Path) -> Result<Self, String> {
+        let root = Self::directory(executable)?;
         let expected = option_env!("PRESSENSE_SETUP_INDEX")
             .ok_or("This development build has no packaged setup resources. Use a complete PresSense release archive.")?;
         if !root.symlink_metadata().is_ok_and(|m| m.is_dir()) {

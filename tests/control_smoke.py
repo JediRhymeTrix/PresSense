@@ -21,12 +21,33 @@ def invoke(exe, *args, code=0):
 def smoke(exe):
     version = invoke(exe, "version")
     assert version["protocol"] == 1
+    for scope, expected in [("config", "config show"), ("config show", "config show"),
+                            ("config apply", "--absence-ms"), ("monitor watch", "--format ndjson"),
+                            ("mcp serve", "--stdio"), ("firmware plan", "firmware plan")]:
+        help_text = subprocess.check_output([exe, *scope.split(), "--help"], timeout=5, text=True)
+        assert expected in help_text and "camera list" not in help_text
+    assert subprocess.run([exe, "unknown", "--help"], capture_output=True, timeout=5).returncode == 2
+    plan = invoke(exe, "firmware", "plan")
+    assert plan["targets"] == ["esp32s3", "esp32c3"] and not plan["automatic_write"] and not plan["board_identified"]
+    doctor = invoke(exe, "doctor")
+    assert doctor["desktop_present"] and doctor["helper_present"] and not doctor["devices_probed"]
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / exe.name
+        shutil.copyfile(exe, copy)
+        copy.chmod(0o700)
+        (copy.parent / "setup").mkdir()
+        assert invoke(copy, "doctor")["firmware_setup"] == "invalid"
+        for action in ("inspect", "verify"):
+            assert invoke(copy, "firmware", action, code=9)["code"] == "mismatch"
     if (exe.parent / "setup").is_dir() or (sys.platform == "darwin" and (exe.parents[3] / "setup").is_dir()):
+        assert doctor["firmware_setup"] == "index_verified"
         assert invoke(exe, "firmware", "inspect")["index_verified"]
         assert invoke(exe, "firmware", "verify")["payloads_verified"] == ["esp32s3", "esp32c3"]
     else:
-        invoke(exe, "firmware", "verify", code=9)
-    assert invoke(exe, "doctor") == dict(desktop_present=True, helper_present=True, devices_probed=False)
+        assert doctor["firmware_setup"] == "omitted"
+        for action in ("inspect", "verify"):
+            error = invoke(exe, "firmware", action, code=4)
+            assert error["code"] == "unavailable" and not error["retryable"] and "host-only" in error["message"]
     assert len(invoke(exe, "effect", "list")["effects"]) == 8
     commands = invoke(exe, "capabilities")["commands"]
     assert len(commands) == len({c["command"] for c in commands})

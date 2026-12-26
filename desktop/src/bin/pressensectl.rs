@@ -80,6 +80,19 @@ fn capabilities() -> Value {
         .collect::<Vec<_>>();
     json!({"platform":std::env::consts::OS,"commands":rows})
 }
+fn setup(exe: &std::path::Path) -> Result<bundle::Assets, Fault> {
+    let directory = bundle::Assets::directory(exe).map_err(|_| Fault::Internal)?;
+    if option_env!("PRESSENSE_SETUP_INDEX").is_none()
+        && directory
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    {
+        return Err(Fault::Unavailable);
+    }
+    bundle::Assets::open(exe).map_err(|_| Fault::Mismatch)
+}
+
+const TARGETS: [&str; 2] = ["esp32s3", "esp32c3"];
 fn execute(req: Request) -> Answer {
     req.validate()?;
     let cmd = req.command;
@@ -101,25 +114,32 @@ fn execute(req: Request) -> Answer {
                     .symlink_metadata()
                     .is_ok_and(|m| m.is_file())
             };
+            let firmware_setup = match setup(&exe) {
+                Ok(_) => "index_verified",
+                Err(Fault::Unavailable) => "omitted",
+                Err(_) => "invalid",
+            };
             Ok(
-                json!({"desktop_present":present("pressense-desktop"),"helper_present":present("pressense"),"devices_probed":false}),
+                json!({"desktop_present":present("pressense-desktop"),"helper_present":present("pressense"),"devices_probed":false,"firmware_setup":firmware_setup}),
             )
         }
+        Command::FirmwarePlan => Ok(
+            json!({"board_identified":false,"version":VERSION,"targets":TARGETS,"required":"Identify and check the board in Devices. Follow the layout and version checks before confirming any write.","automatic_write":false}),
+        ),
         Command::Firmware | Command::Verify => {
             let exe = std::env::current_exe().map_err(|_| Fault::Internal)?;
-            let assets = bundle::Assets::open(&exe).map_err(|_| Fault::Mismatch)?;
+            let assets = setup(&exe)?;
             if cmd == Command::Firmware {
                 return Ok(json!({"index_verified":true,"board_probed":false}));
             }
-            let targets = ["esp32s3", "esp32c3"];
-            for target in targets {
+            for target in TARGETS {
                 for (name, limit) in bundle::PAYLOADS {
                     assets
                         .checked(&format!("{target}/{name}"), limit)
                         .map_err(|_| Fault::Mismatch)?;
                 }
             }
-            Ok(json!({"payloads_verified":targets,"board_probed":false}))
+            Ok(json!({"payloads_verified":TARGETS,"board_probed":false}))
         }
         Command::Effects => Ok(json!({"effects":effects::OPTIONS})),
         Command::Tune => Ok(
@@ -152,18 +172,58 @@ fn remote(_: Request) -> Answer {
     Err(Fault::Unsupported)
 }
 
-fn usage() {
-    println!("pressensectl COMMAND [--json]\npressensectl monitor watch --format ndjson [--count 1..60]\npressensectl display awake acquire --seconds 1..900\npressensectl display awake release --lease ID\npressensectl mcp serve --stdio [--policy read-only|request-review]");
-    #[cfg(windows)]
-    println!("config diff|plan|apply --absence-ms 1000..3600000\nalert plan|apply --lead-seconds 1..3600\ninput plan|scan|switch|cycle --slot 1..6\nconfig rollback --revision NUMBER\nreview status --request ID\nRequests marked [review] require desktop confirmation. [guided] opens a workflow after confirmation and leaves the action to you.");
-    for &cmd in Command::ALL.iter().filter(|&&cmd| available(cmd)) {
+fn usage(scope: &[String]) -> Result<(), Fault> {
+    let matches = |name: &str| {
+        name.split_whitespace()
+            .take(scope.len())
+            .eq(scope.iter().map(String::as_str))
+    };
+    let mut found = false;
+    if scope.is_empty() {
+        println!("pressensectl COMMAND [--json]\nUse COMMAND --help for details. [review] requires desktop confirmation. [guided] opens a workflow for you to complete.");
+    }
+    for (name, options) in [
+        ("monitor watch", "--format ndjson [--count 1..60]"),
+        ("mcp serve", "--stdio [--policy read-only|request-review]"),
+    ] {
+        if matches(name) {
+            println!("pressensectl {name} {options}");
+            found = true;
+        }
+    }
+    for &cmd in Command::ALL
+        .iter()
+        .filter(|&&cmd| matches(cmd.name()) && (available(cmd) || !scope.is_empty()))
+    {
+        use Command::*;
+        let options = match cmd {
+            Acquire => " --seconds 1..900",
+            Release => " --lease ID",
+            ConfigDiff | ConfigPlan | ConfigApply => " --absence-ms 1000..3600000",
+            AlertPlan | AlertApply => " --lead-seconds 1..3600",
+            InputPlan | Scan | Switch | Cycle => " --slot 1..6",
+            ConfigRollback => " --revision NUMBER",
+            Decision => " --request ID",
+            _ => "",
+        };
+        found = true;
         let review = match cmd.kind() {
             Kind::Handoff => "[guided] ",
             Kind::Proposal => "[review] ",
             _ => "",
         };
-        println!("  {:26} {review}{}", cmd.name(), cmd.description())
+        let status = if available(cmd) {
+            review
+        } else {
+            "[unavailable on this platform] "
+        };
+        println!(
+            "  {}{options} [--json]  {status}{}",
+            cmd.name(),
+            cmd.description()
+        )
     }
+    found.then_some(()).ok_or(Fault::Invalid)
 }
 fn parse(args: &[String]) -> Result<Request, Fault> {
     let split = args
@@ -213,8 +273,9 @@ fn run() -> Result<u8, Fault> {
         .position(|s| s == "--json")
         .map(|i| args.remove(i))
         .is_some();
-    if !structured && (args.is_empty() || args == ["--help"]) {
-        usage();
+    if !structured && (args.is_empty() || args.last().is_some_and(|a| a == "--help")) {
+        args.pop();
+        usage(&args)?;
         return Ok(0);
     }
     if !structured
@@ -285,7 +346,7 @@ fn run() -> Result<u8, Fault> {
                     )
                 }
             }
-            Err(e) => eprintln!("{}", e.message()),
+            Err(e) => eprintln!("{}", e.message(name)),
         }
     }
     Ok(code)
@@ -297,7 +358,7 @@ fn main() -> ExitCode {
             if std::env::args_os().any(|a| a == "--json" || a == "ndjson") {
                 println!("{}", envelope("invalid", Err(e)))
             } else {
-                eprintln!("{}", e.message())
+                eprintln!("{}", e.message("invalid"))
             }
             (e as u8).into()
         }

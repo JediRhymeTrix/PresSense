@@ -8,9 +8,11 @@ Open a terminal in the extracted folder. Keep the console, desktop and helper to
 | macOS | `./PresSense.app/Contents/MacOS/pressensectl capabilities --json` |
 | Linux | `./pressensectl capabilities --json` |
 
-Use `--help` for supported commands. On all three platforms, `version`, `doctor`, `capabilities`, `effect list` and `tune guide` work offline. Use `firmware inspect` to check the local setup index or `firmware verify` to check both packaged board payloads. Neither command queries a board.
+Use `--help` for supported commands, `config --help` for a group or `config show --help` for one command. On all three platforms, `version`, `doctor`, `capabilities`, `effect list`, `firmware plan` and `tune guide` work offline. Use `firmware inspect` to check the local setup index or `firmware verify` to check both packaged board payloads. Neither command queries a board.
 
-On macOS and Linux, `config show`, `camera status`, `lock status` and `saver status` summarize the saved default user profile. These commands cannot see a custom portable folder or identify the active session. Missing profiles return unavailable. Review the reported source before interpreting a result. Doctor checks for sibling files only. A capability describes platform support and prerequisites. It does not promise that a desktop or device is available.
+On macOS and Linux, `config show`, `camera status`, `lock status` and `saver status` summarize the saved default user profile. These commands cannot see a custom portable folder or identify the active session. Missing profiles return unavailable. Review the reported source before interpreting a result.
+
+Doctor reports the desktop and helper files separately from `firmware_setup`. A host-only build reports `omitted` and returns unavailable (4) for firmware inspect and verify. An invalid setup folder or missing required index reports `invalid` and fails verification (9). The `index_verified` state checks only the index. Run `firmware verify` to check payloads. A capability describes platform support and prerequisites. It does not promise that a desktop or device is available.
 
 ## Windows monitor controls
 
@@ -74,7 +76,7 @@ The console reads the installed build's registry. Check the supported, class and
 
 Use `radar record` with monitoring running on Overview. After confirmation, keep Overview focused for 15 seconds. Open Local diagnostics to view the trace. Switching windows can clear it. The console receives no individual readings. `effect preview` plays a synthetic ramp in Effects.
 
-Check `display group plan` for coverage of the last listed screens. `saver plan` and `lock plan` explain loaded policy without predicting a deadline. Neither changes the session or unlocks it. `firmware plan` lists build targets and required steps. It does not identify a connected board.
+Check `display group plan` for coverage of the last listed screens. `saver plan` and `lock plan` explain loaded policy without predicting a deadline. Neither changes the session or unlocks it. `firmware plan` lists targets and prerequisites offline, even without setup files. It does not identify a connected board.
 
 Commands marked **[guided]** ask permission to open a workflow. Stop monitoring first. After confirmation, **handed_off** means you must continue in the desktop.
 

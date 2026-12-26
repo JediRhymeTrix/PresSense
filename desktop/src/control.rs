@@ -80,7 +80,7 @@ commands! {
  AlertApply,"alert apply",Proposal,"Request one lead time for enabled warnings.";
  Cameras,"camera list",Proposal,"List cameras in Settings.";
  Identify,"firmware identify",Handoff,"Check board identity in Devices.";
- FirmwarePlan,"firmware plan",Read,"Show supported targets and required board-identification steps.";
+ FirmwarePlan,"firmware plan",Local,"Show supported targets and required board-identification steps.";
  Recover,"firmware recover",Handoff,"Confirm recovery in Devices.";
  Start,"monitor start",Proposal,"Start monitoring from Overview.";
  Stop,"monitor stop",Proposal,"Stop monitoring in Tune to release the device.";
@@ -170,7 +170,13 @@ pub enum Fault {
 }
 pub type Answer = Result<Value, Fault>;
 impl Fault {
-    pub fn message(self) -> &'static str {
+    fn missing_setup(self, name: &str) -> bool {
+        self == Self::Unavailable && matches!(name, "firmware inspect" | "firmware verify")
+    }
+    pub fn message(self, name: &str) -> &'static str {
+        if self.missing_setup(name) {
+            return "Firmware setup is unavailable in this host-only package. Use a complete PresSense archive.";
+        }
         match self {
  Self::Internal=>"Internal error.",Self::Invalid=>"Invalid command or arguments. Run pressensectl --help.",
  Self::Unsupported=>"Unavailable here. Use the desktop for attended actions.",
@@ -186,7 +192,7 @@ pub fn envelope(name: &str, result: Answer) -> Value {
     match result {
         Ok(value) => data["result"] = value,
         Err(e) => {
-            data["error"] = json!({"code":e,"message":e.message(),"retryable":matches!(e,Fault::Unavailable|Fault::Timeout)})
+            data["error"] = json!({"code":e,"message":e.message(name),"retryable":!e.missing_setup(name) && matches!(e,Fault::Unavailable|Fault::Timeout)})
         }
     }
     data

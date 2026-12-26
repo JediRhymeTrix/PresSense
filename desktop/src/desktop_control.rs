@@ -135,9 +135,6 @@ impl Desktop {
             SaverPlan => {
                 json!({"policy":profile.display_policy(prefs,true),"requires_all_displays":profile.value("away_action")=="system_screensaver","live_verified":false})
             }
-            FirmwarePlan => {
-                json!({"board_identified":false,"version":crate::control::VERSION,"targets":[crate::firmware::Board::S3.target(),crate::firmware::Board::C3.target()],"required":"Identify and check board in Devices. Follow the verified layout and version checks before confirming any write.","automatic_write":false})
-            }
             Plan | Wake => {
                 json!({"configured_policy":profile.display_policy(prefs,true),"sleep_route_configured":profile.screen_sleep(prefs),"live_verified":false})
             }
