@@ -10,6 +10,8 @@ PresSense can save up to six named input targets on each host. Each target is on
 
 ## Configure PresSense
 
+Open **Monitors** to set up manual switching. For refresh rate details, expand **Display timing** below the input controls. On Windows, **Read configured refresh** reports the configured mode. It cannot measure the panel’s live refresh rate.
+
 With no saved targets, choose **Switch monitor input > Set up monitor inputs...** in the tray or menu bar. Only saved, labeled targets provide switch actions. No shortcut is required.
 
 Windows reports the full [VCP input value](https://learn.microsoft.com/en-us/windows/win32/api/lowlevelmonitorconfigurationapi/nf-lowlevelmonitorconfigurationapi-getvcpfeatureandvcpfeaturereply). For input selection only, PresSense also recognizes doubled bytes for 0F, 11, 12 and 1B when two reads agree exactly and the monitor advertises that code. For example, a stable 0x0F0F appears as 0F with the raw reading alongside it. Select only a two-digit destination. The reading does not prove which physical socket a code selects.
@@ -18,12 +20,12 @@ Missing, zero, unadvertised, conflicting or unsupported wide readings block swit
 
 1. In **Monitors**, choose a target slot. On Windows select **Refresh monitors**, choose your monitor, then **Scan inputs (read only)**. On macOS select **Refresh Shortcuts**.
 2. Choose a destination. Verify the suggested label against the physical connection and edit it if needed. Existing custom labels are preserved.
-3. Optionally select **Record shortcut**, press a combination and check the draft. Esc cancels. Shift+Tab and modified punctuation such as Ctrl+Backtick are available where the platform can register them. A saved Shift+Tab acts globally. Windows resolves punctuation using the active layout when registering. Restart PresSense after changing layouts to resolve the bindings again. macOS punctuation uses ANSI key positions. Save reports unsupported, reserved, or occupied bindings before writing settings.
-4. Select **Save input targets**. Test **Switch to saved input** first. With the tray or menu bar enabled, you can then select the same label under **Switch monitor input**. Clearing the label and saving removes the target and its binding.
+3. Optionally select **Record shortcut**, press a combination and check the draft. Esc cancels. Shift+Tab and modified punctuation such as Ctrl+Backtick are available where the platform can register them. A saved Shift+Tab acts globally. Windows resolves punctuation using the active layout when registering. Restart PresSense after changing layouts to resolve the bindings again. macOS punctuation uses ANSI key positions. PresSense checks for unsupported, reserved or occupied bindings before saving automatically.
+4. Wait for **Saving…** to clear and resolve any error. Try **Switch to saved input** first. With the tray or menu bar enabled, you can then select the same label under **Switch monitor input**. Clearing the label disables the target and its binding automatically. If an edit fails, correct it, choose **Retry input changes** or use **Restore saved inputs** to revert pending edits.
 
 ### Cycle inputs on Windows
 
-Under **Settings > Keyboard Shortcuts**, select **Configure monitor input shortcuts** to reach **Monitor inputs**. Give at least two labeled targets the same detected monitor and distinct verified input codes. Use target numbers to set the order. Record **Cycle inputs (global shortcut)** on one of them, review the order shown and select **Save input targets**. This shortcut is shared across all labeled targets on that monitor. Clear it and save to disable cycling. Recheck the shortcut after removing or moving a target.
+Under **Settings > Keyboard Shortcuts**, select **Configure monitor input shortcuts** to reach **Monitor inputs**. Give at least two labeled targets the same detected monitor and distinct verified input codes. Use target numbers to set the order. Record **Cycle inputs (global shortcut)** on one of them, then review the order shown. Valid changes save automatically. This shortcut is shared across all labeled targets on that monitor. Clear the cycle shortcut before removing either of the last two targets. If validation fails, the previous global shortcut stays active. Recheck the shortcut after removing or moving a target.
 
 Each press advances one step, wrapping from the last target to the first. PresSense checks every code against the current capabilities and requires two matching current readings within the saved order. If the host loses the display after a switch, it cannot cycle back through an unavailable route. Use the monitor controls in that case. Presses during an active request or within 700 ms of the previous request are ignored. Physical handoff time depends on the monitor and source. macOS supports direct actions only because the Shortcuts backend cannot confirm the current input.
 

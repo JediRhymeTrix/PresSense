@@ -344,7 +344,36 @@ void radar_continuity() {
     check(send(12100, positive) == 1 && fleet.presence().state() == State::present);
     check(send(12200, empty) == 1 && send(12700, empty) == 1 && send(13200, empty) == 1);
     check(actions.deadline() == 14400);
+    check(fleet.notification_plan(13200)[1] == 14400);
+    pressense::DesktopBridge alerts(true);
+    std::ostringstream messages;
+    alerts.frame(13200, fleet, {});
+    alerts.drain(messages);
+    check(messages.str().empty());
+    alerts.enable_alerts();
+    alerts.frame(13200, fleet, {});
+    alerts.drain(messages);
+    check(messages.str() == "PSN1 13200 3 14400 0 0 0 0\n");
+    alerts.event(13201, pressense::Link::lost);
+    alerts.drain(messages);
+    check(messages.str().ends_with("PSN1 13201 4 0 0 0 0 0\n"));
+    alerts.frame(13201, fleet, {});
+    alerts.event(13202, pressense::Link::resumed);
+    std::ostringstream reset;
+    alerts.drain(reset);
+    check(reset.str() == "PSN1 13202 0 0 0 0 0 0\n");
+    alerts.frame(13203, fleet, {});
+    alerts.disable_alerts();
+    alerts.frame(13204, fleet, {});
+    alerts.event(13205, pressense::Link::lost);
+    alerts.enable_alerts();
+    alerts.enable_alerts();
+    alerts.frame(13206, fleet, {});
+    std::ostringstream restarted;
+    alerts.drain(restarted);
+    check(restarted.str() == "PSN0\nPSN1 13206 3 14400 0 0 0 0\n");
     fleet.tick(14100);
+    check(fleet.notification_plan(14100)[1] == 0);
     fleet.tick(14400);
     check(!lock.attempts && !actions.deadline() && !power.sleeps);
     check(!send(14500, report.first(22)));
@@ -485,7 +514,11 @@ public:
         mounted = visible;
         return true;
     }
-    bool supports_software_shade() const override { return true; }
+    bool shade_supported = true;
+    bool supports_software_shade() const override { return shade_supported; }
+    bool notification_route(AwayAction, std::span<const std::string> selected) const override {
+        return local && enumerated && !clone && all_outputs_selected(active, selected);
+    }
     bool supports_sleep(std::span<const std::string> selected) const override {
         ++scope_checks;
         return local && enumerated && !clone && all_outputs_selected(active, selected);
@@ -525,6 +558,108 @@ Config custom_config(bool away = false, bool returning = false) {
     c.away_action = AwayAction::software_shade;
     c.shade_blank = true;
     return c;
+}
+
+void slow_group_warning(const std::filesystem::path& fixtures) {
+    auto cfg = camera_config(false, false);
+    CustomBench os;
+    DisplayFleet desk(cfg, os, {{"desk", fixtures / "slow-away.conf", {}}},
+        [](const char*) { return std::make_unique<MockDisplay>(); }, false, nullptr, &os);
+    departure(desk, 0);
+    check(desk.notification_plan(1099)[2] == 5100);
+    for (Millis t : {1100, 2000, 3100, 4000, 5099}) {
+        desk.observe(t, {});
+        check(desk.presence().state() == State::away);
+        check(desk.notification_plan(t)[2] == 5100 && os.events.empty());
+    }
+    desk.observe(5100, {});
+    check(os.events == "S" && !desk.notification_plan(5100)[2]);
+
+    CustomBench shade;
+    shade.active = {"desk", "side"};
+    DisplayFleet retry(custom_config(), shade, {{"desk", {}, {}}, {"side", fixtures / "slow-away.conf", {}}},
+        [](const char*) { return std::make_unique<MockDisplay>(); }, false, nullptr, &shade);
+    retry.session_display(SessionDisplay::on);
+    shade.shade_supported = false;
+    departure(retry, 0);
+    for (Millis t : {1100, 2000, 3100, 4000, 5100}) retry.observe(t, {});
+    check(!retry.software_shading());
+    shade.shade_supported = true;
+    departure(retry, 5200);
+    check(retry.notification_plan(6299)[5] == 10300);
+    for (Millis t : {6300, 7200, 8300, 9200, 10299}) {
+        retry.observe(t, {});
+        check(retry.presence().state() == State::away);
+        check(retry.notification_plan(t)[5] == 10300);
+    }
+    retry.observe(10300, {});
+    check(retry.software_shading() && !retry.notification_plan(10300)[5]);
+}
+
+void alert_action_parity() {
+    {
+        auto config = custom_config();
+        CustomBench os;
+        DisplayFleet desk(config, os, {}, {}, false, nullptr, &os, "desk");
+        desk.session_display(SessionDisplay::on);
+        os.shade_supported = false;
+        departure(desk, 0);
+        desk.observe(1100, {});
+        check(!desk.software_shading());
+        os.shade_supported = true;
+        departure(desk, 1200);
+        check(desk.notification_plan(2299)[5] == 2300);
+        desk.observe(2300, {});
+        check(desk.software_shading());
+    }
+    for (const auto mode : {AwayAction::sleep, AwayAction::system_screensaver,
+                            AwayAction::software_shade, AwayAction::os_idle}) {
+        for (const bool camera : {false, true}) for (const bool cancel : {false, true}) {
+            const auto run = [&](bool enabled) {
+                auto config = camera_config(camera, false);
+                config.away_action = mode;
+                if (mode == AwayAction::os_idle) config.power.lock_ms = 300;
+                CustomBench os;
+                FakeCamera probe;
+                LockCallback lock;
+                PresenceActions actions(config.power, lock);
+                DisplayFleet desk(config, os, {}, {}, false, &actions, &os, "desk", &probe);
+                desk.session_display(SessionDisplay::on);
+                pressense::DesktopBridge pipe(true);
+                if (enabled) pipe.enable_alerts();
+                std::ostringstream trace;
+                const auto observe = [&](Millis time, bool present) {
+                    const auto sample = present ? occupied() : Sample{};
+                    desk.observe(time, sample);
+                    pipe.frame(time, desk, sample);
+                    std::ostringstream wire;
+                    pipe.drain(wire);
+                    check(wire.str().starts_with("PSN1 ") == enabled);
+                    trace << time << ':' << os.events << ':' << probe.starts << ':' << probe.open
+                          << ':' << lock.attempts << ':' << actions.deadline().value_or(0)
+                          << ':' << desk.deadline().value_or(0) << ':' << os.scope_checks << '\n';
+                };
+                observe(0, true);
+                observe(100, false);
+                observe(600, false);
+                observe(1099, cancel && mode != AwayAction::os_idle);
+                check(!probe.starts && !lock.attempts && os.events.empty());
+                observe(1100, cancel && mode != AwayAction::os_idle);
+                if (mode == AwayAction::os_idle) check(actions.deadline() == 1400);
+                else if (camera) check(probe.starts == unsigned(!cancel));
+                if (probe.open) probe.result = CameraResult::clear;
+                observe(1200, cancel);
+                observe(1399, cancel);
+                check(!lock.attempts);
+                observe(1400, cancel);
+                if (cancel) check(!probe.starts && os.events.empty() && !lock.attempts);
+                else if (mode == AwayAction::os_idle) check(lock.attempts == 1);
+                else check(!os.events.empty());
+                return trace.str();
+            };
+            check(run(false) == run(true));
+        }
+    }
 }
 
 void scoped_sleep_restore() {
@@ -1084,6 +1219,26 @@ void system_saver_transitions() {
     auto cfg = custom_config();
     cfg.away_action = AwayAction::system_screensaver;
     {
+        auto with_camera = custom_config(true, false);
+        with_camera.away_action = AwayAction::system_screensaver;
+        CustomBench os;
+        FakeCamera camera;
+        DisplayFleet desk(with_camera, os, {}, {}, false, nullptr, &os, "desk", &camera);
+        departure(desk, 0);
+        const auto pending = desk.notification_plan(1099);
+        check(pending[3] == 1100 && pending[4] == pending[3] && camera.starts == 0);
+        desk.observe(1100, {});
+        check(camera.starts == 1 && !desk.notification_plan(1100)[3] && !desk.notification_plan(1100)[4]);
+    }
+    {
+        CustomBench os;
+        DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
+        departure(desk, 0);
+        os.saver = true;
+        desk.observe(1099, {});
+        check(!desk.notification_plan(1099)[4]);
+    }
+    {
         CustomBench os;
         DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
         desk.session_display(SessionDisplay::on);
@@ -1100,6 +1255,10 @@ void system_saver_transitions() {
 
         DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
         departure(desk, 0);
+        check(desk.notification_plan(1099)[4] == 1100);
+        os.clone = true;
+        check(!desk.notification_plan(1099)[4]);
+        os.clone = false;
         os.saver = external;
         desk.observe(1100, {});
         check(os.events == (external ? "" : "A"));
@@ -1622,6 +1781,12 @@ void verified_learned_fleet(const std::filesystem::path& fixtures) {
         check(mode == AwayAction::system_screensaver ? power.closes == 1 : power.wakes == 1);
         fleet.session_display(SessionDisplay::on);
         fleet.observe_verified(40, sample(Pose::away), 2);
+        const auto plan = fleet.notification_plan(40);
+        check(plan[0] == 2);
+        check(plan[1] == 0 && plan[3] == 0);
+        check(plan[2] == (mode == AwayAction::sleep ? 70u : 0u));
+        check(plan[4] == (mode == AwayAction::system_screensaver ? 70u : 0u));
+        check(plan[5] == (mode == AwayAction::software_shade ? 70u : 0u));
         telemetry.subscribe(12);
         telemetry.frame(40, fleet, sample(Pose::away), true);
         std::ostringstream pending_wire;
@@ -1930,6 +2095,8 @@ int main(int argc, char** argv) {
     lock_grace_keeps_return_cancellable();
     camera_veto_and_cancellation();
     custom_cancel_reopen();
+    alert_action_parity();
+    slow_group_warning(argv[1]);
     scoped_sleep_restore();
     camera_requires_authorized_return();
     independent_dark_episode();

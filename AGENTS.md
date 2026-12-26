@@ -2,6 +2,10 @@
 
 Read [the developer handbook](docs/developer.md) before changing a device, packaging or profile boundary. Use a clean topic branch based on the intended integration commit. Preserve other checkouts and dirty files.
 
+Use the `suat` skill for Synthetic UAT (S.UAT, pronounced “swat”). See [the developer handbook](docs/developer.md) for the workflow.
+
+Follow the [PresSense UX standard](docs/developer.md#pressense-ux-standard) for changes to the desktop, tray and setup guides.
+
 1. Identify the user action and the process that owns it. Follow [the flow diagrams](docs/flows.md) and read the tests covering that boundary.
 2. Reproduce with the smallest synthetic input. Add both a successful case and the closest failure. Run the relevant local commands in the handbook. Keep the original guard unless the requirement explicitly changes it.
 3. Keep missing reports distinct from absence. Never grant permission to apply a draft from replay, stale evidence, a previous session or a different route. Keep device selection explicit and abort ambiguous operations. Do not retry an uncertain hardware write.

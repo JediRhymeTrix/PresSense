@@ -183,8 +183,20 @@ public:
 
     bool healthy() const override { return !operation_->failed; }
 
+    void invalidate_notification_scope() { alert_scope_.reset(); }
+
+    bool notification_route(AwayAction action, std::span<const std::string> selected) const override {
+        if (action != AwayAction::sleep || !healthy() || operation_->task) return false;
+        if (!alert_scope_) alert_scope_ = covers_console(selected);
+        return *alert_scope_;
+    }
+
     bool supports_sleep(std::span<const std::string> selected) const override {
         if (!local_console() || !healthy() || operation_->task || access("/usr/bin/pmset", X_OK)) return false;
+        return covers_console(selected);
+    }
+
+    static bool covers_console(std::span<const std::string> selected) {
         std::array<CGDirectDisplayID, 17> ids{};
         uint32_t count = 0;
         if (CGGetOnlineDisplayList(static_cast<uint32_t>(ids.size()), ids.data(), &count) != kCGErrorSuccess ||
@@ -239,6 +251,7 @@ public:
 private:
     MacIdleAssertion display_{kIOPMAssertionTypePreventUserIdleDisplaySleep};
     MacIdleAssertion system_{kIOPMAssertionTypePreventUserIdleSystemSleep};
+    mutable std::optional<bool> alert_scope_;
     std::shared_ptr<DisplayRequest> operation_ = std::make_shared<DisplayRequest>();
 };
 
@@ -444,6 +457,7 @@ public:
             throw std::runtime_error("could not subscribe to serial arrivals/removals");
         }
         watch(NSApplicationDidChangeScreenParametersNotification, false, ^{
+            power_.invalidate_notification_scope();
             agent_.reset(now_ms(), Reason::display_changed);
             bridge_.event(now_ms(), holds_ ? Link::hold : fd_ < 0 ? Link::lost : Link::resumed);
             flush();

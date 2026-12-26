@@ -56,6 +56,10 @@ Optional local camera checks run on Windows 11 x64, macOS, and KDE Plasma Waylan
 | Switch your monitor between computers | Save labeled targets under **Monitors**, then use the tray/menu bar or your own shortcuts. [Windows DDC/CI and macOS BetterDisplay setup](docs/monitor-inputs.md) |
 | A dashboard you can put away | Keep sensor automation running in the Windows tray or macOS menu bar. Live readings stream into the app only while the Overview is visible and focused. |
 
+## Notifications
+
+Choose [what to hear about and how to see it](docs/presence-actions.md#notifications). Set one warning time or customize individual alerts. All alerts start off. Settings save automatically. Try a five-second preview without triggering a display change.
+
 ## Platforms and hardware
 
 | Target | Available in the preview | Scope |
@@ -76,4 +80,5 @@ Radar processing stays local. Live telemetry is local. Guided captures and verif
 - [Desktop workspace and guided tuning](docs/desktop-tuning.md) · [Developer handbook](docs/developer.md)
 - [Start here and troubleshoot](docs/START-HERE.md) · [Desktop controls](docs/desktop.md) · [Multiple displays](docs/display-groups.md)
 - [Build from source and verify](docs/getting-started.md#build-and-test-the-desktop) · [Architecture](docs/architecture.md) · [Validation and hardware checklist](docs/validation.md)
+- [S.UAT](https://github.com/JediRhymeTrix/synthetic-uat) · [How PresSense separates simulated checks from live validation](docs/validation.md)
 - [Release process](docs/releases.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Private security reports](SECURITY.md)

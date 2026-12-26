@@ -134,6 +134,7 @@ public:
     void pre_sleep(Millis now, bool enabled);
     // The policy owner supplies only a previously accepted state, never a tentative match.
     void approved_render_state(Millis now, std::optional<State> state);
+    Millis effect_end() const { return next_step_ ? fade_start_ + duration_ : 0; }
     bool animating() const { return next_step_.has_value(); }
 
     void observe(Millis now, const Sample& sample);

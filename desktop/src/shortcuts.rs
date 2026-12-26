@@ -15,8 +15,8 @@ pub fn action_label(label: &str, keys: &BTreeMap<String, String>, action: &str) 
 pub const FEATURES: [(&str, &str); 8] = [
     ("pause", "Pause / resume presence monitoring"),
     ("camera_master", "Toggle camera use"),
-    ("camera_pre_sleep", "Toggle camera before sleep"),
-    ("camera_pre_wake", "Toggle camera before wake"),
+    ("camera_pre_sleep", "Toggle camera check when I step away"),
+    ("camera_pre_wake", "Toggle camera check when I return"),
     ("keep_awake_display", "Toggle keep display awake"),
     ("keep_awake_system", "Toggle keep system awake"),
     ("auto_lock_ms", "Toggle lock on absence"),

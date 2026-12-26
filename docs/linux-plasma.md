@@ -33,7 +33,7 @@ The Linux alpha leaves system suspend, automatic lock and manual display wake to
 
 ## USB camera verification
 
-Open **Settings → Camera presence checks**, choose **Find cameras**, select your USB camera, and run **Test camera** in an unlocked local Plasma Wayland session. After checking normal seating and lighting, enable **Use camera for presence checks** and the desired sleep or wake checks. These checks apply only to display power PresSense owns. They preserve the verified radar wake route and all KWin display guards.
+Open **Settings → Camera presence checks**, choose **Find cameras**, select your USB camera, and run **Test camera** in an unlocked local Plasma Wayland session. After checking normal seating and lighting, enable **Use camera for presence checks** and **Check when I step away** or **Check when I return**, or both. These checks apply only to display power PresSense owns. They preserve the verified radar wake route and all KWin display guards.
 
 The native helper uses V4L2 capture with a USB camera that offers single-planar YUYV streaming. The device access check uses the desktop user's existing video ACL or distribution video group. The app requests no privileges and changes no permissions. Keep the extracted `camera` directory beside the agent. The worker additionally needs the system's OpenSSL 3 `libcrypto.so.3`. Portal, PipeWire-only, sandboxed, non-USB and MJPEG-only cameras are outside this alpha. See the [camera setup and outcomes](camera-presence.md) for recovery and build instructions.
 

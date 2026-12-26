@@ -16,7 +16,7 @@ use crate::telemetry::{self, Event, Inbox};
 
 pub const DEFAULT_PROFILE: &str = include_str!("../../config.example.conf");
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
     pub port: String,
@@ -26,6 +26,8 @@ pub struct Preferences {
     pub paused: bool,
     pub shortcuts: std::collections::BTreeMap<String, String>,
     pub lock_grace_ms: u64,
+    #[serde(skip_serializing_if = "crate::alerts::Settings::is_default")]
+    pub notifications: crate::alerts::Settings,
     #[serde(alias = "start_monitoring")]
     pub start_at_login: bool,
 }
@@ -315,7 +317,7 @@ pub fn learned_capability(agent: &Path, profile: &Path, port: &str,
         let mut denial = Vec::with_capacity(64);
         diagnostics.take(128).read_to_end(&mut denial).map_err(|_| unsupported())?;
         if matches!(denial.as_slice(), b"PS-CALIBRATION-V1 denied wake-route\n" | b"PS-CALIBRATION-V1 denied wake-route\r\n") {
-            return Err(format!("The saved USB wake route and learned model must both match {port}. Revalidate this port in Devices, check and save the USB route in Settings, then recapture and verify. Saved settings are unchanged."));
+            return Err(format!("The saved USB wake route and learned model must both match {port}. Revalidate this port in Devices, check the USB route in Settings, then recapture and verify. Saved settings are unchanged."));
         }
         return Err(learned_denial(&denial).map_or_else(unsupported, |reason| format!("{reason} Saved settings are unchanged.")));
     }
@@ -728,6 +730,7 @@ pub fn test_camera(agent: &Path, device: &str, sleep: u64, wake: u64, _timing: &
 }
 
 pub struct Live {
+    pub alerts: Option<crate::alerts::Worker>,
     child: Child,
     pub inbox: Arc<Mutex<Inbox>>,
     pub finished: Arc<AtomicBool>,
@@ -736,7 +739,7 @@ pub struct Live {
     pub display_policy: &'static str,
 }
 
-fn receive_telemetry(
+pub(crate) fn receive_telemetry(
     mut reader: BufReader<impl Read>,
     publish: &Mutex<Inbox>,
     mut repaint: impl FnMut(),
@@ -744,6 +747,19 @@ fn receive_telemetry(
     use std::io::BufRead;
     let mut buffer = Vec::with_capacity(256);
     while matches!(telemetry::line(&mut reader, &mut buffer), Ok(true)) {
+        // Wait out all in-flight summaries, even across rapid off/on/off/on.
+        if buffer == b"PSN0\n" || buffer == b"PSN0\r\n" {
+            if let Ok(mut inbox) = publish.lock() {
+                inbox.pending_alert_stops = inbox.pending_alert_stops.saturating_sub(1);
+            }
+            continue;
+        }
+        if let Some(sample) = crate::alerts::Sample::parse(&buffer, Instant::now()) {
+            if let Ok(mut inbox) = publish.lock() {
+                if inbox.pending_alert_stops == 0 { sample.enqueue(&mut inbox.alerts); }
+            }
+            continue;
+        }
         if let Some((epoch, stamp, calibration)) = telemetry::parse_calibration(&buffer) {
             let accepted = publish.lock().is_ok_and(|mut inbox| inbox.accept_calibration(epoch, stamp, calibration));
             if accepted { repaint(); }
@@ -885,6 +901,7 @@ impl Live {
         let child = Command::new("/bin/cat").stdin(Stdio::piped())
             .stdout(fs::File::create(log).unwrap()).spawn().unwrap();
         Self {
+            alerts: None,
             child,
             inbox: Arc::new(Mutex::new(Inbox::default())),
             finished: Arc::new(AtomicBool::new(false)),
@@ -921,6 +938,7 @@ impl Live {
         if prefs.port.is_empty() {
             return Err("Select a serial data port in Devices.".into());
         }
+        let alerts = prefs.notifications;
         let launch_route = Self::snapshot_route(prefs);
         let prefs = &launch_route;
         let mut agent = command(&paths.agent);
@@ -967,14 +985,41 @@ impl Live {
             let _ = child.wait();
             return Err(error.to_string());
         }
-        Ok(Self {
+        let mut live = Self {
+            alerts: None,
             child,
             inbox,
             finished,
             stale,
             launch_route,
             display_policy,
-        })
+        };
+        if capture_identity.is_none() {
+            live.configure_alerts(alerts, ctx)?;
+        }
+        Ok(live)
+    }
+
+    pub fn configure_alerts(&mut self, settings: crate::alerts::Settings, ctx: &egui::Context) -> Result<(), String> {
+        if !settings.enabled() {
+            if let Some(worker) = self.alerts.take() {
+                drop(worker);
+                ctx.request_repaint();
+                {
+                    let mut inbox = self.inbox.lock().map_err(|_| "Telemetry state is unavailable")?;
+                    inbox.alerts.clear();
+                    inbox.pending_alert_stops += 1;
+                }
+                self.control('n')?;
+            }
+        } else if let Some(worker) = &self.alerts {
+            worker.configure(settings);
+        } else {
+            let worker = crate::alerts::Worker::start(settings, self, ctx.clone())?;
+            self.control('N')?;
+            self.alerts = Some(worker);
+        }
+        Ok(())
     }
 
     pub fn control(&mut self, command: char) -> Result<(), String> {
@@ -1011,6 +1056,7 @@ impl Live {
 
 impl Drop for Live {
     fn drop(&mut self) {
+        drop(self.alerts.take());
         drop(self.child.stdin.take());
         let deadline = Instant::now() + Duration::from_millis(600);
         while Instant::now() < deadline {
@@ -1048,4 +1094,55 @@ fn process_exit_before_replace_keeps_original_profile() {
     assert_eq!(result.status.code(), Some(78));
     let _guard = profile_writer(&paths).unwrap();
     assert_eq!(fs::read(&paths.profile).unwrap(), b"previous");
+}
+
+#[test]
+fn review_live_unsubscribe_without_monitor_restart() {
+    const KEY: &str = "PRESSENSE_TEST_CONTROL_LOG";
+    if let Some(log) = std::env::var_os(KEY) {
+        std::io::copy(&mut std::io::stdin(), &mut fs::File::create(log).unwrap()).unwrap();
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("commands");
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "native::review_live_unsubscribe_without_monitor_restart"])
+        .env(KEY, &log).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let pid = child.id();
+    let mut live = Live {
+        alerts: None, child, inbox: Default::default(), finished: Default::default(),
+        stale: Duration::from_secs(1), launch_route: Preferences::default(), display_policy: "",
+    };
+    let ctx = egui::Context::default();
+    let now = Instant::now();
+    let mut rules = vec![serde_json::json!({}); 9];
+    rules[0] = serde_json::json!({"toast": true});
+    let on = serde_json::from_value(serde_json::Value::Array(rules)).unwrap();
+    live.inbox.lock().unwrap().trace.begin(now);
+    live.configure_alerts(Default::default(), &ctx).unwrap();
+    live.configure_alerts(on, &ctx).unwrap();
+    live.configure_alerts(on, &ctx).unwrap();
+    live.view(false).unwrap();
+    assert!(live.alerts.is_some());
+    live.configure_alerts(Default::default(), &ctx).unwrap();
+    assert!(live.alerts.is_none(), "idle worker is still running");
+    live.configure_alerts(Default::default(), &ctx).unwrap();
+    live.configure_alerts(on, &ctx).unwrap();
+    assert!(live.alerts.is_some());
+    assert_eq!(live.child.id(), pid);
+    assert!(live.inbox.lock().unwrap().trace.recording(now));
+    drop(live);
+    assert_eq!(fs::read_to_string(log).unwrap(), "N\nn\nN\n");
+}
+
+#[test]
+fn review_rapid_resubscribe_discards_buffered_frames() {
+    let inbox = Mutex::new(Inbox::default());
+    inbox.lock().unwrap().pending_alert_stops = 2;
+    let stale = "PSN1 1 3 2000 0 0 0 0\n";
+    let wire = format!("{stale}PSN0\r\n{stale}PSN0\nPSN1 2 1 0 0 0 0 0\n");
+    receive_telemetry(BufReader::new(wire.as_bytes()), &inbox, || {});
+    let data = inbox.lock().unwrap();
+    assert_eq!(data.pending_alert_stops, 0);
+    assert_eq!(data.alerts.len(), 1);
 }

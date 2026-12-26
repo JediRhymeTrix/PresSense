@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.2.0-alpha.14
+
+- Show larger countdowns and match the selected theme in PresSense banners. Turn off **Match PresSense theme** for neutral colors.
+
+- Save ordinary settings automatically and preview alerts on your chosen channels. Tuning, hardware commands and login registration still require explicit actions.
+
+- Turn off the last notification channel to stop live warnings. Use the desktop and helper from the same package.
+- Keep input save errors visible when switching targets and retry a failed Windows banner while its warning is active.
+- Choose notification topics, delivery and warning time together. Existing alert rules stay in place. Camera checks can trigger a conditional display warning.
+- Find radar setup in Devices, input switching first in Monitors and advanced detection controls under Fine-tune detection.
+
 ## v0.2.0-alpha.13
 
 - Capture four postures, review the fit and verify it on a separate recording. Windows learned mode also checks the saved USB wake route.

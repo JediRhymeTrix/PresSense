@@ -95,7 +95,7 @@ pub fn protect_ordinary_save(saved: Option<&str>, proposed: &str) -> Result<(), 
         (semantic_values(saved, key) != semantic_values(proposed, key)).then_some(*label)
     ).collect();
     if changed.is_empty() { return Ok(()); }
-    Err(format!("A learned model is saved. Remove it in Tune before changing: {}. To keep the model, restore those values and save your other settings. Nothing was saved.", changed.join(", ")))
+    Err(format!("A learned model is saved. Remove it in Tune before changing: {}. To keep the model, restore those values so other changes can save automatically. Nothing was saved.", changed.join(", ")))
 }
 
 // Learned approval is not approval of the legacy threshold-bank draft.

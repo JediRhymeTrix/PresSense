@@ -6,7 +6,7 @@ Keep Tune visible and focused. Switching windows disconnects preview and stops u
 
 During independent verification the recorder takes over from preview. Tune shows the active instructions in a separate view, even when you retry below an earlier review. Keep the window focused and follow the countdown. **Cancel verification** returns to the editor without approving the draft. The chart uses **Absence delay** for the wait before Away and **Return debounce** for the return interval.
 
-Tune and Settings use **Absence delay** for time away, **Report timeout** for stale data, **Return debounce** for sustained return and **Hold sensitivity** for hysteresis.
+Follow the step number and posture in Tune. In **Settings → Presence timing**, expand **Fine-tune detection** for the last three controls. Tune and Settings use **Absence delay** for time away, **Report timeout** for stale data, **Return debounce** for sustained return and **Hold sensitivity** for hysteresis.
 
 Start each capture deliberately. Prepare for four seconds, then maintain the requested Sit, Lean, Away or Return pose for the six-second capture. Retry a stage if timing goes wrong or reports drop out. **Cancel capture** keeps the last completed sample for that row. After reconnecting, rows marked **previous session** still need new captures for a learned fit. Use **Retry** on those rows. **Cancel draft** discards all posture samples and verification results. To adjust sensitivity, edit the draft directly. A retry clears draft verification. Collect all four stages in the same preview session for a learned model. The stage label comes from the operator's task. It is independent of the current classifier and absence timer. Samples are bounded timestamped engineering gate energies from the view-only telemetry stream. Paint coalescing can drop intermediate reports; this is not an exact UART byte dump.
 
@@ -20,7 +20,7 @@ Try two mistakes. Starting Away while the room still says Lean can capture movem
 
 ## Learn posture bands on Windows
 
-1. In **Devices**, validate the connected bridge and choose **Use this bridge**. In **Settings**, select the display or display group. For display sleep, check that reports continue during sleep before confirming **This USB port stays connected while the display sleeps**. Save the settings before capturing.
+1. In **Devices**, validate the connected bridge and choose **Use this bridge**. In **Settings**, select the display or display group. For display sleep, check that reports continue during sleep before confirming **This USB port stays connected while the display sleeps**. Wait for **Saving…** to clear before capturing.
 2. In **Tune**, choose **Connect verified preview**. Capture all four postures in one session. After a preview disconnect, reconnect and recapture all four before fitting. Earlier samples remain available for review. Choose **Fit and compare posture bands**. Review each posture and adjust its tolerance if needed.
 3. Choose **Verify learned draft with fresh radar**. Stay seated until you select **Mark Lean, then lean back**. Lean back immediately after selecting it. Follow the departure and return prompts with fresh data. During **Return now**, come back and settle into your original Sit posture before the six seconds end. Hold Sit through **Stay seated** and finish when enabled. This separate recording checks how the draft handles movement it has not seen before.
 4. Review the results. After a passing run, stop monitoring and disconnect preview if still connected. Choose **Check learned mode support** for the intended display selection. If supported, confirm your review and choose **Apply learned draft**. Reopen Tune to inspect the saved model. **Remove saved learned model** returns to threshold tuning.
@@ -33,7 +33,7 @@ Try two mistakes. Starting Away while the room still says Lean can capture movem
 
 On hardware, check that radar reports continue when the display sleeps before confirming the connection. If the port drops, correct the USB connection first. Leave the checkbox clear if you cannot confirm continuity.
 
-1. In **Devices**, validate the intended port and choose **Use this bridge**. In **Settings**, select **Sleep & wake**, check the display selection, and confirm **This USB port stays connected while the display sleeps** only if verified. Choose **Save settings** before capture.
+1. In **Devices**, validate the intended port and choose **Use this bridge**. In **Settings**, select **Sleep & wake**, check the display selection, and confirm **This USB port stays connected while the display sleeps** only if verified. Resolve any settings error before capture.
 2. If you only opened Tune earlier, return to Tune. It picks up the saved route automatically. If Tune reports older settings, **Cancel draft** discards the samples and verification results and reloads the saved profile. Use it only when ready to start over. Reconnect verified preview, recapture all four postures and repeat the independent holdout.
 3. Run **Check learned mode support** again. If the same port still fails after a fresh run, leave Apply off and record the displayed port and message for support.
 
@@ -45,7 +45,7 @@ On hardware, check that radar reports continue when the display sleeps before co
 4. Review the expected and observed states, timing, wrong-state duration and unavailable evidence for both profiles. A gap, missing transition or failed score requires a new run. Cancel to keep the saved settings. Adjustments or a source change require fresh verification.
 5. For a passing draft, check **I reviewed the fresh evidence** and select **Apply radar draft** with monitoring and preview stopped. Wait for **Radar settings saved**. Reopen and compare the saved values. Approval itself expires on restart. Repeat setup and verification if swapping boards on the same port.
 
-The desktop runs native replay on the verification session with actions disabled. No terminal or file export is required. Manual settings retain their separate save path.
+The desktop runs native replay on the verification session with actions disabled. No terminal or file export is required. Ordinary Settings changes save automatically. Applying a tuning draft still requires review and confirmation.
 
 The native camera decision matrix covers absence and return, clear and borderline radar evidence, and unavailable verdicts. The runtime camera opt-ins use clear or borderline evidence from the active profile. An unavailable camera verdict follows clear radar or holds on borderline evidence. The fitted draft stays outside the active profile until applied. Actual Brio readiness needs attended validation.
 

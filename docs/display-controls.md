@@ -28,7 +28,7 @@ The current power requests cover the desktop session. DDC/CI is read-only on Win
 
 ## Software dim or blank on Windows
 
-Choose **Settings → Display → Custom**, select one display or a group, and save. The overlay covers ordinary desktop apps on verified SDR outputs while Windows retains its idle and lock policies. Custom never commands standby, DDC or lock. Windows can independently turn the displays off. It cannot cover the Windows secure desktop or guarantee coverage of protected or exclusive surfaces.
+Choose **Settings → Display → Custom**, then select one display or a group. Valid changes save automatically. The overlay covers ordinary desktop apps on verified SDR outputs while Windows retains its idle and lock policies. Custom never commands standby, DDC or lock. Windows can independently turn the displays off. It cannot cover the Windows secure desktop or guarantee coverage of protected or exclusive surfaces.
 
 Choose whether any keyboard or mouse activity dismisses the shade. The emergency **Ctrl+Alt+Shift+F12** shortcut is always required to enable shading. If Windows cannot reserve it, PresSense leaves displays clear. Manual dismissal, stale data, disconnect, pause, session lock, output change and the five-minute watchdog clear the shade. After dismissal PresSense waits for a fresh present-to-away cycle. **Simulate software shade** exercises dismissal inside the settings window.
 
