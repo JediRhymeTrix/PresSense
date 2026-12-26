@@ -64,6 +64,12 @@ For a rollback, quit PresSense, keep a separate copy of the current profile and 
 - Check keyboard access, narrow and wide layouts, first use, old profiles and cancellation. Run `cargo test --locked first_run_page_matrix` in `desktop` and the tests for the changed controls. Headless tests cannot establish live hardware behavior or OS delivery.
 - Update the same controls in the canonical guides, packaged docs and Pages. Preserve internal settings identifiers even when user-facing wording changes.
 
+## Local control contract
+
+The console and desktop compile the same typed registry in desktop/src/control.rs. Review the [CLI and MCP contract](cli.md) alongside it. Treat an unimplemented command as unsupported. Keep the stdio allowlist read-only. Device work stays with the existing desktop owner. A command must never start a second reader or interpret helper prose.
+
+On Windows build the native helper first. Set PRESSENSE_HELPER_SHA256 to its lowercase SHA-256 and PRESSENSE_SETUP_INDEX to the staged setup index digest before building Rust. Use the same PRESSENSE_BUILD_ID for both binaries and the test fixture. Run Python tests/control_smoke.py with the extracted console path. A second argument pointing to the matching Rust desktop unit-test executable enables the isolated pipe test. It copies that test binary and the paired client into a temporary folder. It substitutes session and power adapters at compile time and uses a byte sink for monitoring. Never supply a production desktop as the fixture. The process must run as a regular local user. Check correct and mismatched binaries, unavailable and paused owners, request expiry, redaction and denied MCP calls before adding a capability.
+
 ## Documentation and delivery
 
 ```sh

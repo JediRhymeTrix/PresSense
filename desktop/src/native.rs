@@ -895,9 +895,14 @@ impl Live {
         &self.launch_route
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub fn control_fixture(prefs: &Preferences, display_policy: &'static str, log: &Path) -> Self {
         // An inert pipe sink records control bytes without running a device backend.
+        #[cfg(windows)]
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "native::control_sink"]).env("PRESSENSE_TEST_SINK", log)
+            .stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        #[cfg(unix)]
         let child = Command::new("/bin/cat").stdin(Stdio::piped())
             .stdout(fs::File::create(log).unwrap()).spawn().unwrap();
         Self {
@@ -1145,4 +1150,13 @@ fn review_rapid_resubscribe_discards_buffered_frames() {
     let data = inbox.lock().unwrap();
     assert_eq!(data.pending_alert_stops, 0);
     assert_eq!(data.alerts.len(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn control_sink() {
+    let Some(path) = std::env::var_os("PRESSENSE_TEST_SINK") else { return };
+    let mut bytes = Vec::new();
+    std::io::stdin().take(256).read_to_end(&mut bytes).unwrap();
+    std::fs::write(path, bytes).unwrap();
 }

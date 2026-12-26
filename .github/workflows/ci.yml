@@ -93,6 +93,10 @@ jobs:
             throw "Could not stage the verified setup bundle"
           }
           "PRESSENSE_SETUP_INDEX=$hash" >> $env:GITHUB_ENV
+          if ($IsWindows) {
+            $helper = (Get-FileHash "build/Release/pressense.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "PRESSENSE_HELPER_SHA256=$helper" >> $env:GITHUB_ENV
+          }
       - name: Test Rust desktop
         working-directory: desktop
         run: cargo test --locked
@@ -126,7 +130,7 @@ jobs:
           $package = Join-Path $PWD "PresSense-portable"
           $extracted = Join-Path $PWD "build/extracted"
           New-Item -ItemType Directory $package, $extracted | Out-Null
-          Copy-Item "$nativeDir/pressense$ext", "desktop/target/release/pressense-desktop$ext", "config.example.conf" $package
+          Copy-Item "$nativeDir/pressense$ext", "desktop/target/release/pressense-desktop$ext", "desktop/target/release/pressensectl$ext", "config.example.conf" $package
           $python = if ($IsWindows) { "python" } else { "python3" }
           & $python tools/guides.py stage $package
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -171,6 +175,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $relativeApp = if ($IsMacOS) { "PresSense-portable/PresSense.app/Contents/MacOS/pressense-desktop" } else { "PresSense-portable/pressense-desktop$ext" }
           $application = Join-Path $extracted $relativeApp
+          $console = Join-Path (Split-Path $application) "pressensectl$ext"
+          & $python -B tests/control_smoke.py $console
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $arguments = "--portable `"$scratchProfile`" --self-test --pipe-fixture `"$fixture`""
           if ($IsWindows) {
             $packagedAgent = Join-Path $extracted "PresSense-portable/pressense.exe"

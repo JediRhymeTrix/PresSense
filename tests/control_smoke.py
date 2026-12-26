@@ -1,0 +1,120 @@
+"""Exercise the packaged console and stdio contract without contacting a desktop."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def invoke(exe, *args, code=0):
+    run = subprocess.run([exe, *args, "--json"], capture_output=True, timeout=10)
+    assert run.returncode == code, (args[:3], run.returncode, run.stdout, run.stderr)
+    data = json.loads(run.stdout)
+    assert data["schema_version"] == 1 and data["warnings"] == []
+    assert ("result" in data) == (not code) and ("error" in data) == bool(code)
+    return data.get("result", data.get("error"))
+
+
+def smoke(exe):
+    version = invoke(exe, "version")
+    assert version["protocol"] == 1
+    assert invoke(exe, "doctor") == dict(desktop_present=True, helper_present=True, devices_probed=False)
+    assert len(invoke(exe, "effect", "list")["effects"]) == 8
+    commands = invoke(exe, "capabilities")["commands"]
+    assert len(commands) == len({c["command"] for c in commands})
+    for args in (["display", "awake", "acquire", "--seconds", "901"],
+                 ["display", "awake", "release", "--lease", "x"],
+                 ["monitor", "resume", "--yes"], ["mcp", "serve", "--stdio", "--policy", "write"]):
+        assert invoke(exe, *args, code=2)["code"] == "invalid"
+    assert invoke(exe, "firmware", "flash", code=3)["code"] == "unsupported"
+
+    def request(method, number, **params):
+        return dict(jsonrpc="2.0", method=method, id=number, params=params)
+
+    frames = [
+        request("tools/list", 0),
+        request("initialize", 1, protocolVersion="2025-06-18", capabilities={},
+                clientInfo={"name": "smoke", "version": "1"}),
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        request("tools/list", 2),
+        request("tools/call", 3, name="pressense_version", arguments={}),
+        request("tools/call", 4, name="pressense_monitor_pause"),
+        request("tools/call", 5, name="pressense_version", arguments={"path": "unexpected"}),
+    ]
+    payload = "\n".join(map(json.dumps, frames)) + "\n" + "x" * 65537 + "\n"
+    proc = subprocess.run([exe, "mcp", "serve", "--stdio"], capture_output=True, check=True,
+                          input=payload.encode(), timeout=10)
+    rows = list(map(json.loads, proc.stdout.splitlines()))
+    assert len(rows) == 7 and rows[0]["error"]["code"] == -32002
+    assert rows[1]["result"]["protocolVersion"] == "2025-06-18"
+    tools = rows[2]["result"]["tools"]
+    assert {t["name"] for t in tools} == {
+        "pressense_" + c["command"].replace(" ", "_") for c in commands if c["mcp"]}
+    assert all(t["annotations"]["readOnlyHint"] and not t["inputSchema"]["additionalProperties"]
+               and t["outputSchema"]["type"] == "object" for t in tools)
+    assert rows[3]["result"]["structuredContent"]["result"] == version
+    assert [r["error"]["code"] for r in rows[4:]] == [-32602, -32602, -32600]
+    print("CLI and MCP contract passed", version, len(tools), "read-only tools")
+
+
+def paired(exe, fixture):
+    # A Rust test executable is the only permitted server. Never use the installed directory.
+    assert sys.platform == "win32" and fixture.name.startswith("pressense_desktop-")
+    with tempfile.TemporaryDirectory() as path:
+        root = Path(path)
+        server = root / "pressense-desktop.exe"
+        client = root / "pressensectl.exe"
+        shutil.copyfile(fixture, server)
+        shutil.copyfile(exe, client)
+        shutil.copyfile(exe.with_name("pressense.exe"), root / "pressense.exe")
+        invoke(client, "monitor", "status", code=4)
+        proc = subprocess.Popen([server, "--exact", "app::desktop_control::paired_transport_fixture",
+                                 "--nocapture"], cwd=root, env=dict(os.environ, PRESSENSE_TEST_CONTROL="1"))
+        try:
+            for _ in range(100):
+                if proc.poll() is not None:
+                    raise AssertionError("fixture exited early")
+                if subprocess.run([client, "status"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6).returncode == 0:
+                    break
+                time.sleep(.05)
+            else:
+                raise AssertionError("fixture unavailable")
+            assert invoke(client, "monitor", "status")["monitor"] == "running"
+            assert invoke(client, "config", "validate")["valid"]
+            assert invoke(client, "radar", "replay")["events"] > 0
+            original = root / "pressense.exe"
+            original.rename(root / "engine.exe")
+            original.write_bytes(b"invalid")
+            invoke(client, "radar", "replay", code=9)
+            for _ in range(2):
+                assert invoke(client, "monitor", "pause")["monitor"] == "paused"
+            awake = ["display", "awake"]
+            lease = invoke(client, *awake, "acquire", "--seconds", "20")["lease"]
+            assert invoke(client, *awake, "status")["requested"]
+            invoke(client, *awake, "release", "--lease", "0"*32, code=5)
+            invoke(client, *awake, "acquire", "--seconds", "5", code=5)
+            assert not invoke(client, *awake, "release", "--lease", lease)["requested"]
+            assert invoke(client, "monitor", "status")["monitor"] == "paused"
+            for _ in range(2):
+                assert invoke(client, "monitor", "resume")["monitor"] == "running"
+            invoke(client, *awake, "acquire", "--seconds", "1")
+            time.sleep(1.2)
+            assert not invoke(client, *awake, "status")["requested"]
+            events = subprocess.check_output([client, "monitor", "watch", "--format", "ndjson",
+                                              "--count", "2"], timeout=10)
+            assert [json.loads(line)["sequence"] for line in events.splitlines()] == [1, 2]
+        finally:
+            (root / "finish").touch()
+            proc.wait(timeout=10)
+        assert proc.returncode == 0
+        print("Windows paired transport and fake display request passed")
+
+
+if __name__ == "__main__":
+    binary = Path(sys.argv[1]).resolve()
+    smoke(binary)
+    if len(sys.argv) == 3:
+        paired(binary, Path(sys.argv[2]).resolve())

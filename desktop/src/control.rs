@@ -1,0 +1,220 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+pub const BUILD: &str = match option_env!("PRESSENSE_BUILD_ID") {
+    Some(id) => id,
+    None => "development",
+};
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+macro_rules! commands {
+    ($($variant:ident, $name:literal, $kind:ident, $description:literal;)*) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+        pub enum Command { $(#[serde(rename=$name)] $variant,)* }
+        impl Command {
+            pub const ALL:&'static [Self]=&[$(Self::$variant,)*];
+            pub fn name(self)->&'static str {match self {$(Self::$variant=>$name,)*}}
+            pub fn kind(self)->Kind {match self {$(Self::$variant=>Kind::$kind,)*}}
+            pub fn description(self)->&'static str {match self {$(Self::$variant=>$description,)*}}
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Local,
+    Read,
+    Control,
+    Review,
+}
+commands! {
+ Version,"version",Local,"Show package and protocol versions.";
+ Capabilities,"capabilities",Local,"List commands and prerequisites for this platform.";
+ Doctor,"doctor",Local,"Check for sibling binaries without opening devices.";
+ Status,"status",Read,"Show desktop monitoring status without occupancy.";
+ Desktop,"desktop status",Read,"Check the paired desktop session.";
+ Monitor,"monitor status",Read,"Show requested monitoring state without occupancy.";
+ Pause,"monitor pause",Control,"Pause an existing monitor without releasing the radar.";
+ Resume,"monitor resume",Control,"Resume an existing paused monitor.";
+ Awake,"display awake status",Read,"Show this desktop's timed display request.";
+ Acquire,"display awake acquire",Control,"Hold a Windows display request for 1 to 900 seconds.";
+ Release,"display awake release",Control,"Release only the matching timed request.";
+ Config,"config show",Read,"Read saved timing and display preferences.";
+ Alert,"alert list",Read,"Read saved notification rules.";
+ Camera,"camera status",Read,"Show saved camera configuration without capture.";
+ Lock,"lock status",Read,"Read configured lock timing without querying occupancy.";
+ Saver,"saver status",Read,"Read saved absence action.";
+ Display,"display status",Read,"Read saved display scope without polling monitors.";
+ Group,"display group list",Read,"Read display group configuration and cached count.";
+ Input,"input list",Read,"Count configured input targets without a DDC probe.";
+ Radar,"radar health",Read,"Check monitor ownership without opening a sensor.";
+ Firmware,"firmware inspect",Read,"Verify the bundled setup index without contacting a board.";
+ Plan,"display plan",Read,"Explain the saved display policy without changing displays.";
+ Wake,"display wake plan",Read,"Check saved wake prerequisites without asserting wake.";
+ Verify,"firmware verify",Read,"Check both bundled firmware payloads against the setup index.";
+ Open,"desktop open",Control,"Request that the existing desktop window reopen.";
+ Validate,"config validate",Read,"Validate saved profile syntax using the packaged engine.";
+ Replay,"radar replay",Read,"Run the built-in synthetic timeline without a device.";
+ Effects,"effect list",Local,"List built-in visual effects.";
+ Tune,"tune guide",Local,"Show the posture capture and verification sequence.";
+ RadarList,"radar list",Review,"Discover connected bridges in Devices.";
+ Record,"radar record",Review,"Record only with consent in Tune.";
+ ConfigDiff,"config diff",Review,"Compare settings in the desktop.";
+ ConfigPlan,"config plan",Review,"Review pending settings in the desktop.";
+ ConfigApply,"config apply",Review,"Edit and validate preferences in Settings.";
+ ConfigRollback,"config rollback",Review,"Use the saved profile backup with the desktop closed.";
+ Capture,"tune capture",Review,"Capture four postures in Tune.";
+ Compare,"tune compare",Review,"Compare the saved profile with a draft in Tune.";
+ Check,"tune verify",Review,"Use independent verification in Tune.";
+ Apply,"tune apply",Review,"Review prerequisites before applying in Tune.";
+ Displays,"display list",Review,"List connected displays in Settings.";
+ GroupPlan,"display group plan",Review,"Review coverage in Settings.";
+ GroupApply,"display group apply",Review,"Select displays in Settings.";
+ EffectPreview,"effect preview",Review,"Preview a synthetic ramp in Effects.";
+ Scan,"input scan",Review,"Scan a selected monitor in Monitors.";
+ InputPlan,"input plan",Review,"Review advertised input sources in Monitors.";
+ SaverPlan,"saver plan",Review,"Review saver availability in Settings.";
+ LockPlan,"lock plan",Review,"Review lock timing in Settings.";
+ AlertPlan,"alert plan",Review,"Review notification settings in Settings.";
+ AlertApply,"alert apply",Review,"Edit notification preferences in Settings.";
+ Cameras,"camera list",Review,"List cameras in Settings.";
+ Identify,"firmware identify",Review,"Check board identity in Devices.";
+ FirmwarePlan,"firmware plan",Review,"Review the firmware route in Devices.";
+ Recover,"firmware recover",Review,"Confirm recovery in Devices.";
+ Start,"monitor start",Review,"Start monitoring from Overview.";
+ Stop,"monitor stop",Review,"Stop monitoring in Tune to release the device.";
+ Preview,"alert preview",Review,"Review and preview the selected channels in Settings.";
+ Test,"camera test",Review,"Review camera permissions and run a test in Settings.";
+ Switch,"input switch",Review,"Review detected input targets and switch in the desktop.";
+ Cycle,"input cycle",Review,"Use the configured desktop input cycle.";
+ Flash,"firmware flash",Review,"Confirm board identity and recovery in Devices.";
+}
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub command: Command,
+    pub build: String,
+    pub version: String,
+    pub seconds: Option<u16>,
+    pub lease: Option<String>,
+}
+impl Request {
+    pub fn new(command: Command) -> Self {
+        Self {
+            command,
+            build: BUILD.into(),
+            version: VERSION.into(),
+            seconds: None,
+            lease: None,
+        }
+    }
+    pub fn validate(&self) -> Result<(), Fault> {
+        if self.build != BUILD || self.version != VERSION {
+            return Err(Fault::Mismatch);
+        }
+        if match self.command {
+            Command::Acquire => !matches!(self.seconds, Some(1..=900)) || self.lease.is_some(),
+            Command::Release => {
+                self.seconds.is_some()
+                    || !self.lease.as_ref().is_some_and(|id| {
+                        id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+            }
+            _ => self.seconds.is_some() || self.lease.is_some(),
+        } {
+            return Err(Fault::Invalid);
+        }
+        Ok(())
+    }
+}
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Fault {
+    Internal = 1,
+    Invalid = 2,
+    Unsupported = 3,
+    Unavailable = 4,
+    Conflict = 5,
+    Denied = 6,
+    Timeout = 7,
+    Unknown = 8,
+    Mismatch = 9,
+}
+pub type Answer = Result<Value, Fault>;
+impl Fault {
+    pub fn message(self) -> &'static str {
+        match self {
+ Self::Internal=>"Internal error.",Self::Invalid=>"Invalid command or arguments. Run pressensectl --help.",
+ Self::Unsupported=>"Unavailable here. Use the desktop for attended actions.",
+ Self::Unavailable=>"Open the paired desktop in the same active local session and check the requested service.",
+ Self::Conflict=>"State changed or another request is active. Check status.",
+ Self::Denied=>"This operation is blocked by policy or session state.",
+ Self::Timeout=>"No reply before the deadline.",Self::Unknown=>"Outcome unknown. Check status before retrying.",
+ Self::Mismatch=>"Package verification failed. Check the paired build."}
+    }
+}
+pub fn envelope(name: &str, result: Answer) -> Value {
+    let mut data = json!({"schema_version":1,"command":name,"warnings":[]});
+    match result {
+        Ok(value) => data["result"] = value,
+        Err(e) => {
+            data["error"] = json!({"code":e,"message":e.message(),"retryable":matches!(e,Fault::Unavailable|Fault::Timeout)})
+        }
+    }
+    data
+}
+
+#[cfg(windows)]
+pub mod pipe {
+    use super::*;
+    type Raw = *mut std::ffi::c_void;
+    extern "C" {
+        fn ps_listen() -> Raw;
+        fn ps_connect() -> Raw;
+        fn ps_accept(pipe: Raw) -> bool;
+        fn ps_send(pipe: Raw, data: *const u8, len: u32) -> bool;
+        fn ps_read(pipe: Raw, data: *mut u8, cap: u32, timeout: u32) -> u32;
+        fn ps_close(pipe: Raw);
+        pub fn ps_local_session() -> bool;
+        pub fn ps_display_request(on: bool) -> bool;
+    }
+    pub struct Pipe(Raw);
+    impl Drop for Pipe {
+        fn drop(&mut self) {
+            unsafe { ps_close(self.0) }
+        }
+    }
+    impl Pipe {
+        pub fn open(server: bool) -> Result<Self, Fault> {
+            let raw = unsafe {
+                if server {
+                    ps_listen()
+                } else {
+                    ps_connect()
+                }
+            };
+            if raw as isize == -1 {
+                Err(Fault::Unavailable)
+            } else {
+                Ok(Self(raw))
+            }
+        }
+        pub fn accept(&self) -> bool {
+            unsafe { ps_accept(self.0) }
+        }
+        pub fn send(&self, item: &impl Serialize) -> Result<(), Fault> {
+            let bytes = serde_json::to_vec(item).map_err(|_| Fault::Internal)?;
+            if unsafe { ps_send(self.0, bytes.as_ptr(), bytes.len() as u32) } {
+                Ok(())
+            } else {
+                Err(Fault::Unavailable)
+            }
+        }
+        pub fn read<T: serde::de::DeserializeOwned>(&self, ms: u32) -> Result<T, Fault> {
+            let mut data = vec![0; 32768];
+            let n = unsafe { ps_read(self.0, data.as_mut_ptr(), 32768, ms) };
+            if n == 0 {
+                return Err(Fault::Timeout);
+            }
+            serde_json::from_slice(&data[..n as usize]).map_err(|_| Fault::Mismatch)
+        }
+    }
+}

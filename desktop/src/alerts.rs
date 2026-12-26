@@ -16,6 +16,12 @@ const DISPLAY: &[usize] = &[5, 7, 8];
 const PRESENCE: &[usize] = &[0, 1, 2, 3];
 
 impl Settings {
+    #[cfg(windows)]
+    pub(crate) fn rules(&self) -> serde_json::Value {
+        serde_json::Value::Array(Self::supported_rows().map(|i|
+            serde_json::json!({"event": LABELS[i], "rule": self.0[i]})).collect())
+    }
+
     pub fn is_default(&self) -> bool { *self == Self::default() }
     fn groups() -> [(&'static str, &'static [usize]); 4] {
         let display = if cfg!(windows) { DISPLAY } else { &DISPLAY[..1] };

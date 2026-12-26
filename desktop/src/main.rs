@@ -1,5 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)]
+#[allow(dead_code)]
+mod control;
+#[cfg(windows)]
+mod owner;
+mod effects;
 mod app;
 mod alerts;
 mod brand;
@@ -355,6 +361,8 @@ fn pipe_test(path: &Path) -> Result<(), String> {
 
 fn run(args: Args) -> Result<(), String> {
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    let paired = !args.demo && args.agent.is_none() && args.recording.is_none() && args.tuning_fixture.is_none();
     let agent = args.agent.unwrap_or_else(|| {
         executable.with_file_name(format!("pressense{}", std::env::consts::EXE_SUFFIX))
     });
@@ -408,6 +416,8 @@ fn run(args: Args) -> Result<(), String> {
             );
             if let Some(events) = recording { app.use_recording(events); }
             app.bind_root(cc);
+            #[cfg(windows)]
+            if paired { app.start_control(&cc.egui_ctx); }
             if args.tune { app.open_tuning(); }
             #[cfg(debug_assertions)]
             if let Some(frames) = tuning_fixture {

@@ -355,7 +355,13 @@ impl AutoSave {
     }
 }
 
+#[cfg(windows)]
+#[path = "desktop_control.rs"]
+mod desktop_control;
+
 pub struct Desktop {
+    #[cfg(windows)]
+    control: Option<mpsc::Receiver<crate::owner::Pending>>,
     autosave: AutoSave,
     match_theme: bool,
     alert_preview: Option<crate::alerts::Worker>,
@@ -929,6 +935,8 @@ impl Desktop {
             .ok().flatten().as_deref() != Some(b"neutral");
         banner_style(ctx, applied_appearance, match_theme);
         let mut app = Self {
+            #[cfg(windows)]
+            control: None,
             autosave: AutoSave::default(),
             match_theme,
             alert_preview: None,
@@ -3032,16 +3040,7 @@ impl Desktop {
                 egui::ComboBox::from_id_salt("effect")
                     .selected_text(&animation)
                     .show_ui(ui, |ui| {
-                        for (key, label) in [
-                            ("instant", "Instant"),
-                            ("linear", "Linear"),
-                            ("ease", "Ease in/out"),
-                            ("crt", "CRT"),
-                            ("spiral", "Spiral"),
-                            ("wave", "Wave"),
-                            ("flicker", "Flicker"),
-                            ("dissolve", "Dissolve"),
-                        ] {
+                        for &(key, label) in crate::effects::OPTIONS {
                             ui.selectable_value(&mut animation, key.into(), label);
                         }
                     });
@@ -4599,6 +4598,7 @@ pub(crate) fn run_window(
                             }
                         }
                         app.drain_tray(&state.ctx, true);
+                        app.service_control(&state.ctx);
                         if !app.hidden { state.ctx.request_repaint_of(egui::ViewportId::ROOT); }
                         #[cfg(debug_assertions)]
                         if app.tray_probe.as_ref().is_some_and(|probe| matches!(probe.stage, 2 | 3 | 7 | 11 | 12)) {
@@ -4641,6 +4641,8 @@ impl Drop for Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.service_control(ctx);
         #[cfg(all(windows, debug_assertions))]
         if let Some(probe) = &mut self.tray_probe {
             if probe.entered != Some(probe.stage) {
