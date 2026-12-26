@@ -137,6 +137,17 @@ pub fn app_name(value: &str) -> Option<String> {
     .then_some(name)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct Pause {
+    pub reason: &'static str,
+    pub rule: Option<usize>,
+}
+impl From<&'static str> for Pause {
+    fn from(reason: &'static str) -> Self {
+        Self { reason, rule: None }
+    }
+}
+
 impl Settings {
     pub fn turn_off_if_empty(&mut self, was_enabled: bool) {
         if was_enabled && !self.screens.iter().any(|s| s.enabled) {
@@ -225,18 +236,18 @@ impl Settings {
         active: Option<&str>,
         running: Option<&BTreeSet<String>>,
     ) -> Option<&'static str> {
-        self.matches(active, running).err()
+        self.matches(active, running).err().map(|pause| pause.reason)
     }
     pub fn matches(
         &self,
         active: Option<&str>,
         running: Option<&BTreeSet<String>>,
-    ) -> Result<u32, &'static str> {
+    ) -> Result<u32, Pause> {
         if self.mode == Mode::ForceOn {
             return Ok(0);
         }
         if !self.armed() {
-            return Err("OLED protection is off.");
+            return Err("OLED protection is off.".into());
         }
         let mut hits = 0;
         let mut enabled = self.enabled;
@@ -255,11 +266,11 @@ impl Settings {
             hits |= 1u32 << i;
             match r.action {
                 Action::Off => {
-                    return Err(if r.foreground {
+                    return Err(Pause { rule: Some(i), reason: if r.foreground {
                         "Paused by an app in front. Check App rules."
                     } else {
                         "Paused by a running app. Check App rules."
-                    })
+                    } })
                 }
                 Action::Only => allowed = true,
                 Action::On => {
@@ -270,10 +281,10 @@ impl Settings {
             }
         }
         if !enabled {
-            return Err("Waiting for an app that turns protection on.");
+            return Err("Waiting for an app that turns protection on.".into());
         }
         if !allowed {
-            return Err("Paused. No app matches your Only for rules.");
+            return Err("Paused. No app matches your Only for rules.".into());
         }
         Ok(hits)
     }
@@ -369,6 +380,22 @@ mod tests {
             "overrides":{"A":{"seconds":60},"B":{"enabled":false}}}]);
         let loaded: Settings = serde_json::from_value(json).unwrap();
         loaded.validate().unwrap();
+    }
+
+    #[test]
+    fn matched_off_status_uses_the_first_off_rule_in_saved_order() {
+        let mut p = policy();
+        p.enabled = true;
+        p.apps = serde_json::from_str(r#"[{"exe":"music.exe","action":"on","foreground":false},
+            {"exe":"call.exe","action":"off","foreground":false},
+            {"exe":"game.exe","action":"off","foreground":true}]"#).unwrap();
+        let running = BTreeSet::from(["music.exe".into(), "call.exe".into()]);
+        let paused = p.matches(Some("game.exe"), Some(&running)).unwrap_err();
+        assert_eq!(paused.rule, Some(1));
+        assert!(!paused.reason.contains("call.exe"));
+        let paused = p.matches(Some("game.exe"), Some(&BTreeSet::new())).unwrap_err();
+        assert_eq!(paused.rule, Some(2));
+        assert_eq!(p.matches(None, None).unwrap_err().rule, None);
     }
 
     #[test]

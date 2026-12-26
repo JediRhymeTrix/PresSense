@@ -324,6 +324,7 @@ struct Status {
     unavailable: usize,
     pending: usize,
     pause_reason: Option<&'static str>,
+    paused_by: Option<usize>,
     recent: Option<String>,
 }
 struct Applied {
@@ -486,7 +487,8 @@ impl Engine {
             Ok(bits) => bits,
             Err(reason) => {
                 self.clear();
-                state.pause_reason = Some(reason);
+                state.pause_reason = Some(reason.reason);
+                state.paused_by = reason.rule;
                 return;
             }
         };
@@ -730,12 +732,14 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
                     status.fallback,
                     status.unavailable,
                     status.pause_reason,
+                    status.paused_by,
                     status.pending,
                 ) != (
                     next.covered,
                     next.fallback,
                     next.unavailable,
                     next.pause_reason,
+                    next.paused_by,
                     next.pending,
                 );
                 status = next;
@@ -951,6 +955,50 @@ impl Controller {
 mod tests {
     use super::*;
     #[test]
+    fn timeout_accepts_both_accessible_value_patterns_only_while_enabled() {
+        use eframe::egui::{self, accesskit::{Action, ActionData, ActionRequest}};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut screen = Screen::new("A".into());
+        let draw = |s: &mut Screen, enabled, events| {
+            ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add_enabled_ui(enabled, |ui| screen_controls(ui, s, false));
+                });
+            })
+        };
+        let tree = draw(&mut screen, true, vec![]).platform_output.accesskit_update.unwrap();
+        let target = tree.nodes.iter().find(|(_, n)| n.numeric_value() == Some(30.)).unwrap().0;
+        let edit = |data| vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::SetValue, target, data: Some(data),
+        })];
+        draw(&mut screen, true, edit(ActionData::NumericValue(15.)));
+        assert_eq!(screen.seconds, 15);
+        draw(&mut screen, true, edit(ActionData::Value("3".into())));
+        assert_eq!(screen.seconds, 3);
+        draw(&mut screen, false, edit(ActionData::NumericValue(20.)));
+        assert_eq!(screen.seconds, 3);
+        draw(&mut screen, false, edit(ActionData::Value("20".into())));
+        assert_eq!(screen.seconds, 3);
+        draw(&mut screen, true, edit(ActionData::Value("bad".into())));
+        assert_eq!(screen.seconds, 3);
+    }
+    #[test]
+    fn saved_screen_requires_current_exact_id_and_retains_only_a_label() {
+        let mut names = std::collections::HashMap::new();
+        let row = screen_row("A", 1, &[], &names, false);
+        assert!(row.hint.unwrap().contains("not checked"));
+        names.insert("a".into(), "Studio  Display 1  SDR".into());
+        let screens = [("Studio  Display 1  SDR".into(), "B".into())];
+        let row = screen_row("A", 1, &screens, &names, true);
+        assert_eq!(row.label, "Studio");
+        assert!(row.hint.unwrap().contains("Disconnected"));
+        assert!(screen_row("A", 1, &screens, &names, false).hint.unwrap().contains("out of date"));
+        assert!(screen_row("B", 2, &screens, &names, true).hint.is_none());
+        assert!(screen_row("B", 2, &screens, &names, false).hint.is_some());
+        assert!(screen_row("A", 1, &[("Unknown".into(), "A".into())], &names, true).hint.unwrap().contains("detected"));
+    }
+    #[test]
     fn legacy_rules_have_a_verified_rollback_before_migration() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::new("unused".into(), tmp.path().to_owned(), true);
@@ -1164,12 +1212,49 @@ mod tests {
     }
 }
 
+struct ScreenRow {
+    label: String,
+    advanced: bool,
+    hint: Option<&'static str>,
+}
+
+fn screen_row(
+    id: &str,
+    number: usize,
+    displays: &[(String, String)],
+    names: &std::collections::HashMap<String, String>,
+    checked: bool,
+) -> ScreenRow {
+    if let Some((label, _)) = displays.iter().find(|(_, path)| path == id).filter(|_| checked) {
+        let advanced = label.ends_with(ADVANCED_BLACKOUT);
+        let supported = advanced || label.ends_with("  SDR") || label.ends_with(" · simulated");
+        return ScreenRow {
+            label: label.clone(),
+            advanced,
+            hint: (!supported).then_some("Screen detected. Check the extended layout and color mode, then refresh screens."),
+        };
+    }
+    let label = names.get(&id.to_ascii_lowercase())
+        .map(|name| name.split("  ").next().unwrap_or(name).to_owned())
+        .unwrap_or_else(|| format!("Saved screen {number}"));
+    let hint = if checked {
+        "Disconnected or inactive at the last check. Reconnect this screen and refresh. Your choices are saved."
+    } else if !names.is_empty() {
+        "Screen list out of date. Refresh to check this screen."
+    } else {
+        "Screen list not checked yet. Choose Find screens to see this screen’s settings."
+    };
+    ScreenRow { label, advanced: false, hint: Some(hint) }
+}
+
 impl Controller {
     pub fn panel(
         &mut self,
         ui: &mut eframe::egui::Ui,
         paths: &Paths,
         displays: &[(String, String)],
+        names: &std::collections::HashMap<String, String>,
+        checked: bool,
     ) -> bool {
         use eframe::egui;
         let status = self.status();
@@ -1205,7 +1290,12 @@ impl Controller {
                     "Protection paused. Check monitoring or wait for the current task to finish.",
                 );
             } else if let Some(reason) = status.pause_reason {
-                ui.label(reason);
+                if let Some(rule) = status.paused_by.and_then(|i| self.settings.apps.get(i)) {
+                    let when = if rule.foreground { "in front" } else { "running" };
+                    ui.label(format!("Paused by {} ({when}). See App rules.", rule.exe));
+                } else {
+                    ui.label(reason);
+                }
             } else if self.worker.is_some() {
                 ui.label(format!(
                     "{} protected now · {} using software fallback · {} unavailable",
@@ -1215,21 +1305,15 @@ impl Controller {
         }
         let mut remove = None;
         for (i, s) in next.screens.iter_mut().enumerate() {
-            let label = displays
-                .iter()
-                .find(|(_, id)| *id == s.id)
-                .map(|(label, _)| label.clone())
-                .unwrap_or_else(|| format!("Saved screen {} · refresh to check", i + 1));
-            let advanced = label.ends_with(crate::oled::ADVANCED_BLACKOUT);
-            let sdr = label.ends_with("  SDR") || label.ends_with(" · simulated");
+            let ScreenRow { label, advanced, hint } = screen_row(&s.id, i + 1, displays, names, checked);
             ui.push_id(("oled",i),|ui|{
                 ui.separator();
                 ui.horizontal_wrapped(|ui|{
                     ui.checkbox(&mut s.enabled,label);
                     if ui.small_button("Remove").clicked(){remove=Some(i)}
                 });
-                if !sdr && !advanced {
-                    ui.label("Protection unavailable. Check the extended display layout and refresh screens. Your choices are saved.");
+                if let Some(hint) = hint {
+                    ui.label(hint);
                     return;
                 }
                 ui.add_enabled_ui(s.enabled,|ui|screen_controls(ui,s,advanced));
@@ -1279,8 +1363,8 @@ impl Controller {
                         eframe::egui::CollapsingHeader::new(format!("Customize screens ({})",r.overrides.len())).id_salt("custom").show(ui,|ui|{
                             if next.screens.is_empty(){ui.label("Add a screen above first.");}
                             for (j,base) in next.screens.iter().enumerate(){
-                                let label=displays.iter().find(|(_,id)|*id==base.id).map(|(label,_)|label.clone()).unwrap_or_else(||format!("Saved screen {} · refresh to check",j+1));
-                                ui.push_id(&base.id,|ui|customize(ui,r,base,&label));
+                                let row = screen_row(&base.id, j + 1, displays, names, checked);
+                                ui.push_id(&base.id,|ui|customize(ui,r,base,&row));
                             }
                         });
                     }
@@ -1321,12 +1405,22 @@ impl Controller {
 fn screen_controls(ui: &mut eframe::egui::Ui, s: &mut Screen, advanced: bool) {
     use eframe::egui;
     ui.horizontal_wrapped(|ui| {
-        ui.label("After");
-        ui.add(
-            egui::DragValue::new(&mut s.seconds)
-                .range(1..=86400)
-                .suffix(" s"),
-        );
+        let label = ui.label("After");
+        let mut seconds = s.seconds;
+        let delay = ui.add(egui::DragValue::new(&mut seconds).range(1..=86400).suffix(" s"))
+            .labelled_by(label.id);
+        if delay.enabled() {
+            // egui 0.31 handles UI Automation RangeValue. Value sends text instead.
+            use egui::accesskit::{Action, ActionData};
+            let text = ui.input(|input| {
+                input.accesskit_action_requests(delay.id, Action::SetValue)
+                    .filter_map(|request| match &request.data {
+                        Some(ActionData::Value(text)) => text.trim().trim_end_matches('s').trim().parse::<u32>().ok(),
+                        _ => None,
+                    }).last()
+            });
+            s.seconds = text.unwrap_or(seconds).clamp(1, 86400);
+        }
         if ui.selectable_label(s.blackout, "Blackout").clicked() && (!s.blackout || advanced) {
             s.blackout = true;
             s.brightness = None;
@@ -1368,10 +1462,10 @@ fn screen_controls(ui: &mut eframe::egui::Ui, s: &mut Screen, advanced: bool) {
     }
 }
 
-fn customize(ui: &mut eframe::egui::Ui, r: &mut Rule, base: &Screen, label: &str) {
+fn customize(ui: &mut eframe::egui::Ui, r: &mut Rule, base: &Screen, row: &ScreenRow) {
     let mut o = r.overrides.get(&base.id).copied().unwrap_or_default();
     ui.horizontal_wrapped(|ui| {
-        ui.strong(label);
+        ui.strong(&row.label);
         ui.selectable_value(
             &mut o.enabled,
             None,
@@ -1388,8 +1482,8 @@ fn customize(ui: &mut eframe::egui::Ui, r: &mut Rule, base: &Screen, label: &str
         }
     });
     let before = base.customized(o);
-    let advanced = label.ends_with(ADVANCED_BLACKOUT);
-    if before.enabled && (advanced || label.ends_with("  SDR") || label.ends_with(" · simulated"))
+    let advanced = row.advanced;
+    if before.enabled && row.hint.is_none()
     {
         let mut edited = before.clone();
         screen_controls(ui, &mut edited, advanced);
@@ -1414,8 +1508,8 @@ fn customize(ui: &mut eframe::egui::Ui, r: &mut Rule, base: &Screen, label: &str
                 o.method = None
             }
         });
-    } else if before.enabled {
-        ui.label("Refresh screens to check availability.");
+    } else if let Some(hint) = row.hint {
+        ui.label(hint);
     }
     if o == Overrides::default() {
         r.overrides.remove(&base.id);

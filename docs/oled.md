@@ -4,8 +4,9 @@ Keep a second screen dark while you work on the first. OLED protection is off by
 
 1. Open **Settings → OLED protection → Find screens**. Choose **Add** beside a screen. Start with one extended screen and **Blackout**. If the list changes, choose **Refresh screens**. After a timeout, check the Windows desktop and retry manually.
 2. Set the delay (1 second to 24 hours, default 30 seconds). Select at least one way to keep this screen active. Any selected condition restarts its timer.
+   To type a delay, double-click the seconds value and press Enter after editing. After reopening Settings, choose **Find screens** to check the current layout. The status above the list reports live protection separately. A disconnected or inactive screen keeps its settings. Reconnect it and choose **Refresh screens**.
 3. Select **Follow app rules** and check **Protect by default**. Move the pointer to the other screen and leave it there. Each screen stays dark until one of its selected activities returns. Moving on another screen counts only with **Using any screen**. A focused window spanning both screens counts on both if **Focused window overlaps** is selected. Move the mouse before clicking. The cover lets clicks through, so a click may act on an app underneath. Hardware brightness can take longer to respond.
-4. Use **OLED protection** in the tray to turn it off or back on. In Settings you can assign **Toggle OLED protection** to an unused shortcut. Use the tray or shortcut to restore every screen if the selected activity is hard to trigger. Your screen selections stay saved.
+4. To use the tray, turn on **Settings → Background & login → Keep monitoring in the tray when I close the window**. Use **OLED protection** in the tray to turn protection off or back on. In Settings you can assign **Toggle OLED protection** to an unused shortcut. Use the tray or shortcut to restore every screen if the selected activity is hard to trigger. Your screen selections stay saved.
 
 | Keep active when | What counts |
 | --- | --- |
@@ -35,6 +36,8 @@ Expand **App rules** and choose **Choose running app**. You can also switch to a
 - **On** starts protection even if the default is off. For example, while a game is in front, select **Off** for your game screen and **On** with a 60-second **Blackout** for your second screen.
 - **Off** pauses all screens while the app matches. Use it for presentations. It replaces the old **Pause for** label and wins over matching On rules.
 - **Only for** restricts an enabled default to matching apps. An explicit **On** can still enable protection.
+
+When an Off rule pauses protection, Settings names the first matching Off app in the saved list. The console and MCP report the pause without the app name.
 
 If multiple apps customize the same display, the first matching **In front** rule wins, then the first matching **Running** rule. That screen uses the winning rule over the display defaults. A changed screen starts a fresh delay. An app cannot bypass display or color mode checks.
 

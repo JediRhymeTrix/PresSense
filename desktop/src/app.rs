@@ -1695,7 +1695,7 @@ impl Desktop {
             self.closing = false;
             self.retire_deadline = None;
             self.pending_tray_reopen = self.hidden;
-            self.notice = "Could not confirm the radar helper closed. Quit canceled. If it remains blocked, close PresSense through Windows, check the helper has exited, then reopen PresSense.".into();
+            self.notice = "Could not confirm the radar helper closed. Quit canceled. If it remains blocked, use your system’s process manager to close PresSense. Confirm its radar helper has exited before reopening.".into();
         } else {
             self.closing = true;
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -3896,7 +3896,7 @@ impl Desktop {
         card(ui,|ui|{
             if self.display_scan.is_some(){ui.label("Checking screens…");}
             let before=self.oled.settings.armed();
-            if self.oled.panel(ui,&self.paths,&self.display_choices){
+            if self.oled.panel(ui,&self.paths,&self.display_choices,&self.display_names,self.displays_checked){
                 if self.input_demo{
                     self.install_displays(vec![("Desk display · simulated".into(),"simulation".into())]);
                 }else{self.request_displays(ctx,true)}
