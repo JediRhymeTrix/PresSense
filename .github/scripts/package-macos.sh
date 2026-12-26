@@ -9,6 +9,7 @@ cp desktop/resources/Info.plist "$app/Contents/Info.plist"
 icon_temp="$(mktemp -d)"
 trap 'rm -rf "$icon_temp"' EXIT
 mkdir -p "$icon_temp/PresSense.iconset" "$app/Contents/Resources"
+cp "$package/eframe-LICENSE-MIT.txt" "$app/Contents/Resources/"
 for size in 16 32 128 256 512; do
     for scale in 1 2; do
         pixels=$((size * scale))
