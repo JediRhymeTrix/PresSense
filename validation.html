@@ -3,13 +3,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Validation · PresSense</title>
-<meta name="description" content="Local radar presence for desktop displays. Explore PresSense, try the replay and set up a USB bridge.">
+<meta name="description" content="Explore local radar sleep and wake, Windows OLED protection, monitor input switching, notifications and the PresSense CLI and local MCP server.">
 <link rel="icon" href="pressense-mark.svg">
 <link rel="stylesheet" href="style.css">
 <a class="skip" href="#content">Skip to content</a>
 <header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
 <nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
 <main id="content"><h1 id="validation">Validation</h1>
+<h2 id="user-acceptance">User acceptance</h2>
+<p><a href="https://github.com/JediRhymeTrix/synthetic-uat">S.UAT</a> pairs a new tester using only the packaged app and user guides with the original finder checking each fix on a separate copy. Record the exact package, guide revision and simulated adapters. Keep independently authorized live checks separate. A simulated display transition cannot establish that a physical panel slept or woke.</p>
 <h2 id="automated-checks">Automated checks</h2>
 <p>CTest covers the bounded engineering report parser, serial fragmentation and resynchronization, gate masking and hysteresis, absence and return timing, the stale watchdog, fail-bright display transitions, bounded calibration, and invalid configuration. The integration check runs the actual CLI against synthetic desk traces and matches display output and transition reasons exactly. Separate traces cover fixed fades, nearest-gate distance debounce and rearm, and manual override during a CRT-style transition.</p>
 <p>Run the normal release build and these commands from the repo root.</p>
@@ -20,7 +22,7 @@
 <p>The initial hosted build passed both CTest checks in GCC 14.2 release and AddressSanitizer/UndefinedBehaviorSanitizer builds. LeakSanitizer was disabled because the hosted sandbox uses ptrace. LLVM-MinGW 20250114 linked the x64 Windows executable against system DLLs. ESP-IDF v5.4.4 compiled and linked the normal and Bluetooth commissioning images. These builds were performed without flashing any device.</p>
 <p>The follow-up tests exercise preview and preset saving through the CLI, monotone masks and flicker, reduced motion, cross-host acquisition, stale-generation rejection, and interruption before the old host closes. The POSIX emulator uses a real pseudo-terminal and checks exclusive open, data readiness, and hangup.</p>
 <h2 id="windows-and-egpu-hardware-harness">Windows and eGPU hardware harness</h2>
-<p>The <a href="https://github.com/JediRhymeTrix/PresSense/blob/1bec169189914acdc8c7337f1293d2a106edb6bc/tools/bench/README.md">Windows and eGPU bench guide</a> and all harness files are checked into <code>tools/bench</code>. Start at section 0 from the repository root using the existing files. The harness uses Python 3.11 or newer and requires no Python packages.</p>
+<p>The <a href="https://github.com/JediRhymeTrix/PresSense/blob/07f3e3b2a47de72b128bfa75b115c9aa778d93d0/tools/bench/README.md">Windows and eGPU bench guide</a> and all harness files are checked into <code>tools/bench</code>. Start at section 0 from the repository root using the existing files. The harness uses Python 3.11 or newer and requires no Python packages.</p>
 <p>Run the offline tests with <code>py -3 -m unittest discover -s tools/bench -v</code> on Windows or <code>python3 -m unittest discover -s tools/bench -v</code> on Linux. On the Windows bench, then run the guide's <code>bench.py regression</code> command against the built native agent and desktop. Windows CI runs the same offline regression with the desktop included. Use a local, unlocked session and start with read-only inventory and direct USB. Sleep, animation, partial-selection and lock captures require <code>--confirm-active</code> and completed route evidence. The Windows monitor probe reads capabilities and brightness bounds.</p>
 <p>Save captures in the ignored <code>bench-results/</code> directory or outside the repository. Manifests and raw logs can include local paths and device identifiers. Keep actual observations and traces local unless redacted for a deliberate share. The example evidence and trial files are blank templates. The optional QPC timing hooks require the reviewed source revision named in the guide and a separate worktree. Host-clock spans and offline regressions cannot establish physical panel wake or eGPU/KVM behavior.</p>
 <h2 id="aw3926qw-bench">AW3926QW bench</h2>
@@ -69,7 +71,7 @@
 </table>
 <p>Measure present-edge to visible wake with an external high-frame-rate recording or photodiode and a known sensor input event. Record median, 95th percentile, maximum and sample count for motion and seated return. Separately capture host scheduling and rendering latency, first-frame latency after USB reconnect, and the display response to future DDC writes. Measure idle CPU, private working set and I/O wakeups after warm-up in OS idle fallback and during display sleep monitoring. Measure input current with an inline USB power meter and radar supply current separately if powered separately. Compare the complete setup with the radar disconnected and during steady monitoring. PresSense has no measured bench numbers yet.</p>
 <h2 id="desktop-and-multi-display-acceptance">Desktop and multi-display acceptance</h2>
-<p>For the UI branch, use the <a href="https://github.com/JediRhymeTrix/PresSense/blob/1bec169189914acdc8c7337f1293d2a106edb6bc/docs/qa/ui-combined-acceptance.md">combined UI and maintenance acceptance matrix</a>.</p>
+<p>For the UI branch, use the <a href="https://github.com/JediRhymeTrix/PresSense/blob/07f3e3b2a47de72b128bfa75b115c9aa778d93d0/docs/qa/ui-combined-acceptance.md">combined UI and maintenance acceptance matrix</a>.</p>
 <ul>
 <li>Exercise paused, active, locked, stale, and returned states in demo, then confirm the actual native pipe with the desktop self-test.</li>
 <li>Validate a three-monitor plan with a group override, an individual override and a protected or unsupported target. Reverse the display order, attach a mirror, and disconnect one output mid-animation. Verify the other outputs continue, and verify independent restoration on return.</li>

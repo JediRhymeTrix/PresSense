@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>PresSense compatibility · PresSense</title>
-<meta name="description" content="Local radar presence for desktop displays. Explore PresSense, try the replay and set up a USB bridge.">
+<meta name="description" content="Explore local radar sleep and wake, Windows OLED protection, monitor input switching, notifications and the PresSense CLI and local MCP server.">
 <link rel="icon" href="pressense-mark.svg">
 <link rel="stylesheet" href="style.css">
 <a class="skip" href="#content">Skip to content</a>
@@ -98,6 +98,7 @@
 </table>
 <p>Wire with power disconnected. This is <strong>3.3 V UART</strong>, 256000 baud, 8N1. Keep 5 V off the GPIO and 3V3 pins. During first bring-up, feed only the radar from the separate 5 V supply and use USB for the ESP. Join grounds and avoid tying the supply's 5 V into the host USB rail. Before using a board's 5 V pad to power the radar, verify its routing, available current and backfeed protection on that exact revision. Check the pin order at both ends of any supplied cable. <a href="https://device.report/m/64582bca6f55d0c09d5d7b3ffc549558f6f93b66dc7d68162837f7949c335a87">Hi-Link LD2410C manual</a></p>
 <h2 id="choose-the-desktop-package">Choose the desktop package</h2>
+<p><a href="oled.html">Per-screen OLED protection</a> requires the local unlocked Windows desktop. Known Advanced color displays in an identified extended layout support opaque Blackout only. Dimming and brightness restoration require verified SDR. Unknown color modes are unavailable. Presence actions have separate requirements.</p>
 <table>
 <thead>
 <tr>

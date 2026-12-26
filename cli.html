@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Command line and local MCP · PresSense</title>
+<meta name="description" content="Explore local radar sleep and wake, Windows OLED protection, monitor input switching, notifications and the PresSense CLI and local MCP server.">
+<link rel="icon" href="pressense-mark.svg">
+<link rel="stylesheet" href="style.css">
+<a class="skip" href="#content">Skip to content</a>
+<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
+<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
+<main id="content"><h1 id="command-line-and-local-mcp">Command line and local MCP</h1>
+<p>Open a terminal in the extracted folder. Keep the console, desktop and helper together. The original <code>pressense</code> helper still accepts its existing arguments.</p>
+<table>
+<thead>
+<tr>
+<th>Platform</th>
+<th>First command</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Windows</td>
+<td><code>.\pressensectl.exe capabilities --json</code></td>
+</tr>
+<tr>
+<td>macOS</td>
+<td><code>./PresSense.app/Contents/MacOS/pressensectl capabilities --json</code></td>
+</tr>
+<tr>
+<td>Linux</td>
+<td><code>./pressensectl capabilities --json</code></td>
+</tr>
+</tbody>
+</table>
+<p>Use <code>--help</code> for supported commands, <code>config --help</code> for a group or <code>config show --help</code> for one command. On all three platforms, <code>version</code>, <code>doctor</code>, <code>capabilities</code>, <code>effect list</code>, <code>firmware plan</code> and <code>tune guide</code> work offline. Use <code>firmware inspect</code> to check the local setup index or <code>firmware verify</code> to check both packaged board payloads. Neither command queries a board.</p>
+<p>On macOS and Linux, <code>config show</code>, <code>camera status</code>, <code>lock status</code> and <code>saver status</code> summarize the saved default user profile. These commands cannot see a custom portable folder or identify the active session. Missing profiles return unavailable. Review the reported source before interpreting a result.</p>
+<p>Doctor reports the desktop and helper files separately from <code>firmware_setup</code>. A host-only build reports <code>omitted</code> and returns unavailable (4) for firmware inspect and verify. An invalid setup folder or missing required index reports <code>invalid</code> and fails verification (9). The <code>index_verified</code> state checks only the index. Run <code>firmware verify</code> to check payloads. A capability describes platform support and prerequisites. It does not promise that a desktop or device is available.</p>
+<h2 id="windows-monitor-controls">Windows monitor controls</h2>
+<p>Open the matching desktop normally as a regular user in the same unlocked local console session. Use one desktop per extracted folder. Demo, replay and custom helper sessions do not provide control. Start monitoring in Overview. A status query never starts it. A single detected port is a temporary suggestion. Reviewing an OLED change does not save the port. If the detected port changes during review, request the action again.</p>
+<pre><code class="language-powershell">.\pressensectl.exe monitor status --json
+.\pressensectl.exe monitor pause
+.\pressensectl.exe monitor watch --format ndjson --count 3
+.\pressensectl.exe monitor resume
+</code></pre>
+<p>Pause retains the port. Resume can allow configured actions again. Both commands set a desired state and save it just like the tray control. Repeating a command leaves that state alone. A stopped monitor stays stopped. Read the original state first and resume only if you paused a running monitor. Status reports the desktop's requested state, without sensor readings or confirmation of physical effects. Watch samples at one-second intervals for 1 to 60 reports, default 10.</p>
+<h3 id="local-trust-boundary">Local trust boundary</h3>
+<p>The Windows endpoint accepts only local pipe connections under the same regular Windows account, session and package directory. Both sides check the Windows-resolved package folder and exact sibling filenames. Capitalization differences in a normal Windows folder are fine. Keep both executables together. Renamed files, links to individual executables and paths Windows cannot resolve are refused. A request must match the desktop version and build. The owner checks the active console before dispatch. A timed request expires if the client fails to acknowledge it. Use a trusted installation folder where other users cannot replace the executables. This protects against accidental cross-installation use. A process already controlling your account or replacing your software is outside this protection.</p>
+<p>Replay and validation check the packaged helper digest. These checks run off the window thread. The console checks firmware files directly. If the client leaves or time runs out, PresSense cancels the read and discards late results.</p>
+<h2 id="request-display-availability-for-a-short-task">Request display availability for a short task</h2>
+<p>A timed Windows request asks the OS to prevent idle display sleep. It cannot unlock a session, guarantee illumination, suppress other screensavers, or override an explicit sleep command. The request is separate from monitoring and other applications' power requests.</p>
+<pre><code class="language-powershell">$ctl = &quot;.\pressensectl.exe&quot;
+$reply = &amp; $ctl display awake acquire --seconds 90 --json | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw $reply.error.message }
+try {
+    &amp; $ctl display awake status --json
+    # Run your short task here.
+} finally {
+    &amp; $ctl display awake release --lease $reply.result.lease --json
+}
+</code></pre>
+<p>Keep the returned ID private. Only one timed request can be active in this desktop. A second acquire cannot extend it. Status shows remaining milliseconds without revealing the ID. Use 1 to 900 seconds. If the calling script crashes, the request expires at its deadline. The desktop also drops the request on detected local session loss or process exit. Release never resumes monitoring.</p>
+<h2 id="inspect-the-windows-desktop">Inspect the Windows desktop</h2>
+<ul>
+<li><code>status</code>, <code>desktop status</code> and <code>radar health</code> report desktop state. Radar health reports monitoring ownership only. <code>desktop open</code> asks an existing window to reopen.</li>
+<li><code>config show</code>, <code>alert list</code>, <code>camera status</code>, <code>lock status</code>, <code>saver status</code> and <code>input list</code> summarize loaded preferences. No camera permission check, capture or input scan runs.</li>
+<li><code>display status</code>, <code>display group list</code>, <code>display plan</code> and <code>display wake plan</code> report configuration or cached counts. Confirm current coverage in Settings.</li>
+<li><code>config validate</code> checks loaded profile syntax. <code>radar replay</code> runs a built-in synthetic timeline through the matching helper. Neither accepts file arguments.</li>
+</ul>
+<h2 id="capability-matrix">Capability matrix</h2>
+<p>The console reads the installed build's registry. Check the supported, class and requires fields in <code>capabilities --json</code>. Supported means the entry point exists. A guided command requires you to finish the task in PresSense.</p>
+<table>
+<thead>
+<tr>
+<th>Task</th>
+<th>Windows</th>
+<th>macOS and Linux</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Package, effects catalog, tuning guide, firmware files</td>
+<td>Offline</td>
+<td>Offline</td>
+</tr>
+<tr>
+<td>Profile, camera policy, saver and lock configuration</td>
+<td>Paired desktop</td>
+<td>Saved default profile only</td>
+</tr>
+<tr>
+<td>Monitoring, radar trace, displays, inputs, alerts and camera tests</td>
+<td>Paired desktop with controls described below</td>
+<td>Use desktop</td>
+</tr>
+<tr>
+<td>Guided capture, comparison, verification, Apply and group selection</td>
+<td>Desktop handoff</td>
+<td>Use desktop where supported</td>
+</tr>
+<tr>
+<td>Board identification, installation and recovery</td>
+<td>Setup handoff with separate consent</td>
+<td>Use Devices where supported</td>
+</tr>
+<tr>
+<td><a href="oled.html">OLED protection</a></td>
+<td><code>oled status</code>, <code>oled options</code>, reviewed <code>oled edit --change JSON</code>, <code>oled setup</code>, <code>oled enable</code>, <code>oled disable</code></td>
+<td>Unavailable</td>
+</tr>
+<tr>
+<td>MCP</td>
+<td>Read-only or optional timing, display-list and OLED proposals</td>
+<td>Read-only</td>
+</tr>
+</tbody>
+</table>
+<h3 id="guided-actions-and-plans">Guided actions and plans</h3>
+<p>Use <code>radar record</code> with monitoring running on Overview. After confirmation, keep Overview focused for 15 seconds. Open Local diagnostics to view the trace. Switching windows can clear it. The console receives no individual readings. <code>effect preview</code> plays a synthetic ramp in Effects.</p>
+<p>Check <code>display group plan</code> for coverage of the last listed screens. <code>saver plan</code> and <code>lock plan</code> explain loaded policy without predicting a deadline. Neither changes the session or unlocks it. <code>firmware plan</code> lists targets and prerequisites offline, even without setup files. It does not identify a connected board.</p>
+<p>Commands marked <strong>[guided]</strong> ask permission to open a workflow. Stop monitoring first. After confirmation, <strong>handed_off</strong> means you must continue in the desktop.</p>
+<ul>
+<li><code>tune capture</code>, <code>tune compare</code>, <code>tune verify</code> and <code>tune apply</code> take you to <a href="desktop-tuning.html">Tune</a>. Keep Tune focused during capture. Compare your fit, collect independent verification and check the verdict. Only the desktop can accept qualifying evidence and apply the draft.</li>
+<li><code>display group apply</code> opens Settings. List the displays, check the selection and <a href="display-groups.html">confirm coverage</a>.</li>
+<li><code>firmware identify</code>, <code>firmware recover</code> and <code>firmware flash</code> open <a href="FIRMWARE-START-HERE.html">Devices setup</a>. Select the correct bridge. Identification can restart it. Review the board, eligibility and version before separately authorizing any write. Check readback in setup. The command itself cannot flash a board.</li>
+</ul>
+<h2 id="request-a-change-on-windows">Request a change on Windows</h2>
+<p>Commands marked <strong>[review]</strong> in help ask for a decision in the paired desktop. Open PresSense, resolve pending edits and finish setup or tuning first. Requests expire in 30 seconds. Switch to the window, check the exact change and select <strong>Allow once</strong> or <strong>Decline</strong>. Keep PresSense focused until the checks finish. A request ID lets you check the latest decision. It cannot grant permission.</p>
+<p>Stop monitoring before changing saved timings. For example, review the absence delay before setting it to 45 seconds.</p>
+<pre><code class="language-powershell">.\pressensectl.exe config plan --absence-ms 45000
+$change = .\pressensectl.exe config apply --absence-ms 45000 --json | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw $change.error.message }
+# Review in PresSense, then check the result.
+.\pressensectl.exe review status --request $change.result.request
+</code></pre>
+<ul>
+<li><code>config diff</code> and <code>config plan</code> take the same argument from 1,000 to 3,600,000 ms. The desktop validates the actual save.</li>
+<li><code>alert plan --lead-seconds 10</code> checks the enabled timers. <code>alert apply --lead-seconds 10</code> requests the same lead for all those timers, replacing individual delays. Choose 1 to 3,600 seconds. Instant events and disabled rules are unchanged. Use <code>alert preview</code> to request a five-second preview.</li>
+<li><code>radar list</code> and <code>display list</code> request discovery. Check the count in review status. <code>monitor start</code> requires a specific saved port. Starting allows saved actions to run. <code>monitor stop</code> releases the port.</li>
+<li><code>camera list</code> requests discovery. Choose a camera in Settings. Pause monitoring before <code>camera test</code>. The test opens that camera briefly and shows the result in PresSense.</li>
+<li>Use <code>input list</code> to find saved slot numbers. <code>input plan --slot 1</code> checks local configuration only. To request a read-only scan with <code>input scan --slot 1</code>, select that slot and list monitors in Monitors first. <code>input switch --slot 1</code> and <code>input cycle --slot 1</code> request the same guarded operations as desktop controls. Use the cycle owner slot. Switching can make the desktop disappear.</li>
+</ul>
+<p>After a console delay change, <code>config show --json</code> includes a rollback_revision when the previous profile can be restored. Use <code>config rollback --revision 1</code> with the actual revision and confirm in PresSense. One backup is held in memory for the current desktop session. Another console delay edit replaces it. Changes to the saved profile invalidate the restore. Rollback consumes the backup and leaves unrelated preferences alone. If the profile was originally implicit, the previous default values are saved explicitly.</p>
+<p><strong>Pending</strong> means the request reached the desktop. <strong>Checking</strong> means the user allowed preparation. It can still fail or expire. <strong>Recording</strong> and <strong>previewing</strong> describe a local start, without verifying the final result. Only one request can wait at a time. <strong>Saved</strong> confirms a settings transaction. <strong>Listed</strong> reports discovery. <strong>Dispatched</strong> means the desktop issued the action. Check the desktop for the actual device result. Declined, expired or blocked requests do not imply success. Only the most recent review is available. No request has an unattended approval flag.</p>
+<h2 id="json-and-errors">JSON and errors</h2>
+<p>Add <code>--json</code> for one response. Watch emits one JSON object per line with sequence and elapsed_ms. Example response for a running monitor follows.</p>
+<pre><code class="language-json">{&quot;schema_version&quot;:1,&quot;command&quot;:&quot;monitor status&quot;,&quot;result&quot;:{&quot;monitor&quot;:&quot;running&quot;,&quot;source&quot;:&quot;desktop_request&quot;,&quot;saved_pause&quot;:false},&quot;warnings&quot;:[]}
+</code></pre>
+<p>An error replaces result with code, message and retryable. Exit codes are 0 success, 1 internal, 2 invalid, 3 unsupported, 4 unavailable, 5 conflict, 6 denied, 7 timeout, 8 unknown outcome and 9 verification mismatch. On conflict, check for pending edits or an existing request. On an unknown outcome inspect status before taking further action. Replace a mismatched package as a unit.</p>
+<h2 id="local-mcp">Local MCP</h2>
+<p>Configure a trusted local MCP client to launch the absolute path to the console above with these arguments.</p>
+<pre><code class="language-json">[&quot;mcp&quot;,&quot;serve&quot;,&quot;--stdio&quot;,&quot;--policy&quot;,&quot;read-only&quot;]
+</code></pre>
+<p>Read-only is the default. On Windows you may explicitly launch with <code>--policy request-review</code> instead. That adds <code>pressense_config_apply</code> with one integer absence_ms, <code>pressense_alert_apply</code> with one integer lead_seconds plus the <a href="oled.html">OLED configuration tools</a> (<code>pressense_oled_edit</code> takes one change object and <code>pressense_display_list</code>, <code>pressense_oled_setup</code>, <code>pressense_oled_enable</code>, <code>pressense_oled_disable</code> take empty objects). These create proposals. You must separately approve each one in the paired desktop. No MCP argument changes policy, grants consent or initiates a device command. The server uses <a href="https://modelcontextprotocol.io/specification/2025-06-18/basic/transports">MCP stdio</a> with protocol 2025-06-18. Each UTF-8 JSON line including its newline must fit in 65,536 bytes. An oversized request ends the session. There is no network listener.</p>
+<p>Ask the client to call <code>pressense_capabilities</code> with an empty object. Entries marked mcp are available in read-only mode. Additional request tools are marked mcp_request_review. Use the input schema returned by tools/list. For example, call <code>pressense_config_plan</code> with <code>{&quot;absence_ms&quot;:45000}</code> on Windows. For example, on Windows ask for <code>pressense_monitor_status</code>. Review what you share with your client. Saved timings, alert rules and feature selections may be sensitive. Tools do not return occupancy, camera images, raw frames, file paths, serial numbers or lease IDs. MCP cannot independently pause, resume, acquire a request, launch a helper, apply a profile or operate a device. Approved OLED settings can change brightness when protection runs.</p>
+</main>
+<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</html>

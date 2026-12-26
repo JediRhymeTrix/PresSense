@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Builds and releases · PresSense</title>
-<meta name="description" content="Local radar presence for desktop displays. Explore PresSense, try the replay and set up a USB bridge.">
+<meta name="description" content="Explore local radar sleep and wake, Windows OLED protection, monitor input switching, notifications and the PresSense CLI and local MCP server.">
 <link rel="icon" href="pressense-mark.svg">
 <link rel="stylesheet" href="style.css">
 <a class="skip" href="#content">Skip to content</a>
@@ -59,7 +59,7 @@
 </code></pre>
 <h2 id="cut-an-experimental-release">Cut an experimental release</h2>
 <ol>
-<li>Update the desktop version and lockfile, plus the embedded firmware version in <code>firmware/CMakeLists.txt</code>. Add a matching <code>## vX.Y.Z-alpha.N</code> entry to <a href="https://github.com/JediRhymeTrix/PresSense/blob/1bec169189914acdc8c7337f1293d2a106edb6bc/CHANGELOG.md">CHANGELOG.md</a>. The workflow also accepts beta and rc suffixes.</li>
+<li>Update the desktop version and lockfile, plus the embedded firmware version in <code>firmware/CMakeLists.txt</code>. Add a matching <code>## vX.Y.Z-alpha.N</code> entry to <a href="https://github.com/JediRhymeTrix/PresSense/blob/07f3e3b2a47de72b128bfa75b115c9aa778d93d0/CHANGELOG.md">CHANGELOG.md</a>. The workflow also accepts beta and rc suffixes.</li>
 <li>Check that <code>main</code> contains the intended source in the canonical PresSense repository. In <a href="https://github.com/JediRhymeTrix/PresSense/actions/workflows/release.yml">Actions → Release</a>, use <strong>Run workflow</strong>, choose <code>main</code>, and enter the version tag. Leave <strong>publish</strong> off for a read-only rehearsal. Only after reviewing the results, dispatch again on the same commit with <strong>publish</strong> enabled. This builds fresh artifacts. A plain Git push runs CI without publishing.</li>
 <li>The release work reuses read-only CI for all targets. CI builds and then extracts and smoke-tests the actual archives, including the desktop’s native replay and pipe fixture. It inspects and re-extracts both S3 and C3 firmware ZIPs with native target images and matching manifest hashes. The write-scoped job checks the repository and main branch again, uploads to a draft, verifies server-side hashes and publishes only the prerelease.</li>
 <li>Check the tag, build record, GitHub run, visible Experimental preview label and all seven uploaded assets. Retries require identical hashes for every existing asset, including build metadata. A new run or attempt changes the build record. On mismatch, stop and inspect the draft. Use a new version for different bytes. A later commit with the same version can recover an empty draft created by the workflow. After assets are attached, use a new version for a changed commit. A complete published prerelease is retained. If a differing tag or release exists, resolve it deliberately without moving a published build.</li>
