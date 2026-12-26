@@ -197,6 +197,8 @@ fn command(exe: &Path, args: &[&str], write: bool) -> Result<String, String> {
     use std::time::{Duration, Instant};
 
     if crate::native::simulation_active() { return Err("Display control is disabled in simulation.".into()); }
+    #[cfg(windows)]
+    let _display = crate::owner::DISPLAY_READ.try_lock().map_err(|_| "Display check busy. Retry shortly.")?;
     // Keep process output bounded at read time and avoid pipe backpressure while awaiting exit.
     let stdout = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
     let stderr = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;

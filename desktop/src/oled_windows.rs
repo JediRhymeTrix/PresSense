@@ -69,6 +69,7 @@ fn active() -> bool {
     !cfg!(test) && unsafe { ps_oled_desktop() }
 }
 fn route(id: &str) -> Option<Route> {
+    let _gate = crate::owner::DISPLAY_READ.try_lock().ok()?;
     let id = CString::new(id).ok()?;
     let mut r = Route::default();
     (active() && unsafe { ps_oled_route(id.as_ptr(), &mut r) }).then_some(r)
@@ -79,9 +80,11 @@ fn sample(need: bool) -> Option<Sample> {
         .then_some(s)
 }
 fn cover(id: &str, r: &Route, opacity: u8) -> usize {
+    let Ok(_gate) = crate::owner::DISPLAY_READ.try_lock() else {return 0};
     std::ffi::CString::new(id).map_or(0, |id| unsafe { ps_oled_cover(id.as_ptr(), r, opacity) })
 }
 fn read(id: &str, r: &Route) -> Option<Level> {
+    let _gate = crate::owner::DISPLAY_READ.try_lock().ok()?;
     let id = std::ffi::CString::new(id).ok()?;
     let mut l = Level {
         low: 0,
@@ -91,6 +94,7 @@ fn read(id: &str, r: &Route) -> Option<Level> {
     (active() && unsafe { ps_oled_read(id.as_ptr(), r, &mut l) }).then_some(l)
 }
 fn write(id: &str, r: &Route, expected: Level, value: u32) -> bool {
+    let Ok(_gate) = crate::owner::DISPLAY_READ.try_lock() else {return false};
     CString::new(id)
         .is_ok_and(|id| active() && unsafe { ps_oled_change(id.as_ptr(), r, expected, value) })
 }
@@ -361,10 +365,15 @@ impl Engine {
             let fallback = s
                 .brightness
                 .is_some_and(|percent| !self.recovery.dim(&s.id, r, percent));
-            if sample(need).is_none_or(|current| current.tick != input.tick) {
+            let Some(current) = sample(need) else {
                 self.recovery.restore(&s.id);
                 self.clear();
                 break;
+            };
+            if r.rect.activity(&current).matches(s, current.tick != input.tick) {
+                self.recovery.restore(&s.id);
+                self.idle.last.insert(s.id.clone(), now);
+                continue;
             }
             let opacity = if s.blackout {
                 255
@@ -771,12 +780,12 @@ impl Controller {
             ui.strong("OLED protection");
             ui.checkbox(&mut next.enabled, "Protect idle screens");
         });
-        ui.label("Choose a screen and when to darken it. Mouse or keyboard input restores protected screens.");
+        ui.label("Each screen returns on its selected activity. Move the pointer before clicking. Use the tray or shortcut to turn protection off.");
         if !self.error.is_empty() {
             ui.colored_label(ui.visuals().warn_fg_color, &self.error);
         }
         if self.restoring() {
-            ui.label("Restoring screens before the next change…");
+            ui.label("Waiting for the previous display operation to finish…");
         }
         if status.pending > 0 {
             ui.label("Brightness restore pending. Check the screen connection, SDR mode and DDC/CI brightness support.");

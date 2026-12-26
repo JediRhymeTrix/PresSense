@@ -155,6 +155,12 @@ pub struct Activity {
     pub focus: bool,
 }
 
+impl Activity {
+    fn matches(self, s: &Screen, input_changed: bool) -> bool {
+        (s.pointer && self.pointer) || (s.focus && self.focus) || (s.input && input_changed)
+    }
+}
+
 impl Idle {
     // Begin every route with a full delay. Never catch up after suspension or a lost sample.
     pub fn step(
@@ -178,8 +184,7 @@ impl Idle {
             let last = self.last.entry(s.id.clone()).or_insert(now);
             let elapsed = now.saturating_sub(*last);
             let due = elapsed >= u64::from(s.seconds) * 1000;
-            // Any physical input uncovers a protected screen, even in pointer-only mode.
-            if (s.pointer && a.pointer) || (s.focus && a.focus) || (changed && (s.input || due)) {
+            if a.matches(s, changed) {
                 *last = now;
             } else if due {
                 idle.push(i)
@@ -231,11 +236,36 @@ mod tests {
         assert!(timer.step(&p, 0, 0, &a).is_empty());
         assert_eq!(timer.step(&p, 1000, 0, &a), [0]);
         assert_eq!(timer.step(&p, 2000, 0, &a), [0, 1]);
-        assert!(timer.step(&p, 2001, 1, &a).is_empty());
+        assert_eq!(timer.step(&p, 2001, 1, &a), [0, 1]);
         a.remove("A");
-        assert!(timer.step(&p, 3001, 1, &a).is_empty());
+        assert_eq!(timer.step(&p, 3001, 1, &a), [1]);
         assert_eq!(timer.step(&p, 4001, 1, &activity()), [1]);
         assert!(timer.step(&p, 8000, 1, &activity()).is_empty());
+    }
+    #[test]
+    fn selected_activity_is_local_even_after_blackout() {
+        for mask in 1..8 {
+            for event in 0..8 {
+                let mut p = policy();
+                let s = &mut p.screens[0];
+                s.pointer = mask & 1 != 0;
+                s.focus = mask & 2 != 0;
+                s.input = mask & 4 != 0;
+                let mut timer = Idle::default();
+                let mut a = activity();
+                timer.step(&p, 0, 0, &a);
+                assert_eq!(timer.step(&p, 2000, 0, &a), [0, 1]);
+                a.insert("A".into(), Activity { pointer: event & 1 != 0, focus: event & 2 != 0 });
+                let idle = timer.step(&p, 2001, event & 4, &a);
+                assert_eq!(idle.contains(&0), mask & event == 0, "mask {mask}, event {event}");
+                assert!(idle.contains(&1));
+            }
+        }
+        let mut p = policy();
+        p.screens[0].enabled = false;
+        let mut timer = Idle::default();
+        timer.step(&p, 0, 0, &activity());
+        assert_eq!(timer.step(&p, 2000, 0, &activity()), [1]);
     }
     #[test]
     fn stationary_pointer_focus_overlap_and_system_input() {
