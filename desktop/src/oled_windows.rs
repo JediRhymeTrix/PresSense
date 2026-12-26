@@ -186,7 +186,7 @@ struct Status {
     fallback: usize,
     unavailable: usize,
     pending: usize,
-    paused: bool,
+    pause_reason: Option<&'static str>,
     recent: Option<String>,
 }
 struct Applied {
@@ -248,7 +248,7 @@ impl Engine {
         let need = settings.screens.iter().any(|s| s.enabled && s.focus);
         let Some(input) = sample(need) else {
             self.clear();
-            state.paused = true;
+            state.pause_reason = Some("Paused. Waiting for the local desktop.");
             return;
         };
         let active = if refresh || settings.apps.iter().any(|r| r.foreground) {
@@ -266,9 +266,9 @@ impl Engine {
             });
             self.next_apps = now + 500;
         }
-        if !settings.applies(active.as_deref(), self.running.as_ref()) {
+        if let Some(reason) = settings.app_pause_reason(active.as_deref(), self.running.as_ref()) {
             self.clear();
-            state.paused = true;
+            state.pause_reason = Some(reason);
             return;
         }
         let changed = refresh || (self.routes.is_empty() && self.idle.sample.is_none());
@@ -310,7 +310,7 @@ impl Engine {
         } else if self.claim.is_none() {
             self.claim = Claim::take(false);
             if self.claim.is_none() {
-                state.paused = true;
+                state.pause_reason = Some("Paused while another display action is active.");
                 self.idle = Idle::default();
                 return;
             }
@@ -434,13 +434,13 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
                     status.covered,
                     status.fallback,
                     status.unavailable,
-                    status.paused,
+                    status.pause_reason,
                     status.pending,
                 ) != (
                     next.covered,
                     next.fallback,
                     next.unavailable,
-                    next.paused,
+                    next.pause_reason,
                     next.pending,
                 );
                 status = next;
@@ -454,7 +454,7 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
                 }
                 let delay = if !settings.enabled {
                     5000
-                } else if status.paused {
+                } else if status.pause_reason.is_some() {
                     500
                 } else if engine.applied.is_empty() {
                     250
@@ -596,7 +596,7 @@ impl Controller {
             }
             if Recovery::open(&root).is_none_or(|r| !r.held.is_empty()) {
                 return Err(
-                    "Brightness restoration pending. Reconnect the screen before switching inputs."
+                    "Brightness restore pending. Check the connection and brightness controls before switching inputs."
                         .into(),
                 );
             }
@@ -624,7 +624,7 @@ impl Controller {
     }
     pub fn summary(&self) -> serde_json::Value {
         let s = self.status();
-        serde_json::json!({"enabled":self.settings.enabled,"restoring":self.restoring(),"monitoring":self.settings.enabled && self.worker.is_some(),"paused":s.paused || self.suspended,
+        serde_json::json!({"enabled":self.settings.enabled,"restoring":self.restoring(),"monitoring":self.settings.enabled && self.worker.is_some(),"paused":s.pause_reason.is_some() || self.suspended,
         "screens":self.settings.screens.iter().filter(|x|x.enabled).count(),"rules":self.settings.apps.len(),
         "protected":s.covered,"fallback":s.fallback,"unavailable":s.unavailable,"restore_pending":s.pending,
         "settings_error":!self.error.is_empty()})
@@ -727,13 +727,15 @@ impl Controller {
             ui.label("Restoring screens before the next change…");
         }
         if status.pending > 0 {
-            ui.label("Brightness restore pending. Reconnect the original screen and check its brightness.");
+            ui.label("Brightness restore pending. Check the screen connection and make sure the monitor allows brightness changes over DDC/CI.");
         }
         if next.enabled {
-            if status.paused || self.suspended {
+            if self.suspended {
                 ui.label(
-                    "Protection paused. Check app rules, monitoring and other display actions.",
+                    "Protection paused. Check monitoring or wait for the current task to finish.",
                 );
+            } else if let Some(reason) = status.pause_reason {
+                ui.label(reason);
             } else if self.worker.is_some() {
                 ui.label(format!(
                     "{} protected now · {} using software fallback · {} unavailable",

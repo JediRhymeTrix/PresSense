@@ -72,8 +72,11 @@ impl Settings {
             {
                 return Err("List displays again and select each screen once.");
             }
-            if !(1..=86400).contains(&s.seconds) || !(s.pointer || s.focus || s.input) {
-                return Err("Choose an activity source and a delay of 1 to 86,400 seconds.");
+            if !(1..=86400).contains(&s.seconds) {
+                return Err("Set the delay to 1–86,400 seconds.");
+            }
+            if !(s.pointer || s.focus || s.input) {
+                return Err("Keep at least one activity option selected for this screen.");
             }
             if !matches!(
                 (s.blackout, s.brightness),
@@ -93,27 +96,39 @@ impl Settings {
         }
         Ok(())
     }
-    pub fn applies(&self, active: Option<&str>, running: Option<&BTreeSet<String>>) -> bool {
+    pub fn app_pause_reason(
+        &self,
+        active: Option<&str>,
+        running: Option<&BTreeSet<String>>,
+    ) -> Option<&'static str> {
         if !self.enabled {
-            return false;
+            return Some("OLED protection is off.");
         }
         let mut allowed = !self.apps.iter().any(|r| !r.pause);
         for r in &self.apps {
             let hit = if r.foreground {
-                let Some(name) = active else { return false };
+                let Some(name) = active else {
+                    return Some("Paused. Cannot check the foreground app.");
+                };
                 name == r.exe
             } else {
-                let Some(set) = running else { return false };
+                let Some(set) = running else {
+                    return Some("Paused. Cannot check running apps.");
+                };
                 set.contains(&r.exe)
             };
             if hit {
                 if r.pause {
-                    return false;
+                    return Some(if r.foreground {
+                        "Paused by an app in front. Check App rules."
+                    } else {
+                        "Paused by a running app. Check App rules."
+                    });
                 }
                 allowed = true;
             }
         }
-        allowed
+        (!allowed).then_some("Paused. No app matches your Only for rules.")
     }
 }
 
@@ -240,15 +255,47 @@ mod tests {
             pause: true,
         });
         let mut running = BTreeSet::from(["editor.exe".into()]);
-        assert!(!p.applies(Some("other.exe"), Some(&running)));
-        assert!(p.applies(Some("editor.exe"), Some(&running)));
+        assert!(p
+            .app_pause_reason(Some("other.exe"), Some(&running))
+            .unwrap()
+            .contains("Only for"));
+        assert_eq!(p.app_pause_reason(Some("editor.exe"), Some(&running)), None);
         running.insert("call.exe".into());
-        assert!(!p.applies(Some("editor.exe"), Some(&running)));
-        assert!(!p.applies(Some("editor.exe"), None));
-        assert!(!p.applies(None, Some(&running)));
+        assert_eq!(
+            p.app_pause_reason(Some("editor.exe"), Some(&running)),
+            Some("Paused by a running app. Check App rules.")
+        );
+        assert!(p
+            .app_pause_reason(Some("editor.exe"), None)
+            .unwrap()
+            .contains("Cannot check running"));
+        assert!(p
+            .app_pause_reason(None, Some(&running))
+            .unwrap()
+            .contains("Cannot check the foreground"));
+        p.apps[1].foreground = true;
+        assert_eq!(
+            p.app_pause_reason(Some("call.exe"), Some(&running)),
+            Some("Paused by an app in front. Check App rules.")
+        );
         assert_eq!(app_name(" Game.EXE ").as_deref(), Some("game.exe"));
         assert_eq!(app_name("PresSense-desktop.exe"), None);
         assert_eq!(app_name(r"C:\private\app.exe"), None);
+    }
+    #[test]
+    fn invalid_screen_edits_name_only_the_invalid_setting() {
+        let mut p = policy();
+        p.screens[0].seconds = 0;
+        assert_eq!(
+            p.validate().unwrap_err(),
+            "Set the delay to 1–86,400 seconds."
+        );
+        p.screens[0].seconds = 1;
+        p.screens[0].pointer = false;
+        assert_eq!(
+            p.validate().unwrap_err(),
+            "Keep at least one activity option selected for this screen."
+        );
     }
     #[test]
     fn empty_duplicate_and_invalid_routes_fail_closed() {

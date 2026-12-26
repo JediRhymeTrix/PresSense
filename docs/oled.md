@@ -19,7 +19,7 @@ Keep a second screen dark while you work on the first. OLED protection is off by
 
 Use extended SDR displays. Cloned, missing, ambiguous and unknown color routes are unavailable. Exclusive surfaces may remain visible. A dark layer offers no privacy guarantee. Windows power, security and monitor maintenance policies still apply. Pausing presence monitoring suspends protection. Stopping radar alone leaves this independent feature available.
 
-PresSense records the original brightness before a change. It restores only a matching target on the original route and leaves a different manual value alone. If interrupted, reconnect the same display with PresSense open and monitoring unpaused. Pending restores retry even if you removed the rule or turned protection off. Other PresSense profiles in the session cannot start a second OLED worker. An active software shade, OLED protection on a darkened screen and monitor input commands take turns. Wait for restoration or clear the shade before switching inputs. Check the monitor’s own brightness control if a restore remains pending.
+PresSense records the original brightness before a change. It restores only a matching target on the original route and leaves a different manual value alone. If a restore is pending, check that the same display is connected and accepts brightness changes over DDC/CI. Keep PresSense open and monitoring unpaused. Pending restores retry even if you removed the rule or turned protection off. Other PresSense profiles in the session cannot start a second OLED worker. An active software shade, OLED protection on a darkened screen and monitor input commands take turns. Wait for restoration or clear the shade before switching inputs. Check the monitor’s own brightness control if a restore remains pending.
 
 ## Make an exception
 
@@ -27,7 +27,7 @@ Expand **App rules**. While protection runs, switch briefly to another app and b
 
 - Choose **Pause for** and **In front** to watch a film in the foreground without dimming. Switch away and the idle timer can start again.
 - Choose **Running** to keep that exception while the app is minimized. Close background processes too if the rule still applies.
-- **Only for** limits protection to times when at least one such rule matches. A matching pause rule takes priority.
+- **Only for** limits protection to times when at least one such rule matches. A matching pause rule takes priority. Settings tells you whether an app in front or a running app paused protection, or no app matches **Only for**.
 
 Screen IDs and selected app names stay in the local profile’s `oled.json`. A temporary brightness record uses `oled-recovery.json`. Turning protection off stops background app sampling. Opening the app picker requests a current list.
 
