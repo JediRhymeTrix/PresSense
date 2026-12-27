@@ -11,14 +11,17 @@
 #include "session.hpp"
 #include "media_pause.hpp"
 
+#include <chrono>
 #include <cstdlib>
 #include <initializer_list>
 #include <fstream>
 #include <random>
 #include <iostream>
 #include <source_location>
-#include <semaphore>
 #include <sstream>
+
+#if defined(_WIN32) || defined(__linux__)
+#include <semaphore>
 
 namespace {
 std::binary_semaphore media_entered{0}, media_release{0}, media_exited{0};
@@ -33,6 +36,7 @@ void pause_exposed_media(std::stop_token stop, bool) noexcept {
     media_exited.release();
 }
 }
+#endif
 
 namespace {
 
@@ -1371,6 +1375,7 @@ void media_pause_requires_fresh_local_unlocked_scope() {
 }
 
 void media_pause_epoch_is_revocable() {
+#if defined(_WIN32) || defined(__linux__)
     for (const bool toggle : {false, true}) {
         MediaPauseWorker worker;
         check(!media_entered.try_acquire());
@@ -1382,6 +1387,7 @@ void media_pause_epoch_is_revocable() {
         check(media_exited.try_acquire_for(std::chrono::seconds(2)));
         check(!media_entered.try_acquire() && media_dispatched.load() == 0);
     }
+#endif
     for (unsigned reason = 0; reason < 5; ++reason) {
         auto cfg = custom_config();
         cfg.away_action = AwayAction::sleep;

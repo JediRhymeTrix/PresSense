@@ -1,13 +1,14 @@
 #pragma once
 
+#include <string_view>
+
+#if defined(_WIN32) || defined(__linux__)
 #include <atomic>
 #include <stop_token>
-#include <string_view>
 #include <thread>
+#endif
 
 namespace pressense {
-
-void pause_exposed_media(std::stop_token stop, bool toggle) noexcept;
 
 template <typename Session, typename Unlocked, typename Authorized>
 bool media_session_dispatch_permitted(std::string_view origin, Session session, Unlocked unlocked,
@@ -15,6 +16,9 @@ bool media_session_dispatch_permitted(std::string_view origin, Session session, 
     return !origin.empty() && authorized() && session() == origin && unlocked() &&
            session() == origin && authorized();
 }
+
+#if defined(_WIN32) || defined(__linux__)
+void pause_exposed_media(std::stop_token stop, bool toggle) noexcept;
 
 // No process, subscription, or timer until a committed idle transition requests
 // work. An outstanding best-effort request is never queued or duplicated.
@@ -36,5 +40,6 @@ private:
     std::atomic_bool busy_{false};
     std::jthread thread_;
 };
+#endif
 
 }

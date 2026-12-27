@@ -193,6 +193,7 @@ if(BUILD_TESTING)
       COMMAND "${WAYLAND_SCANNER}" server-header "${KDE_DPMS_XML}" "${KDE_GENERATED}/kde-dpms-server.h"
       DEPENDS "${KDE_DPMS_XML}" VERBATIM)
     add_executable(pressense_kde_wire_tests tests/kde_wire.cpp src/linux_dpms.cpp
+      src/media_pause_linux.cpp src/linux_session.cpp
       "${KDE_GENERATED}/kde-dpms.h" "${KDE_GENERATED}/kde-dpms.c" "${KDE_GENERATED}/kde-dpms-server.h")
     target_include_directories(pressense_kde_wire_tests PRIVATE "${KDE_GENERATED}")
     target_link_libraries(pressense_kde_wire_tests PRIVATE presence Threads::Threads PkgConfig::LINUX_KDE PkgConfig::KDE_TEST_SERVER)
