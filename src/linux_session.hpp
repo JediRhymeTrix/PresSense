@@ -3,7 +3,9 @@
 #include "presence_actions.hpp"
 
 #include <array>
+#include <cstdint>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <sys/types.h>
 
@@ -12,6 +14,8 @@ struct sd_bus;
 namespace pressense {
 
 bool kde_wayland_environment();
+std::string linux_media_session();
+bool linux_media_unlocked(sd_bus* user_bus, std::uint64_t timeout_usec) noexcept;
 
 class LinuxSession final : public ActionBackend {
 public:

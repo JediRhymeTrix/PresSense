@@ -405,31 +405,31 @@ fn run(args: Args) -> Result<(), String> {
         centered: true,
         ..Default::default()
     };
-    app::run_window(
-        &title,
-        window,
-        move |cc| {
-            let mut app = app::Desktop::new_inner(
-                &cc.egui_ctx,
-                paths,
-                executable,
-                args.demo,
-                args.background,
-                args.tuning_fixture.is_some(),
-            );
-            if let Some(events) = recording { app.use_recording(events); }
-            app.bind_root(cc);
-            #[cfg(windows)]
-            if paired { app.start_control(&cc.egui_ctx); }
-            if args.tune { app.open_tuning(); }
-            #[cfg(debug_assertions)]
-            if let Some(frames) = tuning_fixture {
-                app.load_tuning_fixture(&frames);
-            }
-            Ok(app)
-        },
-    )
-    .map_err(|error| error.to_string())
+    let initialize = move |ctx: &egui::Context| {
+        let mut desktop = app::Desktop::new_inner(
+            ctx,
+            paths,
+            executable,
+            args.demo,
+            args.background,
+            args.tuning_fixture.is_some(),
+        );
+        if let Some(events) = recording { desktop.use_recording(events); }
+        #[cfg(windows)]
+        if paired { desktop.start_control(ctx); }
+        if args.tune { desktop.open_tuning(); }
+        #[cfg(debug_assertions)]
+        if let Some(frames) = tuning_fixture { desktop.load_tuning_fixture(&frames); }
+        desktop
+    };
+    #[cfg(windows)]
+    return app::resident::run(&title, window, move |ctx| Ok(initialize(ctx)));
+    #[cfg(not(windows))]
+    app::run_window(&title, window, move |cc| {
+        let app = initialize(&cc.egui_ctx);
+        app.bind_root(cc);
+        Ok(app)
+    }).map_err(|error| error.to_string())
 }
 
 #[cfg(debug_assertions)]
@@ -479,14 +479,21 @@ fn main() {
 
 fn desktop_main() {
     #[cfg(all(windows, debug_assertions))]
-    if std::env::args_os().skip(1).eq([std::ffi::OsString::from("--tray-event-loop-self-test")])
-        || std::env::args_os().skip(1).eq([std::ffi::OsString::from("--tray-visible-quit-self-test")]) {
-        let visible = std::env::args_os().nth(1).is_some_and(|arg| arg == "--tray-visible-quit-self-test");
-        if let Err(error) = app::Desktop::tray_probe(visible) {
-            eprintln!("{error}");
-            std::process::exit(1);
+    {
+        let mut args = std::env::args_os().skip(1);
+        if let Some(mode) = args.next().filter(|_| args.next().is_none()) {
+            let mode = mode.to_str().unwrap_or_default();
+            if matches!(mode, "--tray-event-loop-self-test" | "--tray-visible-quit-self-test" |
+                "--resident-lifecycle-self-test" | "--resident-visible-quit-self-test") {
+                let visible = mode.contains("visible-quit");
+                let resident = mode.starts_with("--resident-");
+                if let Err(error) = app::Desktop::tray_probe(visible, resident) {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+                return;
+            }
         }
-        return;
     }
     #[cfg(debug_assertions)]
     if std::env::args_os().skip(1).eq([std::ffi::OsString::from("--inspect-replay")]) {

@@ -75,6 +75,7 @@ public:
 
     bool owns_policy() const { return mode_ == Mode::active || mode_ == Mode::frozen || freeze_legacy_; }
     Mode mode() const { return mode_; }
+    bool accepts_epoch(std::uint64_t epoch) const { return eval_ && epoch == epoch_; }
     const Observation& evidence() const { return evidence_; }
     std::optional<LearnedDirection> pending_direction() const { return pending_direction_; }
     Time pending_remaining() const { return pending_remaining_; }

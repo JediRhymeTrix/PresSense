@@ -10,6 +10,16 @@ auto_lock_ms=30000
 
 The optional display request protects the desktop session from idle display sleep while presence is confirmed. The system request affects machine-wide idle sleep. These requests release on confirmed departure, unknown or stale data, loss of the session, pause and shutdown. The OS may turn the display off promptly after release if its idle timer is already expired. Keep-awake uses scoped native assertions and is independent of explicit [display sleep and wake](display-controls.md). [Microsoft power requests](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-powersetrequest) · [Apple IOPM assertions](https://developer.apple.com/documentation/iokit/1557134-iopmassertioncreatewithname)
 
+## Pause media when away
+
+In **Settings → Display**, choose what happens when you step away, then turn on **Pause media when away**. It starts off. PresSense asks active players to pause when it sends a display sleep or screensaver request, or when Custom shade completes successfully. While monitoring stays running, PresSense makes at most one pass of media control per continuous absence, even if your display connection changes. It does not resume playback when you return. **OS idle**, locking by itself and independent OLED Protection do not trigger media commands.
+
+Leave **Toggle playback instead** off for pause only. Turn it on only if you want Play/Pause for one player. **This can start paused media.** Turning off the parent keeps your toggle choice for next time. The Windows tray and the assignable **Toggle automatic media pause** shortcut change the parent setting. Neither controls playback immediately. Wait for the tray checkmark to update before toggling again. Finish pending Settings edits first.
+
+- Windows uses system media sessions. Toggle targets the current session.
+- On Linux, use Settings in a local KDE Plasma Wayland session. PresSense needs a validated KWin display action and uses MPRIS on the session bus. It skips playback control if it cannot verify the session is active and unlocked. Toggle requires a single eligible player.
+- On systems without a supported media adapter, the saved choices are preserved. A player may decline a request or expose no controls.
+
 ## Notifications
 
 Open **Settings → Notifications**. Alerts start off. Existing choices stay as you saved them.

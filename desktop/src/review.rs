@@ -1,4 +1,14 @@
 use super::prepared::{Prepared, Running};
+use crate::profile_fields::{MEDIA_ENABLED, MEDIA_TOGGLE};
+
+fn media_change(profile: &super::Profile, key: &str, value: bool) -> String {
+    let state = if value { "on" } else { "off" };
+    let label = if key == MEDIA_ENABLED { "Pause media when away" } else { "Toggle playback instead" };
+    let warning = if value && (key == MEDIA_TOGGLE || profile.value(MEDIA_TOGGLE) == "true") {
+        " Play/Pause can start paused media."
+    } else { "" };
+    format!("Turn {state} “{label}” for future display actions?{warning}")
+}
 
 pub(super) struct Undo {
     revision: u64,
@@ -71,8 +81,8 @@ impl Review {
 }
 
 impl Desktop {
-    fn snapshot_for_review(&self) -> Result<Snapshot, Fault> {
-        if self.input_demo
+    pub(super) fn ready_for_profile_change(&self) -> bool {
+        !(self.input_demo
             || self.closing
             || self.wizard.open
             || self.tuning.has_live()
@@ -85,8 +95,11 @@ impl Desktop {
             || !self.autosave.error.is_empty()
             || self.settings_changed()
             || self.prefs != self.saved_prefs
-            || !owner::active()
-        {
+            || !owner::active())
+    }
+
+    fn snapshot_for_review(&self) -> Result<Snapshot, Fault> {
+        if !self.ready_for_profile_change() || self.display_save.is_some() {
             return Err(Fault::Conflict);
         }
         Ok(Snapshot {
@@ -127,7 +140,12 @@ impl Desktop {
             (ConfigRollback,Some(Edit::Revision(number)))=>{
                 if self.live.is_some() || self.rollback_revision()!=Some(*number){return Err(Fault::Conflict)}
                 let undo=self.undo.as_ref().ok_or(Fault::Unavailable)?;
-                format!("Restore your previous absence delay of {} ms? This consumes the last console backup.",super::Profile(undo.before.clone()).number("absence_ms"))
+                let prior = super::Profile(undo.before.clone());
+                let change = [MEDIA_ENABLED, MEDIA_TOGGLE].into_iter()
+                    .find(|key| prior.value(key) != self.profile.value(key))
+                    .map(|key| media_change(&prior, key, prior.value(key) == "true"))
+                    .unwrap_or_else(|| format!("Restore your previous absence delay of {} ms?", prior.number("absence_ms")));
+                format!("{change} This consumes the last console backup.")
             }
             (Record,None) if self.monitoring_menu()==MonitoringMenu::Running && self.page==super::Page::Live =>
                 "Trace local radar reports for 15 seconds? Stay on Overview. Leaving clears the trace, and no readings go to the console.".into(),
@@ -146,6 +164,17 @@ impl Desktop {
                     return Err(Fault::Conflict);
                 }
                 format!("Change the absence delay from {current} ms to {ms} ms? This affects future display and lock timing.")
+            }
+            (ConfigPlan | ConfigDiff | ConfigApply, Some(Edit::PauseMediaOnIdle(proposed) | Edit::MediaPauseToggle(proposed))) => {
+                let key = if matches!(request.edit, Some(Edit::PauseMediaOnIdle(_))) { MEDIA_ENABLED } else { MEDIA_TOGGLE };
+                let proposed = *proposed;
+                let current = self.profile.value(key) == "true";
+                if request.command != ConfigApply {
+                    return Ok(json!({"field":key,"current":current,"proposed":proposed,
+                        "changed":current!=proposed,"requires_stopped_monitor":true}));
+                }
+                if self.live.is_some() || current == proposed { return Err(Fault::Conflict); }
+                media_change(&self.profile, key, proposed)
             }
             (AlertPlan | AlertApply, Some(Edit::LeadSeconds(value))) => {
                 let (next, count) = self
@@ -201,7 +230,7 @@ impl Desktop {
                     && self.radar_port() != "auto" =>
             {
                 format!(
-                    "Start monitoring on {}? Saved camera, lock and display actions may run.",
+                    "Start monitoring on {}? Saved camera, lock, media and display actions may run.",
                     self.radar_port()
                 )
             }
@@ -331,6 +360,8 @@ impl Desktop {
         let mut draft = self.profile.clone();
         match (r.request.command, &r.request.edit) {
             (Command::ConfigApply, Some(Edit::AbsenceMs(value))) => draft.set("absence_ms", value),
+            (Command::ConfigApply, Some(Edit::PauseMediaOnIdle(value))) => draft.set(MEDIA_ENABLED, value),
+            (Command::ConfigApply, Some(Edit::MediaPauseToggle(value))) => draft.set(MEDIA_TOGGLE, value),
             (Command::ConfigRollback, Some(Edit::Revision(revision))) => {
                 if self.rollback_revision() != Some(*revision) {
                     return Err(Fault::Conflict);
@@ -343,13 +374,24 @@ impl Desktop {
     }
     fn queue_review(&self, r: &Review, ctx: &egui::Context) -> Result<Running, Fault> {
         self.check_review(r)?;
+        let draft = self.draft_for_review(r)?;
         Running::launch(
-            r.request.command,
+            self.profile_check_for(r.request.command, &draft),
             self.paths.agent.clone(),
-            self.draft_for_review(r)?,
+            draft,
             r.snapshot.prefs.clone(),
-            ctx.clone(),
+            self.worker_context(ctx),
         )
+    }
+
+    pub(super) fn reset_view_review(&mut self) {
+        let Some(review) = &mut self.review else { return };
+        review.expire();
+        review.visible_since = None;
+        if review.running.take().is_some() {
+            review.state = "blocked";
+            self.notice = "Request canceled because the review window closed. Ask again to review it.".into();
+        }
     }
 
     pub(super) fn finish_review(&mut self, ctx: &egui::Context) {
@@ -360,7 +402,11 @@ impl Desktop {
         let mut r = self.review.take().unwrap();
         r.running = None;
         let result = result.and_then(|proof| {
-            if self.hidden || !ctx.input(|i| i.viewport().focused.unwrap_or(i.focused)) {
+            if self.hidden || !ctx.input(|input| {
+                let view = input.viewport();
+                view.focused.unwrap_or(input.focused) && !view.close_requested()
+                    && !view.minimized.unwrap_or(false)
+            }) {
                 return Err(Fault::Denied);
             }
             self.commit_checked(&r, ctx, proof)
@@ -394,10 +440,11 @@ impl Desktop {
     #[cfg(test)]
     fn commit_review(&mut self, r: &Review, ctx: &egui::Context) -> Result<&'static str, Fault> {
         self.check_review(r)?;
+        let draft = self.draft_for_review(r)?;
         let proof = Prepared::load(
-            r.request.command,
+            self.profile_check_for(r.request.command, &draft),
             self.paths.agent.clone(),
-            self.draft_for_review(r)?,
+            draft,
             self.prefs.clone(),
             r.expires,
             &Default::default(),
@@ -470,17 +517,18 @@ impl Desktop {
                 return Ok("handed_off")
             }
             (OledOn|OledOff,None)=>{
-                self.oled.set_enabled(&self.paths,ctx,r.request.command==OledOn).map_err(|_|Fault::Conflict)?;
+                self.oled.set_enabled(&self.paths,&self.worker_context(ctx),r.request.command==OledOn).map_err(|_|Fault::Conflict)?;
                 self.refresh_tray();
                 return Ok("saved")
             }
-            (ConfigApply, Some(Edit::AbsenceMs(_))) if self.live.is_none() => {
+            (ConfigApply, Some(Edit::AbsenceMs(_) | Edit::PauseMediaOnIdle(_) | Edit::MediaPauseToggle(_))) if self.live.is_none() => {
                 let before = self.profile.0.clone();
                 let revision = self
                     .undo
                     .as_ref()
                     .map_or(1, |u| u.revision.saturating_add(1));
                 self.store_checked(&proof)?;
+                self.refresh_tray();
                 self.undo = Some(Undo {
                     revision,
                     before,
@@ -494,6 +542,7 @@ impl Desktop {
             {
                 self.store_checked(&proof)?;
                 self.undo.as_mut().unwrap().consumed = true;
+                self.refresh_tray();
                 return Ok("saved");
             }
             (Record, None)
@@ -622,6 +671,126 @@ mod tests {
         request.edit = Some(Edit::AbsenceMs(ms));
         request
     }
+    #[test]
+    fn media_plan_and_review_preserve_other_fields_and_require_consent() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let paths = native::Paths::new("unused".into(), root.path().to_owned(), true);
+        let legacy = "# retained\nabsence_ms=25000\nmedia_pause_toggle=true\n";
+        std::fs::write(&paths.profile, legacy).unwrap();
+        let mut app = Desktop::new_inner(&ctx, paths.clone(), "unused".into(), true, false, true);
+        app.input_demo = false;
+        let mut req = Request::new(Command::ConfigPlan);
+        req.edit = Some(Edit::PauseMediaOnIdle(true));
+        let plan = app.propose(req.clone(), &ctx).unwrap();
+        assert_eq!(plan["field"], MEDIA_ENABLED);
+        assert_eq!(plan["current"], false);
+        assert!(app.review.is_none());
+        req.command = Command::ConfigApply;
+        app.propose(req, &ctx).unwrap();
+        let review = app.review.take().unwrap();
+        assert!(review.text.contains("can start paused media"));
+        let draft = app.draft_for_review(&review).unwrap();
+        assert_eq!(draft.0, format!("{legacy}pause_media_on_idle=true\n"));
+        assert_eq!(std::fs::read_to_string(paths.profile).unwrap(), legacy);
+        assert!(app.live.is_none());
+    }
+
+    #[test]
+    fn media_approved_profile_reloads_and_rolls_back_with_the_paired_helper() {
+        let Some(agent) = std::env::var_os("PRESSENSE_TEST_AGENT") else { return };
+        if option_env!("PRESSENSE_HELPER_SHA256").is_none() { return; }
+        let root = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let paths = native::Paths::new(agent.into(), root.path().to_owned(), true);
+        let legacy = "# retained\nabsence_ms=25000\naway_action=system_screensaver\n";
+        std::fs::write(&paths.profile, legacy).unwrap();
+        let mut app = Desktop::new_inner(&ctx, paths.clone(), "unused".into(), true, false, true);
+        app.input_demo = false;
+        assert!(app.profile.requires_coverage(&app.prefs) && !app.displays_checked);
+        let mut mixed = app.profile.clone();
+        mixed.set(MEDIA_ENABLED, true);
+        assert!(matches!(app.profile_check_for(Command::ConfigApply, &mixed), super::super::prepared::Check::MediaOnly { .. }));
+        mixed.set("away_action", "sleep");
+        assert!(matches!(app.profile_check_for(Command::ConfigApply, &mixed), super::super::prepared::Check::Action(Command::ConfigApply)));
+        for edit in [Edit::PauseMediaOnIdle(true), Edit::MediaPauseToggle(true)] {
+            let mut request = Request::new(Command::ConfigApply);
+            request.edit = Some(edit);
+            app.propose(request, &ctx).unwrap();
+            let review = app.review.take().unwrap();
+            assert_eq!(app.commit_review(&review, &ctx), Ok("saved"));
+            assert_eq!(app.profile.value(MEDIA_ENABLED), "true");
+            assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), app.profile.0);
+        }
+        let mut restore = Request::new(Command::ConfigRollback);
+        restore.edit = Some(Edit::Revision(app.rollback_revision().unwrap()));
+        app.propose(restore, &ctx).unwrap();
+        let undo = app.review.take().unwrap();
+        assert!(undo.text.contains("Toggle playback instead"));
+        assert_eq!(app.commit_review(&undo, &ctx), Ok("saved"));
+        assert_eq!(app.rollback_revision(), None);
+        assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), format!("{legacy}pause_media_on_idle=true\n"));
+        app.toggle_feature(crate::shortcuts::MEDIA, &ctx);
+        assert!(app.display_save.is_some(), "{}", app.notice);
+        assert_eq!(app.profile.value(MEDIA_ENABLED), "true");
+        app.toggle_feature(crate::shortcuts::MEDIA, &ctx);
+        assert!(app.notice.contains("already"));
+        let limit = Instant::now() + Duration::from_secs(5);
+        while app.display_save.is_some() && Instant::now() < limit {
+            app.poll_display_save(&ctx);
+            std::thread::yield_now();
+        }
+        assert!(app.display_save.is_none());
+        assert_eq!(app.profile.value(MEDIA_ENABLED), "false", "{}", app.notice);
+        assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), app.profile.0);
+        assert_eq!(app.profile.value(MEDIA_TOGGLE), "false");
+        assert!(app.live.is_none());
+
+        assert!(!app.displays_checked);
+        assert_eq!(app.profile.value("away_action"), "system_screensaver");
+        let original = app.profile.0.clone();
+        app.profile.set("absence_ms", 25252);
+        app.toggle_feature(crate::shortcuts::MEDIA, &ctx);
+        assert!(app.display_save.is_none());
+        assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), original);
+        app.profile.0 = original.clone();
+        app.toggle_feature(crate::shortcuts::MEDIA, &ctx);
+        assert!(app.display_save.is_some());
+        let newer = format!("{original}# external revision\n");
+        std::fs::write(&paths.profile, &newer).unwrap();
+        let limit = Instant::now() + Duration::from_secs(5);
+        while app.display_save.is_some() && Instant::now() < limit {
+            app.poll_display_save(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.display_save.is_none());
+        assert!(app.notice.contains("changed"), "{}", app.notice);
+        assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), newer);
+        assert_eq!(app.profile.0, original);
+    }
+
+    #[test]
+    fn reopen_does_not_inherit_focus_time_or_started_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let paths = native::Paths::new(dir.path().join("unused-helper"), dir.path().into(), true);
+        let mut app = Desktop::new_inner(&ctx, paths, "unused".into(), false, false, true);
+        app.propose(edit(Command::ConfigApply, 12345), &ctx).unwrap();
+        let review = app.review.as_mut().unwrap();
+        review.visible_since = Some(Instant::now() - Duration::from_secs(2));
+        app.reset_view_review();
+        let review = app.review.as_mut().unwrap();
+        assert_eq!(review.state, "pending");
+        assert!(review.visible_since.is_none());
+        review.state = "checking";
+        review.running = Some(Running::pending_fixture());
+        app.reset_view_review();
+        let review = app.review.as_ref().unwrap();
+        assert_eq!(review.state, "blocked");
+        assert!(review.running.is_none() && review.visible_since.is_none());
+        assert!(app.profile_source.is_none());
+    }
+
     #[test]
     fn one_port_suggestion_does_not_dirty_or_persist_during_oled_review() {
         let dir=tempfile::tempdir().unwrap();

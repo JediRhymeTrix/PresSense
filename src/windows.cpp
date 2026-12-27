@@ -3,6 +3,7 @@
 #include "desktop_bridge.hpp"
 #include "display_groups.hpp"
 #include "monitor_input.hpp"
+#include "media_pause.hpp"
 #include "calibration.hpp"
 #include "session.hpp"
 #include "windows_saver_close.hpp"
@@ -162,8 +163,10 @@ public:
 
     bool supports_learned_saver() const override { return true; }
 
-    void start_system_saver(std::span<const std::string> selected) override {
-        (void)request_system_saver_start(selected);
+    void cancel_media_pause() noexcept override { media_pause_.cancel(); }
+
+    void pause_current_media(bool toggle) noexcept override {
+        if (active_console(false)) media_pause_.request(toggle);
     }
 
     bool request_system_saver_start(std::span<const std::string> selected) override {
@@ -203,6 +206,7 @@ public:
     }
 
 private:
+    MediaPauseWorker media_pause_;
     HWND window_;
     const bool& inactive_;
     struct SaverScope {

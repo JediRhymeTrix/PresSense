@@ -1,5 +1,7 @@
 # Native desktop
 
+In **Settings → Display**, choose an away action and optionally [pause media when away](presence-actions.md#pause-media-when-away) on Windows or local KDE Plasma Wayland. Windows OLED Protection has its own per-screen settings and app rules.
+
 Choose **Preview notification** for a five-second test with no display, lock or camera action. Use [Settings → Notifications](presence-actions.md#notifications) to choose topics, delivery and warning time. Expand **Advanced** for individual exceptions.
 
 In **Settings → Presence timing**, start with **Absence delay**. Open **Fine-tune detection** for return timing, report timeout and sensitivity. **Radar thresholds** controls individual distances. Valid changes save automatically after a short pause or when you leave the page. If you see **Changes not saved**, fix the highlighted issue or choose **Retry** after resolving a file error. Your last saved settings remain in use if validation fails. If a change fails to save when you close the app, correct the issue or choose **Quit without failed changes**. Active monitoring restarts for display route or radar profile changes, including Effects. Notification edits update without restarting monitoring. In **Devices**, stop monitoring in Tune before changing ports. When the tray says **Monitoring stopped · check Devices**, open PresSense and finish setup or choose your bridge.
@@ -51,3 +53,5 @@ desktop/target/release/pressense-desktop --native "$PWD/build/pressense" \
 ```
 
 The fixture exercises the actual pipe, silence with no subscriber, a current snapshot after resubscribe, and helper exit on client loss. Measure real idle CPU, RSS, wakeups, USB power and wake latency on the physical hosts before specifying runtime budgets. Report replay checks, cross-builds and hardware validation separately.
+
+On Windows, closing the window with **Keep monitoring in the tray when I close the window** enabled and the tray available frees the settings window’s graphics resources. Monitoring and configured actions keep running. Reopen from the tray to see your settings, or use **Quit** in the tray to stop PresSense.

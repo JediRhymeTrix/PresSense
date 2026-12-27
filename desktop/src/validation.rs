@@ -1008,6 +1008,42 @@ mod tests {
     }
 
     #[test]
+    fn validation_cancel_acknowledges_before_replay_retirement_finishes() {
+        let (stop, cancelled) = mpsc::channel();
+        let (_result, results) = mpsc::channel();
+        let (ready, worker_ready) = mpsc::channel();
+        let (gate, may_finish) = mpsc::channel::<()>();
+        let (retired, worker_retired) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = ready.send(());
+            let stopped = cancelled.recv_timeout(Duration::from_secs(2)).is_ok();
+            let _ = may_finish.recv();
+            let _ = retired.send(stopped);
+        });
+        let mut validation = Validation {
+            checking: Some(ReviewWorker { results, stop, thread: Some(worker) }),
+            ..Default::default()
+        };
+        let started = worker_ready.recv_timeout(Duration::from_secs(2));
+        let (acknowledge, acknowledged) = mpsc::channel();
+        let cancellation = std::thread::spawn(move || {
+            validation.cancel();
+            let _ = acknowledge.send(!validation.active());
+        });
+        let immediate = acknowledged.recv_timeout(Duration::from_secs(2));
+        let still_retiring = matches!(worker_retired.try_recv(), Err(mpsc::TryRecvError::Empty));
+        // Always release the worker before assertions, including if cancel
+        // incorrectly waits on its join handle.
+        drop(gate);
+        let delivered = worker_retired.recv_timeout(Duration::from_secs(2));
+        cancellation.join().unwrap();
+        assert!(started.is_ok());
+        assert_eq!(immediate, Ok(true), "Cancel waited for the replay worker to exit");
+        assert!(still_retiring);
+        assert_eq!(delivered, Ok(true), "Replay worker did not receive cancellation");
+    }
+
+    #[test]
     #[cfg(unix)]
     fn cancelled_and_expired_replays_reap_the_owned_child() {
         for cancel in [false, true] {

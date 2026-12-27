@@ -386,6 +386,14 @@ impl Banner {
     pub fn current(ctx: &egui::Context) -> Self {
         ctx.data(|d| d.get_temp(egui::Id::new("banner-theme"))).unwrap_or_default()
     }
+    #[cfg(windows)]
+    pub fn set_system_palette(ctx: &egui::Context, colors: Option<(Banner, Banner)>) {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("banner-system-palette"), colors));
+    }
+    #[cfg(windows)]
+    fn system_palette(ctx: &egui::Context) -> Option<(Banner, Banner)> {
+        ctx.data(|d| d.get_temp(egui::Id::new("banner-system-palette"))).flatten()
+    }
     fn draw(self, ui: &mut egui::Ui, messages: &[String]) {
         ui.vertical_centered(|ui| {
             for message in messages {
@@ -397,6 +405,44 @@ impl Banner {
             }
         });
     }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct SystemBanner {
+    colors: Option<(Banner, Banner)>,
+    selected: Option<Banner>,
+}
+#[cfg(windows)]
+impl SystemBanner {
+    fn for_dispatch(
+        &mut self,
+        fixed: Banner,
+        palette: Option<(Banner, Banner)>,
+        content_changed: bool,
+        theme: impl FnOnce() -> egui::Theme,
+    ) -> Banner {
+        if self.colors != palette || content_changed {
+            self.colors = palette;
+            self.selected = palette.map(|(light, dark)| match theme() {
+                egui::Theme::Light => light,
+                egui::Theme::Dark => dark,
+            });
+        }
+        self.selected.unwrap_or(fixed)
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn system_banner_queries_theme_for_dispatch_changes_only() {
+    let fixed = Banner::default();
+    let colors = Some((Banner { bg: egui::Color32::WHITE, ..fixed }, fixed));
+    let mut policy = SystemBanner::default();
+    assert!(policy.for_dispatch(fixed, colors, true, || egui::Theme::Light).bg == egui::Color32::WHITE);
+    assert!(policy.for_dispatch(fixed, colors, false, || panic!("no change")).bg == egui::Color32::WHITE);
+    assert!(policy.for_dispatch(fixed, colors, true, || egui::Theme::Dark) == fixed);
+    assert!(policy.for_dispatch(fixed, None, true, || panic!("fixed style")) == fixed);
 }
 
 fn parts(message: &str) -> (&str, Option<&str>) {
@@ -448,6 +494,8 @@ impl Worker {
  let started = Instant::now();
  #[cfg(windows)]
  let mut errors = DeliveryErrors::default();
+ #[cfg(windows)]
+ let mut system_banner = SystemBanner::default();
  #[cfg(not(windows))]
  let mut error=false;
  let mut last_sample=None;
@@ -487,6 +535,13 @@ impl Worker {
  drop(control);
  if expired { ctx.request_repaint(); }
  next.waiting_for_helper = helper_unconfirmed(pending, started.elapsed());
+ #[cfg(windows)]
+ let style = if next.screen.is_empty() {
+     style
+ } else {
+     system_banner.for_dispatch(style, Banner::system_palette(&ctx), next.screen != last.screen,
+         crate::app::resident::system_theme)
+ };
  let delivered = output.update(&next.screen,&messages,style);
  #[cfg(windows)]
  { next.error = errors.record(delivered); }
@@ -508,9 +563,13 @@ impl Worker {
  }
  if self.view.lock().is_ok_and(|v|v.error){ui.colored_label(ui.visuals().warn_fg_color,"A notification could not be delivered. Check OS permissions and notification support.");}
  }
- pub fn render(&self,ctx:&egui::Context,visible:bool){
+ pub fn sync_style(&self, ctx: &egui::Context) -> Banner {
  let style = Banner::current(ctx);
  if let Ok(mut c) = self.controls.lock() { c.style = style; }
+ style
+ }
+ pub fn render(&self,ctx:&egui::Context,visible:bool){
+ let style = self.sync_style(ctx);
  let Ok(view)=self.view.lock().map(|v|v.clone())else{return};
  if visible&&!view.toast.is_empty(){
  egui::Area::new("presence-toast".into()).order(egui::Order::Foreground).anchor(egui::Align2::RIGHT_BOTTOM,[-16.,-40.]).interactable(false).show(ctx,|ui|{

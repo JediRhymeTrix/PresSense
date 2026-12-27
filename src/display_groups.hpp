@@ -77,7 +77,8 @@ public:
     virtual bool camera_session_unlocked() const { return true; }
     virtual bool saver_close_eligible(std::span<const std::string>) const { return false; }
     virtual bool saver_running() const { return false; }
-    virtual void start_system_saver(std::span<const std::string>) {}
+    virtual void pause_current_media(bool) noexcept {}
+    virtual void cancel_media_pause() noexcept {}
     virtual void close_system_saver(std::span<const std::string>) {}
     virtual bool supports_learned_saver() const { return false; }
     virtual bool request_system_saver_start(std::span<const std::string>) { return false; }
@@ -178,6 +179,10 @@ private:
     bool sleep_eligible() const;
     bool sleep_deferred() const;
     bool outputs_ready() const;
+    void arm_media_for_idle() noexcept;
+    void pause_media_for_idle() noexcept;
+    void cancel_media_pause() noexcept;
+    void maybe_pause_media_for_shade() noexcept;
     bool has_return_evidence() const;
     std::optional<CameraPhase> capturing_phase() const { return camera_.capturing_phase(); }
 
@@ -196,6 +201,10 @@ private:
     bool armed_ = false;
     bool attempted_ = false;
     bool pre_sleep_ = false;
+    std::optional<bool> pending_media_mode_;
+    bool media_pause_live_ = false;
+    bool media_batch_admitted_ = false;
+    std::optional<Millis> media_return_positive_since_;
     bool suppress_effect_ = false;
     bool sleeping_ = false;
     bool stale_sleep_ = false;

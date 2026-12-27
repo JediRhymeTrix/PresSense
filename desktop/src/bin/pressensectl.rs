@@ -199,7 +199,7 @@ fn usage(scope: &[String]) -> Result<(), Fault> {
         let options = match cmd {
             Acquire => " --seconds 1..900",
             Release => " --lease ID",
-            ConfigDiff | ConfigPlan | ConfigApply => " --absence-ms 1000..3600000",
+            ConfigDiff | ConfigPlan | ConfigApply => " --absence-ms 1000..3600000 | --pause-media-on-idle true|false | --media-pause-toggle true|false",
             AlertPlan | AlertApply => " --lead-seconds 1..3600",
             OledEdit => " --change JSON (screen, remove_screen, rule, update_rule, remove_rule, policy, app, app_mode, override or shortcut; see oled options and oled.md)",
             InputPlan | Scan | Switch | Cycle => " --slot 1..6",
@@ -246,6 +246,12 @@ fn parse(args: &[String]) -> Result<Request, Fault> {
         [key, value] if key == "--absence-ms" => {
             req.edit = Some(Edit::AbsenceMs(value.parse().map_err(|_| Fault::Invalid)?))
         }
+        [key, value] if key == "--pause-media-on-idle" => {
+            req.edit = Some(Edit::PauseMediaOnIdle(value.parse().map_err(|_| Fault::Invalid)?))
+        }
+        [key, value] if key == "--media-pause-toggle" => {
+            req.edit = Some(Edit::MediaPauseToggle(value.parse().map_err(|_| Fault::Invalid)?))
+        }
         [key, value] if key == "--lead-seconds" => {
             req.edit = Some(Edit::LeadSeconds(
                 value.parse().map_err(|_| Fault::Invalid)?,
@@ -267,6 +273,16 @@ fn parse(args: &[String]) -> Result<Request, Fault> {
     req.validate()?;
     Ok(req)
 }
+#[test]
+fn media_flags_are_explicit_and_scoped() {
+    let cli = |s: &str| parse(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+    assert!(matches!(cli("config apply --pause-media-on-idle true").unwrap().edit, Some(Edit::PauseMediaOnIdle(true))));
+    assert!(matches!(cli("config plan --media-pause-toggle false").unwrap().edit, Some(Edit::MediaPauseToggle(false))));
+    assert!(cli("config apply --pause-media-on-idle yes").is_err());
+    assert!(cli("config apply --pause-media-on-idle true --media-pause-toggle true").is_err());
+    assert!(cli("monitor start --media-pause-toggle true").is_err());
+}
+
 fn run() -> Result<u8, Fault> {
     let mut args = std::env::args_os()
         .skip(1)

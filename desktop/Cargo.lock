@@ -2926,7 +2926,7 @@ dependencies = [
 
 [[package]]
 name = "pressense-desktop"
-version = "0.2.0-alpha.17"
+version = "0.2.0-alpha.18"
 dependencies = [
  "cc",
  "directories",

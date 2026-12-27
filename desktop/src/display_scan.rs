@@ -104,7 +104,7 @@ impl Desktop {
         let stop = cancel.clone();
         let profile = self.profile.0.clone();
         let groups = self.prefs.groups.clone();
-        let repaint = ctx.clone();
+        let repaint = self.worker_context(ctx);
         if owner::enqueue(move || {
             if !stop.load(Ordering::Acquire) && Instant::now() < deadline {
                 let _ = tx.send(read(deadline, &stop, &profile, &groups));
@@ -116,7 +116,7 @@ impl Desktop {
             self.notice = "Another check is in progress. Refresh screens when it finishes.".into();
             return;
         }
-        ctx.request_repaint_after(limit);
+        self.worker_context(ctx).request_repaint_after(limit);
         self.display_scan = Some(Scan {
             deadline,
             cancel,
@@ -188,33 +188,95 @@ fn a_second_close_does_not_downgrade_an_explicit_quit() {
     assert_eq!(intent, AfterSave::Quit);
 }
 
+enum SaveIntent {
+    Settings,
+    Media,
+}
+
 pub(super) struct Save {
+    intent: SaveIntent,
     task: super::prepared::Running,
     draft: String,
     prefs: super::Preferences,
+}
+
+impl Save {
+    pub(super) fn is_media(&self) -> bool {
+        matches!(self.intent, SaveIntent::Media)
+    }
 }
 
 impl Desktop {
     pub(super) fn begin_display_save(&mut self, ctx: &egui::Context) {
         self.display_scan = None;
         self.display_start = None;
+        self.queue_save(ctx, self.profile.clone(), SaveIntent::Settings);
+    }
+
+    pub(super) fn begin_media_toggle(&mut self, ctx: &egui::Context) {
+        if self.display_save.is_some() {
+            self.notice = "A save is already underway. Wait for it to finish.".into();
+            return;
+        }
+        if !self.ready_for_profile_change() || self.display_start.is_some() || self.monitor_drain.is_some() {
+            self.notice = "Media setting unchanged. Finish pending edits and checks first.".into();
+            return;
+        }
+        let mut draft = self.profile.clone();
+        let key = crate::profile_fields::MEDIA_ENABLED;
+        draft.set(key, draft.value(key) != "true");
+        self.notice = "Checking the media change…".into();
+        self.queue_save(ctx, draft, SaveIntent::Media);
+    }
+
+    fn queue_save(&mut self, ctx: &egui::Context, profile: super::Profile, intent: SaveIntent) {
         match super::prepared::Running::launch(
-            crate::control::Command::ConfigApply,
+            self.profile_check_for(crate::control::Command::ConfigApply, &profile),
             self.paths.agent.clone(),
-            self.profile.clone(),
+            profile,
             self.prefs.clone(),
-            ctx.clone(),
+            self.worker_context(ctx),
         ) {
             Ok(task) => {
                 self.display_save = Some(Save {
+                    intent,
                     task,
                     draft: self.profile.0.clone(),
                     prefs: self.prefs.clone(),
                 })
             }
+            Err(_) if matches!(intent, SaveIntent::Media) => {
+                self.notice = "Media setting unchanged. Retry after the current check.".into();
+            }
             Err(_) => self.display_save_failed("Another check is running. Retry when it finishes."),
         }
     }
+    fn commit_media(&mut self, mut proof: super::prepared::Prepared) -> Result<String, String> {
+        if !proof.media_only() || !self.ready_for_profile_change()
+            || proof.check_scope(self).is_err()
+        {
+            return Err("Media setting unchanged. Check your settings and try again.".into());
+        }
+        super::save_settings(
+            &self.paths,
+            Some(super::ProfileEdit { draft: &proof.profile.0, expected: self.profile_source.as_deref() }),
+            &self.saved_prefs,
+            |file, groups| proof.check_draft(file, groups),
+            |_| super::check_preferences_revision(&self.paths.prefs, &self.saved_prefs),
+        )?;
+        self.profile_source = Some(proof.profile.0.clone());
+        self.profile = proof.profile.clone();
+        self.reload_feature(&proof.profile).map_err(|error| format!("Media setting saved, but monitoring could not reload. {error}"))?;
+        use crate::profile_fields::{MEDIA_ENABLED, MEDIA_TOGGLE};
+        Ok(if self.profile.value(MEDIA_ENABLED) != "true" {
+            "Automatic media pause off."
+        } else if self.profile.value(MEDIA_TOGGLE) == "true" {
+            "Play/Pause on. This can start paused media."
+        } else {
+            "Automatic media pause on."
+        }.into())
+    }
+
     fn display_save_failed(&mut self, message: &str) {
         self.display_close = AfterSave::Stay;
         self.notice = format!("Settings not saved. {message}");
@@ -234,6 +296,18 @@ impl Desktop {
             }
             return;
         };
+        if pending.is_media() {
+            let Some(result) = pending.task.poll() else { return };
+            self.display_save = None;
+            self.notice = match result {
+                Ok(proof) => self.commit_media(proof).unwrap_or_else(|error| error),
+                Err(_) => "Media setting unchanged. Check the helper and profile, then retry.".into(),
+            };
+            self.refresh_tray();
+            self.shortcut_feedback(ctx);
+            ctx.request_repaint();
+            return;
+        }
         if self.prefs != pending.prefs || self.profile.0 != pending.draft || self.autosave.settings
         {
             self.display_save = None;
@@ -310,6 +384,17 @@ impl Drop for Detail {
 
 impl Desktop {
     pub(super) fn begin_checked_start(&mut self, ctx: &egui::Context) {
+        self.begin_checked_start_using(ctx, |agent, profile, prefs, repaint| {
+            super::prepared::Running::launch(super::prepared::Check::Action(crate::control::Command::Start), agent, profile, prefs, repaint)
+        });
+    }
+
+    pub(super) fn begin_checked_start_using(
+        &mut self,
+        ctx: &egui::Context,
+        prepare: impl FnOnce(std::path::PathBuf, super::Profile, super::Preferences, egui::Context)
+            -> Result<super::prepared::Running, crate::control::Fault>,
+    ) {
         if self.monitor_drain.is_some()
             || self.display_start.is_some()
             || self.display_save.is_some()
@@ -323,12 +408,11 @@ impl Desktop {
             .as_ref()
             .unwrap_or(&self.profile.0)
             .clone();
-        match super::prepared::Running::launch(
-            crate::control::Command::Start,
+        match prepare(
             self.paths.agent.clone(),
             super::Profile(active),
             self.prefs.clone(),
-            ctx.clone(),
+            self.worker_context(ctx),
         ) {
             Ok(task) => {
                 self.display_start = Some(Start {
@@ -413,7 +497,7 @@ impl Desktop {
         let deadline = Instant::now() + Duration::from_secs(4);
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
-        let repaint = ctx.clone();
+        let repaint = self.worker_context(ctx);
         let operation = match &read {
             Read::Timing => {
                 self.monitor_timing.clear();
@@ -454,7 +538,7 @@ impl Desktop {
             groups: self.prefs.groups.clone(),
             overlay: self.prefs.overlay.clone(),
         });
-        ctx.request_repaint_after(Duration::from_secs(4));
+        self.worker_context(ctx).request_repaint_after(Duration::from_secs(4));
     }
 
     pub(super) fn poll_display_detail(&mut self, ctx: &egui::Context) {
@@ -529,7 +613,7 @@ impl Desktop {
         self.drain_transport(Some(ctx));
         self.notice = "Settings saved. Restarting monitoring…".into();
         self.refresh_tray();
-        ctx.request_repaint_after(Duration::from_secs(3));
+        self.worker_context(ctx).request_repaint_after(Duration::from_secs(3));
     }
     pub(super) fn stop_transport(&mut self) {
         if let Some(job) = &mut self.monitor_drain {
@@ -540,9 +624,18 @@ impl Desktop {
     fn drain_transport(&mut self, ctx: Option<&egui::Context>) {
         let port = self.radar_port().to_owned();
         let Some(live) = self.live.take() else { return };
+        self.queue_monitor_drain(ctx, port, move || drop(live));
+    }
+
+    pub(super) fn queue_monitor_drain(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        port: String,
+        retire: impl FnOnce() + Send + 'static,
+    ) {
         let (tx, done) = mpsc::sync_channel(1);
-        let repaint = ctx.cloned();
-        native::retire_then(move || drop(live), move || {
+        let repaint = ctx.map(|ctx| self.worker_context(ctx));
+        native::retire_then(retire, move || {
             let _ = tx.send(());
             if let Some(ctx) = repaint { ctx.request_repaint(); }
         });

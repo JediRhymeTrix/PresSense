@@ -750,6 +750,8 @@ pub fn test_camera(agent: &Path, device: &str, sleep: u64, wake: u64, _timing: &
 }
 
 pub struct Live {
+    #[cfg(test)]
+    pub reject_controls: &'static str,
     pub alerts: Option<crate::alerts::Worker>,
     child: Child,
     pub inbox: Arc<Mutex<Inbox>>,
@@ -926,6 +928,7 @@ impl Live {
         let child = Command::new("/bin/cat").stdin(Stdio::piped())
             .stdout(fs::File::create(log).unwrap()).spawn().unwrap();
         Self {
+            reject_controls: "",
             alerts: None,
             child,
             inbox: Arc::new(Mutex::new(Inbox::default())),
@@ -1011,6 +1014,8 @@ impl Live {
             return Err(error.to_string());
         }
         let mut live = Self {
+            #[cfg(test)]
+            reject_controls: "",
             alerts: None,
             child,
             inbox,
@@ -1051,6 +1056,10 @@ impl Live {
     }
 
     pub fn control(&mut self, command: char) -> Result<(), String> {
+        #[cfg(test)]
+        if self.reject_controls.contains(command) {
+            return Err(format!("Rejected {command}"));
+        }
         let pipe = self
             .child
             .stdin
@@ -1174,7 +1183,7 @@ fn review_live_unsubscribe_without_monitor_restart() {
         .env(KEY, &log).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
     let pid = child.id();
     let mut live = Live {
-        alerts: None, child, inbox: Default::default(), finished: Default::default(),
+        reject_controls: "", alerts: None, child, inbox: Default::default(), finished: Default::default(),
         stale: Duration::from_secs(1), launch_route: Preferences::default(), display_policy: "",
     };
     let ctx = egui::Context::default();

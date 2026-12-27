@@ -8,9 +8,7 @@ pub const SUPPORTED: bool = cfg!(any(windows, target_os = "macos"));
 pub fn live_supported() -> bool {
     #[cfg(target_os = "linux")]
     {
-        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
-            && std::env::var("XDG_CURRENT_DESKTOP")
-                .is_ok_and(|value| value.split(':').any(|name| name == "KDE"))
+        crate::profile_fields::plasma_wayland_session()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -250,6 +248,8 @@ pub struct Tray {
     pause: tray_icon::menu::MenuItem,
     camera: tray_icon::menu::CheckMenuItem,
     #[cfg(windows)]
+    media: tray_icon::menu::CheckMenuItem,
+    #[cfg(windows)]
     oled: tray_icon::menu::CheckMenuItem,
     inputs: tray_icon::menu::Submenu,
     feedback: std::cell::Cell<bool>,
@@ -259,6 +259,12 @@ pub struct Tray {
 pub struct Tray;
 
 impl Tray {
+    #[cfg(windows)]
+    pub fn media(&self, enabled: bool, toggle: bool, keys: &std::collections::BTreeMap<String, String>) {
+        let label = if toggle { "Toggle playback when away (may start media)" } else { "Pause media when away" };
+        self.media.set_text(crate::shortcuts::action_label(label, keys, crate::profile_fields::MEDIA_ENABLED));
+        self.media.set_checked(enabled);
+    }
     #[cfg(windows)]
     pub fn oled(&self,enabled:bool){self.oled.set_checked(enabled);}
     #[cfg(any(windows, target_os = "macos"))]
@@ -281,6 +287,8 @@ impl Tray {
                 let action = match event.id.0.as_str() {
                     "pressense.open" => Action::Open,
                     "pressense.pause" => Action::Restore,
+                    #[cfg(windows)]
+                    "pressense.media" => Action::Shortcut(crate::shortcuts::MEDIA),
                     "pressense.camera" => Action::Shortcut(1),
                     "pressense.camera.settings" => Action::CameraSettings,
                     "pressense.inputs.settings" => Action::InputSettings,
@@ -332,6 +340,10 @@ impl Tray {
         let oled=CheckMenuItem::with_id("pressense.oled","OLED protection",true,false,None);
         #[cfg(windows)]
         menu.insert(&oled,3).map_err(|error|error.to_string())?;
+        #[cfg(windows)]
+        let media = CheckMenuItem::with_id("pressense.media", "Pause media when away", true, false, None);
+        #[cfg(windows)]
+        menu.insert(&media, 4).map_err(|error| error.to_string())?;
         let status = TrayStatus::default();
         let icon = Self::icon(status)?;
         TrayIconBuilder::new()
@@ -345,6 +357,8 @@ impl Tray {
                 native,
                 status: std::cell::Cell::new(status),
                 monitoring_label,
+                #[cfg(windows)]
+                media,
                 #[cfg(windows)]
                 oled,
                 pause,

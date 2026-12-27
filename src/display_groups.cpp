@@ -209,6 +209,7 @@ DisplayFleet::~DisplayFleet() {
 }
 
 void DisplayFleet::relinquish_sleep() {
+    cancel_media_pause();
     if (!sleeping_) return;
     camera_.cancel();
     sleeping_ = false;
@@ -216,11 +217,15 @@ void DisplayFleet::relinquish_sleep() {
 }
 
 void DisplayFleet::manual_pause(Millis now, bool value) {
+    if (value) cancel_media_pause();
     if (value) relinquish_sleep(); // Leave an already dark screen to ordinary OS input.
     pause(now, value);
 }
 
 void DisplayFleet::controls(Millis now, const Config& config) {
+    // A saved configuration refresh relinquishes prior media authorization, not the absence epoch.
+    cancel_media_pause();
+    media_return_positive_since_.reset();
     if (defaults_.camera != config.camera || defaults_.power != config.power ||
         defaults_.away_action != config.away_action) invalidate_learned();
     cancel_saver_candidate();
@@ -244,6 +249,8 @@ void DisplayFleet::controls(Millis now, const Config& config) {
     defaults_.camera = config.camera;
     defaults_.power = config.power;
     defaults_.away_action = config.away_action;
+    defaults_.pause_media_on_idle = config.pause_media_on_idle;
+    defaults_.media_pause_toggle = config.media_pause_toggle;
     if (!learned_supported() && !sleeping_ && !pre_sleep_ && !shade_until_ &&
         (session_display_ == SessionDisplay::on || session_display_ == SessionDisplay::dim)) {
         learned_.release(true);
@@ -300,6 +307,7 @@ bool DisplayFleet::bind_learned(Millis now, std::uint64_t epoch, bool recover_st
             retain_owner && learned_.mode() == calibrated::LearnedController::Mode::frozen,
             owned_dark)) return false;
     learned_recovering_dark_ = owned_dark;
+    media_return_positive_since_.reset();
     if (retain_owner && !owned_dark) clear_approved_render(now);
     return true;
 }
@@ -329,6 +337,7 @@ void DisplayFleet::observe_verified(Millis now, const Sample& sample, std::uint6
         !camera_.active() && learned_scope() && (recovering_owned ||
         ((visibly_lit || presence().state() == State::present) && !sleeping_ && !pre_sleep_ &&
         !locked_ && session_display_ != SessionDisplay::off && !wake_sent_ && !power_->saver_running()));
+    const bool current_epoch = learned_.accepts_epoch(epoch);
     learned_.frame(epoch, now, sample, safe_present, defaults_.camera,
         [&](auto) { return learned_scope(); },
         [&](auto direction) { return dispatch_learned(now, direction); },
@@ -339,6 +348,26 @@ void DisplayFleet::observe_verified(Millis now, const Sample& sample, std::uint6
         camera_.cancel();
         render_learned(now, recovering_owned ? State::away : State::present);
         learned_recovering_dark_ = false;
+    }
+    if (current_epoch && media_batch_admitted_) {
+        // A lit rebind can establish Present without issuing a Return. Start
+        // the configured return hold only once positively synchronized: the
+        // posture hold by itself is not evidence of a new absence episode.
+        const auto& evidence = learned_.evidence();
+        const auto pose = evidence.match.pose;
+        const bool occupied = learned_.mode() == calibrated::LearnedController::Mode::active &&
+            learned_render_ == State::present && evidence.phase == calibrated::Phase::occupied &&
+            pose && (*pose == calibrated::Pose::sit || *pose == calibrated::Pose::lean) &&
+            !evidence.match.overlap && !locked_ && learned_scope() && defaults_.calibration.candidate;
+        if (!occupied) {
+            media_return_positive_since_.reset();
+        } else if (!media_return_positive_since_) {
+            media_return_positive_since_ = now;
+        } else if (now > *media_return_positive_since_ &&
+                   now - *media_return_positive_since_ >= defaults_.calibration.candidate->timing.return_ms) {
+            media_batch_admitted_ = false;
+            media_return_positive_since_.reset();
+        }
     }
     update_power(now, update_actions(now), true);
 }
@@ -408,9 +437,12 @@ void DisplayFleet::advance_learned_sleep(Millis now, bool just_locked, bool fres
     stop_effect(now);
     // Current proof + a fresh clear Away frame, not the initial logical
     // reservation nor the animation clock, qualify this downstream request.
-    if (!learned_scope() || !sleep_eligible() || !power_->sleep_displays()) { fallback_ = true; return; }
+    if (!learned_scope() || !sleep_eligible() || !power_->sleep_displays()) {
+        cancel_media_pause(); fallback_ = true; return;
+    }
     sleeping_ = true;
     wake_sent_ = false;
+    pause_media_for_idle();
 }
 
 bool DisplayFleet::dispatch_learned(Millis now, calibrated::LearnedDirection direction) {
@@ -421,22 +453,27 @@ bool DisplayFleet::dispatch_learned(Millis now, calibrated::LearnedDirection dir
         if (session_display_ != SessionDisplay::off) {
             if (defaults_.away_action == AwayAction::sleep) {
                 if (!sleep_eligible()) return false;
+                arm_media_for_idle();
                 if (sleep_deferred()) pending_learned_sleep_ = true;
                 else {
-                    if (!power_->sleep_displays()) return false;
+                    if (!power_->sleep_displays()) { cancel_media_pause(); return false; }
                     sleeping_ = true;
                     wake_sent_ = false;
+                    pause_media_for_idle();
                 }
             } else if (defaults_.away_action == AwayAction::system_screensaver) {
                 if (!power_->saver_running()) {
                     saver_return_attempted_ = false;
-                    if (!power_->request_system_saver_start(selected_)) return false;
+                    arm_media_for_idle();
+                    if (!power_->request_system_saver_start(selected_)) { cancel_media_pause(); return false; }
+                    pause_media_for_idle();
                 }
             } else if (defaults_.away_action == AwayAction::software_shade) {
                 if (!power_->supports_software_shade() || now > UINT64_MAX - 300000) return false;
                 render_learned(now, State::away);
                 pre_sleep_ = true;
                 shade_until_ = now + 300000;
+                arm_media_for_idle();
                 if (outputs_.empty()) primary_.pre_sleep(now, true);
                 for (auto& output : outputs_) output.engine.pre_sleep(now, true);
                 if (!outputs_ready()) {
@@ -451,6 +488,7 @@ bool DisplayFleet::dispatch_learned(Millis now, calibrated::LearnedDirection dir
     }
 
     pending_learned_sleep_ = false;
+    cancel_media_pause();
     const bool request_wake = session_display_ == SessionDisplay::off ||
         ((sleeping_ || software_shading()) && session_display_ != SessionDisplay::on &&
          session_display_ != SessionDisplay::dim);
@@ -481,6 +519,8 @@ bool DisplayFleet::dispatch_learned(Millis now, calibrated::LearnedDirection dir
     stop_effect(now);
     if (!request_wake || wake_accepted) sleeping_ = false;
     render_learned(now, State::present);
+    media_batch_admitted_ = false; // This is an accepted logical Return, not a rebind.
+    media_return_positive_since_.reset();
     return true;
 }
 
@@ -511,6 +551,8 @@ void DisplayFleet::tick(Millis now) {
 }
 
 void DisplayFleet::reset(Millis now, Reason reason) {
+    cancel_media_pause();
+    media_return_positive_since_.reset();
     invalidate_learned();
     if (learned_.owns_policy() && software_shading()) dismiss_software_shade(now);
     clear_approved_render(now);
@@ -521,6 +563,8 @@ void DisplayFleet::reset(Millis now, Reason reason) {
 }
 
 void DisplayFleet::pause(Millis now, bool value) {
+    if (value) cancel_media_pause();
+    media_return_positive_since_.reset();
     invalidate_learned();
     if (learned_.owns_policy() && software_shading()) dismiss_software_shade(now);
     clear_approved_render(now);
@@ -531,6 +575,8 @@ void DisplayFleet::pause(Millis now, bool value) {
 }
 
 void DisplayFleet::session_locked(Millis now, bool value) {
+    if (value) cancel_media_pause();
+    media_return_positive_since_.reset();
     locked_ = value;
     if (!value) {
         reset(now, Reason::resumed);
@@ -562,6 +608,7 @@ bool DisplayFleet::has_return_evidence() const {
 
 void DisplayFleet::stop_effect(Millis now) {
     pending_learned_sleep_ = false;
+    if (shade_until_) cancel_media_pause();
     shade_until_.reset();
     if (!pre_sleep_) return;
     pre_sleep_ = false;
@@ -570,6 +617,7 @@ void DisplayFleet::stop_effect(Millis now) {
 }
 
 void DisplayFleet::wake(WakeCause cause) {
+    cancel_media_pause();
     if (!sleeping_) return;
     sleeping_ = false;
     wake_vetoed_ = false;
@@ -620,6 +668,8 @@ void DisplayFleet::session_power_events(SessionPowerEvents& events, bool subscri
 }
 
 void DisplayFleet::session_display(SessionDisplay status) {
+    if (session_display_ == SessionDisplay::off &&
+        (status == SessionDisplay::on || status == SessionDisplay::dim)) cancel_media_pause();
     if (status == session_display_) return;
     cancel_dark_candidate();
     cancel_saver_candidate();
@@ -630,10 +680,53 @@ void DisplayFleet::session_display(SessionDisplay status) {
     }
 }
 
+void DisplayFleet::arm_media_for_idle() noexcept {
+    // Capture consent when this effect becomes actionable, not at a later frame.
+    pending_media_mode_ = defaults_.pause_media_on_idle && !media_batch_admitted_ ?
+        std::optional<bool>(defaults_.media_pause_toggle) : std::nullopt;
+}
+
+void DisplayFleet::pause_media_for_idle() noexcept {
+    if (!pending_media_mode_) return;
+    const auto toggle = *pending_media_mode_;
+    pending_media_mode_.reset();
+    if (power_ && !locked_ && !paused() && !media_batch_admitted_) {
+        media_batch_admitted_ = true;
+        media_return_positive_since_.reset();
+        media_pause_live_ = true;
+        power_->pause_current_media(toggle);
+    }
+}
+
+void DisplayFleet::cancel_media_pause() noexcept {
+    pending_media_mode_.reset();
+    if (!media_pause_live_) return;
+    media_pause_live_ = false;
+    if (power_) power_->cancel_media_pause();
+}
+
+void DisplayFleet::maybe_pause_media_for_shade() noexcept {
+    if (!shade_until_ || !pending_media_mode_ || !outputs_ready()) return;
+    const auto applied = [](const Agent& agent) { return agent.shade_applied() && !agent.animating(); };
+    if (outputs_.empty() ? !applied(primary_) :
+        !std::all_of(outputs_.begin(), outputs_.end(), [&](const auto& output) {
+            return applied(output.engine);
+        })) return;
+    pause_media_for_idle();
+}
+
 void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
     if (!power_) return;
+    if (media_pause_live_ || pending_media_mode_) {
+        const auto physical = presence().state();
+        if (locked_ || paused() || just_locked || !power_->healthy() ||
+            has_return_evidence() || physical == State::unknown ||
+            (learned_.owns_policy() ? learned_render_ != State::away : physical == State::present))
+            cancel_media_pause();
+    }
     if (learned_.owns_policy()) {
         advance_learned_sleep(now, just_locked, report);
+        if (!just_locked && shade_until_ && now < *shade_until_ && learned_scope()) maybe_pause_media_for_shade();
         return;
     }
     if (just_locked) suppress_effect_ = true;
@@ -652,6 +745,20 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
         return output.engine.presence().state() == State::present;
     });
     const bool quiet = all_away && !return_evidence;
+    if (media_batch_admitted_) {
+        // A reset can turn one positive sample into Present immediately. Only
+        // a fresh, continuous return hold can release the media admission.
+        if (locked_ || just_locked || paused() || backend_failed_ || (!confirmed && !return_evidence)) {
+            media_return_positive_since_.reset();
+        } else if (report) {
+            if (!media_return_positive_since_) media_return_positive_since_ = now;
+            else if (confirmed && now > *media_return_positive_since_ &&
+                     now - *media_return_positive_since_ >= defaults_.return_ms) {
+                media_batch_admitted_ = false;
+                media_return_positive_since_.reset();
+            }
+        }
+    }
     // Off is a session observation, independent of the overlay and sleep request.
     // Only fresh sensor reports accrue confirmation time. A tick can finish an
     // already-qualified verifier but cannot promote a cached Present reading.
@@ -716,7 +823,11 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
                 const auto decision = check_departure(now);
                 if (decision != CameraDecision::waiting && decision != CameraDecision::hold) {
                     saver_start_attempted_ = true;
-                    if (decision == CameraDecision::proceed) power_->start_system_saver(selected_);
+                    if (decision == CameraDecision::proceed) {
+                        arm_media_for_idle();
+                        if (power_->request_system_saver_start(selected_)) pause_media_for_idle();
+                        else cancel_media_pause();
+                    }
                 }
             }
         } else if (confirmed || return_evidence) {
@@ -766,6 +877,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
                 dismiss_software_shade(now);
                 return;
             }
+            if (quiet) maybe_pause_media_for_shade();
             if (!camera_allows_return(now, confirmed, quiet)) return;
             restore_custom(now, WakeCause::return_confirmed);
         }
@@ -794,12 +906,13 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
         fallback_ = wake_vetoed_ = false;
         pre_sleep_ = true;
         shade_until_ = now + 300000;
+        arm_media_for_idle();
         if (outputs_.empty()) primary_.pre_sleep(now, true);
         for (auto& output : outputs_) output.engine.pre_sleep(now, true);
         if (!outputs_ready()) {
             dismiss_software_shade(now);
             fallback_ = true;
-        }
+        } else maybe_pause_media_for_shade();
         return;
     }
     // A UART outage on the same handle isn't evidence of a return.
@@ -861,6 +974,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
             fallback_ = true;
             return;
         }
+        arm_media_for_idle();
         if (!suppress_effect_ && !locked_) {
             pre_sleep_ = true;
             if (outputs_.empty()) primary_.pre_sleep(now, true);
@@ -873,6 +987,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
 
     stop_effect(now);
     if (!sleep_eligible()) {
+        cancel_media_pause();
         fallback_ = true;
         return;
     }
@@ -884,7 +999,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
     if (!power_->sleep_displays()) {
         fallback_ = backend_failed_ = true;
         wake();
-    }
+    } else pause_media_for_idle();
 }
 
 CameraDecision DisplayFleet::check_departure(Millis now) {
@@ -933,6 +1048,7 @@ bool DisplayFleet::camera_allows_return(Millis now, bool confirmed, bool quiet) 
 }
 
 void DisplayFleet::restore_custom(Millis now, WakeCause cause) {
+    cancel_media_pause();
     if (!software_shading()) {
         if (cause == WakeCause::manual && defaults_.away_action == AwayAction::software_shade &&
             camera_.active()) {
@@ -960,6 +1076,7 @@ void DisplayFleet::restore_custom(Millis now, WakeCause cause) {
 }
 
 void DisplayFleet::dismiss_software_shade(Millis now) {
+    cancel_media_pause();
     if (!software_shading()) return;
     camera_.cancel();
     wake_vetoed_ = false;

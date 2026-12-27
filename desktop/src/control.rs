@@ -63,10 +63,10 @@ commands! {
  RadarList,"radar list",Proposal,"Discover connected bridges in Devices.";
  Record,"radar record",Proposal,"Trace radar for 15 seconds in Overview.";
  Decision,"review status",PlanOnly,"Check a desktop review request by ID.";
- ConfigDiff,"config diff",PlanOnly,"Compare a proposed absence delay with the loaded value.";
- ConfigPlan,"config plan",PlanOnly,"Plan a change to the absence delay.";
- ConfigApply,"config apply",Proposal,"Request a change to the absence delay.";
- ConfigRollback,"config rollback",Proposal,"Restore the previous console absence delay using its revision.";
+ ConfigDiff,"config diff",PlanOnly,"Compare one timing or media preference with the loaded value.";
+ ConfigPlan,"config plan",PlanOnly,"Plan a change to the absence delay or media controls.";
+ ConfigApply,"config apply",Proposal,"Request one absence delay or media change for desktop approval.";
+ ConfigRollback,"config rollback",Proposal,"Restore the previous console profile change using its revision.";
  Capture,"tune capture",Handoff,"Capture four postures in Tune.";
  Compare,"tune compare",Handoff,"Compare the saved profile with a draft in Tune.";
  Check,"tune verify",Handoff,"Use independent verification in Tune.";
@@ -113,6 +113,8 @@ pub struct Request {
 #[serde(rename_all = "snake_case")]
 pub enum Edit {
     AbsenceMs(u32),
+    PauseMediaOnIdle(bool),
+    MediaPauseToggle(bool),
     LeadSeconds(u16),
     Slot(u8),
     ReviewId(String),
@@ -137,6 +139,7 @@ impl Request {
         use Command::*;
         match (self.command, &self.edit) {
             (ConfigPlan | ConfigDiff | ConfigApply, Some(Edit::AbsenceMs(1000..=3_600_000)))
+            | (ConfigPlan | ConfigDiff | ConfigApply, Some(Edit::PauseMediaOnIdle(_) | Edit::MediaPauseToggle(_)))
             | (AlertPlan | AlertApply, Some(Edit::LeadSeconds(1..=3600)))
             | (InputPlan | Scan | Switch | Cycle, Some(Edit::Slot(1..=6))) => {}
             (ConfigRollback, Some(Edit::Revision(1..))) => {}

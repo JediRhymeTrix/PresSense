@@ -786,6 +786,7 @@ pub struct Controller {
     pub error: String,
     available: bool,
     worker: Option<Worker>,
+    worker_context: eframe::egui::Context,
     draining: Option<std::thread::JoinHandle<()>>,
     choices: Vec<String>,
     filter: String,
@@ -795,6 +796,7 @@ impl Controller {
         let mut this = Self {
             suspended: paused,
             available: live && !cfg!(test),
+            worker_context: ctx.clone(),
             ..Default::default()
         };
         if live {
@@ -857,7 +859,7 @@ impl Controller {
         };
         self.pending = recovery.held.len();
         if (self.settings.armed() || self.pending > 0) && !self.suspended {
-            match start(paths.root.clone(), self.settings.clone(), ctx.clone()) {
+            match start(paths.root.clone(), self.settings.clone(), self.worker_context.clone()) {
                 Ok(w) => self.worker = Some(w),
                 Err(e) => self.error = e,
             }

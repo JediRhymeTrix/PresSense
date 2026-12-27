@@ -13,7 +13,8 @@ pub fn action_label(label: &str, keys: &BTreeMap<String, String>, action: &str) 
 }
 
 pub const OLED:usize=8;
-pub const FEATURES: [(&str, &str); 9] = [
+pub const MEDIA: usize = 9;
+pub const FEATURES: [(&str, &str); 10] = [
     ("pause", "Pause / resume presence monitoring"),
     ("camera_master", "Toggle camera use"),
     ("camera_pre_sleep", "Toggle camera check when I step away"),
@@ -23,6 +24,7 @@ pub const FEATURES: [(&str, &str); 9] = [
     ("auto_lock_ms", "Toggle lock on absence"),
     ("away_action", "Toggle presence display sleep"),
     ("oled", "Toggle OLED protection"),
+    (crate::profile_fields::MEDIA_ENABLED, "Toggle automatic media pause"),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -215,6 +217,7 @@ fn recorder_accepts_shift_tab_and_escape_discards_a_draft() {
 
 pub fn supported(index: usize) -> bool {
     crate::platform::SUPPORTED && index < FEATURES.len() && (index != OLED || cfg!(windows))
+        && (index != MEDIA || crate::profile_fields::media_session_eligible())
 }
 
 const ACTION_COUNT: usize = FEATURES.len() + inputs::BINDINGS.len();
@@ -231,7 +234,7 @@ fn validate_impl(
     let mut bindings = Vec::new();
     for index in 0..ACTION_COUNT {
         let (key, title) = action_item(index);
-        if platform_only && (!crate::platform::SUPPORTED || (index==OLED && !cfg!(windows))) {
+        if platform_only && (!crate::platform::SUPPORTED || (index < FEATURES.len() && !supported(index))) {
             continue;
         }
         let Some(value) = values
@@ -634,6 +637,17 @@ mod tests {
             keys.insert(other.into(),"Ctrl+Alt+K".into());
             assert!(validate_impl(&keys,false).unwrap_err().contains("conflicts"));
             keys.remove(other);
+        }
+    }
+
+    #[test]
+    fn media_shortcut_targets_the_parent_and_rejects_conflicts() {
+        let mut values = BTreeMap::from([("pause_media_on_idle".into(), "Ctrl+Alt+F9".into())]);
+        assert_eq!(validate_impl(&values, false).unwrap()[0].0, MEDIA);
+        for action in ["pause", "oled", "input_1"] {
+            values.insert(action.into(), "Ctrl+Alt+F9".into());
+            assert!(validate_impl(&values, false).unwrap_err().contains("conflicts"));
+            values.remove(action);
         }
     }
 

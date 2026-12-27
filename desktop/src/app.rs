@@ -437,6 +437,12 @@ pub struct Desktop {
     jump_to_camera: bool,
     hidden: bool,
     pending_tray_reopen: bool,
+    #[cfg(windows)]
+    resident_context: Option<egui::Context>,
+    #[cfg(windows)]
+    resident_exit_ready: bool,
+    #[cfg(windows)]
+    display_quit_until: Option<Instant>,
     #[cfg(all(windows, debug_assertions))]
     tray_probe: Option<TrayProbe>,
     feedback_until: Option<Instant>,
@@ -479,12 +485,18 @@ impl SaverCapability {
     }
 }
 
-fn banner_style(ctx: &egui::Context, appearance: Appearance, follow: bool) {
-    let colors = appearance.palette();
-    let style = if follow {
+fn banner_style(ctx: &egui::Context, appearance: Appearance, follow: bool, _system: bool) {
+    let palette = |appearance: Appearance| {
+        let colors = appearance.palette();
         crate::alerts::Banner { bg: colors.back, text: colors.text, accent: colors.mint }
-    } else { crate::alerts::Banner::default() };
+    };
+    let style = if follow { palette(appearance) } else { crate::alerts::Banner::default() };
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("banner-theme"), style));
+    #[cfg(windows)]
+    crate::alerts::Banner::set_system_palette(
+        ctx,
+        (follow && _system).then(|| (palette(Appearance::Light), palette(Appearance::Dark))),
+    );
 }
 
 fn theme(ctx: &egui::Context, appearance: Appearance) {
@@ -961,7 +973,7 @@ impl Desktop {
         theme(ctx, applied_appearance);
         let match_theme = native::read(&paths.root.join("notification-theme"), 16)
             .ok().flatten().as_deref() != Some(b"neutral");
-        banner_style(ctx, applied_appearance, match_theme);
+        banner_style(ctx, applied_appearance, match_theme, appearance == Appearance::System);
         let mut app = Self {
             #[cfg(windows)]
             control: None,
@@ -1019,6 +1031,12 @@ impl Desktop {
             tray: None,
             hidden: false,
             pending_tray_reopen: false,
+            #[cfg(windows)]
+            resident_context: None,
+            #[cfg(windows)]
+            resident_exit_ready: false,
+            #[cfg(windows)]
+            display_quit_until: None,
             #[cfg(all(windows, debug_assertions))]
             tray_probe: None,
             feedback_until: None,
@@ -1155,8 +1173,9 @@ impl Desktop {
             return false;
         }
         self.registered_keys = None;
+        let repaint = self.worker_context(ctx);
         let register = |values, generation| {
-            Shortcuts::register(values, ctx, self.action_tx.clone(), self.window_route.clone(), generation)
+            Shortcuts::register(values, &repaint, self.action_tx.clone(), self.window_route.clone(), generation)
         };
         match register(&keys, epoch) {
             Ok(registered) => {
@@ -1242,7 +1261,7 @@ impl Desktop {
         #[cfg(windows)]
         { self.input_report="Waiting for OLED restoration and monitor access…".into(); }
         let agent = self.paths.agent.clone();
-        let repaint = ctx.clone();
+        let repaint = self.worker_context(ctx);
         let (send, result) = mpsc::channel();
         match std::thread::Builder::new().name("pressense-input".into()).spawn(move || {
             #[cfg(windows)]
@@ -1324,6 +1343,12 @@ impl Desktop {
             );
             #[cfg(windows)]
             tray.oled(self.oled.settings.armed());
+            #[cfg(windows)]
+            tray.media(
+                profile.value(crate::profile_fields::MEDIA_ENABLED) == "true",
+                profile.value(crate::profile_fields::MEDIA_TOGGLE) == "true",
+                self.displayed_shortcuts(),
+            );
             tray.status(
                 self.monitoring_menu(),
                 self.can_start_from_menu(),
@@ -1400,13 +1425,19 @@ impl Desktop {
         if index == shortcuts::OLED {
             if !self.input_demo {
                 let enabled=!self.oled.settings.armed();
-                if let Err(e)=self.oled.set_enabled(&self.paths,ctx,enabled){ self.notice=e; }
+                if let Err(e)=self.oled.set_enabled(&self.paths,&self.worker_context(ctx),enabled){ self.notice=e; }
                 self.refresh_tray();
             }
             return;
         }
         if index == 0 {
             self.toggle_presence(ctx);
+            return;
+        }
+        #[cfg(windows)]
+        if index == shortcuts::MEDIA {
+            self.begin_media_toggle(ctx);
+            self.refresh_tray();
             return;
         }
         let (key, title) = shortcuts::FEATURES[index];
@@ -1465,15 +1496,20 @@ impl Desktop {
             }
         }
         drop(_writer);
-        if let Some(live) = &mut self.live {
-            live.control('C')?;
-            live.display_policy = saved.display_policy(live.launch_route(), cfg!(windows));
-        }
+        self.reload_feature(&saved)?;
         if self.prefs.lock_grace_ms != grace_ms {
             self.prefs.lock_grace_ms = grace_ms;
             self.save_preferences().map_err(|e| format!("Profile changed but the remembered lock delay could not be saved. {e}"))?;
         }
         Ok(enabled)
+    }
+
+    fn reload_feature(&mut self, saved: &Profile) -> Result<(), String> {
+        if let Some(live) = &mut self.live {
+            live.control('C')?;
+            live.display_policy = saved.display_policy(live.launch_route(), cfg!(windows));
+        }
+        Ok(())
     }
 
     fn camera_blocker(&self) -> Option<&'static str> {
@@ -1628,7 +1664,7 @@ impl Desktop {
             .clamp(1, 100);
         let wake_level = self.profile.number("camera_wake_sensitivity").clamp(1, 100);
         let (send, receive) = mpsc::channel();
-        let repaint = ctx.clone();
+        let repaint = self.worker_context(ctx);
         let launched = std::thread::Builder::new()
             .name("pressense-camera-setup".into())
             .spawn(move || {
@@ -1666,7 +1702,15 @@ impl Desktop {
         }
     }
 
+    fn worker_context(&self, ctx: &egui::Context) -> egui::Context {
+        #[cfg(windows)]
+        if let Some(owner) = &self.resident_context { return owner.clone(); }
+        ctx.clone()
+    }
+
     fn hide(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        if self.resident_context.is_some() { self.reset_view_review(); }
         self.hidden = true;
         self.tuning.stop();
         self.playing = None;
@@ -1678,9 +1722,48 @@ impl Desktop {
         if let Some(live) = self.live.take() { native::retire(move || drop(live)); }
     }
 
+    fn latch_quit_if_no_tray(&mut self) {
+        if self.tray.is_none() && !self.tray_quit_blocked() { self.closing = true; }
+    }
+
     fn request_validated_close(&mut self, ctx: &egui::Context) {
-        if !self.closing || !self.wait_for_transport_close(ctx) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        // The current close-request frame will run the guards itself.
+        if ctx.input(|input| input.viewport().close_requested()) { return; }
+        if self.closing {
+            if self.wait_for_transport_close(ctx) { return; }
+            #[cfg(windows)]
+            if !self.display_ready_to_quit(ctx, Instant::now()) { return; }
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    #[cfg(windows)]
+    fn display_ready_to_quit(&mut self, ctx: &egui::Context, now: Instant) -> bool {
+        if !self.oled.restoring() && self.input_task.is_none() {
+            self.display_quit_until = None;
+            return true;
+        }
+        let until = *self.display_quit_until.get_or_insert(now + Duration::from_secs(3));
+        if now >= until {
+            self.closing = false;
+            self.display_quit_until = None;
+            self.pending_tray_reopen = self.hidden;
+            self.notice = "Quit canceled because a display change is still finishing. PresSense kept its recovery information. Wait for the operation to finish before quitting again.".into();
+        } else {
+            self.notice = "Finishing display changes before closing.".into();
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        false
+    }
+
+    #[cfg(windows)]
+    fn advance_dormant_quit(&mut self, ctx: &egui::Context, now: Instant) {
+        if !self.closing {
+            self.display_quit_until = None;
+            return;
+        }
+        if !self.wait_for_transport_close(ctx) && self.display_ready_to_quit(ctx, now) {
+            self.resident_exit_ready = true;
         }
     }
 
@@ -1815,7 +1898,7 @@ impl Desktop {
                 &launch,
                 stale,
                 actual.display_policy(&launch, cfg!(windows)),
-                ctx,
+                &self.worker_context(ctx),
             )
     }
 
@@ -1835,6 +1918,14 @@ impl Desktop {
                 self.refresh_tray();
             }
             Err(error) => self.notice = error,
+        }
+    }
+
+    fn set_banner_style(&self, ctx: &egui::Context) {
+        banner_style(ctx, self.applied_appearance, self.match_theme, self.appearance == Appearance::System);
+        #[cfg(windows)]
+        if let Some(owner) = &self.resident_context {
+            banner_style(owner, self.applied_appearance, self.match_theme, self.appearance == Appearance::System);
         }
     }
 
@@ -2028,9 +2119,15 @@ impl Desktop {
         let checked = false;
         let route = self.prefs.overlay != self.saved_prefs.overlay || self.prefs.groups != self.saved_prefs.groups;
         let profile_changed = self.profile.0 != self.profile_source.as_deref().unwrap_or(DEFAULT_PROFILE);
-        let restart = route || profile_changed;
+        let write_profile = route || profile_changed;
         #[cfg(windows)]
-        if restart && !checked && !self.input_demo {
+        let media_reload = proof.filter(|p| p.media_only());
+        #[cfg(windows)]
+        let restart = write_profile && media_reload.is_none();
+        #[cfg(not(windows))]
+        let restart = write_profile;
+        #[cfg(windows)]
+        if write_profile && !checked && !self.input_demo {
             self.begin_display_save(ctx);
             return;
         }
@@ -2047,7 +2144,7 @@ impl Desktop {
         let keys_changed = prefs.shortcuts != self.saved_prefs.shortcuts;
         let alerts_changed = prefs.notifications != self.saved_prefs.notifications;
         let tray_changed = prefs.tray != self.saved_prefs.tray;
-        let edit = restart.then_some(ProfileEdit { draft: &profile, expected: expected.as_deref() });
+        let edit = write_profile.then_some(ProfileEdit { draft: &profile, expected: expected.as_deref() });
         let result = save_settings(
             &paths, edit, &prefs,
             |file, groups| {
@@ -2069,7 +2166,7 @@ impl Desktop {
         );
         match result {
             Ok(()) => {
-                if restart { self.profile_source = Some(profile); }
+                if write_profile { self.profile_source = Some(profile); }
                 self.saved_prefs = prefs.clone();
                 self.prefs.notifications = prefs.notifications;
                 self.prefs.shortcuts = prefs.shortcuts;
@@ -2079,13 +2176,28 @@ impl Desktop {
                 }
                 if tray_changed { self.apply_tray(); }
                 if keys_changed { self.refresh_tray_inputs(); }
-                if alerts_changed && !restart {
-                    if let Some(live) = &mut self.live {
+                if !restart && self.live.is_some() && (write_profile || alerts_changed) {
+                    // Revoke media first. A failed update must not suppress the other one.
+                    #[cfg(windows)]
+                    let media_error = media_reload.and_then(|media| self.reload_feature(&media.profile).err());
+                    #[cfg(not(windows))]
+                    let media_error: Option<String> = None;
+                    let alert_error = if alerts_changed {
                         self.alert_preview = None;
-                        if let Err(error) = live.configure_alerts(self.alert_draft, ctx) {
-                            self.notice = format!("Saved, but live alerts could not update. {error}");
-                            return;
-                        }
+                        let repaint = self.worker_context(ctx);
+                        self.live.as_mut().and_then(|live| live.configure_alerts(self.alert_draft, &repaint).err())
+                    } else {
+                        None
+                    };
+                    if write_profile || alert_error.is_some() {
+                        self.notice = match (media_error, alert_error) {
+                            (Some(m), Some(a)) => format!("Saved, but monitoring could not reload media settings ({m}) or update alerts ({a}). Restart monitoring."),
+                            (Some(m), None) => format!("Saved, but monitoring could not reload media settings. {m} Restart monitoring."),
+                            (None, Some(a)) => format!("Saved, but live alerts could not update. {a} Restart monitoring."),
+                            (None, None) => "Media setting saved.".into(),
+                        };
+                        self.refresh_tray();
+                        return;
                     }
                 }
                 if restart && !self.closing && self.live.is_some() {
@@ -2109,7 +2221,7 @@ impl Desktop {
                 if self.notice.is_empty() || !tray_changed || !self.prefs.tray || self.tray.is_some() {
                     self.notice = "Profile saved on this computer.".into();
                 }
-                if tray_changed || keys_changed || restart { self.refresh_tray(); }
+                if tray_changed || keys_changed || write_profile { self.refresh_tray(); }
             }
             Err(error) => self.notice = error,
         }
@@ -2119,7 +2231,9 @@ impl Desktop {
         self.autosave.due = None;
         #[cfg(windows)]
         if self.autosave.settings {
-            self.display_save=None;
+            if self.display_save.take().is_some_and(|save| save.is_media()) {
+                self.notice = "Settings edits replaced the pending media shortcut.".into();
+            }
             let route=self.prefs.overlay!=self.saved_prefs.overlay || self.prefs.groups!=self.saved_prefs.groups;
             let profile=self.profile.0!=self.profile_source.as_deref().unwrap_or(DEFAULT_PROFILE);
             if !self.input_demo && (route || profile){
@@ -2202,7 +2316,7 @@ impl Desktop {
             match result {
                 Ok(()) => {
                     self.match_theme = follow;
-                    banner_style(ctx, self.applied_appearance, follow);
+                    self.set_banner_style(ctx);
                     ctx.request_repaint();
                 }
                 Err(error) => self.notice = error,
@@ -2213,7 +2327,7 @@ impl Desktop {
 
     fn request_alert_preview(&mut self, ctx: &egui::Context) -> Result<(),String> {
         if self.preview_worker().is_none() {
-            self.alert_preview = Some(crate::alerts::Worker::preview_only(ctx.clone())?);
+            self.alert_preview = Some(crate::alerts::Worker::preview_only(self.worker_context(ctx))?);
         }
         if let Some(worker) = self.preview_worker() { worker.preview(Some(self.alert_draft)); }
         ctx.request_repaint();
@@ -3700,7 +3814,7 @@ impl Desktop {
         let directory = PathBuf::from(&self.feed);
         let key = self.key.clone();
         let channel = self.channel;
-        let repaint = ctx.clone();
+        let repaint = self.worker_context(ctx);
         match std::thread::Builder::new()
             .name("pressense-update-check".into())
             .spawn(move || {
@@ -3907,6 +4021,41 @@ impl Desktop {
         });
     }
 
+    fn away_media_settings(&mut self, ui: &mut egui::Ui, policy: &str) {
+        use crate::profile_fields::{MEDIA_ENABLED, MEDIA_TOGGLE};
+        let available = crate::profile_fields::media_session_eligible();
+        let mut enabled = self.profile.value(MEDIA_ENABLED) == "true";
+        let mut toggle = self.profile.value(MEDIA_TOGGLE) == "true";
+        let label = self.shortcut_label("Pause media when away", MEDIA_ENABLED);
+        if ui.add_enabled(available, egui::Checkbox::new(&mut enabled, label)).changed() {
+            self.profile.set(MEDIA_ENABLED, enabled);
+        }
+        if !available {
+            muted(ui, "Media control requires Windows or local KDE Plasma Wayland. Your saved choices are kept.");
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        muted(ui, "Requires a local KDE Plasma Wayland session. Playback stays unchanged if PresSense can’t verify an active, unlocked session.");
+        if !enabled && toggle {
+            muted(ui, "Turning this back on will use Play/Pause, which can start paused media.");
+        }
+        if enabled {
+            ui.indent("away_media", |ui| {
+                if ui.checkbox(&mut toggle, "Toggle playback instead").changed() {
+                    self.profile.set(MEDIA_TOGGLE, toggle);
+                }
+                if toggle {
+                    muted(ui, "Play/Pause targets one player and can start paused media.");
+                } else {
+                    muted(ui, "Pause active playback in supported apps. Returning won’t resume it.");
+                }
+                if policy == "os_idle" {
+                    muted(ui, "OS idle leaves display control to the system. Choose a PresSense display action to use this setting.");
+                }
+            });
+        }
+    }
+
     fn settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         header(
             ui,
@@ -4012,6 +4161,7 @@ impl Desktop {
                 muted(ui, "Select all active displays. Automatic dismissal requires the supported Wallpaper Engine saver and an unlocked Windows session. For other savers, use ordinary Windows input. Windows handles sign-in.");
             }
             if policy != self.profile.value("away_action") { self.profile.set("away_action", &policy); }
+            self.away_media_settings(ui, &policy);
             let away = policy == "sleep";
             if policy == "software_shade" {
                 muted(ui, "Shades selected, supported SDR displays over ordinary desktop apps. Windows still handles its idle and lock policies.");
@@ -4481,7 +4631,7 @@ impl Desktop {
             self.appearance = selected;
             self.applied_appearance = selected.resolve(ctx.system_theme());
             theme(ctx, self.applied_appearance);
-            banner_style(ctx, self.applied_appearance, self.match_theme);
+            self.set_banner_style(ctx);
             if !self.input_demo {
                 if let Err(error) = native::save_file(&self.paths.root.join("appearance"), selected.bytes()) {
                     self.notice = error;
@@ -4529,13 +4679,16 @@ struct TrayProbe {
     paused: bool,
     result: std::sync::Arc<std::sync::atomic::AtomicBool>,
     visible_quit: bool,
+    renderer_sessions_closed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[cfg(all(windows, debug_assertions))]
 impl Desktop {
-    pub fn tray_probe(visible_quit: bool) -> Result<(), String> {
+    pub fn tray_probe(visible_quit: bool, resident_lifecycle: bool) -> Result<(), String> {
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let result = done.clone();
+        let renderer_sessions_closed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sessions = renderer_sessions_closed.clone();
         let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
         let root = temp.path().to_owned();
         let cleanup = root.clone();
@@ -4561,12 +4714,10 @@ impl Desktop {
             }
         });
         probe_trace("probe starting");
-        let run = run_window("PresSense tray probe", eframe::NativeOptions::default(),
-            move |cc| {
+        let initialize = move |ctx: &egui::Context| -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
                 let paths = Paths::new(root.join("unused"), root, true);
-                let mut app = Self::new_inner(&cc.egui_ctx, paths, PathBuf::new(), true, false, true);
-                Tray::bind(&cc.egui_ctx, app.action_tx.clone(), app.window_route.clone());
-                app.bind_root(cc);
+                let mut app = Self::new_inner(ctx, paths, PathBuf::new(), true, false, true);
+                Tray::bind(ctx, app.action_tx.clone(), app.window_route.clone());
                 let _ = diagnostic_route.set(app.window_route.clone());
                 app.window_route.note("egui created scratch root", "startup");
                 probe_trace("opening scratch tray");
@@ -4576,29 +4727,44 @@ impl Desktop {
                 app.window_route.note("scratch tray ready", "startup");
                 app.tray_probe = Some(TrayProbe {
                     stage: 0, entered: None, native_entered: None, published_stage: stage, camera: false, paused: false, result, visible_quit,
+                    renderer_sessions_closed: sessions,
                 });
                 Ok(app)
-            });
+        };
+        let run = if resident_lifecycle {
+            resident::run("PresSense resident tray probe", eframe::NativeOptions::default(), initialize)
+        } else {
+            run_window("PresSense tray probe", eframe::NativeOptions::default(), move |cc| {
+                let app = initialize(&cc.egui_ctx)?;
+                app.bind_root(cc);
+                Ok(app)
+            }).map_err(|e| e.to_string())
+        };
         probe_trace("shutdown event loop returned");
         let _ = cancel.send(());
         run.map_err(|e| e.to_string())?;
+        if resident_lifecycle && renderer_sessions_closed.load(Ordering::Acquire) != 4 {
+            return Err("The resident probe did not complete four renderer lifetimes".into());
+        }
         if done.load(Ordering::Acquire) { Ok(()) } else { Err("Tray probe closed before finishing".into()) }
     }
 
     fn probe_dispatch(&self, ctx: &egui::Context, action: Action) {
         let route = self.window_route.clone();
         let send = self.action_tx.clone();
-        let ctx = ctx.clone();
+        let resident = self.resident_context.is_some();
+        let ctx = self.worker_context(ctx);
         std::thread::spawn(move || {
+            let still_has_view = || if resident { route.probe_window().0 } else { route.visible() };
             let deadline = Instant::now() + Duration::from_secs(2);
-            while route.visible() && Instant::now() < deadline {
+            while still_has_view() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            if route.visible() {
-                route.note("assertion failed: root stayed visible", action.trace_label());
+            if still_has_view() {
+                route.note("assertion failed: root failed to close", action.trace_label());
                 return;
             }
-            route.note("hidden root observed", action.trace_label());
+            route.note(if resident { "root destroyed" } else { "hidden root observed" }, action.trace_label());
             route.dispatch(&ctx, &send, action);
         });
     }
@@ -4619,6 +4785,11 @@ impl Desktop {
         let Some(probe) = &mut self.tray_probe else { return; };
         if self.closing && !matches!(probe.stage, 11 | 12) { return; }
         let previous = probe.stage;
+        if self.resident_context.is_some() && !self.hidden &&
+            matches!(probe.stage, 4 | 6 | 9) && !self.window_route.visible() {
+            ctx.request_repaint_after(Duration::from_millis(10));
+            return;
+        }
         let events = self.window_route.events();
         match probe.stage {
             0 => {
@@ -4778,6 +4949,11 @@ impl Desktop {
     }
 }
 
+#[cfg(windows)]
+#[path = "resident.rs"]
+pub(crate) mod resident;
+
+#[cfg(any(not(windows), debug_assertions))]
 pub(crate) fn run_window(
     title: &str,
     options: eframe::NativeOptions,
@@ -4906,6 +5082,13 @@ impl Drop for Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.update_window(ctx, Some(frame));
+    }
+}
+
+impl Desktop {
+    fn update_window(&mut self, ctx: &egui::Context, frame: Option<&mut eframe::Frame>) {
+        let rendered = frame.is_some();
         #[cfg(windows)]
         {
             self.poll_display_save(ctx);
@@ -4940,12 +5123,18 @@ impl eframe::App for Desktop {
         if appearance != self.applied_appearance {
             self.applied_appearance = appearance;
             theme(ctx, appearance);
-            banner_style(ctx, appearance, self.match_theme);
+            self.set_banner_style(ctx);
+            #[cfg(windows)]
+            if !rendered {
+                if let Some(alerts) = self.preview_worker() { alerts.sync_style(ctx); }
+            }
         }
         self.drain_tray(ctx, false);
         #[cfg(windows)]
         self.oled.suspend(&self.paths,ctx,self.input_task.is_some() || self.closing || self.wizard.open || self.prefs.paused || self.tuning.validation.active() || self.replay.is_some());
-        if self.closing { self.request_validated_close(ctx); }
+        if rendered && self.closing { self.request_validated_close(ctx); }
+        #[cfg(windows)]
+        if !rendered { self.advance_dormant_quit(ctx, Instant::now()); }
         let reopen = std::mem::take(&mut self.pending_tray_reopen);
         if let Some(result) = self.input_task.as_ref().and_then(|task| match task.try_recv() {
             Ok(result) => Some(result),
@@ -5027,32 +5216,39 @@ impl eframe::App for Desktop {
             self.hidden = false;
             self.window_route.note("root restored", self.page.label());
             if close { ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose); }
-            platform::reopen(frame);
-            let root = egui::ViewportId::ROOT;
-            for cmd in [egui::ViewportCommand::Visible(true), egui::ViewportCommand::Minimized(false), egui::ViewportCommand::Focus] {
-                ctx.send_viewport_cmd_to(root, cmd);
+            if let Some(frame) = frame {
+                platform::reopen(frame);
+                let root = egui::ViewportId::ROOT;
+                for cmd in [egui::ViewportCommand::Visible(true), egui::ViewportCommand::Minimized(false), egui::ViewportCommand::Focus] {
+                    ctx.send_viewport_cmd_to(root, cmd);
+                }
+                ctx.request_repaint_of(root);
             }
-            ctx.request_repaint_of(root);
         } else if close {
             let already_quitting = self.closing;
-            if !self.tray_quit_blocked() && !self.prefs.tray { self.closing = true; }
+            self.latch_quit_if_no_tray();
             if !already_quitting && !self.can_close_after_edits(ctx) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             } else if self.tray_quit_blocked() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.notice = "Wait for firmware maintenance to finish before closing.".into();
             } else if !self.closing && self.tray.is_some() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                #[cfg(windows)]
+                let retain_view = self.resident_context.is_none();
+                #[cfg(not(windows))]
+                let retain_view = true;
+                if retain_view { ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose); }
                 self.hide(ctx);
             } else {
+                // A successful save can remove the tray during this frame.
+                // At this point the action is Quit, not close-to-tray.
+                self.closing = true;
                 if self.wait_for_transport_close(ctx) { return; }
                 #[cfg(windows)]
                 {
                     self.oled.suspend(&self.paths,ctx,true);
-                    if self.oled.restoring() || self.input_task.is_some() {
-                        ctx.request_repaint_after(Duration::from_millis(100));
+                    if !self.display_ready_to_quit(ctx, Instant::now()) {
                         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                        self.notice="Finishing display changes before closing…".into();
                         return;
                     }
                 }
@@ -5060,7 +5256,7 @@ impl eframe::App for Desktop {
             }
         }
         #[cfg(all(windows, debug_assertions))]
-        self.probe_step(ctx);
+        if rendered || self.hidden { self.probe_step(ctx); }
         if self
             .live
             .as_ref()
@@ -5115,8 +5311,10 @@ impl eframe::App for Desktop {
                 self.alert_preview = None;
             }
         }
-        if let Some(alerts) = self.preview_worker() {
-            alerts.render(ctx, !view.hidden && !view.minimized);
+        if rendered {
+            if let Some(alerts) = self.preview_worker() {
+                alerts.render(ctx, !view.hidden && !view.minimized);
+            }
         }
         #[cfg(windows)]
         self.refresh_display_view(view.focused && !view.hidden && !view.minimized && !view.closing, ctx);
@@ -5135,7 +5333,7 @@ impl eframe::App for Desktop {
                 }
             }
         }
-        if view.hidden || view.minimized {
+        if !rendered || view.hidden || view.minimized {
             self.tick_edits(ctx, Instant::now());
             return;
         }
@@ -7084,6 +7282,7 @@ mod profile_tests {
     #[cfg(windows)]
     #[test]
     fn oled_failed_scan_is_not_a_disconnected_screen() {
+        if !in_isolated_owner("oled_failed_scan_is_not_a_disconnected_screen") { return; }
         let temp=tempfile::tempdir().unwrap();
         let paths=Paths::new("unused".into(),temp.path().to_owned(),true);
         let mut ui=Workspace{ctx:Default::default(),size:egui::vec2(900.,2400.),time:0.};
@@ -7109,6 +7308,7 @@ mod profile_tests {
             app.queue_scan(&ui.ctx,true,Duration::from_secs(3),move |_,_,_,_| {
                 result.map(|screens|(screens,None))
             });
+            assert!(app.display_scan.is_some(), "{}", app.notice);
             let deadline=Instant::now()+Duration::from_secs(4);
             while app.display_scan.is_some() && Instant::now()<deadline {
                 app.poll_displays();
@@ -7139,6 +7339,7 @@ mod profile_tests {
     #[cfg(windows)]
     #[test]
     fn oled_navigation_keeps_verified_rows_until_focus_or_topology_changes() {
+        if !in_isolated_owner("oled_navigation_keeps_verified_rows_until_focus_or_topology_changes") { return; }
         let tmp=tempfile::tempdir().unwrap();
         let paths=Paths::new("unused".into(),tmp.path().to_owned(),true);
         let ctx=egui::Context::default();
@@ -7165,6 +7366,7 @@ mod profile_tests {
         app.queue_scan(&ctx,false,Duration::from_secs(2),|_,_,_,_|{
             Ok((vec![("Desk  SDR".into(),"desk".into())],None))
         });
+        assert!(app.display_scan.is_some(), "{}", app.notice);
         app.invalidate_display_view();
         app.poll_displays();
         assert!(app.display_scan.is_none() && !app.displays_checked);
@@ -7227,6 +7429,61 @@ mod profile_tests {
         }
         assert!(!app.display_retry_required && app.displays_checked, "{}", app.notice);
         assert_eq!(app.display_choices[0].1,"fresh");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn media_shortcut_never_blocks_navigation_or_saves_a_settings_draft() {
+        if !in_isolated_owner("media_shortcut_never_blocks_navigation_or_saves_a_settings_draft") { return; }
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new("unused".into(), temp.path().to_owned(), true);
+        let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(780., 1100.), time: 0. };
+        let mut app = Desktop::new_inner(&ui.ctx, paths.clone(), PathBuf::new(), false, false, true);
+        let (signal, started) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        crate::owner::enqueue(move || {
+            signal.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+        }).unwrap();
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        app.toggle_feature(shortcuts::MEDIA, &ui.ctx);
+        assert!(app.display_save.is_some(), "{}", app.notice);
+        app.page = Page::Settings;
+        assert!(!ui.draw(&mut app, vec![]).is_empty());
+        assert!(app.display_save.is_some());
+        app.toggle_feature(shortcuts::MEDIA, &ui.ctx);
+        assert!(app.notice.contains("already"));
+        app.profile.set("absence_ms", 4321);
+        app.autosave.settings = true;
+        app.flush_edits(&ui.ctx);
+        assert!(app.display_save.is_none());
+        assert!(app.autosave.error.contains("Another check"), "{}", app.notice);
+        assert_eq!(app.profile.value("absence_ms"), "4321");
+        assert_eq!(app.profile.value("pause_media_on_idle"), "false");
+        assert!(!paths.profile.exists());
+        drop(release);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn media_controls_preserve_the_secondary_choice_when_disabled() {
+        use crate::profile_fields::{MEDIA_ENABLED, MEDIA_TOGGLE};
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new("unused".into(), temp.path().to_owned(), true);
+        let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(620., 2400.), time: 0. };
+        let mut app = Desktop::new(&ui.ctx, paths.clone(), PathBuf::new(), true, false);
+        app.page = Page::Settings;
+        assert!(ui.visible(&mut app, "Protect by default"));
+        assert!(!ui.visible(&mut app, "Toggle playback instead"));
+        ui.click(&mut app, "Pause media when away");
+        ui.click(&mut app, "Toggle playback instead");
+        assert!(ui.visible(&mut app, "can start paused media"));
+        ui.click(&mut app, "Pause media when away");
+        assert_eq!(app.profile.value(MEDIA_ENABLED), "false");
+        assert_eq!(app.profile.value(MEDIA_TOGGLE), "true");
+        assert!(!ui.visible(&mut app, "Toggle playback instead"));
+        assert!(ui.visible(&mut app, "Turning this back on"));
+        assert!(app.live.is_none() && !paths.profile.exists());
     }
 
     #[cfg(windows)]
@@ -7718,11 +7975,11 @@ fn appearance_round_trips_and_keeps_legacy_dark_default() {
     assert_eq!(Appearance::System.resolve(Some(egui::Theme::Light)), Appearance::Light);
     let ctx = egui::Context::default();
     for mode in [Appearance::Light, Appearance::Dark, Appearance::Oled] {
-        banner_style(&ctx, mode, true);
+        banner_style(&ctx, mode, true, false);
         let banner = crate::alerts::Banner::current(&ctx);
         assert_eq!(banner.bg, mode.palette().back);
         assert_eq!(banner.accent, mode.palette().mint);
-        banner_style(&ctx, mode, false);
+        banner_style(&ctx, mode, false, false);
         assert!(crate::alerts::Banner::current(&ctx) == Default::default());
     }
     theme(&ctx, Appearance::Oled);

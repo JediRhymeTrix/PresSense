@@ -21,10 +21,6 @@ fn exposed(cmd: Command, review: bool) -> bool {
 fn field(cmd: Command) -> Option<(&'static str, Value)> {
     use Command::*;
     match cmd {
-        ConfigPlan | ConfigDiff | ConfigApply => Some((
-            "absence_ms",
-            json!({"type":"integer","minimum":1000,"maximum":3600000}),
-        )),
         AlertPlan | AlertApply => Some((
             "lead_seconds",
             json!({"type":"integer","minimum":1,"maximum":3600}),
@@ -40,6 +36,14 @@ fn field(cmd: Command) -> Option<(&'static str, Value)> {
 }
 fn args_schema(cmd: Command) -> Value {
     let mut input = json!({"type":"object","properties":{},"additionalProperties":false});
+    if matches!(cmd, Command::ConfigPlan | Command::ConfigDiff | Command::ConfigApply) {
+        return json!({"type":"object","minProperties":1,"maxProperties":1,
+            "additionalProperties":false,"properties":{
+                "absence_ms":{"type":"integer","minimum":1000,"maximum":3600000},
+                "pause_media_on_idle":{"type":"boolean"},
+                "media_pause_toggle":{"type":"boolean","description":"Toggle one player instead. This can start paused media."}
+            }});
+    }
     if let Some((key, schema)) = field(cmd) {
         input["properties"][key] = schema;
         input["required"] = json!([key]);
@@ -50,13 +54,21 @@ fn request(cmd: Command, args: Option<&Value>) -> Option<Request> {
     let mut req = Request::new(cmd);
     let empty = json!({});
     let values = args.unwrap_or(&empty).as_object()?;
-    if let Some((key, _)) = field(cmd) {
+    if matches!(cmd, Command::ConfigPlan | Command::ConfigDiff | Command::ConfigApply) {
+        if values.len() != 1 { return None; }
+        let (key, value) = values.iter().next()?;
+        req.edit = Some(match key.as_str() {
+            "absence_ms" => Edit::AbsenceMs(value.as_u64()?.try_into().ok()?),
+            "pause_media_on_idle" => Edit::PauseMediaOnIdle(value.as_bool()?),
+            "media_pause_toggle" => Edit::MediaPauseToggle(value.as_bool()?),
+            _ => return None,
+        });
+    } else if let Some((key, _)) = field(cmd) {
         if values.len() != 1 {
             return None;
         }
         let value = values.get(key)?;
         req.edit = Some(match key {
-            "absence_ms" => Edit::AbsenceMs(value.as_u64()?.try_into().ok()?),
             "lead_seconds" => Edit::LeadSeconds(value.as_u64()?.try_into().ok()?),
             "change" => Edit::Oled(serde_json::from_value(value.clone()).ok()?),
             "slot" => Edit::Slot(value.as_u64()?.try_into().ok()?),
@@ -216,6 +228,21 @@ mod tests {
             json!({"change":{"op":"shortcut","chord":"Alt+K\nAllow once"}}),
             json!({"change":{"op":"remove_screen","target":"1"}}),
         ]{assert!(request(Command::OledEdit,Some(&args)).is_none());}
+    }
+
+    #[test]
+    fn media_config_takes_one_boolean_and_never_auto_approves() {
+        for key in ["pause_media_on_idle", "media_pause_toggle"] {
+            for cmd in [Command::ConfigPlan, Command::ConfigDiff, Command::ConfigApply] {
+                assert!(request(cmd, Some(&json!({(key):true}))).is_some());
+                assert!(request(cmd, Some(&json!({(key):false}))).is_some());
+                assert!(request(cmd, Some(&json!({(key):"true"}))).is_none());
+                assert!(request(cmd, Some(&json!({(key):true,"absence_ms":6000}))).is_none());
+                assert!(request(cmd, Some(&json!({(key):true,"approve":true}))).is_none());
+                assert_eq!(args_schema(cmd)["properties"][key]["type"],"boolean");
+            }
+        }
+        assert!(!allowed(Command::ConfigApply));
     }
 
     #[test]

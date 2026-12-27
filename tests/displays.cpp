@@ -9,6 +9,7 @@
 #include "display_groups.hpp"
 #include "desktop_bridge.hpp"
 #include "session.hpp"
+#include "media_pause.hpp"
 
 #include <cstdlib>
 #include <initializer_list>
@@ -16,7 +17,22 @@
 #include <random>
 #include <iostream>
 #include <source_location>
+#include <semaphore>
 #include <sstream>
+
+namespace {
+std::binary_semaphore media_entered{0}, media_release{0}, media_exited{0};
+std::atomic<unsigned> media_dispatched{0};
+}
+
+namespace pressense {
+void pause_exposed_media(std::stop_token stop, bool) noexcept {
+    media_entered.release();
+    if (media_release.try_acquire_for(std::chrono::seconds(2)) && !stop.stop_requested())
+        ++media_dispatched;
+    media_exited.release();
+}
+}
 
 namespace {
 
@@ -540,8 +556,9 @@ public:
     }
     bool trusted = true, secure = false, unique = true;
     mutable unsigned preflights = 0;
-    void start_system_saver(std::span<const std::string> selected) override {
-        if (supports_wake(selected) && !saver) { events += 'A'; saver = true; }
+    bool request_system_saver_start(std::span<const std::string> selected) override {
+        if (!supports_wake(selected) || saver || !saver_accepts) return false;
+        events += 'A'; saver = true; return true;
     }
     void close_system_saver(std::span<const std::string> selected) override {
         if (supports_wake(selected) && saver && trusted && !secure && unique && unlocked) { events += 'C'; saver = false; }
@@ -552,7 +569,11 @@ public:
     bool camera_session_unlocked() const override { return unlocked; }
     bool unlocked = true;
     bool local = true, enumerated = true;
-    bool sleep_displays() override { events += 'S'; return true; }
+    bool sleep_displays() override { events += 'S'; return sleep_accepts; }
+    void pause_current_media(bool toggle) noexcept override { ++media_calls; if (toggle) ++media_toggles; }
+    bool sleep_accepts = true, saver_accepts = true;
+    void cancel_media_pause() noexcept override { ++media_cancels; }
+    unsigned media_calls = 0, media_toggles = 0, media_cancels = 0;
     bool wake_displays() override {
         check(!mounted);
         events += 'W';
@@ -1251,6 +1272,152 @@ void saver_camera_privacy() {
     check(os.events == "W" && !camera.open);
 }
 
+void media_pause_is_an_effect_not_a_presence_event() {
+    for (const auto action : {AwayAction::sleep, AwayAction::system_screensaver, AwayAction::software_shade, AwayAction::os_idle}) {
+        for (const bool opted_in : {false, true}) {
+            for (const bool dispatch_ok : {false, true}) {
+                auto cfg = custom_config();
+                cfg.away_action = action;
+                cfg.pause_media_on_idle = opted_in;
+                cfg.media_pause_toggle = true;
+                CustomBench os;
+                os.sleep_accepts = dispatch_ok;
+                os.saver_accepts = dispatch_ok;
+                os.shade_supported = dispatch_ok;
+                DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
+                desk.session_display(SessionDisplay::on);
+                departure(desk, 0);
+                check(os.media_calls == 0);
+                desk.observe(1100, {});
+                desk.tick(1199);
+                desk.observe(1200, {});
+                const unsigned expected = opted_in && dispatch_ok && action != AwayAction::os_idle;
+                check(os.media_calls == expected && os.media_toggles == expected);
+                desk.observe(1300, occupied());
+                desk.observe(2000, occupied());
+                desk.tick(2100);
+                check(os.media_calls == expected);
+            }
+        }
+    }
+
+    auto cfg = custom_config();
+    cfg.away_action = AwayAction::system_screensaver;
+    cfg.pause_media_on_idle = true;
+    CustomBench os;
+    DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
+    departure(desk, 0);
+    os.saver = true; // An external saver starting before dispatch is not owned.
+    desk.observe(1100, {});
+    desk.tick(1199);
+    check(os.media_calls == 0);
+}
+
+void media_pause_once_across_away_effects() {
+    for (const bool toggle : {false, true}) {
+        for (const auto next : {AwayAction::system_screensaver, AwayAction::sleep}) {
+            auto cfg = custom_config();
+            cfg.pause_media_on_idle = true;
+            cfg.media_pause_toggle = toggle;
+            CustomBench os;
+            DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
+            desk.session_display(SessionDisplay::on);
+            departure(desk, 0);
+            desk.observe(1100, {});
+            check(desk.software_shading() && os.media_calls == 1);
+            cfg.away_action = next;
+            desk.controls(1120, cfg);
+            if (next == AwayAction::sleep) {
+                desk.session_locked(1150, true);
+                desk.session_locked(1160, false);
+                desk.observe(1200, occupied()); // one noisy frame after Unknown, not a return
+                desk.observe(1210, {});
+                desk.observe(2210, {});
+                check(os.events.ends_with("S"));
+            } else {
+                desk.observe(1200, {});
+                check(os.events.ends_with("A"));
+            }
+            check(os.media_calls == 1 && os.media_toggles == static_cast<unsigned>(toggle));
+
+            // A genuine held return lets the next departure try once again.
+            desk.observe(2400, occupied());
+            desk.observe(2600, occupied());
+            desk.observe(2800, occupied());
+            desk.observe(2900, {});
+            desk.observe(3900, {});
+            check(os.media_calls == 2 && os.media_toggles == (toggle ? 2u : 0u));
+        }
+    }
+}
+
+void media_pause_requires_fresh_local_unlocked_scope() {
+    for (unsigned change = 0; change < 5; ++change) {
+        std::string current = "c1";
+        bool authorized = true;
+        bool unlocked = true;
+        unsigned locker_reads = 0;
+        if (change == 0) current = "c2"; // Active seat changed during player discovery.
+        if (change == 1) unlocked = false; // Locked or the locker reply was unknown.
+        const auto allowed = media_session_dispatch_permitted("c1", [&] { return current; }, [&] {
+            ++locker_reads;
+            if (change == 2) current = "c2"; // Switched while the locker probe was outstanding.
+            if (change == 3) authorized = false; // Canceled after the locker received the query.
+            return unlocked;
+        }, [&] { return authorized; });
+        check(allowed == (change == 4));
+        check(locker_reads == (change == 0 ? 0u : 1u));
+    }
+}
+
+void media_pause_epoch_is_revocable() {
+    for (const bool toggle : {false, true}) {
+        MediaPauseWorker worker;
+        check(!media_entered.try_acquire());
+        worker.request(toggle);
+        check(media_entered.try_acquire_for(std::chrono::seconds(2)));
+        worker.request(toggle); // One worker while discovery is blocked.
+        worker.cancel();
+        media_release.release();
+        check(media_exited.try_acquire_for(std::chrono::seconds(2)));
+        check(!media_entered.try_acquire() && media_dispatched.load() == 0);
+    }
+    for (unsigned reason = 0; reason < 5; ++reason) {
+        auto cfg = custom_config();
+        cfg.away_action = AwayAction::sleep;
+        cfg.pause_media_on_idle = true;
+        CustomBench os;
+        DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
+        departure(desk, 0);
+        desk.observe(1100, {});
+        check(os.media_calls == 1 && os.media_cancels == 0);
+        switch (reason) {
+        case 0: desk.observe(1200, occupied()); break;
+        case 1: desk.pause(1200, true); break;
+        case 2: desk.session_locked(1200, true); break;
+        case 3: cfg.pause_media_on_idle = false; desk.controls(1200, cfg); break;
+        case 4: desk.reset(1200, Reason::display_changed); break;
+        }
+        check(os.media_calls == 1 && os.media_cancels == 1);
+    }
+    for (unsigned change = 0; change < 4; ++change) {
+        auto cfg = custom_config();
+        cfg.animation = Animation::ease;
+        cfg.fade_ms = 300;
+        cfg.pause_media_on_idle = change != 0;
+        CustomBench os;
+        DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
+        departure(desk, 0);
+        desk.observe(1100, {});
+        check(desk.software_shading() && os.media_calls == 0);
+        if (change == 0 || change == 1) cfg.pause_media_on_idle = !cfg.pause_media_on_idle;
+        if (change == 2) cfg.media_pause_toggle = true;
+        if (change != 3) desk.controls(1150, cfg);
+        desk.tick(1500);
+        check(os.media_calls == (change == 3 ? 1u : 0u));
+    }
+}
+
 void system_saver_transitions() {
     auto cfg = custom_config();
     cfg.away_action = AwayAction::system_screensaver;
@@ -1777,10 +1944,62 @@ void verified_learned_fleet(const std::filesystem::path& fixtures) {
         }
         bool sleep_displays() override { ++sleeps; return true; }
         bool wake_displays() override { ++wakes; return wake_accepts; }
+        void pause_current_media(bool toggle) noexcept override { ++media_calls; if (toggle) ++media_toggles; }
+        int media_calls = 0, media_toggles = 0;
         int sleeps = 0, wakes = 0, starts = 0, closes = 0;
         bool scope = true, saver = false, saver_supported = true, wake_accepts = true, close_accepts = true;
     };
     const Timing timing{30, 20, 5, 100, 125};
+    for (const bool toggle : {false, true}) {
+        Backend power;
+        MockDisplay monitor;
+        Config cfg;
+        cfg.away_action = AwayAction::software_shade;
+        cfg.fade_ms = 0;
+        cfg.wake_route_port = "COM9";
+        cfg.pause_media_on_idle = true;
+        cfg.media_pause_toggle = toggle;
+        cfg.calibration = {ProfileStatus::candidate, ProfileApproval{*fitting.model, timing, "COM9", "esp32s3", "fw"}};
+        DisplayFleet fleet(cfg, monitor, {}, {}, false, nullptr, &power, "desk");
+        fleet.session_display(SessionDisplay::on);
+        check(fleet.bind_learned(0, 2));
+        fleet.observe_verified(1, sample(Pose::sit), 2);
+        fleet.observe_verified(6, sample(Pose::sit), 2);
+        fleet.observe_verified(10, sample(Pose::away), 2);
+        fleet.observe_verified(40, sample(Pose::away), 2);
+        check(fleet.software_shading() && power.media_calls == 1);
+
+        fleet.session_locked(41, true);
+        fleet.session_locked(42, false);
+        check(!fleet.software_shading() && fleet.bind_learned(43, 3));
+        fleet.observe_verified(44, sample(Pose::sit), 2); // retired epoch
+        fleet.observe_verified(45, sample(Pose::away), 3);
+        fleet.observe_verified(46, sample(Pose::lean), 3); // isolated occupied noise
+        fleet.observe_verified(47, sample(Pose::away), 3);
+        fleet.observe_verified(77, sample(Pose::away), 3);
+        check(fleet.learned_mode() == LearnedController::Mode::synchronizing);
+        check(!fleet.software_shading() && power.media_calls == 1);
+
+        fleet.observe_verified(78, sample(Pose::lean), 3);
+        fleet.observe_verified(83, sample(Pose::lean), 3);
+        check(fleet.learned_mode() == LearnedController::Mode::active);
+        fleet.observe_verified(102, sample(Pose::lean), 3); // posture + 19 < return hold
+        fleet.observe_verified(103, sample(Pose::lean), 2); // stale epoch can't finish hold
+        fleet.observe_verified(104, sample(Pose::away), 3);
+        fleet.observe_verified(134, sample(Pose::away), 3);
+        check(fleet.software_shading() && power.media_calls == 1);
+
+        fleet.session_locked(135, true);
+        fleet.session_locked(136, false);
+        check(!fleet.software_shading() && fleet.bind_learned(137, 4));
+        fleet.observe_verified(138, sample(Pose::lean), 4);
+        fleet.observe_verified(143, sample(Pose::lean), 4);
+        fleet.observe_verified(163, sample(Pose::lean), 4); // full configured return hold
+        fleet.observe_verified(164, sample(Pose::away), 4);
+        fleet.observe_verified(194, sample(Pose::away), 4);
+        check(fleet.software_shading() && power.media_calls == 2);
+        check(power.media_toggles == (toggle ? 2 : 0));
+    }
     for (const auto mode : {AwayAction::sleep, AwayAction::os_idle, AwayAction::software_shade,
                             AwayAction::system_screensaver}) {
         Backend power;
@@ -2177,6 +2396,10 @@ int main(int argc, char** argv) {
     custom_camera();
     saver_camera_privacy();
     system_saver_transitions();
+    media_pause_is_an_effect_not_a_presence_event();
+    media_pause_epoch_is_revocable();
+    media_pause_once_across_away_effects();
+    media_pause_requires_fresh_local_unlocked_scope();
     custom_sequences();
     software_shade_dismiss_and_rearm();
     camera_failure_follows_radar_and_stale_cancel();
