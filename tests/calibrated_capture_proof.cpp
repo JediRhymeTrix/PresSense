@@ -58,6 +58,14 @@ int main() {
     CHECK(reply(next, 8, 112, valid, true) == A::discard); // Proof frame never reaches learner.
     CHECK(reply(next, 8, 113, {}, true) == A::accept);
 
+    // The profile is bound to actual bridge firmware, not the desktop release.
+    auto previous_release = OwnedCaptureProof({"COM9", "COM9", "esp32s3",
+        "0.2.0-alpha.17", 12}, "01abcdef", 100);
+    CHECK(previous_release.request(12, 100));
+    previous_release.service(12, 101, W::complete);
+    CHECK(reply(previous_release, 12, 102, "PSH1 01abcdef esp32s3 0.2.0-alpha.17 ready\n", true) == A::discard);
+    CHECK(reply(previous_release, 12, 103, {}, true) == A::accept);
+
     auto expired = make();
     CHECK(expired.request(7, 100));
     expired.service(7, 101, W::complete);
