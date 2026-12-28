@@ -427,6 +427,42 @@ mod tests {
     }
 
     #[test]
+    fn app_admission_global_playback_and_independent_output_idle_are_distinct() {
+        use crate::oled_playback_gate::Interval;
+        let mut p = policy();
+        p.enabled = false;
+        p.playback_only = false;
+        p.screens[0].seconds = 1;
+        p.screens[1].seconds = 1;
+        p.apps = serde_json::from_str(r#"[{"exe":"editor.exe","action":"on","foreground":true,"playback":"require"},{"exe":"blocked.exe","action":"off","foreground":true,"playback":"ignore"}]"#).unwrap();
+        let running = BTreeSet::from(["unrelated-player.exe".into()]);
+        assert!(p.matches(Some("unrelated-player.exe"), Some(&running)).is_err());
+        assert!(p.matches(Some("blocked.exe"), Some(&running)).is_err());
+        let hits = p.matches(Some("editor.exe"), Some(&running)).unwrap();
+        let selected = p.effective(hits);
+        assert!(selected.enabled && selected.playback_only);
+        assert!(!p.playback_only); // the app rule overrides the global setting, and is not player identity.
+        let mut idle = Idle::default();
+        let mut clock = Interval::default();
+        let mut screens = BTreeMap::from([
+            ("A".into(), Activity { pointer:false, focus:false }),
+            ("B".into(), Activity { pointer:false, focus:false })
+        ]);
+        assert!(idle.step(&selected, 0, 0, &screens).is_empty()); // boot in background
+        assert!(!clock.eligible(1000, 1000)); // idle without supported playback is insufficient
+        clock.update(Some(41), 450); // one positive global observation from any player
+        assert_eq!(idle.step(&selected, 1000, 0, &screens), vec![0, 1]);
+        assert!(!clock.eligible(1449, 1000));
+        screens.remove("B"); // independent route/source eligibility
+        assert_eq!(idle.step(&selected, 1450, 0, &screens), vec![0]);
+        assert!(clock.eligible(1450, 1000));
+        clock.update(None, 1451); // unsupported/revoked does not inherit a positive interval
+        assert!(!clock.eligible(10_000, 1000));
+        p.mode = Mode::ForceOff;
+        assert!(!p.armed() && p.matches(Some("editor.exe"), Some(&running)).is_err());
+    }
+
+    #[test]
     fn playback_rule_transition_resets_equal_software_screen_only() {
         let mut p = policy();
         p.screens[1].brightness = Some(20);

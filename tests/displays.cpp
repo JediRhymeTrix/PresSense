@@ -6,6 +6,7 @@
 #undef near
 #endif
 #include "saver_status.hpp"
+#include "media_resume_receipt.hpp"
 #include "display_groups.hpp"
 #include "desktop_bridge.hpp"
 #include "session.hpp"
@@ -546,7 +547,7 @@ public:
     bool supports_software_shade() const override { return true; }
 };
 
-class CustomBench final : public ConsoleDisplayPower, public Display {
+class CustomBench : public ConsoleDisplayPower, public Display {
 public:
     bool shade(Shade value) override {
         const bool visible = value.opacity > 0;
@@ -1515,6 +1516,86 @@ void media_resume_requires_same_episode_held_return() {
         check(os.confirmed_returns == static_cast<unsigned>(change == 0));
         if (change == 0) check(os.tentative_returns > 0);
         if (change == 4) check(os.media_calls == 1 && os.tentative_returns == 0);
+    }
+}
+
+void media_confirmed_round_trip_keeps_other_sessions_untouched() {
+    using namespace std::chrono_literals;
+    using StateOfPlayer = MediaResumeReceipt::State;
+    struct Bench final : CustomBench {
+        struct Player {
+            StateOfPlayer state;
+            bool controllable;
+            std::optional<MediaResumeReceipt> receipt;
+            unsigned pauses = 0, plays = 0;
+        };
+        std::array<Player, 3> players{{
+            {StateOfPlayer::playing, true, std::nullopt},
+            {StateOfPlayer::paused, true, std::nullopt},
+            {StateOfPlayer::playing, false, std::nullopt}
+        }};
+        void pause_players(bool retain, MediaDeadline cutoff) noexcept {
+            for (auto& p : players) {
+                if (!p.controllable || p.state != StateOfPlayer::playing) continue;
+                ++p.pauses;
+                p.state = StateOfPlayer::paused;
+                if (retain) {
+                    p.receipt.emplace(cutoff + 30s);
+                    check(p.receipt->seal(true, true, p.state, p.pauses, media_now));
+                }
+            }
+        }
+        void pause_current_media(bool toggle, MediaDeadline cutoff) noexcept override {
+            check(!toggle);
+            pause_players(false, cutoff);
+        }
+        void pause_media_with_resume(MediaDeadline cutoff, bool accepted_saver) noexcept override {
+            check(!accepted_saver);
+            pause_players(true, cutoff);
+        }
+        void media_return_confirmed(MediaDeadline cutoff) noexcept override {
+            for (auto& p : players) {
+                if (!p.receipt || !p.receipt->confirmed_return(media_now, cutoff)) continue;
+                if (p.receipt->consume(p.controllable, p.state, true, p.pauses, media_now)) {
+                    ++p.plays;
+                    p.state = StateOfPlayer::playing;
+                }
+            }
+        }
+        void cancel_media_pause() noexcept override {
+            for (auto& p : players) if (p.receipt) p.receipt->revoke();
+        }
+    };
+    for (bool opted_in : {false, true}) {
+        for (bool resume_supported : {false, true}) {
+            auto cfg = custom_config();
+            cfg.away_action = AwayAction::os_idle;
+            cfg.pause_media_on_idle = opted_in;
+            cfg.media_resume_on_return = true;
+            Bench os;
+            os.resume_supported = resume_supported;
+            const auto start = os.media_clock();
+            DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
+            const auto report = [&](Millis t, bool person) {
+                os.media_now = start + std::chrono::milliseconds(t);
+                desk.observe(t, person ? occupied() : Sample{});
+            };
+            for (Millis t : {0, 500, 1000, 1200}) report(t, false);
+            check(os.players[0].pauses == 0); // empty boot is not a departure
+            for (Millis t : {1300, 1500, 1700}) report(t, true);
+            for (Millis t : {1800, 2300, 2799}) report(t, false);
+            check(os.players[0].pauses == 0);
+            report(2800, false);
+            report(2850, false);
+            check(os.players[0].pauses == static_cast<unsigned>(opted_in));
+            report(2900, true);
+            check(os.players[0].plays == 0); // provisional return cannot resume
+            for (Millis t : {3000, 3100, 3200, 3300, 3400}) report(t, true);
+            check(os.players[0].plays == static_cast<unsigned>(opted_in && resume_supported));
+            check(os.players[1].state == StateOfPlayer::paused && !os.players[1].pauses && !os.players[1].plays);
+            check(os.players[2].state == StateOfPlayer::playing && !os.players[2].pauses && !os.players[2].plays);
+            check(os.events.empty()); // media control is independent from display actions.
+        }
     }
 }
 
@@ -2734,6 +2815,7 @@ int main(int argc, char** argv) {
     media_resume_requires_same_episode_held_return();
     media_pause_epoch_is_revocable();
     media_pause_once_across_away_effects();
+    media_confirmed_round_trip_keeps_other_sessions_untouched();
     media_pause_requires_fresh_local_unlocked_scope();
     custom_sequences();
     software_shade_dismiss_and_rearm();
