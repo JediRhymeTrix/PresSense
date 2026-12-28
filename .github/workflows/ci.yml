@@ -107,7 +107,13 @@ jobs:
           if ($IsLinux) {
             cargo test --locked --features manual-app-download
           } elseif ($IsWindows) {
-            cargo test --locked --features developer-webhooks-transport
+            $messages = @(cargo test --locked --features developer-webhooks-transport --message-format=json-render-diagnostics)
+            $status = $LASTEXITCODE
+            $messages | Where-Object { $_ -notmatch '^\{"reason":' } | Write-Output
+            if ($status -ne 0) { exit $status }
+            $owner = $messages | python -B ../.github/scripts/windows-ci-test-owner.py record .
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $owner | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
           } else {
             cargo test --locked
           }
@@ -251,9 +257,9 @@ jobs:
           $console = Join-Path (Split-Path $application) "pressensectl$ext"
           $fixtureArgs = @()
           if ($IsWindows) {
-            $testOwner = @(Get-ChildItem desktop/target/debug/deps/pressense_desktop-*.exe -File)
-            if ($testOwner.Count -ne 1) { throw "Expected one Rust test owner" }
-            $fixtureArgs = @($testOwner[0].FullName, "build/Release/pressense_control_identity_tests.exe")
+            $testOwner = & $python -B .github/scripts/windows-ci-test-owner.py verify desktop
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $fixtureArgs = @($testOwner, "build/Release/pressense_control_identity_tests.exe")
           }
           & $python -B tests/control_smoke.py $console @fixtureArgs --release-developer-contract
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
