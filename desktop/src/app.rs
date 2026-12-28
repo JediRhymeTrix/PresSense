@@ -7918,8 +7918,16 @@ mod profile_tests {
             let stale = draw(&mut app, 400, None);
             assert_eq!(app.notice, RESUME_WAIT);
             app.notice.clear();
-            assert!(stale.iter().any(|(s, _)| s == "Signal lost"));
-            assert!(!stale.iter().any(|(s, _)| s.contains("Evidence: motion gate")));
+            assert!(stale.iter().any(|(s, _)| s == "Replay signal lost"));
+            assert!(!stale.iter().any(|(s, _)| s == "Signal lost" || s.contains("Evidence: motion gate")));
+            // Contrast the real overview copy without starting a live helper or device route.
+            let saved_replay = app.replay.take();
+            app.input_demo = false;
+            let live_copy = app.overview_copy(true, &Observation { link: Link::Stale, ..Default::default() });
+            assert_eq!(live_copy.title, "Signal lost");
+            assert!(live_copy.next.contains("USB cable"));
+            app.input_demo = true;
+            app.replay = saved_replay;
             let (_, pos) = stale.iter().find(|(label, _)| label == "Tune").unwrap();
             draw(&mut app, 410, Some((*pos, true)));
             draw(&mut app, 420, Some((*pos, false)));
@@ -8643,11 +8651,18 @@ mod profile_tests {
         app.restore();
         app.ports = vec!["COM42".into()];
         app.prefs.port = "COM42".into();
+        assert!(ui.visible(&mut app, "Replay stopped"));
+        assert!(!ui.visible(&mut app, "Selected radar port · COM42"));
+        assert!(!ui.visible(&mut app, "Unchecked this session"));
+        // Switch only the offscreen view model to normal presentation; no monitoring starts.
+        app.input_demo = false;
+        app.wizard.simulated = false;
         assert!(ui.visible(&mut app, "Selected radar port · COM42"));
         assert!(ui.visible(&mut app, "Unchecked this session"));
-        app.wizard.simulated = false;
         app.wizard.fixture_verified_source("COM42", "esp32s3", "0.2.0-alpha.13");
         assert!(ui.visible(&mut app, "Last setup check passed this session"));
+        assert!(app.live.is_none());
+        app.input_demo = true;
         app.wizard.simulated = true;
         app.prefs.overlay = "simulation".into();
         app.saved_prefs = app.prefs.clone();
