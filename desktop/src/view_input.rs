@@ -932,11 +932,14 @@ mod tests {
         let raw = serde_json::to_vec_pretty(&saved).unwrap();
         std::fs::write(&file, &raw).unwrap();
         let until = Instant::now() + Duration::from_secs(2);
+        // Use the same logical deadline even when real NTFS calls or scheduling
+        // take longer than this test's synthetic intent window.
+        let just_before = || until - Duration::from_nanos(1);
         let stage = || PreparedConfig::stage_removal(&paths, InputRevision { epoch: 2, baseline: saved.clone(), until }, 1).unwrap();
-        assert!(stage().commit(3, &saved, &Default::default(), || true).is_err());
+        assert!(stage().commit_with_clock(3, &saved, &Default::default(), just_before, || true).is_err());
         assert!(stage().commit_with_clock(2, &saved, &Default::default(), || until, || true).is_err());
         assert_eq!(std::fs::read(&file).unwrap(), raw);
-        let accepted = stage().commit(2, &saved, &Default::default(), || true).unwrap().unwrap();
+        let accepted = stage().commit_with_clock(2, &saved, &Default::default(), just_before, || true).unwrap().unwrap();
         assert!(accepted[0] == saved[0] && accepted[1] == inputs::Target::default());
         assert!(inputs::load(&file).unwrap() == accepted);
         assert!(!paths.root.join("presence.conf").exists());
