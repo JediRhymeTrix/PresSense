@@ -3,6 +3,7 @@
 #include "calibrated_dispatch.hpp"
 #include "calibrated_profile.hpp"
 #include "camera_presence.hpp"
+#include <type_traits>
 
 namespace pressense::calibrated {
 
@@ -75,6 +76,7 @@ public:
 
     bool owns_policy() const { return mode_ == Mode::active || mode_ == Mode::frozen || freeze_legacy_; }
     Mode mode() const { return mode_; }
+    bool accepts_epoch(std::uint64_t epoch) const { return eval_ && epoch == epoch_; }
     const Observation& evidence() const { return evidence_; }
     std::optional<LearnedDirection> pending_direction() const { return pending_direction_; }
     Time pending_remaining() const { return pending_remaining_; }
@@ -86,9 +88,10 @@ public:
         return camera_started_ ? std::optional(*camera_started_ + camera_capture_limit) : std::nullopt;
     }
 
-    template<class Scope, class Dispatch, class CameraAccess = bool>
+    template<class Scope, class Dispatch, class CameraAccess = bool, class FreshEvidence = std::nullptr_t>
     void frame(std::uint64_t epoch, Time now, const Sample& sample, bool safe_occupied,
-               const CameraSettings& camera, Scope scope, Dispatch dispatch, CameraAccess camera_access = true) {
+               const CameraSettings& camera, Scope scope, Dispatch dispatch, CameraAccess camera_access = true,
+               FreshEvidence fresh = nullptr) {
         if (!eval_ || epoch != epoch_) return;
         if (camera != settings_ || sequence_ == UINT64_MAX) { invalidate(); return; }
         const auto id = NativeFrameIdentity{now, ++sequence_, epoch};
@@ -104,6 +107,8 @@ public:
         if (!output.synchronized) return;
         mode_ = Mode::active;
         freeze_legacy_ = false;
+        // Confirmed radar state precedes downstream display and camera policy.
+        if constexpr (!std::is_same_v<FreshEvidence, std::nullptr_t>) fresh(output.evidence);
         if (ticket_ && output.request != ticket_) cancel_camera();
         if (!output.request) return;
         if (!scope(output.request->direction)) { invalidate(); return; }

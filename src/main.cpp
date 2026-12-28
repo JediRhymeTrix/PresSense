@@ -1,6 +1,7 @@
 #include "session.hpp"
 #include "recording.hpp"
 #include "desktop_bridge.hpp"
+#include "developer_launch.hpp"
 #include "display_groups.hpp"
 #ifdef __APPLE__
 #include "camera_mac.hpp"
@@ -11,6 +12,7 @@
 #include "linux_camera.hpp"
 #endif
 
+#include <algorithm>
 #include <charconv>
 #include <csignal>
 #include <fstream>
@@ -208,7 +210,7 @@ void usage() {
 #endif
         "  pressense presets CONFIG [NEW_CONFIG]\n"
         "  pressense preview CONFIG\n"
-        "  pressense display-plan CONFIG GROUPS\n"
+        "  pressense display-plan CONFIG GROUPS [--global-only]\n"
 #ifdef _WIN32
         "  pressense monitors\n"
         "  pressense monitor-timings (read-only configured target refresh)\n"
@@ -310,9 +312,15 @@ int main(int argc, char** argv) {
                                              platform, std::cout, std::cerr);
         }
         if (argc == 3 && argv[1] == "validate"sv) { (void)read_config(argv[2]); return 0; }
-        if (argc == 4 && argv[1] == "display-plan"sv) {
+        if ((argc == 4 || (argc == 5 && argv[4] == "--global-only"sv)) && argv[1] == "display-plan"sv) {
             const auto defaults = read_config(argv[2]);
-            for (const auto& binding : read_display_groups(argv[3])) {
+            const auto bindings = read_display_groups(argv[3]);
+            if (argc == 5 && std::any_of(bindings.begin(), bindings.end(), [](const auto& target) {
+                return !target.group_profile.empty() || !target.display_profile.empty();
+            })) {
+                throw std::runtime_error("global-only display plan does not accept per-group or per-display profile overrides");
+            }
+            for (const auto& binding : bindings) {
                 const auto config = display_config(binding, defaults, false);
                 std::cout << binding.id << "  opacity=" << config.opacity
                           << "  animation=" << name(config.animation)
@@ -361,15 +369,25 @@ int main(int argc, char** argv) {
         if (argc == 3 && argv[1] == "record"sv) return record_serial(argv[2]);
         if (argc == 2 && argv[1] == "monitors"sv) return monitors();
         if (argc >= 4 && argv[1] == "live"sv) {
-            const bool desktop = argv[argc - 1] == "--telemetry"sv;
-            const auto fields = argc - (desktop ? 1 : 0);
+#if defined(_WIN32)
+            constexpr bool native_observer_supported = true;
+#else
+            constexpr bool native_observer_supported = false;
+#endif
+            const auto mode = developer::live_suffix(argv[argc - 2], argv[argc - 1], native_observer_supported);
+            if (!mode.allowed) {
+                std::cerr << "Private Developer Events launch is unavailable for this command or platform.\n";
+                return 2;
+            }
+            const bool desktop = mode.desktop;
+            const auto fields = argc - mode.count;
             const bool overlay = fields == 6 && (argv[4] == "--display"sv || argv[4] == "--overlay"sv);
             const bool groups = fields == 6 && argv[4] == "--display-groups"sv;
             if (fields == 4 || overlay || groups) {
 #ifdef __linux__
                 pressense::linux_block_exit_signals();
 #endif
-                auto bridge = std::make_shared<DesktopBridge>(desktop);
+                auto bridge = std::make_shared<DesktopBridge>(desktop, mode.developer);
                 if (desktop) {
 #ifdef SIGPIPE
                     std::signal(SIGPIPE, SIG_IGN);

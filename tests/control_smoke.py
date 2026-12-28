@@ -18,7 +18,7 @@ def invoke(exe, *args, code=0):
     return data.get("result", data.get("error"))
 
 
-def smoke(exe):
+def smoke(exe, expect_release_developer=False):
     version = invoke(exe, "version")
     assert version["protocol"] == 1
     for scope, expected in [("config", "config show"), ("config show", "config show"),
@@ -59,6 +59,14 @@ def smoke(exe):
     assert len(invoke(exe, "effect", "list")["effects"]) == 8
     commands = invoke(exe, "capabilities")["commands"]
     assert len(commands) == len({c["command"] for c in commands})
+    if expect_release_developer:
+        expected = sys.platform == "win32"
+        developer = {c["command"]: c for c in commands if c["command"].startswith("developer ")}
+        assert set(developer) == {"developer events", "developer events mcp", "developer stream"}
+        assert all(item["supported"] == expected and item["class"] == "read"
+                   and not item["mcp_request_review"] for item in developer.values())
+        assert {name for name, item in developer.items() if item["mcp"]} == (
+            {"developer events mcp"} if expected else set())
     for args in (["config", "apply", "--absence-ms", "999"],
                  ["alert", "plan", "--lead-seconds", "3601"],
                  ["input", "switch", "--slot", "7"],
@@ -94,7 +102,8 @@ def smoke(exe):
     assert rows[1]["result"]["protocolVersion"] == "2025-06-18"
     tools = rows[2]["result"]["tools"]
     assert {t["name"] for t in tools} == {
-        "pressense_" + c["command"].replace(" ", "_") for c in commands if c["mcp"]}
+        ("pressense_developer_events" if c["command"] == "developer events mcp"
+         else "pressense_" + c["command"].replace(" ", "_")) for c in commands if c["mcp"]}
     assert all(t["annotations"]["readOnlyHint"] and not t["inputSchema"]["additionalProperties"]
                and t["outputSchema"]["type"] == "object" for t in tools)
     assert rows[3]["result"]["structuredContent"]["result"] == version
@@ -267,8 +276,11 @@ def paired(exe, fixture, oled=False):
 
 
 if __name__ == "__main__":
+    expect_release_developer = "--release-developer-contract" in sys.argv[1:]
+    if expect_release_developer:
+        sys.argv.remove("--release-developer-contract")
     binary = Path(sys.argv[1]).resolve()
-    smoke(binary)
+    smoke(binary, expect_release_developer)
     if len(sys.argv) == 4 and sys.platform == "win32":
         probe = Path(sys.argv[3]).resolve()
         mode = subprocess.check_output([probe], text=True, timeout=10).strip()

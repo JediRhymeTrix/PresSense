@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.2.0-alpha.18
+
+- On Windows, close Settings without stopping monitoring when you keep PresSense in the tray. Reopen Settings from the tray.
+- Keep restart and display checks moving while the settings window is closed. A quit request that cannot finish restoring displays tells you what is still running instead of abandoning the restoration.
+- Keep console and MCP proposals tied to the open review window. Closing during a check cancels it, so reopening does not carry over an approval.
+
+- Optionally pause supported media on confirmed Away, independent of the display action, on Windows or a verified local KDE Plasma Wayland session. Pause is off by default, and the optional Play/Pause mode can start paused media.
+
+- Check for updates from Settings. On macOS, use your browser to download and compare the release checksum before extracting in Finder. On Linux x64, supported portable builds can download, check the SHA-256 and extract a matching archive into Downloads. Extraction does not replace your current installation.
+
 ## v0.2.0-alpha.17
 
 - Keep monitoring from the tray without the hidden window continuously requesting CPU time.

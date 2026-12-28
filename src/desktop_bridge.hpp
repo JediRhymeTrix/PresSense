@@ -1,6 +1,7 @@
 #pragma once
 
 #include "presence.hpp"
+#include "developer_event_wire.hpp"
 
 #include <atomic>
 #include <charconv>
@@ -10,6 +11,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <string>
 
@@ -49,11 +51,16 @@ class DesktopBridge {
         std::optional<CameraReading> camera;
         std::optional<std::array<Millis, 6>> alert = std::nullopt;
         bool alert_stop = false;
+        std::optional<developer::Record> developer_record = std::nullopt;
+        std::uint64_t developer_retired = 0;
+        std::uint64_t developer_ready_notice = 0;
     };
 
 public:
-    explicit DesktopBridge(bool enabled) : enabled_(enabled) {}
+    explicit DesktopBridge(bool enabled, bool developer_capability = false)
+        : enabled_(enabled), developer_capability_(developer_capability) {}
     bool enabled() const { return enabled_; }
+    bool developer_capable() const noexcept { return enabled_ && developer_capability_; }
     bool stopping() const { return stop_requested_.load(std::memory_order_acquire); }
 
     void on_stop(std::function<void()> callback) {
@@ -65,6 +72,11 @@ public:
     void request_stop() {
         const std::lock_guard lock(mutex_);
         if (stop_requested_.exchange(true, std::memory_order_acq_rel)) return;
+        developer_epoch_.store(0, std::memory_order_release);
+        developer_pending_.store(0, std::memory_order_release);
+        developer_ready_notice_ = 0;
+        developer_ready_ = 0;
+        developer_queue_.reset();
         ready_.notify_all();
         if (stop_handler_) stop_handler_();
     }
@@ -130,6 +142,14 @@ public:
             alert(generation, time, {event == Link::lost ? 4u : 0u});
         if (!enabled_) return;
         const std::lock_guard lock(mutex_);
+        if (developer_capability_) {
+            // The very first attach may follow the owner's initial pipe
+            // request. Later source boundaries seal this helper, even if a
+            // previously sent E has not yet reached the pipe reader.
+            if (event == Link::lost || event == Link::hold || (event == Link::attached && developer_connected_))
+                retire_developer_locked();
+            developer_connected_ = event == Link::attached || event == Link::resumed;
+        }
         link_ = event;
         timestamp_ = time;
         const auto epoch = epoch_.load(std::memory_order_relaxed);
@@ -142,6 +162,7 @@ public:
     }
 
     bool frame(Millis time, const auto& agent, const Sample& sample, bool live_calibration = false) {
+        if (developer_capability_) admit_developer_source_frame();
         if constexpr (requires { agent.notification_plan(time); }) {
             const auto generation = alert_generation_.load();
             if (generation & 1) alert(generation, time, agent.notification_plan(time));
@@ -227,6 +248,95 @@ private:
     }
 
 public:
+    // Called only from the owning control thread. A preview, replay, or old
+    // helper with no capability cannot open this channel. Changing scope
+    // retires all pending records and never accepts a repeated epoch.
+    void configure_developer(std::uint64_t epoch) {
+        if (!enabled_ || !developer_capability_) return;
+        const std::lock_guard lock(mutex_);
+        if (epoch && (stopping() || developer_sealed_ || epoch <= developer_last_epoch_)) return;
+        developer_epoch_.store(0, std::memory_order_release);
+        developer_pending_.store(0, std::memory_order_release);
+        developer_ready_notice_ = 0;
+        developer_ready_ = 0;
+        developer_queue_.reset();
+        if (!epoch) return;
+        developer_queue_.reset(new (std::nothrow) developer::Queue(epoch));
+        if (!developer_queue_) return;
+        developer_last_epoch_ = epoch;
+        developer_pending_.store(epoch, std::memory_order_release);
+    }
+
+    // Native policy boundary; only a fresh helper can receive another
+    // owner grant. In particular an E buffered before lock/suspend can't
+    // activate on an attached/healthy report after unlock/resume.
+    void retire_developer() {
+        if (!developer_capable()) return;
+        const std::lock_guard lock(mutex_);
+        retire_developer_locked();
+    }
+
+private:
+    void retire_developer_locked() {
+        developer_sealed_ = true;
+        const auto active = developer_epoch_.exchange(0, std::memory_order_acq_rel);
+        const auto pending = developer_pending_.exchange(0, std::memory_order_acq_rel);
+        if (const auto retired = active ? active : pending) {
+            developer_ready_notice_ = 0;
+            developer_ready_ = 0;
+            developer_queue_.reset();
+            developer_retired_ = retired;
+            ready_.notify_one();
+        }
+    }
+
+public:
+    // Private inherited control pipe only. Producer capability and the
+    // owner-issued epoch are separate gates. Old and preview helpers do not
+    // interpret this as a PS2 subscription or match other command prefixes.
+    void developer_request(std::string_view line) {
+        if (!developer_capability_ || !enabled_) return;
+        if (line == "e") { configure_developer(0); return; }
+        if (!line.starts_with("E ")) return;
+        const auto digits = line.substr(2);
+        if (digits.empty() || digits.size() > 20 || digits.front() < '1' || digits.front() > '9') return;
+        for (const char digit : digits) if (digit < '0' || digit > '9') return;
+        std::uint64_t epoch = 0;
+        const auto end = digits.data() + digits.size();
+        const auto parsed = std::from_chars(digits.data(), end, epoch);
+        if (parsed.ec == std::errc{} && parsed.ptr == end && epoch) configure_developer(epoch);
+    }
+
+    // Nonblocking, independently opt-in adjunct to normal telemetry. Native
+    // action calls never wait for the mailbox, parser, client or async delivery.
+    [[nodiscard]] std::uint64_t developer_stream_epoch() const noexcept {
+        return developer_epoch_.load(std::memory_order_acquire);
+    }
+
+
+    // Activity already decided under a prior stream must not cross into a
+    // newly configured stream. The native policy-owner retains its observed
+    // stream epoch separately from the current verified sensor incarnation.
+    void offer_developer(std::uint64_t epoch, Millis time, developer::Payload event) noexcept {
+        if (!epoch || epoch != developer_stream_epoch() || stopping()) return;
+        try {
+            std::unique_lock lock(mutex_, std::try_to_lock);
+            if (!lock.owns_lock()) {
+                developer_dropped_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            if (epoch != developer_epoch_.load(std::memory_order_relaxed) || stopping()) return;
+            if (developer_queue_->try_push(time, event) == developer::Admission::queued) {
+                ++developer_ready_;
+                ready_.notify_one();
+            } else {
+                developer_dropped_.fetch_add(1, std::memory_order_relaxed);
+            }
+        } catch (...) {
+            developer_dropped_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
     void camera(Millis time, CameraPhase phase, CameraResult verdict, Millis elapsed) {
         const auto epoch = epoch_.load(std::memory_order_acquire);
         if (!epoch) return;
@@ -248,9 +358,36 @@ public:
     }
 
 private:
+    void admit_developer_source_frame() noexcept {
+        if (!developer_pending_.load(std::memory_order_acquire)) return;
+        try {
+            std::unique_lock lock(mutex_, std::try_to_lock);
+            if (!lock.owns_lock() || stopping() || (link_ != Link::attached && link_ != Link::resumed)) return;
+            if (const auto epoch = developer_pending_.exchange(0, std::memory_order_acq_rel)) {
+                developer_epoch_.store(epoch, std::memory_order_release);
+                developer_ready_notice_ = epoch;
+                ready_.notify_one();
+            }
+        } catch (...) {
+            // If optional observation fails, do not interrupt the live frame.
+        }
+    }
+
     std::optional<Record> next(bool wait) {
         std::unique_lock lock(mutex_);
-        if (wait) ready_.wait(lock, [&] { return stopping() || alert_stops_ || !alert_.empty() || status_ || camera_ || reading_; });
+        if (wait) ready_.wait(lock, [&] { return stopping() || alert_stops_ || !alert_.empty() || status_ || camera_ || reading_ || developer_ready_ || developer_retired_ || developer_ready_notice_; });
+        if (developer_retired_) {
+            Record retired{0, 0, link_, {}, {}};
+            retired.developer_retired = developer_retired_;
+            developer_retired_ = 0;
+            return retired;
+        }
+        if (developer_ready_notice_) {
+            Record notice{0, 0, link_, {}, {}};
+            notice.developer_ready_notice = developer_ready_notice_;
+            developer_ready_notice_ = 0;
+            return notice;
+        }
         if (alert_stops_) {
             --alert_stops_;
             return Record{0, 0, link_, {}, {}, {}, true};
@@ -260,6 +397,16 @@ private:
             alert_.pop_front();
             return record;
         }
+        // Existing lifecycle, camera and UI records retain their priority. The
+        // developer FIFO is independent and does not request raw subscriptions.
+        if (!status_ && !camera_ && !reading_ && developer_ready_) {
+            auto event = developer_queue_->take();
+            if (!event) { developer_ready_ = 0; return std::nullopt; }
+            --developer_ready_;
+            Record record{0, event->monotonic_ms, link_, {}, {}};
+            record.developer_record = *event;
+            return record;
+        }
         auto& slot = status_ ? status_ : camera_ ? camera_ : reading_;
         auto record = slot;
         slot.reset();
@@ -267,6 +414,27 @@ private:
     }
 
     void write(std::ostream& out, const Record& record) const {
+        if (record.developer_retired) {
+            char epoch[20];
+            const auto digits = std::to_chars(epoch, epoch + sizeof epoch, record.developer_retired);
+            out << "PSE0 " << std::string_view(epoch, static_cast<std::size_t>(digits.ptr - epoch))
+                << " retired\n" << std::flush;
+            return;
+        }
+        if (record.developer_ready_notice) {
+            if (record.developer_ready_notice != developer_epoch_.load(std::memory_order_acquire)) return;
+            char epoch[20];
+            const auto digits = std::to_chars(epoch, epoch + sizeof epoch, record.developer_ready_notice);
+            out << "PSER1 " << std::string_view(epoch, static_cast<std::size_t>(digits.ptr - epoch))
+                << " ready\n" << std::flush;
+            return;
+        }
+        if (record.developer_record) {
+            if (record.developer_record->epoch != developer_epoch_.load(std::memory_order_acquire)) return;
+            const auto line = developer::wire_record(*record.developer_record, developer_dropped_.load(std::memory_order_relaxed));
+            if (!line.empty()) out << line << std::flush;
+            return;
+        }
         if (record.alert_stop) { out << "PSN0\n" << std::flush; return; }
         if (record.alert) {
             out << "PSN1 " << record.timestamp;
@@ -337,6 +505,17 @@ private:
     }
 
     const bool enabled_;
+    const bool developer_capability_;
+    std::atomic<std::uint64_t> developer_epoch_{0};
+    std::atomic<std::uint64_t> developer_dropped_{0}; // cumulative native process pressure
+    std::uint64_t developer_last_epoch_ = 0;
+    std::size_t developer_ready_ = 0;
+    std::uint64_t developer_retired_ = 0;
+    std::uint64_t developer_ready_notice_ = 0;
+    bool developer_connected_ = false;
+    bool developer_sealed_ = false; // protected by the bridge consumer mutex
+    std::atomic<std::uint64_t> developer_pending_{0};
+    std::unique_ptr<developer::Queue> developer_queue_;
     std::atomic<std::uint64_t> epoch_{0};
     std::atomic<bool> stop_requested_{false};
     std::function<void()> stop_handler_;
@@ -368,6 +547,8 @@ inline void start_desktop_io(std::shared_ptr<DesktopBridge> bridge) {
                 if (length < line.size()) line[length++] = byte;
                 continue;
             }
+            if (length < line.size() && length && (line[0] == 'E' || line[0] == 'e'))
+                bridge->developer_request(std::string_view(line.data(), length));
             if (length == 1 && line[0] == 'N') bridge->enable_alerts();
             if (length == 1 && line[0] == 'n') bridge->disable_alerts();
             if (length == 1 && line[0] == 'U') bridge->subscribe(0);

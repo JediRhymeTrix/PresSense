@@ -1,7 +1,9 @@
 #pragma once
+#include "developer_presence_tap.hpp"
 
 #include "presence_actions.hpp"
 #include "calibrated_controller.hpp"
+#include "media_pause.hpp"
 
 #include <functional>
 #include <memory>
@@ -73,14 +75,28 @@ public:
     // Per-output adapters can restore individual owned routes even after a partial failure.
     virtual bool supports_wake(std::span<const std::string>) const { return true; }
     virtual bool wake_displays() = 0;
+    virtual bool wake_displays_for(WakeCause) { return wake_displays(); }
     virtual bool supports_software_shade() const { return false; }
     virtual bool camera_session_unlocked() const { return true; }
     virtual bool saver_close_eligible(std::span<const std::string>) const { return false; }
     virtual bool saver_running() const { return false; }
-    virtual void start_system_saver(std::span<const std::string>) {}
+    virtual MediaDeadline media_clock() const noexcept { return MediaClock::now(); }
+    virtual void pause_current_media(bool, MediaDeadline) noexcept {}
+    virtual bool media_resume_supported() const noexcept { return false; }
+    virtual void pause_media_with_resume(MediaDeadline cutoff, bool accepted_saver) noexcept {
+        if (accepted_saver) pause_media_for_accepted_saver(false, cutoff);
+        else pause_current_media(false, cutoff);
+    }
+    virtual void media_return_tentative() noexcept {}
+    virtual void media_return_confirmed(MediaDeadline) noexcept {}
+    virtual void pause_media_for_accepted_saver(bool toggle, MediaDeadline cutoff) noexcept { pause_current_media(toggle, cutoff); }
+    virtual void cancel_media_pause() noexcept {}
     virtual void close_system_saver(std::span<const std::string>) {}
     virtual bool supports_learned_saver() const { return false; }
     virtual bool request_system_saver_start(std::span<const std::string>) { return false; }
+    virtual bool request_system_saver_start_for_idle(std::span<const std::string> displays, bool) {
+        return request_system_saver_start(displays);
+    }
     virtual bool request_system_saver_close(std::span<const std::string>) { return false; }
 };
 
@@ -109,12 +125,17 @@ public:
     DisplayFleet(const DisplayFleet&) = delete;
     DisplayFleet& operator=(const DisplayFleet&) = delete;
 
+    void attach_developer_tap(void* sink, developer::QualifiedPresenceTap::CurrentStream stream,
+                              developer::QualifiedPresenceTap::Offer offer) noexcept {
+        developer_presence_.attach(sink, stream, offer);
+    }
+
     void reconfigure(Millis now, Config defaults, bool force_reduced_motion);
     void observe(Millis now, const Sample& sample);
     void observe_verified(Millis now, const Sample& sample, std::uint64_t epoch);
     bool bind_learned(Millis now, std::uint64_t epoch, bool recover_stale = false);
     bool take_learned_stale_rebind() { return learned_.take_stale_rebind(); }
-    void invalidate_learned() { learned_.invalidate(); }
+    void invalidate_learned();
     bool learned_supported() const;
     calibrated::LearnedController::Mode learned_mode() const { return learned_.mode(); }
     const calibrated::Observation& learned_evidence() const { return learned_.evidence(); }
@@ -178,9 +199,16 @@ private:
     bool sleep_eligible() const;
     bool sleep_deferred() const;
     bool outputs_ready() const;
+    void fresh_legacy_media(Millis now, bool came_from_away);
+    void fresh_learned_media(Millis now, const calibrated::Observation&);
+    void media_evidence(Millis now, bool occupied, bool away, bool tentative_return,
+                        bool held_return, Millis stale_ms, Millis return_ms);
+    void publish_media_for_away() noexcept;
+    void cancel_media_pause() noexcept;
     bool has_return_evidence() const;
     std::optional<CameraPhase> capturing_phase() const { return camera_.capturing_phase(); }
 
+    developer::QualifiedPresenceTap developer_presence_;
     Agent primary_;
     PresenceActions* actions_;
     DisplayPower* power_;
@@ -196,6 +224,18 @@ private:
     bool armed_ = false;
     bool attempted_ = false;
     bool pre_sleep_ = false;
+    std::optional<bool> pending_media_mode_;
+    bool media_pause_live_ = false;
+    bool media_learned_ = false;
+    bool media_resume_pending_ = false;
+    bool media_resume_returned_ = false;
+    MediaDeadline media_report_start_{};
+    MediaDeadline media_report_cutoff_{};
+    bool media_saver_accepted_ = false;
+    bool media_episode_consumed_ = false;
+    bool media_primed_ = false;
+    std::optional<Millis> media_authority_until_;
+    std::optional<Millis> media_return_positive_since_;
     bool suppress_effect_ = false;
     bool sleeping_ = false;
     bool stale_sleep_ = false;

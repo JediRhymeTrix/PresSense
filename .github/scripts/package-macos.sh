@@ -6,6 +6,7 @@ app="$package/PresSense.app"
 mkdir -p "$app/Contents/MacOS"
 mv "$package/pressense" "$package/pressense-desktop" "$package/pressensectl" "$app/Contents/MacOS/"
 cp desktop/resources/Info.plist "$app/Contents/Info.plist"
+python3 .github/scripts/macos-bundle-identity.py stamp "$app/Contents/Info.plist"
 icon_temp="$(mktemp -d)"
 trap 'rm -rf "$icon_temp"' EXIT
 mkdir -p "$icon_temp/PresSense.iconset" "$app/Contents/Resources"

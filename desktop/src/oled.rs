@@ -1,5 +1,5 @@
 //! Per-screen idle policy. Windows handles and application discovery stay in the adapter.
-pub use crate::control::oled_change::{Action, Method, Mode, Overrides, Sources};
+pub use crate::control::oled_change::{Action, Method, Mode, Overrides, PlaybackPolicy, Sources};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub enabled: bool,
+    #[serde(skip_serializing_if = "not_enabled")]
+    pub playback_only: bool,
     pub screens: Vec<Screen>,
     pub mode: Mode,
     pub apps: Vec<Rule>,
@@ -25,7 +27,10 @@ pub struct Screen {
     pub brightness: Option<u8>,
 }
 
+fn not_enabled(value: &bool) -> bool { !*value }
+
 pub const ADVANCED_BLACKOUT: &str = "  Advanced color (blackout only)";
+pub const MAX_SCREENS: usize = 16;
 pub const MAX_APPS: usize = 32;
 
 impl Screen {
@@ -53,6 +58,8 @@ pub struct Rule {
     pub foreground: bool,
     #[serde(alias = "pause", deserialize_with = "read_action")]
     pub action: Action,
+    #[serde(default, skip_serializing_if = "PlaybackPolicy::is_inherit")]
+    pub playback: PlaybackPolicy,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub overrides: BTreeMap<String, Overrides>,
 }
@@ -155,7 +162,7 @@ impl Settings {
         }
     }
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.screens.len() > 16 || self.apps.len() > MAX_APPS {
+        if self.screens.len() > MAX_SCREENS || self.apps.len() > MAX_APPS {
             return Err("Use up to 16 screens and 32 apps.");
         }
         let mut ids = BTreeSet::new();
@@ -288,15 +295,29 @@ impl Settings {
         }
         Ok(hits)
     }
+    // A matching foreground rule outranks the first matching running rule,
+    // exactly as screen overrides. Off/Only/On admission is resolved first.
+    fn matching_rules(&self, hits: u32) -> impl Iterator<Item = (usize, &Rule)> {
+        self.apps.iter().enumerate().filter(move |(i, _)| hits & (1 << i) != 0)
+    }
+
+    pub fn playback_choice(&self, hits: u32) -> PlaybackChoice {
+        let explicit = self.matching_rules(hits).min_by_key(|(_, rule)| !rule.foreground)
+            .and_then(|(i, rule)| match rule.playback {
+                PlaybackPolicy::Inherit => None,
+                PlaybackPolicy::Require => Some((i, true)),
+                PlaybackPolicy::Ignore => Some((i, false)),
+            });
+        PlaybackChoice { rule: explicit.map(|(i, _)| i),
+            required: explicit.map_or(self.playback_only, |(_, required)| required) }
+    }
+
     pub fn effective(&self, hits: u32) -> Self {
         let screens = self
             .screens
             .iter()
             .map(|s| {
-                self.apps
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| hits & (1 << i) != 0)
+                self.matching_rules(hits)
                     .filter_map(|(_, r)| r.overrides.get(&s.id).map(|o| (!r.foreground, o)))
                     .min_by_key(|(running, _)| *running)
                     .map_or_else(|| s.clone(), |(_, o)| s.customized(*o))
@@ -304,10 +325,17 @@ impl Settings {
             .collect();
         Self {
             enabled: true,
+            playback_only: self.playback_choice(hits).required,
             screens,
             ..Self::default()
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaybackChoice {
+    rule: Option<usize>,
+    pub required: bool,
 }
 
 #[derive(Default)]
@@ -336,6 +364,12 @@ impl Idle {
             }
         }
     }
+    pub fn reset_playback(&mut self, next: &Settings) {
+        for s in next.screens.iter().filter(|screen| screen.software_only()) {
+            self.last.remove(&s.id);
+        }
+    }
+
     // Begin every route with a full delay. Never catch up after suspension or a lost sample.
     pub fn step(
         &mut self,
@@ -371,6 +405,44 @@ impl Idle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn per_app_playback_precedence_inheritance_and_off_are_deterministic() {
+        let mut p = policy();
+        p.apps=serde_json::from_str(r#"[{"exe":"first.exe","action":"inherit","foreground":false,"playback":"require"},{"exe":"second.exe","action":"inherit","foreground":false,"playback":"ignore"},{"exe":"front.exe","action":"inherit","foreground":true,"playback":"ignore"},{"exe":"legacy.exe","action":"inherit","foreground":true},{"exe":"off.exe","action":"off","foreground":true,"playback":"require"}]"#).unwrap();
+        let running = BTreeSet::from(["first.exe".into(), "second.exe".into()]);
+        let bits = |front| p.matches(Some(front), Some(&running)).unwrap();
+        assert!(p.effective(bits("other.exe")).playback_only);
+        assert!(!p.effective(bits("front.exe")).playback_only);
+        assert!(!p.effective(bits("legacy.exe")).playback_only);
+        assert!(p.matches(Some("off.exe"), Some(&running)).is_err());
+        assert!(p.effective(bits("other.exe")).screens == p.effective(bits("front.exe")).screens);
+        assert_ne!(p.playback_choice(bits("other.exe")), p.playback_choice(bits("front.exe")));
+        let bytes = serde_json::to_vec(&p).unwrap();
+        assert_eq!(serde_json::from_slice::<Settings>(&bytes).unwrap(), p);
+        assert!(serde_json::to_value(&p.apps[3]).unwrap().get("playback").is_none());
+        p.playback_only = true;
+        assert!(p.effective(p.matches(Some("legacy.exe"), Some(&running)).unwrap()).playback_only);
+        p.mode = Mode::ForceOn;
+        assert!(p.effective(p.matches(Some("front.exe"), Some(&running)).unwrap()).playback_only);
+    }
+
+    #[test]
+    fn playback_rule_transition_resets_equal_software_screen_only() {
+        let mut p = policy();
+        p.screens[1].brightness = Some(20);
+        p.apps=serde_json::from_str(r#"[{"exe":"a.exe","action":"inherit","foreground":true,"playback":"require"},{"exe":"b.exe","action":"inherit","foreground":true,"playback":"require"},{"exe":"c.exe","action":"inherit","foreground":true,"playback":"ignore"}]"#).unwrap();
+        let mut idle = Idle::default();
+        idle.last = BTreeMap::from([("A".into(), 1), ("B".into(), 2)]);
+        let previous = p.effective(1);
+        for next in [2, 4] {
+            let effective = p.effective(next);
+            assert_eq!(previous.screens, effective.screens);
+            assert_ne!(p.playback_choice(1), p.playback_choice(next));
+            idle.reset_playback(&effective);
+            assert_eq!(idle.last, BTreeMap::from([("B".into(), 2)]));
+        }
+    }
+
     #[test]
     fn app_override_profile_loads() {
         let mut p = policy();
@@ -470,6 +542,7 @@ mod tests {
 
     fn policy() -> Settings {
         Settings {
+            playback_only: false,
             enabled: true,
             screens: vec![
                 Screen {
@@ -560,13 +633,13 @@ mod tests {
         p.apps.push(Rule {
             exe: "editor.exe".into(),
             foreground: true,
-            action: Action::Only,
+            action: Action::Only, playback: Default::default(),
             overrides: Default::default(),
         });
         p.apps.push(Rule {
             exe: "call.exe".into(),
             foreground: false,
-            action: Action::Off,
+            action: Action::Off, playback: Default::default(),
             overrides: Default::default(),
         });
         let mut running = BTreeSet::from(["editor.exe".into()]);
@@ -628,11 +701,16 @@ mod tests {
     }
 }
 
+#[cfg(any(windows, test))]
+#[path = "oled_settings_view.rs"]
+mod settings_view;
 #[cfg(windows)]
 #[path = "oled_windows.rs"]
 mod windows;
 #[cfg(windows)]
 pub use windows::Controller;
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+pub(crate) use windows::{PreparedProtection, StagedProtectionSettings, scoped_running_apps, scoped_foreground_app};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[repr(C)]
@@ -701,4 +779,42 @@ fn dim_never_brightens_or_overwrites_a_manual_change() {
         }),
         Restore::Hold
     );
+}
+
+#[cfg(test)]
+#[test]
+fn oled_playback_preferences_are_default_off_and_preserved_by_effective_rules() {
+    let old = r#"{"enabled":true,"screens":[],"mode":"follow","apps":[]}"#;
+    let mut settings: Settings = serde_json::from_str(old).unwrap();
+    assert!(!settings.playback_only);
+    assert_eq!(serde_json::to_string(&settings).unwrap(), old);
+    settings.playback_only = true;
+    assert!(settings.effective(0).playback_only);
+    assert!(serde_json::from_str::<Settings>(&serde_json::to_string(&settings).unwrap())
+        .unwrap().playback_only);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn oled_playback_rule_change_keeps_other_screen_covered() {
+    use crate::oled_playback_gate::Interval;
+    let mut a = Screen::new("A".into());
+    a.seconds = 1;
+    let mut b = Screen::new("B".into());
+    b.seconds = 1;
+    let current = Settings { enabled: true, playback_only: true, screens: vec![a, b], ..Default::default() };
+    let now = 1500;
+    let mut interval = Interval::default();
+    interval.update(Some(2), 0);
+    let mut idle = Idle::default();
+    let active = BTreeMap::from([("A".into(), Activity { pointer: false, focus: false }),
+                                ("B".into(), Activity { pointer: false, focus: false })]);
+    idle.step(&current, 0, 0, &active);
+    assert_eq!(idle.step(&current, now, 0, &active), vec![0, 1]);
+    let mut after = current.clone();
+    after.screens[0].seconds = 2;
+    idle.reset_changed(&current, &after);
+    let mut desired = idle.step(&after, now, 0, &active);
+    desired.retain(|&i| interval.eligible(now, u64::from(after.screens[i].seconds) * 1000));
+    assert_eq!(desired, vec![1]);
 }

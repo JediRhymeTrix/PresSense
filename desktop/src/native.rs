@@ -184,19 +184,61 @@ pub fn profile_writer(paths: &Paths) -> Result<ProfileWriter, String> {
     Ok(ProfileWriter { _file: file })
 }
 
+#[cfg(windows)]
+pub(crate) fn profile_writer_existing_plain(paths: &Paths) -> Result<ProfileWriter, String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    // Same writer lease as ordinary saves, but never follow a redirected
+    // lock leaf in a worker whose ancestor directory is already pinned.
+    let file = fs::OpenOptions::new().create(true).read(true).write(true).truncate(false)
+        .share_mode(0).custom_flags(0x00200000).open(paths.root.join(".profile-writer.lock"))
+        .map_err(|_| "Cannot acquire the plain OLED settings writer lock.")?;
+    let info = file.metadata().map_err(|_| "Cannot inspect the OLED settings writer lock.")?;
+    if !info.is_file() || info.file_attributes() & 0x400 != 0 {
+        return Err("The OLED settings writer lock must not be a reparse point.".into());
+    }
+    Ok(ProfileWriter { _file: file })
+}
+
 pub fn save_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     replace_file(path, |file| file.write_all(bytes))
 }
 
 fn replace_file(path: &Path, write: impl FnOnce(&mut fs::File) -> std::io::Result<()>) -> Result<(), String> {
+    stage_file_with(path, write)?.commit()
+}
+
+pub(crate) struct StagedFile {
+    file: tempfile::NamedTempFile,
+    path: PathBuf,
+}
+
+fn explain_save(e: std::io::Error) -> String {
+    format!("Could not save the file. Check free space and write access, then retry ({e}).")
+}
+
+impl StagedFile {
+    #[cfg(windows)]
+    pub(crate) fn commit_if_absent(self) -> Result<(), String> {
+        self.file.persist_noclobber(&self.path).map(|_| ()).map_err(|error| explain_save(error.error))
+    }
+
+    pub(crate) fn commit(self) -> Result<(), String> {
+        self.file.persist(self.path).map_err(|e| explain_save(e.error))?;
+        Ok(())
+    }
+}
+
+pub(crate) fn stage_file(path: &Path, bytes: &[u8]) -> Result<StagedFile, String> {
+    stage_file_with(path, |file| file.write_all(bytes))
+}
+
+fn stage_file_with(path: &Path, write: impl FnOnce(&mut fs::File) -> std::io::Result<()>) -> Result<StagedFile, String> {
     let root = path.parent().ok_or("Invalid output path")?;
-    let explain = |e: std::io::Error| format!("Could not save the file. Check free space and write access, then retry ({e}).");
-    fs::create_dir_all(root).map_err(explain)?;
-    let mut file = tempfile::NamedTempFile::new_in(root).map_err(explain)?;
-    write(file.as_file_mut()).map_err(explain)?;
-    file.as_file().sync_all().map_err(explain)?;
-    file.persist(path).map_err(|e| explain(e.error))?;
-    Ok(())
+    fs::create_dir_all(root).map_err(explain_save)?;
+    let mut file = tempfile::NamedTempFile::new_in(root).map_err(explain_save)?;
+    write(file.as_file_mut()).map_err(explain_save)?;
+    file.as_file().sync_all().map_err(explain_save)?;
+    Ok(StagedFile { file, path: path.to_owned() })
 }
 
 #[test]
@@ -277,6 +319,7 @@ fn learned_denial(bytes: &[u8]) -> Option<&'static str> {
         "profile" => Some("The native monitor rejected the learned profile or its timing."),
         "display-selection" => Some("Select a supported display route or display group in Settings."),
         "display-plan" => Some("The selected display group has a missing or unsupported override."),
+        "wake-route" => Some("Confirm USB continuity for this checked bridge in Settings → Sleep & wake, then verify Tune again."),
         "display-policy" => Some("The chosen display action is not supported with learned monitoring."),
         "camera" => Some("The configured camera policy is not supported with learned monitoring."),
         "unsupported" => Some("The native monitor cannot confirm learned mode for this route."),
@@ -527,11 +570,14 @@ pub fn discover(_: &Path) -> Result<Vec<String>, String> {
 }
 
 pub fn camera_devices(agent: &Path) -> Result<Vec<(String, String)>, String> {
+    camera_devices_using(agent, false, |command| command.output().map_err(|error| error.to_string()))
+}
+
+pub(crate) fn camera_devices_using(
+    agent: &Path, strict: bool, run: impl FnOnce(&mut Command) -> Result<Output, String>,
+) -> Result<Vec<(String, String)>, String> {
     if simulation_active() { return Err("Device discovery is disabled in simulation.".into()); }
-    let out = command(agent)
-        .arg("cameras")
-        .output()
-        .map_err(|error| error.to_string())?;
+    let out = run(command(agent).arg("cameras"))?;
     if !out.status.success() {
         return Err(match out.status.code() {
             Some(44) => camera_denied(),
@@ -540,15 +586,19 @@ pub fn camera_devices(agent: &Path) -> Result<Vec<(String, String)>, String> {
             _ => "Could not list cameras. Check the native helper and system camera settings.",
         }.into());
     }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
+    let output = String::from_utf8_lossy(&out.stdout);
+    let devices: Vec<_> = output.lines()
         .take(32)
         .filter_map(|line| {
             let (id, label) = line.split_once('\t')?;
-            (id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            (id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit() && (!strict || !byte.is_ascii_uppercase())))
                 .then(|| (id.into(), label.into()))
         })
-        .collect())
+        .collect();
+    if strict && devices.is_empty() && !out.stdout.is_empty() {
+        return Err("Camera discovery returned invalid data. Try again.".into());
+    }
+    Ok(devices)
 }
 
 fn camera_denied() -> &'static str {
@@ -749,7 +799,88 @@ pub fn test_camera(agent: &Path, device: &str, sleep: u64, wake: u64, _timing: &
     }
 }
 
+#[cfg(all(windows, feature = "developer-webhooks-transport"))]
+struct DeveloperStop {
+    nonce: String,
+    event: std::os::windows::io::OwnedHandle,
+}
+
+#[cfg(all(windows, feature = "developer-webhooks-transport"))]
+impl DeveloperStop {
+    fn new() -> Result<Self, String> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::{Foundation::{GetLastError, ERROR_ALREADY_EXISTS}, System::Threading::CreateEventW};
+        let mut nonce = [0; 16];
+        getrandom::getrandom(&mut nonce).map_err(|_| "Cannot verify the private Developer signal.")?;
+        let nonce = hex::encode(nonce);
+        let name: Vec<_> = format!("Local\\PresSense.Developer.Revoke.{nonce}").encode_utf16().chain(Some(0)).collect();
+        // Revoke-only, same-session object, unique name and non-inherited handle.
+        // No second copy of the normal stdin/control pipe is needed.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+        if event.is_null() { return Err("Cannot open the private Developer signal.".into()); }
+        let collided = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
+        // SAFETY: CreateEventW returned a unique owned kernel handle.
+        let event = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(event) };
+        if collided { return Err("Cannot verify the private Developer signal.".into()); }
+        Ok(Self { nonce, event })
+    }
+
+    fn set(self) {
+        use std::os::windows::io::AsRawHandle;
+        // SAFETY: the exact manually reset event handle is owned here; SetEvent
+        // publishes a kernel signal without waiting on the native helper.
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(self.event.as_raw_handle()); }
+    }
+}
+
+#[cfg(all(windows, feature = "developer-webhooks-transport"))]
+pub(crate) struct DeveloperLaunch {
+    agent: PathBuf,
+    stop: Option<DeveloperStop>,
+    helper: crate::pinned_settings_file::PinnedLocalFile,
+    settings: crate::pinned_settings_file::PinnedLocalFile,
+    lease: crate::developer_live::HelperLease<crate::developer_transport::Sender>,
+}
+
+#[cfg(all(windows, feature = "developer-webhooks-transport"))]
+impl DeveloperLaunch {
+    /// Staging may inspect local files and must run off the owner pump.
+    /// The caller supplies its committed real-source scope and separately
+    /// proves that scope is still current at final launch admission.
+    pub(crate) fn prepare(paths: &Paths, owner: &crate::developer_live::LiveEvents, mark: u64,
+    ) -> Result<Option<Self>, String> {
+        use crate::developer_settings::Availability::{Ready, SourceReadyWebhookUnavailable};
+        if SIMULATION.load(Ordering::Acquire) {
+            return Err("Demo or replay cannot attach a Developer observer.".into());
+        }
+        let (settings, saved) = crate::developer_config::Saved::pin_for_launch(paths)?;
+        let plan = saved.settings.plan(true).map_err(|_| "Developer Settings could not be verified.")?;
+        if !matches!(plan.availability(true), Ready | SourceReadyWebhookUnavailable) { return Ok(None); }
+        let desktop = std::env::current_exe().map_err(|_| "Cannot verify the local PresSense bundle.")?;
+        let helper = crate::pinned_settings_file::pinned_helper(&paths.agent, &desktop, option_env!("PRESSENSE_HELPER_SHA256"))?;
+        // This receipt binds one checked start, not a serial number or an
+        // independently attested physical board. Rebinding retires it.
+        use std::{num::NonZeroU64, sync::atomic::AtomicU64};
+        static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+        let id = SEQUENCE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| old.checked_add(1))
+            .ok().and_then(NonZeroU64::new).ok_or("Developer session generation exhausted.")?;
+        let scope = crate::developer_owner::LiveScope {
+            stream_epoch: id, source_generation: id, committed_revision: id,
+        };
+        fn local_session() -> bool {
+            // SAFETY: exact non-mutating packaged Windows session query.
+            unsafe { crate::control::pipe::ps_local_session() }
+        }
+        let Some(lease) = owner.prepare_scoped(mark, scope, plan, crate::developer_transport::Sender::default, Some(local_session))
+            else { return Ok(None); };
+        let stop = DeveloperStop::new()?;
+        Ok(Some(Self { agent: paths.agent.clone(), stop: Some(stop), helper, settings, lease }))
+    }
+}
+
 pub struct Live {
+    #[cfg(test)]
+    pub reject_controls: &'static str,
     pub alerts: Option<crate::alerts::Worker>,
     child: Child,
     pub inbox: Arc<Mutex<Inbox>>,
@@ -757,12 +888,28 @@ pub struct Live {
     pub stale: Duration,
     launch_route: Preferences,
     pub display_policy: &'static str,
+    #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+    developer: Option<crate::developer_live::Retirement>,
+    #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+    developer_stop: Option<DeveloperStop>,
 }
 
 pub(crate) fn receive_telemetry(
+    reader: BufReader<impl Read>,
+    publish: &Mutex<Inbox>,
+    repaint: impl FnMut(),
+) {
+    receive_telemetry_with_developer(reader, publish, repaint, None);
+}
+
+// Only a live owner which holds the exact verified helper/source lease may
+// supply an observer. None is the legacy/live-default, preview and replay
+// path. Output never creates that lease or changes the telemetry subscription.
+fn receive_telemetry_with_developer(
     mut reader: BufReader<impl Read>,
     publish: &Mutex<Inbox>,
     mut repaint: impl FnMut(),
+    mut developer: Option<&mut dyn FnMut(&[u8])>,
 ) {
     use std::io::BufRead;
     let mut buffer = Vec::with_capacity(256);
@@ -787,6 +934,12 @@ pub(crate) fn receive_telemetry(
         }
         let Some((epoch, stamp, event)) = telemetry::parse(&buffer) else {
             if let Ok(mut inbox) = publish.lock() { inbox.break_calibration_pair(); }
+            // The original bounded line reader already capped the allocation.
+            // This observer cannot hold the telemetry lock or request a repaint
+            // merely because a Developer Event was received.
+            if let Some(observer) = developer.as_mut() {
+                if buffer.starts_with(b"PSE1 ") || buffer.starts_with(b"PSE0 ") || buffer.starts_with(b"PSER1 ") { observer(&buffer); }
+            }
             continue;
         };
         let Ok(mut inbox) = publish.lock() else { continue };
@@ -823,6 +976,32 @@ pub(crate) fn receive_telemetry(
         drop(inbox);
         repaint();
     }
+}
+
+#[test]
+fn developer_pipe_is_separate_from_ps2_and_disabled_by_default() {
+    use std::num::NonZeroU64;
+    let inbox = Mutex::new(Inbox::default());
+    let mut owner = crate::developer_event_store::OwnerEvents::default();
+    let mut accepted = Vec::new();
+    let data = b"PSE1 12 1 0 0 presence.away.confirmed\r\nPSE1 13 2 0 0 presence.return.confirmed\n";
+    let mut wake_count = 0;
+    let wake = || wake_count += 1;
+    let mut sink = |bytes: &[u8]| {
+        assert!(inbox.try_lock().is_ok(), "observer cannot run under the telemetry lock");
+        if let Some(event) = owner.ingest_pipe(bytes) { accepted.push(event.sequence); }
+    };
+    receive_telemetry_with_developer(BufReader::with_capacity(9, &data[..]), &inbox, wake, Some(&mut sink));
+    assert!(accepted.is_empty());
+
+    assert!(owner.enable(NonZeroU64::new(12).unwrap(), Default::default()));
+    let mut sink = |bytes: &[u8]| {
+        if let Some(event) = owner.ingest_pipe(bytes) { accepted.push(event.sequence); }
+    };
+    let wake = || wake_count += 1;
+    receive_telemetry_with_developer(BufReader::new(&data[..]), &inbox, wake, Some(&mut sink));
+    assert_eq!(accepted, [1]);
+    assert_eq!(wake_count, 0);
 }
 
 #[test]
@@ -926,12 +1105,17 @@ impl Live {
         let child = Command::new("/bin/cat").stdin(Stdio::piped())
             .stdout(fs::File::create(log).unwrap()).spawn().unwrap();
         Self {
+            reject_controls: "",
             alerts: None,
             child,
             inbox: Arc::new(Mutex::new(Inbox::default())),
             finished: Arc::new(AtomicBool::new(false)),
             stale: Duration::from_secs(1),
             launch_route: Self::snapshot_route(prefs),
+            #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+            developer: None,
+            #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+            developer_stop: None,
             display_policy,
         }
     }
@@ -943,17 +1127,33 @@ impl Live {
         display_policy: &'static str,
         ctx: &egui::Context,
     ) -> Result<Self, String> {
-        Self::start_internal(paths, prefs, stale, display_policy, ctx, None)
+        Self::start_internal(paths, prefs, stale, display_policy, ctx, None,
+            #[cfg(all(windows, feature = "developer-webhooks-transport"))] None,
+            || true)
     }
 
-    pub fn start_verified_preview(paths: &Paths, prefs: &Preferences, stale: Duration, ctx: &egui::Context,
-                                  board: &str, firmware: &str) -> Result<Self, String> {
+    pub fn start_verified_preview_checked(paths: &Paths, prefs: &Preferences, stale: Duration,
+        ctx: &egui::Context, board: &str, firmware: &str, admit: impl FnOnce() -> bool,
+    ) -> Result<Self, String> {
         if !cfg!(windows) { return Err("Bridge-verified learned capture is unavailable on this platform build.".into()); }
-        Self::start_internal(paths, prefs, stale, "Verified capture only", ctx, Some((board, firmware)))
+        Self::start_internal(paths, prefs, stale, "Verified capture only", ctx, Some((board, firmware)),
+            #[cfg(all(windows, feature = "developer-webhooks-transport"))] None,
+            admit)
+    }
+
+    #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+    pub(crate) fn start_developer_checked(paths: &Paths, prefs: &Preferences, stale: Duration,
+        display_policy: &'static str, ctx: &egui::Context, staged: DeveloperLaunch,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<Self, String> {
+        if prefs.paused { return Err("Start real monitoring before attaching a Developer observer.".into()); }
+        Self::start_internal(paths, prefs, stale, display_policy, ctx, None, Some(staged), admit)
     }
 
     fn start_internal(paths: &Paths, prefs: &Preferences, stale: Duration, display_policy: &'static str,
-                      ctx: &egui::Context, capture_identity: Option<(&str, &str)>) -> Result<Self, String> {
+                      ctx: &egui::Context, capture_identity: Option<(&str, &str)>,
+                      #[cfg(all(windows, feature = "developer-webhooks-transport"))] mut developer: Option<DeveloperLaunch>,
+                      admit: impl FnOnce() -> bool) -> Result<Self, String> {
         serial_ready()?;
         if SIMULATION.load(Ordering::Acquire) {
             return Err("Simulation cannot start a live agent.".into());
@@ -967,7 +1167,10 @@ impl Live {
         let alerts = prefs.notifications;
         let launch_route = Self::snapshot_route(prefs);
         let prefs = &launch_route;
-        let mut agent = command(&paths.agent);
+        let agent_path = paths.agent.as_path();
+        #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+        let agent_path = developer.as_ref().map_or(agent_path, |staged| staged.helper.path());
+        let mut agent = command(agent_path);
         if let Some((board, firmware)) = capture_identity {
             if !prefs.overlay.is_empty() || !prefs.groups.is_empty() {
                 return Err("A verified capture may not control a display.".into());
@@ -984,16 +1187,33 @@ impl Live {
                 agent.arg("--display").arg(&prefs.overlay);
             }
         }
+        #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+        if let Some(staged) = developer.as_ref() {
+            if capture_identity.is_some() || staged.agent != paths.agent
+                // SAFETY: same-process, bounded native query with no pointers.
+                || !unsafe { crate::control::pipe::ps_local_session() } {
+                return Err("Developer Events require the verified helper in an unlocked local session.".into());
+            }
+            staged.helper.verify_unchanged()?;
+            staged.settings.verify_unchanged()?;
+            let stop = staged.stop.as_ref().ok_or("The private Developer signal wasn't prepared.")?;
+            agent.arg("--developer-events-v1").env("PRESSENSE_DEVELOPER_REVOKE_NONCE", &stop.nonce);
+        }
+        if !admit() { return Err("The verified operation was canceled before launch.".into()); }
         let mut child = agent
             .arg("--telemetry")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .map_err(|error| error.to_string())?;
-        let pipe = child
-            .stdout
-            .take()
-            .ok_or("Native telemetry pipe is unavailable")?;
+        #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+        let developer_retirement = developer.as_ref().map(|staged| staged.lease.retirement());
+        #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+        let developer_stop = developer.as_mut().and_then(|staged| staged.stop.take());
+        let Some(pipe) = child.stdout.take() else {
+            retire(move || finish_child(&mut child));
+            return Err("Native telemetry pipe is unavailable".into());
+        };
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let finished = Arc::new(AtomicBool::new(false));
         let publish = inbox.clone();
@@ -1002,6 +1222,27 @@ impl Live {
         let reader = thread::Builder::new()
             .name("pressense-telemetry".into())
             .spawn(move || {
+                #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+                if let Some(staged) = developer.take() {
+                    let DeveloperLaunch { helper, settings, mut lease, .. } = staged;
+                    drop(settings); // authorization used exactly these pinned settings
+                    let retire = lease.retirement();
+                    let mut observer = |bytes: &[u8]| {
+                        // Never treat a positive row by itself as local-session proof.
+                        if !unsafe { crate::control::pipe::ps_local_session() } {
+                            retire.revoke();
+                            return;
+                        }
+                        lease.receive(bytes, crate::developer_live::sample_origin_clock());
+                    };
+                    receive_telemetry_with_developer(BufReader::new(pipe), &publish,
+                        || repaint.request_repaint(), Some(&mut observer));
+                    drop(lease); // retire before publishing exit
+                    drop(helper); // hold exact helper through the inherited EOF
+                } else {
+                    receive_telemetry(BufReader::new(pipe), &publish, || repaint.request_repaint());
+                }
+                #[cfg(not(all(windows, feature = "developer-webhooks-transport")))]
                 receive_telemetry(BufReader::new(pipe), &publish, || repaint.request_repaint());
                 exited.store(true, Ordering::Release);
                 repaint.request_repaint();
@@ -1011,6 +1252,8 @@ impl Live {
             return Err(error.to_string());
         }
         let mut live = Self {
+            #[cfg(test)]
+            reject_controls: "",
             alerts: None,
             child,
             inbox,
@@ -1018,6 +1261,10 @@ impl Live {
             stale,
             launch_route,
             display_policy,
+            #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+            developer: developer_retirement,
+            #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+            developer_stop,
         };
         if capture_identity.is_none() {
             if let Err(error) = live.configure_alerts(alerts, ctx) {
@@ -1026,6 +1273,25 @@ impl Live {
             }
         }
         Ok(live)
+    }
+
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+    pub(crate) fn configure_scoped_alerts(&mut self, settings: crate::alerts::Settings, ctx: &egui::Context) -> Result<(), String> {
+        if alerts_retiring() { return Err("The previous alert worker is still stopping.".into()); }
+        if settings.enabled() || self.alerts.is_none() { return self.configure_alerts(settings, ctx); }
+        let repaint = ctx.clone();
+        let mut inbox = self.inbox.lock().map_err(|_| "Telemetry state is unavailable")?;
+        let send = spawn_alert_retirement(&ALERTS_RETIRING, move || repaint.request_repaint())?;
+        let worker = self.alerts.take().expect("no other alert writer");
+        worker.request_stop();
+        // Capacity one, exactly one producer, and the reaper waits for this
+        // transfer before it can exit. Neither the send nor join blocks here.
+        send.send(worker).map_err(|_| "Cannot retire the previous alert worker.")?;
+        inbox.alerts.clear();
+        inbox.pending_alert_stops += 1;
+        drop(inbox);
+        ctx.request_repaint();
+        self.control('n')
     }
 
     pub fn configure_alerts(&mut self, settings: crate::alerts::Settings, ctx: &egui::Context) -> Result<(), String> {
@@ -1050,7 +1316,36 @@ impl Live {
         Ok(())
     }
 
+    #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+    pub(crate) fn arm_developer_after_adoption(&mut self) -> bool {
+        let Some(scope) = self.developer.as_ref() else { return true; };
+        let safe = unsafe { crate::control::pipe::ps_local_session() };
+        let sent = safe && scope.armed().is_some_and(|epoch| self.child.stdin.as_mut()
+            .is_some_and(|pipe| writeln!(pipe, "E {epoch}").is_ok()));
+        if !sent {
+            self.revoke_developer();
+        }
+        sent
+    }
+
+    #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+    pub(crate) fn revoke_developer(&mut self) {
+        if let Some(scope) = self.developer.take() { scope.revoke(); }
+        if let Some(stop) = self.developer_stop.take() { stop.set(); }
+    }
+
+    #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+    pub(crate) fn disable_developer_for_config_save(&mut self) {
+        self.revoke_developer();
+    }
+
     pub fn control(&mut self, command: char) -> Result<(), String> {
+        #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+        if matches!(command, 'P' | 'R' | 'C') { self.revoke_developer(); }
+        #[cfg(test)]
+        if self.reject_controls.contains(command) {
+            return Err(format!("Rejected {command}"));
+        }
         let pipe = self
             .child
             .stdin
@@ -1060,26 +1355,64 @@ impl Live {
     }
 
     pub fn view(&mut self, active: bool) -> Result<(), String> {
+        self.scoped_view(active, None)
+    }
+
+    pub fn scoped_view(&mut self, active: bool, focus_scope: Option<(u64, u64)>) -> Result<(), String> {
+        #[cfg(all(windows, debug_assertions))]
+        let start = Instant::now();
         let epoch = self
             .inbox
             .lock()
             .map_err(|_| "Telemetry state is unavailable")?
-            .set_view(active);
+            .set_scoped_view(active, focus_scope);
+        #[cfg(all(windows, debug_assertions))]
+        if epoch.is_some() {
+            super::app::resident::focus_probe("subscribe-inbox", start.elapsed().as_micros());
+        }
         if let Some(epoch) = epoch {
             let pipe = self
                 .child
                 .stdin
                 .as_mut()
                 .ok_or("Control pipe already closed")?;
+            #[cfg(all(windows, debug_assertions))]
+            let write_start = Instant::now();
             let sent = if epoch == 0 {
                 writeln!(pipe, "U")
             } else {
                 writeln!(pipe, "S {epoch}")
             };
+            #[cfg(all(windows, debug_assertions))]
+            super::app::resident::focus_probe("subscribe-stdin", write_start.elapsed().as_micros());
             sent.map_err(|error| error.to_string())?;
         }
         Ok(())
     }
+}
+
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+static ALERTS_RETIRING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+pub(crate) fn alerts_retiring() -> bool { ALERTS_RETIRING.load(Ordering::Acquire) }
+
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+fn spawn_alert_retirement<T: Send + 'static>(
+    fence: &'static AtomicBool, wake: impl FnOnce() + Send + 'static,
+) -> Result<std::sync::mpsc::SyncSender<T>, String> {
+    fence.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .map_err(|_| "The previous alert worker is still stopping.")?;
+    let (send, receive) = std::sync::mpsc::sync_channel::<T>(1);
+    if let Err(error) = thread::Builder::new().name("presence-alerts-retire".into()).spawn(move || {
+        if let Ok(worker) = receive.recv() { drop(worker); }
+        fence.store(false, Ordering::Release);
+        wake();
+    }) {
+        fence.store(false, Ordering::Release);
+        return Err(error.to_string());
+    }
+    Ok(send)
 }
 
 static RETIRING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1130,11 +1463,50 @@ pub fn finish_child(child: &mut Child) {
 
 impl Drop for Live {
     fn drop(&mut self) {
+        #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+        self.revoke_developer();
         drop(self.alerts.take());
         finish_child(&mut self.child);
     }
 }
 
+
+#[cfg(all(test, windows, any(debug_assertions, pressense_transient)))]
+#[test]
+fn alert_retirement_does_not_block_owner_and_fences_off_on_during_shutdown() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    static FENCE: AtomicBool = AtomicBool::new(false);
+    struct DelayedOutput {
+        entered: mpsc::SyncSender<()>,
+        finish: mpsc::Receiver<()>,
+    }
+    impl Drop for DelayedOutput {
+        fn drop(&mut self) {
+            let _ = self.entered.send(());
+            let _ = self.finish.recv_timeout(Duration::from_secs(3));
+        }
+    }
+
+    let (finished, retire_wake) = mpsc::sync_channel(1);
+    let (entered, in_destructor) = mpsc::sync_channel(1);
+    let (finish, gated) = mpsc::sync_channel(1);
+    let send = spawn_alert_retirement(&FENCE, move || { let _ = finished.send(()); }).unwrap();
+    assert!(send.send(DelayedOutput { entered, finish: gated }).is_ok());
+    in_destructor.recv_timeout(Duration::from_secs(2)).unwrap();
+    // This progress runs while the old delivery worker is still unwinding.
+    assert!(FENCE.load(Ordering::Acquire));
+    assert!(spawn_alert_retirement::<()>(&FENCE, || {}).is_err());
+    assert!(retire_wake.try_recv().is_err());
+    finish.send(()).unwrap();
+    retire_wake.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(!FENCE.load(Ordering::Acquire));
+    let (complete, completed) = mpsc::sync_channel(1);
+    let next = spawn_alert_retirement::<()>(&FENCE, move || { let _ = complete.send(()); }).unwrap();
+    next.send(()).unwrap();
+    completed.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(!FENCE.load(Ordering::Acquire));
+}
 
 #[test]
 fn process_exit_before_replace_keeps_original_profile() {
@@ -1174,8 +1546,12 @@ fn review_live_unsubscribe_without_monitor_restart() {
         .env(KEY, &log).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
     let pid = child.id();
     let mut live = Live {
-        alerts: None, child, inbox: Default::default(), finished: Default::default(),
+        reject_controls: "", alerts: None, child, inbox: Default::default(), finished: Default::default(),
         stale: Duration::from_secs(1), launch_route: Preferences::default(), display_policy: "",
+        #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+        developer: None,
+        #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+        developer_stop: None,
     };
     let ctx = egui::Context::default();
     let now = Instant::now();
@@ -1218,4 +1594,26 @@ fn control_sink() {
     let mut bytes = Vec::new();
     std::io::stdin().take(256).read_to_end(&mut bytes).unwrap();
     std::fs::write(path, bytes).unwrap();
+}
+
+#[cfg(all(test, windows, feature = "developer-webhooks-transport"))]
+#[test]
+fn developer_private_revoke_signal_is_independent_of_control_stdio() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::{OpenEventW, SetEvent, WaitForSingleObject},
+    };
+    let stop = DeveloperStop::new().unwrap();
+    let name: Vec<_> = format!("Local\\PresSense.Developer.Revoke.{}", stop.nonce)
+        .encode_utf16().chain(Some(0)).collect();
+    // Test only this randomly named event; no IO, helper, device or window.
+    const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
+    let reader = unsafe { OpenEventW(SYNCHRONIZE_ACCESS, 0, name.as_ptr()) };
+    assert!(!reader.is_null());
+    let reader = unsafe { OwnedHandle::from_raw_handle(reader) };
+    assert_eq!(unsafe { SetEvent(reader.as_raw_handle()) }, 0, "the receiver can only wait");
+    assert_eq!(unsafe { WaitForSingleObject(reader.as_raw_handle(), 0) }, WAIT_TIMEOUT);
+    stop.set();
+    assert_eq!(unsafe { WaitForSingleObject(reader.as_raw_handle(), 0) }, WAIT_OBJECT_0);
 }

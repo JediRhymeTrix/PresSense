@@ -1,6 +1,7 @@
 #pragma once
 
 #include "display_groups.hpp"
+#include "media_pause.hpp"
 
 #include <iosfwd>
 #include <memory>
@@ -33,11 +34,14 @@ public:
     bool notification_route(AwayAction, std::span<const std::string>) const override;
     bool supports_sleep(std::span<const std::string> selected) const override;
     bool sleep_displays() override;
+    void pause_current_media(bool toggle, MediaDeadline cutoff) noexcept override { media_pause_.request(toggle, cutoff); }
+    void cancel_media_pause() noexcept override { media_pause_.cancel(); }
     bool wake_displays() override;
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    MediaPauseWorker media_pause_;
 };
 
 } // namespace pressense

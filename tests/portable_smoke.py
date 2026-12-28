@@ -58,7 +58,32 @@ def smoke_holdout(folder):
     print("Synthetic QA only: packaged holdout scorer and native replay passed. Approval stayed false.")
 
 
-def smoke(folder):
+def smoke_linux_loader(folder, work):
+    # This test uses only the freshly built package after CI inventory checks.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("LD_")}
+    camera = folder / "camera"
+    executables = (folder / "pressense", folder / "pressensectl", folder / "pressense-desktop",
+                   camera / "pressense-camera", folder / "setup/uv")
+    libraries = (camera / "libonnxruntime.so", camera / "libonnxruntime_providers_shared.so")
+    for image in (*executables, *libraries):
+        with image.open("rb") as source:
+            elf = source.read(20)
+        assert elf[:6] == b"\x7fELF\x02\x01" and elf[18:20] == b"\x3e\x00", image
+        if image in executables:
+            assert os.access(image, os.X_OK), image
+
+    result = subprocess.run(["/usr/bin/ldd", camera / "pressense-camera"], cwd=work,
+                            env=env, capture_output=True, text=True, timeout=10, check=True)
+    assert "not found" not in result.stdout + result.stderr, result.stdout + result.stderr
+    # The camera worker loads its adjacent ONNX library by absolute path.
+    subprocess.run([sys.executable, "-I", "-B", "-c",
+                    "import ctypes, os, sys; "
+                    "assert ctypes.CDLL(sys.argv[1], mode=os.RTLD_NOW).OrtGetApiBase; "
+                    "ctypes.CDLL(sys.argv[2], mode=os.RTLD_NOW)", *libraries],
+                   cwd=work, env=env, timeout=10, check=True)
+
+
+def smoke(folder, *, verified_linux_release=False):
     agent, desktop = package_binaries(folder)
     count = 0
 
@@ -72,6 +97,8 @@ def smoke(folder):
         return result.stdout
 
     with tempfile.TemporaryDirectory(prefix="pressense smoke ") as work:
+        if verified_linux_release:
+            smoke_linux_loader(folder.resolve(), work)
         fast = fixtures / "fast.conf"
         room = fixtures / "room.replay"
         for binary in (agent, desktop):
@@ -124,11 +151,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--holdout-only", action="store_true")
+    parser.add_argument("--verified-linux-release", action="store_true",
+                        help="audit loader only for the exact Linux release package already verified by CI")
     arguments = parser.parse_args()
+    if arguments.verified_linux_release and (sys.platform != "linux" or arguments.holdout_only):
+        parser.error("--verified-linux-release requires Linux release smoke")
     folder = arguments.folder.resolve()
     if arguments.holdout_only:
         smoke_holdout(folder)
     else:
-        smoke(folder)
+        smoke(folder, verified_linux_release=arguments.verified_linux_release)
         if (folder / "internal" / "support").exists():
             smoke_holdout(folder)

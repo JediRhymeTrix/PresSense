@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 inventory = runpy.run_path(str(ROOT / ".github/scripts/inventory.py"))
@@ -33,6 +35,31 @@ class Delivery(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name)
+
+    def test_setup_rejects_verified_images_for_the_wrong_desktop_release(self):
+        stage = runpy.run_path(str(ROOT / ".github/scripts/stage-setup.py"))
+        stage_fn = stage["stage"]
+        manifest = stage_fn.__globals__["tomllib"].loads((ROOT / "desktop/Cargo.toml").read_text(encoding="utf-8"))
+        desktop_version = manifest["package"]["version"]
+        for wrong_target in stage["TARGETS"]:
+            with self.subTest(target=wrong_target):
+                inputs = self.path / ("input-" + wrong_target)
+                inputs.mkdir()
+                for target in stage["TARGETS"]:
+                    with ZipFile(inputs / f"PresSense-{target}-super-mini.zip", "w") as archive:
+                        for name in [*stage["FILES"].values(), "firmware.json"]:
+                            archive.writestr(name, b"fixture")
+                # Simulate the output of the existing real image/package checks.
+                # Version drift is rejected even after those checks succeed.
+                def verified_package(_path, target):
+                    return ("0.0.0-alpha.1" if target == wrong_target else desktop_version), {}
+                output = self.path / ("setup-" + wrong_target)
+                globals_ = stage_fn.__globals__
+                with patch.dict(globals_, {"read_package": verified_package,
+                                            "download": lambda *_: self.fail("Network attempted after release drift")}):
+                    with self.assertRaisesRegex(ValueError, rf"{wrong_target} firmware .* does not match desktop release"):
+                        stage_fn(inputs, output)
+                self.assertFalse((output / "files.json").exists())
 
     def test_readme_navigation(self):
         text = (ROOT / "README.md").read_text(encoding="utf8")

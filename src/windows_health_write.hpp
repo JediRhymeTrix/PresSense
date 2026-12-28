@@ -30,13 +30,15 @@ class WindowsHealthWrite {
             actual.WriteTotalTimeoutConstant == expected.WriteTotalTimeoutConstant;
     }
 
-    bool arm_com_timeout() noexcept {
+    using Gate = bool (*)(const void*) noexcept;
+    bool arm_com_timeout(Gate admit, const void* scope) noexcept {
         COMMTIMEOUTS saved{};
         if (!GetCommTimeouts(port_, &saved)) return false;
         // Serial owns this handle exclusively and initializes both to zero.
         if (saved.WriteTotalTimeoutMultiplier || saved.WriteTotalTimeoutConstant) return false;
         auto requested = saved;
         requested.WriteTotalTimeoutConstant = write_ms;
+        if (admit && !admit(scope)) return false;
         if (SetCommTimeouts(port_, &requested) && matches(port_, requested)) return true;
 
         // A failed set may also have changed the policy. Do not allow further
@@ -64,7 +66,11 @@ class WindowsHealthWrite {
         }
     };
 
+    using Drain = void (*)(HANDLE, OVERLAPPED&) noexcept;
+    using Terminal = bool (*)(const OVERLAPPED&, DWORD) noexcept;
     HANDLE port_;
+    Drain confirmed_drain_ = nullptr;
+    Terminal terminal_ = nullptr;
     std::unique_ptr<Operation> pending_;
     std::uint64_t started_ = 0;
     bool trusted_ = true;
@@ -73,6 +79,11 @@ class WindowsHealthWrite {
 
     void cancel() noexcept {
         if (!pending_) return;
+        if (confirmed_drain_) {
+            confirmed_drain_(port_, pending_->io);
+            pending_.reset();
+            return;
+        }
         // CancelIoEx is a request, not completion (even ERROR_NOT_FOUND can race).
         // Keep the event, OVERLAPPED and bytes alive until the kernel signals.
         auto* op = pending_.release();
@@ -83,12 +94,17 @@ class WindowsHealthWrite {
     bool complete() noexcept {
         DWORD used = 0;
         const bool ok = GetOverlappedResult(port_, &pending_->io, &used, FALSE) != FALSE;
+        if (!ok && confirmed_drain_ && (!terminal_ || !terminal_(pending_->io, GetLastError()))) {
+            cancel(); // Uncertain completion retains the exact lease and buffers.
+            return false;
+        }
         pending_.reset(); // Only called after synchronous success or a signaled event.
         return ok && used == 14 && GetTickCount64() - started_ < budget_ms;
     }
 
 public:
-    explicit WindowsHealthWrite(HANDLE port) noexcept : port_(port) {}
+    explicit WindowsHealthWrite(HANDLE handle, Drain drain = nullptr, Terminal terminal = nullptr) noexcept
+        : port_(handle), confirmed_drain_(drain), terminal_(terminal) {}
     ~WindowsHealthWrite() { cancel(); }
     WindowsHealthWrite(const WindowsHealthWrite&) = delete;
     WindowsHealthWrite& operator=(const WindowsHealthWrite&) = delete;
@@ -97,7 +113,8 @@ public:
 
     // The standalone SDK scratch-file smoke supplies a non-COM preparation.
     bool begin(std::span<const char, 14> packet, std::uint64_t now,
-               bool (*prepare)(HANDLE) noexcept = nullptr) noexcept {
+               bool (*prepare)(HANDLE) noexcept = nullptr,
+               Gate admit = nullptr, const void* scope = nullptr) noexcept {
         if (attempted_) return false;
         attempted_ = true;
         constexpr std::string_view prefix = "PSH? ";
@@ -116,9 +133,10 @@ public:
         started_ = now;
         // No timeout changes on legacy/recording handles. Leave the verified
         // write-only limit on this single-writer handle until Serial closes.
-        if (!(prepare ? prepare(port_) : arm_com_timeout())) return false;
+        if (!(prepare ? prepare(port_) : arm_com_timeout(admit, scope))) return false;
         if (GetTickCount64() - started_ > budget_ms - write_ms) return false;
         pending_ = std::move(op);
+        if (admit && !admit(scope)) { pending_.reset(); return false; }
         if (WriteFile(port_, pending_->bytes.data(), 14, nullptr, &pending_->io)) return complete();
         if (GetLastError() == ERROR_IO_PENDING) {
             if (GetTickCount64() - started_ < budget_ms) return true;

@@ -42,6 +42,11 @@ pressense display-plan presence.conf displays.groups
 pressense live /dev/cu.usbmodem101 presence.conf --display-groups displays.groups
 ```
 
+Append `--global-only` to check that every display uses the global profile.
+That mode rejects group and per-display profile overrides before opening the
+referenced profiles. It does not query or change displays.
+
+
 Use the exact port from your host. Automatic macOS sensor selection is available with OS idle fallback. On Windows supply the selected `COMn` data port. The older `--overlay` flag remains an alias for `--display`. Restart the standalone agent after changing group assignments.
 
 The agent matches live outputs by Windows display target path or macOS display UUID. A missing, cloned, mirrored or ambiguously identified monitor is skipped. PresSense never substitutes a display index or name. A monitor with incomplete EDID can participate only if the OS still exposes a unique persistent target. Recheck IDs when changing a cable, dock or KVM. Treat an unstable identity as unavailable.

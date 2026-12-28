@@ -99,15 +99,35 @@ jobs:
             "PRESSENSE_TEST_AGENT=$((Resolve-Path 'build/Release/pressense.exe').Path)" >> $env:GITHUB_ENV
           }
       - name: Test Rust desktop
+        shell: pwsh
         env:
           PRESSENSE_BUILD_ID: ${{ github.sha }}
         working-directory: desktop
-        run: cargo test --locked
+        run: |
+          if ($IsLinux) {
+            cargo test --locked --features manual-app-download
+          } elseif ($IsWindows) {
+            cargo test --locked --features developer-webhooks-transport
+          } else {
+            cargo test --locked
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build Rust desktop
-        working-directory: desktop
+        shell: pwsh
         env:
           PRESSENSE_BUILD_ID: ${{ github.sha }}
-        run: cargo build --locked --release
+        run: |
+          if ($IsLinux -or $IsWindows) {
+            ./.github/scripts/build-desktop.ps1
+          } else {
+            Push-Location desktop
+            try {
+              cargo build --locked --release
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally {
+              Pop-Location
+            }
+          }
       - name: Test the Windows bench harness offline
         if: runner.os == 'Windows'
         shell: pwsh
@@ -164,17 +184,67 @@ jobs:
           } else {
             $platform = if ($IsMacOS) { "macos-arm64" } else { "linux-x64" }
             $archive = "PresSense-$platform.tar.gz"
-            tar -czf $archive PresSense-portable
+            if ($IsMacOS) {
+              $env:COPYFILE_DISABLE = '1'
+              /usr/bin/tar --format ustar -czf $archive PresSense-portable
+            } else {
+              tar --format=ustar -czf $archive PresSense-portable
+            }
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             tar -xzf $archive -C $extracted
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($IsMacOS) {
+              $bundle = Join-Path $extracted "PresSense-portable/PresSense.app"
+              & $python .github/scripts/macos-bundle-identity.py verify (Join-Path $bundle "Contents/Info.plist")
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              /usr/bin/codesign --verify --deep --strict "$bundle"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              foreach ($leaf in @("pressense-desktop","pressense","pressensectl")) {
+                $image = Join-Path $bundle "Contents/MacOS/$leaf"
+                $arch = & /usr/bin/xcrun lipo -archs $image
+                if ($LASTEXITCODE -ne 0 -or $arch -cne "arm64") { throw "Non-ARM64 macOS package image" }
+              }
+              if ($env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw "Invalid expected macOS build ID" }
+              $image = Join-Path $bundle "Contents/MacOS/pressense-desktop"
+              /usr/bin/grep -aFq -- $env:GITHUB_SHA $image
+              if ($LASTEXITCODE -ne 0) { throw "macOS package lacks the exact embedded build ID" }
+              $links = & /usr/bin/xcrun otool -L $image
+              if ($LASTEXITCODE -ne 0 -or ($links -match 'Sparkle.framework')) { throw "Unexpected macOS updater link" }
+              $symbols = & /usr/bin/xcrun nm -gU $image
+              if ($LASTEXITCODE -ne 0 -or ($symbols -match '_ps_fallback_mac_quarantine')) { throw "Unexpected native in-app Mac staging bridge" }
+            }
+            if ($env:UI_PREVIEW -eq 'true') {
+              # Preview-only evidence is checked below and is not a release archive.
+              Write-Output "Private UI preview: production release parser is not applicable."
+            } else {
+              # Validate the actual archive without installing or changing the
+              # ordinary single-file hosted artifact inventory.
+              $digest = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+              $env:PRESSENSE_QA_ARCHIVE = (Resolve-Path -LiteralPath $archive).Path
+              $env:PRESSENSE_QA_ARCHIVE_SHA256 = $digest
+              Push-Location desktop
+              try {
+                $parser = @(cargo test --locked --features manual-app-download --bin pressense-desktop -- --ignored --exact app_update_fallback_archive::tests::packaged_archive_matches_production_parser)
+                $status = $LASTEXITCODE
+              } finally {
+                Pop-Location
+              }
+              $parser | Write-Output
+              if ($status -ne 0 -or -not ($parser -match '^test app_update_fallback_archive::tests::packaged_archive_matches_production_parser \.\.\. ok$')) {
+                throw "The exact archive did not pass qualification"
+              }
+            }
           }
           & $python tools/guides.py verify (Join-Path $extracted "PresSense-portable")
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $relativeAgent = if ($IsMacOS) { "PresSense-portable/PresSense.app/Contents/MacOS/pressense" } else { "PresSense-portable/pressense$ext" }
           & $python -B tests/radar_continuity.py (Join-Path $extracted $relativeAgent)
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $python -B tests/portable_smoke.py (Join-Path $extracted "PresSense-portable")
+          $portableSmokeArgs = @()
+          if ($IsLinux -and $env:UI_PREVIEW -ne 'true') {
+            $portableSmokeArgs += '--verified-linux-release'
+          }
+          & $python -B tests/portable_smoke.py (Join-Path $extracted "PresSense-portable") @portableSmokeArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $relativeApp = if ($IsMacOS) { "PresSense-portable/PresSense.app/Contents/MacOS/pressense-desktop" } else { "PresSense-portable/pressense-desktop$ext" }
           $application = Join-Path $extracted $relativeApp
@@ -185,7 +255,7 @@ jobs:
             if ($testOwner.Count -ne 1) { throw "Expected one Rust test owner" }
             $fixtureArgs = @($testOwner[0].FullName, "build/Release/pressense_control_identity_tests.exe")
           }
-          & $python -B tests/control_smoke.py $console @fixtureArgs
+          & $python -B tests/control_smoke.py $console @fixtureArgs --release-developer-contract
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $arguments = "--portable `"$scratchProfile`" --self-test --pipe-fixture `"$fixture`""
           if ($IsWindows) {

@@ -2,6 +2,10 @@
 
 #[allow(dead_code)]
 mod control;
+#[cfg(all(target_os = "macos", feature = "macos-sparkle-qualification"))]
+mod app_update_sparkle_macos;
+
+
 mod profile_fields;
 #[cfg(windows)]
 mod owner;
@@ -10,16 +14,76 @@ mod app;
 mod alerts;
 #[cfg(any(windows,test))]
 mod oled;
+#[cfg(windows)]
+mod oled_playback_service;
+#[cfg(windows)]
+mod oled_playback_gate;
+#[cfg(test)]
+mod view_session;
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+mod view_process;
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+mod view_peer;
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+mod view_topology;
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+mod view_wake_route;
+#[cfg(windows)]
+mod pinned_settings_file;
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+mod view_group_manifest;
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+mod view_oled_rules;
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+mod view_input;
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+mod effect_preview;
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+mod view_camera;
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+mod view_tune_connection;
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+mod view_remove_model;
+#[cfg(any(test, all(windows, any(debug_assertions, pressense_transient))))]
+mod view_theme;
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+mod view_settings;
 mod brand;
 mod diagnostics;
 mod inputs;
 mod native;
 mod platform;
+#[cfg(any(windows, test))]
+mod login_owner;
+#[cfg(any(test, all(windows, any(debug_assertions, pressense_transient))))]
+mod display_group_owner;
 mod shortcuts;
 mod bundle;
 mod setup_runtime;
 mod wizard;
 mod telemetry;
+#[cfg(any(test, feature = "developer-webhooks-transport"))]
+mod developer_event_wire;
+#[cfg(any(test, feature = "developer-webhooks-transport"))]
+mod developer_endpoint;
+#[cfg(any(test, feature = "developer-webhooks-transport"))]
+mod developer_event_store;
+#[cfg(any(test, feature = "developer-webhooks-transport"))]
+mod developer_webhooks;
+#[cfg(feature = "developer-webhooks-transport")]
+mod developer_transport;
+#[cfg(any(test, feature = "developer-webhooks-transport"))]
+mod developer_settings;
+#[cfg(any(test, all(windows, feature = "developer-webhooks-transport")))]
+mod developer_settings_view;
+#[cfg(all(windows, feature = "developer-webhooks-transport", any(debug_assertions, pressense_transient)))]
+mod developer_view_wire;
+#[cfg(any(test, feature = "developer-webhooks-transport"))]
+mod developer_owner;
+#[cfg(any(test, all(windows, feature = "developer-webhooks-transport")))]
+mod developer_live;
+#[cfg(all(windows, feature = "developer-webhooks-transport"))]
+mod developer_config;
 mod comparison;
 mod tuning;
 mod practice;
@@ -31,6 +95,24 @@ mod posture_holdout;
 mod saved_posture_preview;
 #[path = "../tuning/src/model.rs"]
 mod tuning_model;
+mod app_update_policy;
+mod app_update_view;
+#[cfg(all(feature="manual-app-download",any(test,any(target_os="linux",all(target_os="macos",target_arch="aarch64")))))]
+mod app_update_fallback_archive;
+mod update_discovery;
+mod update_information;
+mod update_information_prefs;
+mod contributors;
+#[cfg(all(windows, any(all(test, any(debug_assertions, pressense_transient)), feature = "verified-app-updates")))]
+mod app_update_image;
+#[cfg(all(windows, any(all(test, pressense_transient), feature = "verified-app-updates")))]
+mod app_update_supervisor;
+#[cfg(all(windows, feature = "verified-app-updates"))]
+mod app_update_artifact_stage;
+#[cfg(all(windows, feature = "verified-app-updates"))]
+mod app_update_launcher_adapter;
+#[cfg(all(windows, feature = "verified-app-updates"))]
+mod app_update_distribution_ledger;
 mod updates;
 mod firmware;
 
@@ -362,8 +444,102 @@ fn pipe_test(path: &Path) -> Result<(), String> {
     result
 }
 
-fn run(args: Args) -> Result<(), String> {
+#[cfg(all(windows, debug_assertions))]
+fn stopped_view_mode(value: Option<&std::ffi::OsStr>) -> Result<bool, String> {
+    match value {
+        None => Ok(false),
+        Some(value) if value == std::ffi::OsStr::new("1") => Ok(true),
+        Some(_) => Err("Invalid stopped-view fixture mode; normal startup was refused.".into()),
+    }
+}
+
+#[cfg(all(windows, debug_assertions))]
+fn safe_fixture_path(path: &std::path::Path) -> Result<PathBuf, String> {
+    use std::os::windows::fs::MetadataExt;
+    use std::path::Component;
+    const REPARSE: u32 = 0x400;
+    if !path.is_absolute() || path.components().any(|part| matches!(part, Component::ParentDir)) {
+        return Err("The stopped-view fixture requires absolute paths without aliases.".into());
+    }
+    for segment in path.ancestors().filter(|segment| !segment.as_os_str().is_empty()) {
+        let info = std::fs::symlink_metadata(segment).map_err(|_| "Cannot verify the stopped-view fixture path.")?;
+        if info.file_attributes() & REPARSE != 0 {
+            return Err("The stopped-view fixture refuses junctions and reparse points.".into());
+        }
+    }
+    std::fs::canonicalize(path).map_err(|_| "Cannot canonicalize the stopped-view fixture path.".into())
+}
+
+#[cfg(all(windows, debug_assertions))]
+fn verify_stopped_view_fixture(exe: &std::path::Path, root: &std::path::Path, helper: &std::path::Path)
+    -> Result<(), String>
+{
+    let exe = safe_fixture_path(exe)?;
+    let bundle = exe.parent().filter(|p| p.file_name().is_some_and(|name| name == "bundle"))
+        .ok_or("Expected the designated stopped-view fixture bundle.")?;
+    let envelope = bundle.parent().ok_or("Missing stopped-view fixture envelope.")?;
+    let profile = safe_fixture_path(root)?;
+    if profile != safe_fixture_path(&envelope.join("stopped-profile"))?
+        || safe_fixture_path(helper)? != safe_fixture_path(&bundle.join("pressense.exe"))?
+    {
+        return Err("The fixture profile and helper must be in the same isolated envelope.".into());
+    }
+    let expected = [".split-window-fixture", "desktop.json", "presence.conf"];
+    let entries = std::fs::read_dir(&profile).map_err(|_| "Cannot read the stopped-view fixture profile.")?;
+    let mut seen = 0;
+    for entry in entries {
+        let entry = entry.map_err(|_| "Cannot read the stopped-view fixture profile.")?;
+        if !expected.iter().any(|name| entry.file_name() == std::ffi::OsStr::new(name))
+            || !entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            return Err("The stopped-view test needs a fresh profile with only the three seed files.".into());
+        }
+        safe_fixture_path(&entry.path())?;
+        seen += 1;
+    }
+    if seen != expected.len() || native::read(&profile.join(".split-window-fixture"), 32)?.as_deref() != Some(b"stopped-view-v1\n") {
+        return Err("The stopped-view fixture marker is missing or invalid.".into());
+    }
+    app::verify_stopped_fixture_helper(helper)
+}
+
+#[cfg(all(test, windows, debug_assertions))]
+#[test]
+fn stopped_view_mode_rejects_malformed_and_relative_paths_before_startup() {
+    use std::ffi::OsStr;
+    assert!(!stopped_view_mode(None).unwrap());
+    assert!(stopped_view_mode(Some(OsStr::new("1"))).unwrap());
+    assert!(stopped_view_mode(Some(OsStr::new("01"))).is_err());
+    assert!(stopped_view_mode(Some(OsStr::new(""))).is_err());
+    assert!(safe_fixture_path(std::path::Path::new("relative-path")).is_err());
+    let root = tempfile::tempdir().unwrap();
+    assert!(safe_fixture_path(&root.path().join("..")).is_err());
+    assert!(safe_fixture_path(root.path()).is_ok());
+}
+
+fn run(args: Args,
+    #[cfg(all(windows, feature = "verified-app-updates"))]
+    managed: Option<app_update_launcher_adapter::ManagedOwnerStartup>,
+) -> Result<(), String> {
+    #[cfg(all(windows, feature = "verified-app-updates"))]
+    if managed.as_ref().is_some_and(|startup| !startup.current()) {
+        return Err("Managed Desktop startup not authorized.".into());
+    }
+    #[cfg(all(windows, debug_assertions))]
+    let stopped_view_fixture = stopped_view_mode(std::env::var_os("PRESSENSE_STOPPED_VIEW_FIXTURE").as_deref())?;
+    #[cfg(not(all(windows, debug_assertions)))]
+    let stopped_view_fixture = false;
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    #[cfg(all(windows, not(debug_assertions)))]
+    if std::env::var_os("PRESSENSE_STOPPED_VIEW_FIXTURE").is_some()
+        || executable.with_file_name(".stopped-developer-only").exists()
+    {
+        return Err("Stopped developer fixture artifacts cannot run this Release launcher.".into());
+    }
+    #[cfg(all(windows, debug_assertions))]
+    if !stopped_view_fixture && executable.with_file_name(".stopped-developer-only").exists() {
+        return Err("This developer bundle can only run in the stopped-view fixture mode.".into());
+    }
     #[cfg(windows)]
     let paired = !args.demo && args.agent.is_none() && args.recording.is_none() && args.tuning_fixture.is_none();
     let agent = args.agent.unwrap_or_else(|| {
@@ -380,6 +556,18 @@ fn run(args: Args) -> Result<(), String> {
             .config_dir()
             .to_path_buf(),
     };
+    #[cfg(all(windows, feature = "verified-app-updates"))]
+    let root = managed.as_ref().map(|startup| startup.profile().to_path_buf()).unwrap_or(root);
+    #[cfg(all(windows, debug_assertions))]
+    if stopped_view_fixture {
+        if paired || args.demo || args.test || args.setup_test || args.background || args.tune
+            || args.recording.is_some() || args.tuning_fixture.is_some() || !portable
+            || std::env::var_os("PRESSENSE_EXPERIMENT_READONLY_VIEW").as_deref() != Some(std::ffi::OsStr::new("1"))
+        {
+            return Err("The stopped-view fixture requires the isolated portable root, explicit helper, and transient mode.".into());
+        }
+        verify_stopped_view_fixture(&executable, &root, &agent)?;
+    }
     let paths = native::Paths::new(agent, root, portable);
     if args.test {
         return smoke(&paths, args.fixture.as_deref());
@@ -394,7 +582,7 @@ fn run(args: Args) -> Result<(), String> {
         let bytes = native::read_recording(file)?;
         native::recorded_replay(&paths.agent, &bytes, native::DEFAULT_PROFILE)
     }).transpose()?;
-    let title = format!("PresSense · {}", app::build_label());
+    let title = native_window_title(&app::build_label());
     let icon = egui::IconData { rgba: brand::render(32, [151, 239, 193], false, true), width: 32, height: 32 };
     let window = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -405,31 +593,48 @@ fn run(args: Args) -> Result<(), String> {
         centered: true,
         ..Default::default()
     };
-    app::run_window(
-        &title,
-        window,
-        move |cc| {
-            let mut app = app::Desktop::new_inner(
-                &cc.egui_ctx,
-                paths,
-                executable,
-                args.demo,
-                args.background,
-                args.tuning_fixture.is_some(),
-            );
-            if let Some(events) = recording { app.use_recording(events); }
-            app.bind_root(cc);
-            #[cfg(windows)]
-            if paired { app.start_control(&cc.egui_ctx); }
-            if args.tune { app.open_tuning(); }
-            #[cfg(debug_assertions)]
-            if let Some(frames) = tuning_fixture {
-                app.load_tuning_fixture(&frames);
+    #[cfg(all(windows, feature = "verified-app-updates"))]
+    let regular_only = managed.is_some();
+    #[cfg(all(windows, not(feature = "verified-app-updates")))]
+    let regular_only = false;
+    let initialize = move |ctx: &egui::Context| {
+        #[cfg(all(windows, feature = "verified-app-updates"))]
+        if managed.as_ref().is_some_and(|startup| !startup.current()) {
+            return Err("Managed Desktop startup not authorized.".into());
+        }
+        let mut desktop = app::Desktop::new_with_update_policy(
+            ctx,
+            paths,
+            executable,
+            args.demo,
+            args.background,
+            args.tuning_fixture.is_some() || stopped_view_fixture,
+            recording.is_none(),
+        );
+        #[cfg(all(windows, feature = "verified-app-updates"))]
+        if let Some(startup) = managed {
+            if !desktop.attach_managed_launcher(startup) {
+                return Err("Managed Desktop owner admission was revoked.".into());
             }
-            Ok(app)
-        },
-    )
-    .map_err(|error| error.to_string())
+        }
+        if let Some(events) = recording { desktop.use_recording(events); }
+        #[cfg(windows)]
+        if paired { desktop.start_control(ctx); }
+        #[cfg(all(windows, debug_assertions))]
+        if stopped_view_fixture { desktop.bind_stopped_view_fixture()?; }
+        if args.tune { desktop.open_tuning(); }
+        #[cfg(debug_assertions)]
+        if let Some(frames) = tuning_fixture { desktop.load_tuning_fixture(&frames); }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(desktop)
+    };
+    #[cfg(windows)]
+    return app::resident::run_with_mode(&title, window, initialize, regular_only);
+    #[cfg(not(windows))]
+    app::run_window(&title, window, move |cc| {
+        let app = initialize(&cc.egui_ctx)?;
+        app.bind_root(cc);
+        Ok(app)
+    }).map_err(|error| error.to_string())
 }
 
 #[cfg(debug_assertions)]
@@ -452,8 +657,114 @@ fn inspect_replay() -> Result<String, ()> {
     Ok(inbox.report(link, true))
 }
 
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+mod setup_health_peer;
+
+#[cfg(all(
+    pressense_protected_predecessor_birth,
+    not(all(windows, target_arch = "x86_64"))
+))]
+compile_error!("protected predecessor birth requires a protected Windows x64 Desktop link");
+
+#[cfg(any(test, all(windows, pressense_protected_predecessor_birth)))]
+mod predecessor_bootstrap;
+
+#[cfg(all(windows, feature = "verified-app-updates"))]
+unsafe extern "C" {
+    fn ps_update_disposable_desktop_lifecycle() -> u32;
+}
+
 fn main() {
+    // A protected predecessor must retire before the disposable-owner
+    // path, argv routing, runtime threads, or any profile/UI initialization.
+    #[cfg(all(windows, pressense_protected_predecessor_birth))]
+    predecessor_bootstrap::enter_or_exit();
+
+    #[cfg(all(windows, feature = "verified-app-updates"))]
+    match unsafe { ps_update_disposable_desktop_lifecycle() } {
+        0 => {}
+        1 => std::process::exit(0),
+        _ => std::process::exit(41),
+    }
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    if arguments.iter().any(|arg| arg == "--managed-owner") {
+        // A marker requests the managed-only route but is not authority.
+        // Malformed or unprovisioned attempts must not fall back to an
+        // ordinary interactive owner, helper, settings load, or alternate UI.
+        #[cfg(feature = "verified-app-updates")]
+        if arguments.len() == 1 {
+            if let Some(startup) = app_update_launcher_adapter::ManagedOwnerStartup::enter_protected() {
+                let result = std::thread::Builder::new().name("pressense-managed-desktop".into())
+                    .spawn(move || run(Args::default(), Some(startup)))
+                    .ok().and_then(|thread| thread.join().ok());
+                std::process::exit(if matches!(result, Some(Ok(()))) { 0 } else { 41 });
+            }
+        }
+        std::process::exit(41);
+    }
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+    if arguments.first().is_some_and(|arg| arg == view_peer::HOLDOUT_CHILD || (cfg!(debug_assertions) && arg == view_peer::HOLDOUT_FIXTURE)) {
+        std::process::exit(if tuning::view_tune_holdout::paired::child(&arguments).is_ok() { 0 } else { 9 });
+    }
+    #[cfg(all(windows, debug_assertions))]
+    if let [mode] = arguments.as_slice() {
+        if mode == "--internal-exact-holdout-peer-test" {
+            std::process::exit(if tuning::view_tune_holdout::paired::fixture().is_ok() { 0 } else { 10 });
+        }
+    }
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+    if arguments.first().is_some_and(|arg| arg == view_peer::TUNE_CHILD || (cfg!(debug_assertions) && arg == view_peer::TUNE_FIXTURE)) {
+        std::process::exit(if tuning::view_tune_pipe::paired::child(&arguments).is_ok() { 0 } else { 7 });
+    }
+    #[cfg(all(windows, debug_assertions))]
+    if let [mode] = arguments.as_slice() {
+        if mode == "--internal-exact-tune-peer-test" {
+            std::process::exit(if tuning::view_tune_pipe::paired::fixture().is_ok() { 0 } else { 8 });
+        }
+    }
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+    if arguments.first().is_some_and(|arg| arg == view_peer::HEALTH_CHILD || (cfg!(debug_assertions) && arg == view_peer::HEALTH_FIXTURE)) {
+        std::process::exit(if setup_health_peer::child(&arguments).is_ok() { 0 } else { 5 });
+    }
+    #[cfg(all(windows, debug_assertions))]
+    if let [mode] = arguments.as_slice() {
+        if mode == "--internal-setup-health-peer-test" {
+            std::process::exit(if setup_health_peer::fixture().is_ok() { 0 } else { 6 });
+        }
+    }
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+    if arguments.first().is_some_and(|arg| arg == view_peer::CHILD) {
+        if view_process::child_main(&arguments).is_err() {
+            std::process::exit(2);
+        }
+        return;
+    }
+    #[cfg(all(windows, debug_assertions))]
+    if let [mode] = arguments.as_slice() {
+        if mode == "--internal-readonly-view-headless" {
+            if view_process::headless_child().is_err() { std::process::exit(2); }
+            return;
+        }
+        if mode == "--internal-readonly-view-self-test" {
+            if view_process::headless_test().is_err() { std::process::exit(2); }
+            return;
+        }
+    }
+    #[cfg(all(windows, debug_assertions))]
+    if let Some(status) = view_process::peer_fixture_args(&arguments) {
+        std::process::exit(status as i32);
+    }
+    #[cfg(all(windows, debug_assertions))]
+    if arguments.first().is_some_and(|arg| arg == view_peer::HEADLESS_CHILD) {
+        std::process::exit(if view_process::headless_named_child(&arguments).is_ok() { 0 } else { 3 });
+    }
+    #[cfg(all(windows, debug_assertions))]
+    if let [mode] = arguments.as_slice() {
+        if mode == "--internal-named-stream-test" {
+            std::process::exit(if view_process::headless_named_test().is_ok() { 0 } else { 4 });
+        }
+    }
     if arguments.first().is_some_and(|arg| arg == "--calibration-check") {
         if arguments.len() != 3 {
             eprintln!("Usage: pressense-desktop --calibration-check FIT.gates HOLDOUT.gates");
@@ -479,14 +790,21 @@ fn main() {
 
 fn desktop_main() {
     #[cfg(all(windows, debug_assertions))]
-    if std::env::args_os().skip(1).eq([std::ffi::OsString::from("--tray-event-loop-self-test")])
-        || std::env::args_os().skip(1).eq([std::ffi::OsString::from("--tray-visible-quit-self-test")]) {
-        let visible = std::env::args_os().nth(1).is_some_and(|arg| arg == "--tray-visible-quit-self-test");
-        if let Err(error) = app::Desktop::tray_probe(visible) {
-            eprintln!("{error}");
-            std::process::exit(1);
+    {
+        let mut args = std::env::args_os().skip(1);
+        if let Some(mode) = args.next().filter(|_| args.next().is_none()) {
+            let mode = mode.to_str().unwrap_or_default();
+            if matches!(mode, "--tray-event-loop-self-test" | "--tray-visible-quit-self-test" |
+                "--resident-lifecycle-self-test" | "--resident-visible-quit-self-test") {
+                let visible = mode.contains("visible-quit");
+                let resident = mode.starts_with("--resident-");
+                if let Err(error) = app::Desktop::tray_probe(visible, resident) {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+                return;
+            }
         }
-        return;
     }
     #[cfg(debug_assertions)]
     if std::env::args_os().skip(1).eq([std::ffi::OsString::from("--inspect-replay")]) {
@@ -507,8 +825,23 @@ fn desktop_main() {
             std::process::exit(2);
         }
     };
-    if let Err(error) = run(args) {
+    if let Err(error) = run(args,
+        #[cfg(all(windows, feature = "verified-app-updates"))]
+        None,
+    ) {
         eprintln!("PresSense desktop. {error}");
         std::process::exit(1);
     }
+}
+
+fn native_window_title(build: &str) -> String {
+    format!("PresSense - {build}")
+}
+
+#[test]
+fn native_window_title_uses_an_ascii_prefix_without_recoding_the_build_label() {
+    let build = "0.2.0-alpha.18 · Workspace abc";
+    let title = native_window_title(build);
+    assert_eq!(title.strip_prefix("PresSense - "), Some(build));
+    assert!(!title.contains('Â'));
 }

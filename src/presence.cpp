@@ -112,6 +112,12 @@ void setting(Config& config, std::string_view key, std::string_view value) {
         else if (value == "software_shade") config.away_action = AwayAction::software_shade;
         else if (value == "system_screensaver") config.away_action = AwayAction::system_screensaver;
         else throw std::runtime_error("unknown away_action");
+    } else if (key == "pause_media_on_idle" || key == "media_pause_toggle" || key == "media_resume_on_return") {
+        value = trim(value);
+        if (value != "true" && value != "false") throw std::runtime_error("media pause settings must be true or false");
+        if (key == "pause_media_on_idle") config.pause_media_on_idle = value == "true";
+        else if (key == "media_pause_toggle") config.media_pause_toggle = value == "true";
+        else config.media_resume_on_return = value == "true";
     } else if (key == "shade_dismiss_input" || key == "shade_blank") {
         value = trim(value);
         if (value != "true" && value != "false") throw std::runtime_error("shade setting must be true or false");

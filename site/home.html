@@ -1,22 +1,24 @@
 <section class="hero">
-<p class="kicker">Local radar presence</p>
-<h1>Step away.<br>Come back to light.</h1>
-<p>PresSense can let your displays sleep when you leave and wake them when you return. A USB radar senses presence at your desk. Your computer makes the decision locally.</p>
-<p>Built in Rust to stay lightweight and out of the way. Enable close to tray to keep monitoring while you work.</p>
-<p><a class="cta" href="START-HERE.html">Try the demo</a> <a href="https://github.com/JediRhymeTrix/PresSense/releases">View releases</a></p>
-<figure><img src="presence-loop.svg" alt="Display awake during presence, asleep after confirmed absence and awake on return"><figcaption>Illustration of sleep and wake with a verified USB route. Try the replay without a sensor.</figcaption></figure>
+<p class="kicker">OLED protection and local presence</p>
+<h1>Protect your OLED.<br>Put idle screens to rest.</h1>
+<p>Darken idle screens on Windows with rules for each display and app. Add a USB radar to let your displays sleep when you leave and wake when you return, on supported setups.</p>
+<p>Built in Rust to stay lightweight and out of the way.</p>
+<p><a class="cta" href="https://github.com/JediRhymeTrix/PresSense/releases">Download PresSense</a> <a href="START-HERE.html#try-the-presence-demo">Try the presence demo</a></p>
 </section>
-<h2>Set up your desk</h2>
-<div class="grid">
-<a href="FIRMWARE-START-HERE.html"><b>01 · Connect a bridge</b>Check a working sensor or prepare a new board.</a>
-<a href="desktop-tuning.html"><b>02 · Find your range</b>Capture four postures and verify them with fresh reports.</a>
-<a href="display-controls.html"><b>03 · Choose a response</b>Check display coverage and the USB wake route.</a>
+<h2>Choose where to start</h2>
+<div class="grid features">
+<a href="START-HERE.html#protect-displays-without-a-sensor"><b>Protect displays without a sensor</b>On Windows, keep an idle screen dark while you work or play on another.</a>
+<a href="START-HERE.html#add-presence-detection"><b>Add presence detection</b>Tune a USB radar for your desk and choose what happens when you leave and return.</a>
 </div>
+<p><a href="FIRMWARE-START-HERE.html">Set up a radar bridge</a> · <a href="desktop-tuning.html">Tune presence detection</a> · <a href="display-controls.html">Choose display actions</a></p>
+<figure><img src="presence-loop.svg" alt="Display awake during presence, asleep after confirmed absence and awake on return"><figcaption>Illustration of sleep and wake with a verified USB route. Try the replay without a sensor.</figcaption></figure>
 <h2>More ways to use PresSense</h2>
 <div class="grid features">
-<a href="oled.html"><b>OLED protection</b>Darken idle Windows screens on separate timers, even without radar.</a>
+<a href="oled.html"><b>OLED protection</b>Set a different timer or activity rule for each Windows screen, and customize those settings for individual apps.</a>
 <a href="monitor-inputs.html"><b>Monitor input switching</b>Switch between computers with DDC/CI on Windows or BetterDisplay Shortcuts on macOS.</a>
 <a href="presence-actions.html#notifications"><b>Notifications</b>Choose which changes to hear about and preview an on-screen countdown.</a>
 <a href="cli.html"><b>CLI and local MCP</b>Check your setup from a terminal or connect an MCP client in read-only mode.</a>
 </div>
+<p><a href="presence-actions.html#pause-media-when-away">Pause media when away</a> on Windows or local KDE Plasma Wayland. On Linux, playback stays unchanged if the active, unlocked session can’t be verified.</p>
+<p>Radar readings stay on your computer. Where supported, optional Developer webhooks send event data to the destinations you choose.</p>
 <p><a href="camera-presence.html">Optional camera checks</a> · <a href="display-groups.html">Multiple displays</a> · <a href="linux-plasma.html">Plasma Wayland</a></p>

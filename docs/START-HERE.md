@@ -1,8 +1,22 @@
-# PresSense portable preview
+# Get started with PresSense
 
 For terminal use, see [Command line and local MCP](cli.md).
 
-Extract the entire archive. Open `pressense-desktop.exe` on Windows or `PresSense.app` in Finder on macOS. To try the built-in demo, open a terminal in the unpacked folder.
+Extract the entire archive. Open `pressense-desktop.exe` on Windows or `PresSense.app` in Finder on macOS. On Linux, run `./pressense-desktop` from the unpacked folder.
+
+## Protect displays without a sensor
+
+On Windows, open **Settings → OLED protection → Find screens**. Add an eligible screen and choose when and how it should darken. Start with an idle screen and software **Blackout**. Use **App rules** to set different behavior for specific apps, such as leaving your game screen untouched while protecting a second screen. [Set up OLED protection](oled.md), including how to restore your screens.
+
+## Add presence detection
+
+Connect your USB radar and open **Devices → Set up & validate radar**. Keep the complete setup folder beside the extracted desktop. See the [board matrix](compatibility.md) and [setup wizard guide](FIRMWARE-START-HERE.md). In **Settings**, choose an absence delay, select your displays and configure what they do when you leave and return. Live radar on Linux requires KDE Plasma Wayland.
+
+Use **Tune presence** from Overview to set your detection range. Expand **Fine-tune detection** only if you need to adjust how PresSense confirms your return or handles missing reports. **Pause monitoring** suspends actions and keeps the radar port open. Choose **Tune → Stop monitoring** to release the port.
+
+## Try the presence demo
+
+No sensor is needed. Open a terminal in the unpacked folder and run:
 
 | Platform | Try the built-in demo |
 | --- | --- |
@@ -12,18 +26,17 @@ Extract the entire archive. Open `pressense-desktop.exe` on Windows or `PresSens
 
 Both programs accept `--help` and `--version`. Use `pressense doctor [CONFIG]` for offline profile checks.
 
-No sensor is needed for the demo. For live setup, launch the desktop without the demo flag and choose **Devices → Set up & validate radar**. Keep the complete setup folder beside the extracted desktop. See the [board matrix](compatibility.md) and [setup wizard guide](FIRMWARE-START-HERE.md). Try **Effects** for animation previews. Open **Tune presence** from Overview. Use **Monitors** for manual input targets. In **Settings**, choose an absence delay, select your display and configure presence actions. Expand **Fine-tune detection** only if you need to adjust how PresSense confirms your return or handles missing reports. **Pause monitoring** suspends actions and keeps the radar port open. Choose **Tune → Stop monitoring** to release the port. Linux also offers live radar on KDE Plasma Wayland.
-
 ## Find a feature
 
 - **Overview** shows live reports. A single detected port can be selected automatically. To check an existing bridge, keep the radar connected and follow [the validation guide](FIRMWARE-START-HERE.md). Use the separate installation instructions for a blank board or firmware recovery.
-- **Settings → OLED protection** lets Windows [darken one idle display](oled.md) without a radar. Use the normal desktop outside demo mode.
 - **Tune** offers [guided capture, comparison and independent verification](desktop-tuning.md). Choose a threshold draft or, on Windows, learned posture bands.
 - For optional warnings, open **Settings → Notifications** just below **Camera presence checks**. Select a topic under **Notify me about**, choose **Show as** and set **Warn me** for timed alerts. Use **Advanced** for exceptions. Leave **Match PresSense theme** on to follow your app colors. Try **Preview notification** for a five-second sample. Valid edits save automatically. See [notification timing](presence-actions.md#notifications).
 - In **Settings**, use **List displays** to check your selection. For multiple Windows screens, choose **Use all detected displays** and review **Display plan**. See [display groups](display-groups.md) for multiple screens and [display controls](display-controls.md) for sleep and screensavers. In **Effects**, choose **Preview effect** to see a transition.
 - If monitoring is active, choose **Pause monitoring** before using **Settings → Camera presence checks**. Pause keeps the port open. Choose **Find cameras**, select one and use **Test camera**. See [camera privacy and controls](camera-presence.md).
 - In **Monitors**, use **Refresh monitors**, choose one screen and select **Scan inputs (read only)**. Review [monitor input controls](monitor-inputs.md) before choosing a destination.
 - In **Settings**, assign shortcuts. Valid bindings register automatically. Under **Background & login**, enable the tray if you want monitoring to continue when you close the window. Use the tray menu to reopen or quit.
+
+Radar processing stays local. In supported Windows builds, Developer Events are off by default. Local event readers do not use the network. If you enable a webhook, PresSense sends event data to its configured destination without delaying your display action for delivery.
 
 Use `--portable ./profile` for a local settings folder and no OS login-launch changes. Otherwise, the app uses the current user's profile. Login launch and background operation are opt-in. Pressing the app window close button hides it only if you opted into background operation.
 

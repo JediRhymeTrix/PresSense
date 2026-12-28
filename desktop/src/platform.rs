@@ -8,9 +8,7 @@ pub const SUPPORTED: bool = cfg!(any(windows, target_os = "macos"));
 pub fn live_supported() -> bool {
     #[cfg(target_os = "linux")]
     {
-        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
-            && std::env::var("XDG_CURRENT_DESKTOP")
-                .is_ok_and(|value| value.split(':').any(|name| name == "KDE"))
+        crate::profile_fields::plasma_wayland_session()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -26,8 +24,12 @@ pub enum Action {
     CameraSettings,
     InputSettings,
     Shortcut(usize),
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+    RegisteredShortcut { index: usize, actor: u64, token: i32 },
     Input(u64, usize),
     Quit,
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+    RendererQuitWithoutTray,
 }
 
 impl Action {
@@ -38,8 +40,12 @@ impl Action {
             Self::CameraSettings => "camera settings",
             Self::InputSettings => "input settings",
             Self::Shortcut(_) => "shortcut",
+            #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+            Self::RegisteredShortcut { .. } => "shortcut",
             Self::Input(_, _) => "input switch",
             Self::Quit => "quit",
+            #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+            Self::RendererQuitWithoutTray => "quit",
         }
     }
 }
@@ -118,10 +124,10 @@ impl WindowRoute {
         !hwnd.is_null() && self.hwnd.load(std::sync::atomic::Ordering::Acquire) == hwnd as isize
     }
 
-    #[cfg(all(windows, debug_assertions))]
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
     pub fn visible(&self) -> bool { self.probe_window().1 }
 
-    #[cfg(all(windows, debug_assertions))]
+    #[cfg(all(windows, any(test, any(debug_assertions, pressense_transient))))]
     pub fn probe_window(&self) -> (bool, bool, bool) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible};
         let root = self.hwnd.load(std::sync::atomic::Ordering::Acquire)
@@ -131,7 +137,7 @@ impl WindowRoute {
         unsafe { (IsWindow(root) != 0, IsWindowVisible(root) != 0, IsIconic(root) != 0) }
     }
 
-    #[cfg(all(windows, debug_assertions))]
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
     pub(crate) fn probe_titlebar_close(&self) -> bool {
         use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
         let root = self.hwnd.load(std::sync::atomic::Ordering::Acquire) as windows_sys::Win32::Foundation::HWND;
@@ -184,6 +190,8 @@ impl WindowRoute {
                     let ok = InvalidateRect(root, std::ptr::null(), 0) != 0;
                     self.note(if ok { "native invalidation accepted" } else { "native invalidation failed" }, action.trace_label());
                 }
+                #[cfg(any(debug_assertions, pressense_transient))]
+                Action::RegisteredShortcut { .. } | Action::RendererQuitWithoutTray => return self.post_tray_wake(action.trace_label()),
                 Action::Quit | Action::Restore | Action::Shortcut(_) | Action::Input(_, _) => {
                     return self.post_tray_wake(action.trace_label());
                 }
@@ -250,6 +258,8 @@ pub struct Tray {
     pause: tray_icon::menu::MenuItem,
     camera: tray_icon::menu::CheckMenuItem,
     #[cfg(windows)]
+    media: tray_icon::menu::CheckMenuItem,
+    #[cfg(windows)]
     oled: tray_icon::menu::CheckMenuItem,
     inputs: tray_icon::menu::Submenu,
     feedback: std::cell::Cell<bool>,
@@ -259,6 +269,12 @@ pub struct Tray {
 pub struct Tray;
 
 impl Tray {
+    #[cfg(windows)]
+    pub fn media(&self, enabled: bool, toggle: bool, keys: &std::collections::BTreeMap<String, String>) {
+        let label = crate::app::quick_access::away_media_label(toggle);
+        self.media.set_text(crate::shortcuts::action_label(label, keys, crate::profile_fields::MEDIA_ENABLED));
+        self.media.set_checked(enabled);
+    }
     #[cfg(windows)]
     pub fn oled(&self,enabled:bool){self.oled.set_checked(enabled);}
     #[cfg(any(windows, target_os = "macos"))]
@@ -281,6 +297,8 @@ impl Tray {
                 let action = match event.id.0.as_str() {
                     "pressense.open" => Action::Open,
                     "pressense.pause" => Action::Restore,
+                    #[cfg(windows)]
+                    "pressense.media" => Action::Shortcut(crate::shortcuts::MEDIA),
                     "pressense.camera" => Action::Shortcut(1),
                     "pressense.camera.settings" => Action::CameraSettings,
                     "pressense.inputs.settings" => Action::InputSettings,
@@ -332,6 +350,10 @@ impl Tray {
         let oled=CheckMenuItem::with_id("pressense.oled","OLED protection",true,false,None);
         #[cfg(windows)]
         menu.insert(&oled,3).map_err(|error|error.to_string())?;
+        #[cfg(windows)]
+        let media = CheckMenuItem::with_id("pressense.media", "Pause media when away", true, false, None);
+        #[cfg(windows)]
+        menu.insert(&media, 4).map_err(|error| error.to_string())?;
         let status = TrayStatus::default();
         let icon = Self::icon(status)?;
         TrayIconBuilder::new()
@@ -345,6 +367,8 @@ impl Tray {
                 native,
                 status: std::cell::Cell::new(status),
                 monitoring_label,
+                #[cfg(windows)]
+                media,
                 #[cfg(windows)]
                 oled,
                 pause,
@@ -457,7 +481,7 @@ impl Tray {
         self.update_tooltip(status);
     }
 
-    #[cfg(all(windows, debug_assertions))]
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
     pub fn probe_status(&self) -> (bool, bool) {
         let status = self.status.get();
         (status.monitoring, status.camera_enabled)
