@@ -1,3 +1,4 @@
+# Legacy hosted raw role6 v1 is permanently disabled; it contains native scope facts.
 # Review-only future activation patch. Default-disabled; requires separately approved exact inputs.
 name: Protected Windows disposable qualification issuer
 on:
@@ -15,7 +16,7 @@ on:
 permissions: {}
 jobs:
   preflight:
-    if: github.repository_id == '1480203745' && github.repository == 'JediRhymeTrix/PresSense' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1 && github.actor_id == '41898282' && vars.PS_DISPOSABLE_QUALIFICATION_ENABLED == 'true' && vars.PS_DISPOSABLE_PINNED_COMMIT == github.sha && vars.PS_DISPOSABLE_ENVIRONMENT_ID == '32366095919'
+    if: ${{ false && github.repository_id == '1480203745' && github.repository == 'JediRhymeTrix/PresSense' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1 && github.actor_id == '41898282' && vars.PS_DISPOSABLE_QUALIFICATION_ENABLED == 'true' && vars.PS_DISPOSABLE_PINNED_COMMIT == github.sha && vars.PS_DISPOSABLE_ENVIRONMENT_ID == '32366095919' }}
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -36,6 +37,7 @@ jobs:
         run: python -B tools/update-verifier/disposable_capsule_observer.py prejob
   observe:
     needs: preflight
+    if: ${{ false }}
     runs-on: ubuntu-24.04
     environment: windows-disposable-qualification
     permissions:
@@ -68,6 +70,7 @@ jobs:
         run: python -B tools/update-verifier/disposable_capsule_observer.py
   attest:
     needs: observe
+    if: ${{ false }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
