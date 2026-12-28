@@ -858,7 +858,10 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
         saver_absence_seen_ = true;
         saver_woke_this_return_ = false;
     }
-    const bool external_candidate = !system_saver && !sleeping_ && !software_shading() &&
+    // Losing confirmed presence invalidates the provisional lit-saver return.
+    // A later return must rediscover the saver and earn its full delay.
+    if (!system_saver && !confirmed) cancel_saver_candidate();
+    const bool external_candidate = !system_saver && !dark && !sleeping_ && !software_shading() &&
         confirmed && saver_absence_seen_ && !saver_woke_this_return_ && (report || saver_positive_) &&
         power_->supports_learned_saver();
     // Probe a non-owned saver once on qualified return, not while the
@@ -903,7 +906,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
                 wake_basis_ = session_display_;
                 fallback_ = !power_->wake_displays_for(WakeCause::return_confirmed);
             } else fallback_ = true;
-            close_saver();
+            close_saver(false, saver_absence_seen_);
             armed_ = !locked_;
             attempted_ = false;
             return;

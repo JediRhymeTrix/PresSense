@@ -1634,6 +1634,23 @@ void layered_saver_return() {
         for (Millis now = 1800; now < 2400; now += 100) desk.observe(now, occupied());
         check(os.events == "CW");
     }
+    {
+        CustomBench os;
+        os.layered_saver = true;
+        DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
+        departure(desk, 0);
+        desk.observe(1100, {});
+        os.saver = true;
+        desk.observe(1200, occupied());
+        desk.observe(1300, occupied()); // first provisional saver return
+        desk.observe(1301, {}); // fresh quiet invalidates it
+        desk.observe(1302, occupied());
+        const auto due = 1302 + cfg.return_ms;
+        desk.observe(due - 1, occupied());
+        check(os.events.empty());
+        desk.observe(due, occupied());
+        check(os.events == "CW");
+    }
     for (const bool secure : {false, true}) {
         CustomBench os;
         os.layered_saver = true;
