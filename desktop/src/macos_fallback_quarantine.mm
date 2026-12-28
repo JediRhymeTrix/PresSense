@@ -68,6 +68,14 @@ NSURL *release_url(NSString *tag, NSString *asset) {
         : [NSString stringWithFormat:@"%@/download/%@/%@", base, tag, asset])];
 }
 
+bool exact_url_representation(id value, NSURL *expected) {
+    if ([value isKindOfClass:[NSURL class]]) { return [value isEqual:expected]; }
+    if ([value isKindOfClass:[NSString class]]) {
+        return [value isEqualToString:expected.absoluteString];
+    }
+    return false;
+}
+
 bool matches_provenance(id property, NSURL *origin, NSURL *data) {
     if (![property isKindOfClass:[NSDictionary class]]) { return false; }
     NSDictionary *values = property;
@@ -87,12 +95,13 @@ ssize_t quarantine_size(int bundle) {
 
 // Private Rust caller owns and closes the staged descriptors. Raw paths and
 // arbitrary URLs do not cross the native ABI. Return one only on exact durable
-// identity + quarantine readback, zero for denial or uncertain write.
+// identity + quarantine readback; all other results deny. Negative stage codes contain no data.
 extern "C" int ps_fallback_mac_quarantine(
     int parent, int item, const char *leaf, const char *tag, int verify_only,
     int (*live)(void *), void *opaque
 ) {
-    if (leaf == nullptr || tag == nullptr || live == nullptr || opaque == nullptr
+    if (parent < 0 || item < 0 || parent == item
+        || leaf == nullptr || tag == nullptr || live == nullptr || opaque == nullptr
         || !allowed_leaf(leaf) || strnlen(tag, 65) > 64
         || (verify_only != 0 && verify_only != 1) || !live(opaque)) {
         return 0;
@@ -103,18 +112,18 @@ extern "C" int ps_fallback_mac_quarantine(
         NSURL *origin = release_url(version, nil);
         NSURL *data = release_url(version, [NSString stringWithFormat:@"PresSense-%@-macos-arm64.tar.gz", version]);
         NSURL *initial = visible_held_item(parent, item, leaf, directory);
-        if (initial == nil || origin == nil || data == nil) { return 0; }
+        if (initial == nil || origin == nil || data == nil) { return -1; }
         id prior = nil;
-        if (![initial getResourceValue:&prior forKey:NSURLQuarantinePropertiesKey error:nullptr]) { return 0; }
+        if (![initial getResourceValue:&prior forKey:NSURLQuarantinePropertiesKey error:nullptr]) { return -2; }
         const ssize_t previous_size = quarantine_size(item);
         const int previous_error = errno;
         if (prior != nil) {
             // A matching existing mark may be retained, but never written.
-            if (previous_size <= 0 || !matches_provenance(prior, origin, data)) { return 0; }
+            if (previous_size <= 0 || !matches_provenance(prior, origin, data)) { return -3; }
         } else {
             if (verify_only || previous_size >= 0 || previous_error != ENOATTR
                 || ![visible_held_item(parent, item, leaf, directory) isEqual:initial]) {
-                return 0;
+                return -4;
             }
             NSDictionary *properties = @{
                 (__bridge NSString *)kLSQuarantineTypeKey: (__bridge NSString *)kLSQuarantineTypeWebDownload,
@@ -124,19 +133,35 @@ extern "C" int ps_fallback_mac_quarantine(
             };
             // Stage is exclusively owned by this transaction. Do not overwrite
             // if a mark appeared since Foundation first reported absence.
-            if (!live(opaque) || quarantine_size(item) >= 0 || errno != ENOATTR
-                || ![initial setResourceValue:properties forKey:NSURLQuarantinePropertiesKey error:nullptr]) {
-                return 0;
+            if (!live(opaque) || quarantine_size(item) >= 0 || errno != ENOATTR) {
+                return -5;
+            }
+            if (![initial setResourceValue:properties forKey:NSURLQuarantinePropertiesKey error:nullptr]) {
+                return -6;
             }
         }
         NSURL *fresh = visible_held_item(parent, item, leaf, directory);
         [fresh removeCachedResourceValueForKey:NSURLQuarantinePropertiesKey];
         id readback = nil;
-        return live(opaque) && [fresh isEqual:initial]
-            && [fresh getResourceValue:&readback forKey:NSURLQuarantinePropertiesKey error:nullptr]
-            && matches_provenance(readback, origin, data)
-            && quarantine_size(item) > 0
-            && [visible_held_item(parent, item, leaf, directory) isEqual:initial]
-            && live(opaque);
+        if (!live(opaque) || ![fresh isEqual:initial]) { return -7; }
+        if (![fresh getResourceValue:&readback forKey:NSURLQuarantinePropertiesKey error:nullptr]) { return -8; }
+        if (![readback isKindOfClass:[NSDictionary class]]) { return -12; }
+        NSDictionary *values = readback;
+        if (values[(__bridge NSString *)kLSQuarantineOriginURLKey] == nil
+            || values[(__bridge NSString *)kLSQuarantineDataURLKey] == nil) { return -13; }
+        if (!matches_provenance(values, origin, data)) {
+            // Distinguish representation-only mismatch; still deny in this probe.
+            if (exact_url_representation(values[(__bridge NSString *)kLSQuarantineOriginURLKey], origin)
+                && exact_url_representation(values[(__bridge NSString *)kLSQuarantineDataURLKey], data)
+                && [values[(__bridge NSString *)kLSQuarantineTypeKey]
+                        isEqual:(__bridge NSString *)kLSQuarantineTypeWebDownload]
+                && [values[(__bridge NSString *)kLSQuarantineTimeStampKey] isKindOfClass:[NSDate class]]) {
+                return -14;
+            }
+            return -9;
+        }
+        if (quarantine_size(item) <= 0) { return -10; }
+        if (![visible_held_item(parent, item, leaf, directory) isEqual:initial] || !live(opaque)) { return -11; }
+        return 1;
     }
 }

@@ -6,9 +6,9 @@ set -euo pipefail
    "$GITHUB_REPOSITORY" == JediRhymeTrix/PresSense ]]
 [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
 root=desktop/src
-[[ "$(git hash-object "$root/app_update_fallback_archive.rs")" == 60833df8b8470ea9f8d0532b8aa226226f545737 ]]
-[[ "$(git hash-object "$root/app_update_fallback_archive/macos.rs")" == 14cf155b5b2e3b682934b90b2686fda687eef06c ]]
-[[ "$(git hash-object "$root/macos_fallback_quarantine.mm")" == ee5a87d359e16685ed57dddc3ff9a5ef4533c78f ]]
+[[ "$(git hash-object "$root/app_update_fallback_archive.rs")" == f9dba5c3f1e988d861a58c4c7310f333a21de3a2 ]]
+[[ "$(git hash-object "$root/app_update_fallback_archive/macos.rs")" == e3a06be9fe9b45fce71b253061ebec7e52e013f4 ]]
+[[ "$(git hash-object "$root/macos_fallback_quarantine.mm")" == 758e966bd9354bde5b68c445250f8a9914b86575 ]]
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 [[ -d "$sdk" ]]
 export MACOSX_DEPLOYMENT_TARGET=12.0
@@ -78,4 +78,10 @@ mod hosted_arm64_probe {
 RS
 cargo +1.88.0 test --locked --manifest-path "$work/Cargo.toml" \
     --target aarch64-apple-darwin hosted_arm64_probe:: -- --nocapture
-echo "Source-only native bridge compile/link and nonmutating denial passed; not full-app or package qualification."
+echo "Source-only native denial passed; collecting positive synthetic archive and held object readback."
+cargo +1.88.0 test --locked --manifest-path "$work/Cargo.toml" \
+    --target aarch64-apple-darwin quarantines_ -- --ignored --nocapture --test-threads=1 \
+    | tee "$work/positive.stdout"
+grep -Fx 'test macos::quarantines_held_synthetic_files_without_changing_executability ... ok' "$work/positive.stdout"
+grep -Fx 'test tests::quarantines_synthetic_strict_mac_archive ... ok' "$work/positive.stdout"
+echo "Both source-only synthetic native quarantine probes passed; not full-app or package qualification."

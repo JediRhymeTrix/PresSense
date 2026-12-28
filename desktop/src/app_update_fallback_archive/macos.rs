@@ -158,7 +158,18 @@ impl HeldStage {
             parent.as_raw_fd(), item.as_raw_fd(), leaf.as_ptr(), tag.as_ptr(), i32::from(verify),
             still_current, (&mut live as *mut &mut dyn FnMut() -> bool).cast(),
         ) };
-        if confirmed != 1 { return Err(invalid()); }
+        if confirmed != 1 {
+            #[cfg(test)]
+            {
+                let role = if path == BUNDLE { "bundle" } else if path.ends_with("/setup/uv") {
+                    "setup-helper"
+                } else {
+                    "app-executable"
+                };
+                eprintln!("Mac fallback native quarantine refused ({role}, verify={verify}, code={confirmed})");
+            }
+            return Err(invalid());
+        }
         Ok(())
     }
 
@@ -235,4 +246,41 @@ impl Drop for HeldStage {
             let _ = unlinkat(&self.parent, self.name.as_str(), AtFlags::REMOVEDIR);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Apple Silicon diagnostic for hosted quarantine capabilities"]
+fn quarantines_held_synthetic_files_without_changing_executability() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    const FILE: &str = "PresSense-portable/PresSense.app/Contents/MacOS/pressense";
+    const UV: &str = "PresSense-portable/setup/uv";
+    let scratch = tempfile::tempdir().unwrap();
+    let parent = scratch.path().canonicalize().unwrap();
+    let mut stage = HeldStage::create(&parent).expect("hold the exclusive test namespace");
+    for directory in [
+        "PresSense-portable", BUNDLE, "PresSense-portable/PresSense.app/Contents",
+        "PresSense-portable/PresSense.app/Contents/MacOS", "PresSense-portable/setup",
+    ] {
+        stage.mkdir(directory).unwrap();
+    }
+    for name in [FILE, UV] {
+        stage.file(name).unwrap().write_all(b"QA metadata only\n").unwrap();
+    }
+
+    let tag = concat!("v", env!("CARGO_PKG_VERSION"));
+    let mut verified = true;
+    for path in [FILE, UV, BUNDLE] {
+        let accepted = stage.mark(tag, path, false, &mut || true)
+            .and_then(|()| stage.mark(tag, path, true, &mut || true));
+        verified &= accepted.is_ok();
+    }
+    for name in [FILE, UV] {
+        assert_eq!(stage.files[name].metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    drop(stage);
+    assert_eq!(std::fs::read_dir(parent).unwrap().count(), 0);
+    assert!(verified, "the OS did not persist full metadata for the held scratch objects");
 }

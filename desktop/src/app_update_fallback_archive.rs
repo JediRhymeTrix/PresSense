@@ -440,6 +440,8 @@ fn extract(mut source: File, exact_size: u64, expected_sha256: [u8; 32],
             fs::set_permissions(extract_root.join(name), fs::Permissions::from_mode(0o700))?;
         }
     }
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    eprintln!("Mac fallback archive shape and checksum matched; checking native quarantine");
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     stage.mac.quarantine_and_finish(mac_tag.ok_or_else(invalid)?, &mut live)?;
     still_live(&mut live)?;
@@ -483,6 +485,46 @@ mod tests {
         let r = extract_verified_tar_gz(compressed, content.len() as u64, digest,
             layout, &parent.path().canonicalize().unwrap(), &mut live);
         (parent, r)
+    }
+
+    /// CI asserts that the exact compressed package (not a similar fixture)
+    /// passes the production parser. Its private scratch output is dropped;
+    /// nothing is revealed, launched or installed.
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    #[test]
+    #[ignore = "requires the freshly assembled QA archive and its independent digest"]
+    fn packaged_archive_matches_production_parser() {
+        let path = std::env::var_os("PRESSENSE_QA_ARCHIVE").expect("exact packaged archive");
+        let digest = std::env::var("PRESSENSE_QA_ARCHIVE_SHA256").expect("package SHA-256 receipt");
+        let mut sha = [0; 32];
+        hex::decode_to_slice(digest, &mut sha).expect("lowercase binary SHA-256");
+        let file = File::open(path).expect("open the exact archive");
+        let size = file.metadata().unwrap().len();
+        let scratch = tempfile::tempdir().expect("private scratch namespace");
+        let parent = scratch.path().canonicalize().unwrap();
+        #[cfg(target_os = "linux")]
+        let stage = extract_verified_tar_gz(file, size, sha, ArchiveLayout::LinuxX64, &parent, || true);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let stage = extract_verified_mac_tar_gz(file, size, sha, concat!("v", env!("CARGO_PKG_VERSION")), &parent, || true);
+        drop(stage.expect("the actual package must pass the production parser"));
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "Apple Silicon diagnostic for synthetic strict archive and quarantine"]
+    fn quarantines_synthetic_strict_mac_archive() {
+        let content = fixture(ArchiveLayout::MacArm64, None, None);
+        let mut compressed = tempfile::tempfile().unwrap();
+        compressed.write_all(&content).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let parent = scratch.path().canonicalize().unwrap();
+        let stage = extract_verified_mac_tar_gz(
+            compressed, content.len() as u64, Sha256::digest(&content).into(),
+            concat!("v", env!("CARGO_PKG_VERSION")), &parent, || true,
+        ).expect("production parser and native quarantine must accept the synthetic Mac fixture");
+        drop(stage);
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 0);
     }
 
     #[test]
