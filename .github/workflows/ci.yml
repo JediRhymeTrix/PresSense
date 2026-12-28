@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ['**']
+    branches: ['**', '!qa/macos-fallback-native-module-check']
   pull_request:
   workflow_dispatch:
   workflow_call:

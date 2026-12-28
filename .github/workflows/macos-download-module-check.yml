@@ -1,0 +1,21 @@
+name: Apple Silicon source-only fallback check
+
+on:
+  push:
+    branches: [qa/macos-fallback-native-module-check]
+
+permissions:
+  contents: read
+
+jobs:
+  native-module:
+    if: github.repository == 'JediRhymeTrix/PresSense' && github.event_name == 'push' && github.ref == 'refs/heads/qa/macos-fallback-native-module-check'
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compile and link the selected native module only
+        shell: bash
+        run: bash .github/scripts/check-macos-download-module.sh
