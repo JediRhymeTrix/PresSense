@@ -485,6 +485,29 @@ mod tests {
         (parent, r)
     }
 
+    /// CI asserts that the exact compressed package (not a similar fixture)
+    /// passes the production parser. Its private scratch output is dropped;
+    /// nothing is revealed, launched or installed.
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    #[test]
+    #[ignore = "requires the freshly assembled QA archive and its independent digest"]
+    fn packaged_archive_matches_production_parser() {
+        let path = std::env::var_os("PRESSENSE_QA_ARCHIVE").expect("exact packaged archive");
+        let digest = std::env::var("PRESSENSE_QA_ARCHIVE_SHA256").expect("package SHA-256 receipt");
+        let mut sha = [0; 32];
+        hex::decode_to_slice(digest, &mut sha).expect("lowercase binary SHA-256");
+        let file = File::open(path).expect("open the exact archive");
+        let size = file.metadata().unwrap().len();
+        let scratch = tempfile::tempdir().expect("private scratch namespace");
+        let parent = scratch.path().canonicalize().unwrap();
+        #[cfg(target_os = "linux")]
+        let stage = extract_verified_tar_gz(file, size, sha, ArchiveLayout::LinuxX64, &parent, || true);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let stage = extract_verified_mac_tar_gz(file, size, sha, concat!("v", env!("CARGO_PKG_VERSION")), &parent, || true);
+        drop(stage.expect("the actual package must pass the production parser"));
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+    }
+
     #[test]
     #[cfg(not(target_os = "macos"))]
     fn accepts_only_complete_expected_tree() {

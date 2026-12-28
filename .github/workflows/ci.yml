@@ -80,7 +80,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwayland-dev libwayland-bin libsystemd-dev libudev-dev libssl-dev plasma-wayland-protocols
           bash .github/scripts/stage-linux-camera.sh build/camera-deps
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DPRESSENSE_CAMERA_DEPS=$PWD/build/camera-deps"
+          cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release "-DPRESSENSE_CAMERA_DEPS=$PWD/build/camera-deps"
       - name: Stage pinned Windows camera dependencies
         if: runner.os == 'Windows'
         shell: pwsh
@@ -89,11 +89,20 @@ jobs:
           cmake -S . -B build "-DPRESSENSE_CAMERA_DEPS=$PWD/build/camera-deps"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - if: runner.os == 'macOS'
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
-      - run: cmake --build build --config Release --parallel
-      - run: ctest --test-dir build -C Release --output-on-failure
+        run: cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
+      - name: Collect independent native compile failures
+        id: cpp_build
+        continue-on-error: true
+        run: cmake --build build --config Release --parallel -- -k
+      - name: Test native targets
+        id: cpp_test
+        if: steps.cpp_build.outcome == 'success'
+        continue-on-error: true
+        run: ctest --test-dir build -C Release --output-on-failure
       - name: Exercise a nested Plasma 6 KWin Wayland compositor
-        if: runner.os == 'Linux'
+        id: kde
+        if: runner.os == 'Linux' && steps.cpp_build.outcome == 'success'
+        continue-on-error: true
         shell: bash
         run: |
           docker run --rm \
@@ -161,12 +170,16 @@ jobs:
           if not target.exists() or target.read_bytes() != data:
               target.write_bytes(data)
           PY
-      - name: Test Rust desktop
+      - name: Test Rust desktop with candidate fallback
+        id: rust_test
+        continue-on-error: true
         env:
           PRESSENSE_BUILD_ID: ${{ github.sha }}
         working-directory: desktop
-        run: cargo test --locked
+        run: cargo test --locked --features manual-app-download
       - name: Build Rust desktop
+        id: rust_build
+        continue-on-error: true
         shell: pwsh
         env:
           PRESSENSE_BUILD_ID: ${{ github.sha }}
@@ -204,6 +217,11 @@ jobs:
             exit $status
           }
       - name: Package and smoke-test extracted desktop
+        id: package
+        if: >-
+          steps.cpp_build.outcome == 'success' && steps.cpp_test.outcome == 'success' &&
+          steps.rust_build.outcome == 'success' && steps.rust_test.outcome == 'success' &&
+          (runner.os == 'macOS' || steps.kde.outcome == 'success')
         shell: pwsh
         env:
           MAC_MANUAL_DOWNLOAD_CANDIDATE: ${{ runner.os == 'macOS' && github.event_name == 'push' && github.ref == 'refs/heads/qa/macos-linux-fallback-check' }}
@@ -254,7 +272,7 @@ jobs:
               $env:COPYFILE_DISABLE = '1'
               /usr/bin/tar --format ustar -czf $archive PresSense-portable
             } else {
-              tar -czf $archive PresSense-portable
+              tar --format=ustar -czf $archive PresSense-portable
             }
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             tar -xzf $archive -C $extracted
@@ -263,6 +281,16 @@ jobs:
               /usr/bin/codesign --verify --deep --strict "$extracted/PresSense-portable/PresSense.app"
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
+          }
+          $digest = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          "$digest  $archive" | Set-Content -Encoding ascii SHA256SUMS
+          $env:PRESSENSE_QA_ARCHIVE = (Resolve-Path -LiteralPath $archive).Path
+          $env:PRESSENSE_QA_ARCHIVE_SHA256 = $digest
+          $parser = @(cargo test --locked --manifest-path desktop/Cargo.toml --features manual-app-download --bin pressense-desktop -- --ignored --exact app_update_fallback_archive::tests::packaged_archive_matches_production_parser)
+          $status = $LASTEXITCODE
+          $parser | Write-Output
+          if ($status -ne 0 -or -not ($parser -match '^test app_update_fallback_archive::tests::packaged_archive_matches_production_parser \.\.\. ok$')) {
+            throw "The production archive parser did not accept the exact candidate."
           }
           & $python tools/guides.py verify (Join-Path $extracted "PresSense-portable")
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -337,16 +365,23 @@ jobs:
 
           }
       - name: Retain verified portable build
-        if: github.event_name != 'pull_request'
+        if: steps.package.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: PresSense-${{ runner.os }}-${{ runner.arch }}
           path: |
-            PresSense-windows-x64.zip
-            PresSense-*.tar.gz
-            UI-PREVIEW-SHA256SUMS.txt
+            PresSense-macos-arm64.tar.gz
+            PresSense-linux-x64.tar.gz
+            SHA256SUMS
           if-no-files-found: error
           retention-days: 14
+      - name: Require every independent qualification gate
+        if: >-
+          ${{ !cancelled() && (steps.cpp_build.outcome != 'success' ||
+          steps.cpp_test.outcome != 'success' || steps.rust_build.outcome != 'success' ||
+          steps.rust_test.outcome != 'success' || steps.package.outcome != 'success' ||
+          (runner.os == 'Linux' && steps.kde.outcome != 'success')) }}
+        run: exit 1
   firmware:
     strategy:
       fail-fast: false

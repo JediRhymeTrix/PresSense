@@ -8070,6 +8070,13 @@ mod profile_tests {
             }
             ui.click(&mut app, "Set up & validate radar");
             assert!(app.wizard.open && !app.wizard.busy());
+            // Platform guidance can place this action below a compact viewport.
+            for _ in 0..8 {
+                if ui.draw(&mut app, vec![]).iter().any(|(text, _)| text == "Validate bridge & radar") {
+                    break;
+                }
+                ui.scroll(&mut app, -120.);
+            }
             ui.click(&mut app, "Validate bridge & radar");
             app.wizard.replace_simulated_health_with_heartbeat_only();
             app.wizard.advance();
@@ -8579,7 +8586,7 @@ mod profile_tests {
         app.saved_prefs = app.prefs.clone();
         app.page = Page::Settings;
         assert!(ui.visible(&mut app, "Display selection retained"));
-        assert!(ui.visible(&mut app, "1000–3600000"));
+        assert!(ui.visible(&mut app, "Absence delay range: 1000-3600000 ms."));
         assert!(!app.settings_changed());
         app.displays_checked = true;
         assert!(ui.visible(&mut app, "missing from last scan"));
@@ -8603,7 +8610,7 @@ mod profile_tests {
                 std::fs::create_dir_all(&paths.root).unwrap();
                 std::fs::write(&paths.profile, legacy).unwrap();
             }
-            let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(1060., 1000.), time: 0. };
+            let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(1060., 1500.), time: 0. };
             let mut app = Desktop::new(&ui.ctx, paths, PathBuf::new(), true, false);
             let initial = if migrated { "os_idle" } else { "sleep" };
             assert_eq!(app.profile.value("away_action"), initial);
