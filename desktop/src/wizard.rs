@@ -112,6 +112,8 @@ impl Wizard {
             Some(true) => "Last setup check passed. The bridge sent a heartbeat and fresh radar reports.",
             Some(false) if self.heartbeat_only => "Radar check failed. Bridge heartbeat received, zero fresh radar reports. Check radar power, common ground, crossed UART and engineering mode.",
             Some(false) => "Last setup check failed. Check the bridge, wiring and radar mode before retrying.",
+            None if self.simulated && self.busy() => "Simulated setup is in progress. No hardware is being checked.",
+            None if self.simulated => "Choose Validate bridge & radar to practice checking the simulated connection.",
             None if self.busy() => "Setup is in progress. See the current step above.",
             None => "Choose Validate bridge & radar in setup to check the live connection.",
         }
@@ -125,7 +127,9 @@ impl Wizard {
         *self = Self { simulated: self.simulated, ..Self::default() };
         self.open = true;
         self.started = Some(Instant::now());
-        self.log(&format!("PresSense {}; {} {}; {} matching USB data interfaces.",
+        let inventory = if self.simulated { "simulated bridge entries; no USB interfaces checked" }
+            else { "matching USB data interfaces" };
+        self.log(&format!("PresSense {}; {} {}; {} {inventory}.",
             env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH, ports.len()));
         if let [only] = ports {
             self.port.clone_from(only);
@@ -525,6 +529,28 @@ pub fn packaged_smoke(executable: &Path, root: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unverified_setup_and_inventory_distinguish_practice_from_live() {
+        let mut simulated = Wizard { simulated: true, ..Wizard::default() };
+        let mut live = Wizard::default();
+        let original = "Choose Validate bridge & radar in setup to check the live connection.";
+        let practice = "Choose Validate bridge & radar to practice checking the simulated connection.";
+        assert_eq!(live.last_check(), original);
+        assert_eq!(simulated.last_check(), practice);
+        live.start(&["fixture".into()]);
+        simulated.start(&["simulation".into()]);
+        assert!(live.messages[0].ends_with("1 matching USB data interfaces."));
+        assert!(simulated.messages[0].ends_with("1 simulated bridge entries; no USB interfaces checked."));
+        simulated.validate(Path::new("unused"), Path::new("unused"), &egui::Context::default());
+        assert_eq!(simulated.last_check(), "Simulated setup is in progress. No hardware is being checked.");
+        simulated.advance();
+        assert!(simulated.last_check().contains("No hardware was checked"));
+        // Refresh uses this same reset and must not return to live guidance.
+        simulated.clear_port_draft(false);
+        assert_eq!(simulated.last_check(), practice);
+        assert_eq!(live.last_check(), original);
+    }
 
     fn reading(bridge: bool, reports: u16, target: Option<&str>) -> Observed {
         Observed {
