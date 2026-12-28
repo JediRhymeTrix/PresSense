@@ -252,10 +252,23 @@ public:
     }
 
     bool request_system_saver_close(std::span<const std::string> selected) override {
+        return request_return_saver_close(selected, false);
+    }
+
+    void close_return_saver(std::span<const std::string> selected, bool infer_wake) override {
+        (void)request_return_saver_close(selected, infer_wake);
+    }
+
+    bool request_return_saver_close(std::span<const std::string> selected, bool infer_wake) override {
         SaverScope scope{*this, selected};
-        WindowsSaverClose saver(check_saver_scope, &scope, developer_ ? saver_dispatch : nullptr);
+        WindowsSaverClose saver(check_saver_scope, &scope, (developer_ || infer_wake) ? saver_dispatch : nullptr);
         SaverCloseEpisode episode; // DisplayFleet owns the one attempt per observed episode.
         const auto result = episode.confirmed_return(saver, true);
+        // Retain the verified saver context even if cooperative Close timed
+        // out or the saver exited during the send. Keep all native wake work
+        // outside the saver identity-check/close dispatch boundary.
+        if (infer_wake && scope.trusted_close_attempted && active_console(false) &&
+            supports_wake(selected)) (void)wake_displays_for(WakeCause::return_confirmed);
         std::cerr << (result == SaverCloseResult::dispatched ? "Windows saver close dispatched.\n" :
                      result == SaverCloseResult::failed ? "Windows saver close failed or timed out.\n" :
                      "Windows saver close refused: Wallpaper Engine fullscreen saver could not be verified.\n");
@@ -283,8 +296,9 @@ private:
     }
 
     static void saver_dispatch(void* context, WindowsSaverClose::Dispatch dispatch) noexcept {
-        const auto& scope = *static_cast<SaverScope*>(context);
+        auto& scope = *static_cast<SaverScope*>(context);
         const bool starting = dispatch == WindowsSaverClose::Dispatch::start;
+        if (!starting) scope.trusted_close_attempted = true;
         scope.power.developer_action(starting ? developer::DisplayAction::SaverStart : developer::DisplayAction::SaverDismiss,
             starting ? developer::Trigger::away : developer::Trigger::returning);
     }
@@ -297,6 +311,7 @@ private:
     struct SaverScope {
         const NativePresenceActions& power;
         std::span<const std::string> selected;
+        bool trusted_close_attempted = false;
     };
     static bool check_saver_scope(void* value) {
         const auto& scope = *static_cast<const SaverScope*>(value);

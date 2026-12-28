@@ -581,6 +581,13 @@ public:
     void close_system_saver(std::span<const std::string> selected) override {
         if (supports_wake(selected) && saver && trusted && !secure && unique && unlocked) { events += 'C'; saver = false; }
     }
+    bool supports_learned_saver() const override { return layered_saver; }
+    void close_return_saver(std::span<const std::string> selected, bool infer_wake) override {
+        const bool trusted_attempt = layered_saver && infer_wake && saver_close_eligible(selected);
+        close_system_saver(selected);
+        if (trusted_attempt) (void)wake_displays_for(WakeCause::return_confirmed);
+    }
+    bool layered_saver = false;
     bool saver = false;
     mutable unsigned scope_checks = 0;
     bool healthy() const override { return good; }
@@ -1583,6 +1590,39 @@ void media_pause_epoch_is_revocable() {
         if (change != 3) desk.controls(1150, cfg);
         desk.tick(1500);
         check(os.media_calls == (change == 0 ? 0u : 1u));
+    }
+}
+
+void layered_saver_return() {
+    auto cfg = custom_config();
+    cfg.away_action = AwayAction::system_screensaver;
+    // The original saver ran before Windows' Off notification was delivered.
+    for (const bool secure : {false, true}) {
+        CustomBench os;
+        os.layered_saver = true;
+        os.secure = secure;
+        DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
+        desk.session_display(SessionDisplay::on);
+        departure(desk, 0);
+        os.saver = true; // independently started, not owned by PresSense
+        desk.observe(1100, {});
+        for (Millis now = 1200; now < 1800; now += 100) desk.observe(now, occupied());
+        check(os.events == (secure ? "" : "CW"));
+    }
+    // Known Off wake is independent: a secure saver must never cause it
+    // to fail or receive a close, even when the configured action was OS idle.
+    cfg.away_action = AwayAction::os_idle;
+    for (const bool secure : {false, true}) {
+        CustomBench os;
+        os.layered_saver = true;
+        os.secure = secure;
+        DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
+        departure(desk, 0);
+        desk.observe(1100, {});
+        os.saver = true;
+        desk.session_display(SessionDisplay::off);
+        for (Millis now = 1200; now < 1800; now += 100) desk.observe(now, occupied());
+        check(os.events == (secure ? "W" : "WC"));
     }
 }
 
@@ -2647,6 +2687,7 @@ int main(int argc, char** argv) {
     custom_camera();
     saver_camera_privacy();
     system_saver_transitions();
+    layered_saver_return();
     media_pause_follows_confirmed_away_not_display_dispatch();
     media_pause_cannot_learn_an_away_episode_from_an_empty_room();
     media_pause_does_not_inherit_display_coverage_or_camera();

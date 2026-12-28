@@ -521,12 +521,15 @@ bool DisplayFleet::dispatch_learned(Millis now, calibrated::LearnedDirection dir
     // Display wake and a cooperative saver close are independent requests.
     // A denied wake must neither suppress the first eligible close nor turn
     // a successful close/overlay dismissal into a claim of illumination.
-    const bool running = defaults_.away_action == AwayAction::system_screensaver && power_->saver_running();
+    const bool genuine_return = learned_render_ == State::away;
+    const bool running = (defaults_.away_action == AwayAction::system_screensaver ||
+                          (genuine_return && power_->supports_learned_saver())) && power_->saver_running();
     if (!running) saver_return_attempted_ = false;
     bool close_accepted = false;
     if (running && !locked_ && !saver_return_attempted_) {
         saver_return_attempted_ = true;
-        close_accepted = power_->request_system_saver_close(selected_);
+        close_accepted = power_->request_return_saver_close(selected_,
+            genuine_return && !request_wake && !wake_sent_);
         if (close_accepted) saver_cached_running_ = false;
     }
     if ((request_wake || running) && !wake_accepted && !close_accepted && !had_overlay) return false;
@@ -846,14 +849,22 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
     // already-qualified verifier but cannot promote a cached Present reading.
     const bool dark = session_display_ == SessionDisplay::off;
     const bool system_saver = defaults_.away_action == AwayAction::system_screensaver;
-    const bool saver_running = system_saver && power_->saver_running();
+    if (paused() || locked_ || just_locked || state == State::unknown || backend_failed_)
+        saver_absence_seen_ = false;
+    else if (report && quiet)
+        saver_absence_seen_ = true;
+    const bool saver_running = (system_saver || (dark && confirmed && saver_absence_seen_ && !wake_sent_ &&
+        power_->supports_learned_saver())) && power_->saver_running();
     legacy_saver_running_ = saver_running;
-    if (system_saver && !saver_running) saver_return_attempted_ = false;
-    const auto close_saver = [&] {
-        if (system_saver && !locked_ && !just_locked && !saver_return_attempted_ &&
-            power_->supports_wake(selected_) && saver_running) {
+    if (!saver_running) saver_return_attempted_ = false;
+    const auto close_saver = [&](bool infer_wake = false, bool probe_owned_return = false) {
+        const bool running = saver_running || (probe_owned_return &&
+            power_->supports_learned_saver() && power_->saver_running());
+        if (!locked_ && !just_locked && !saver_return_attempted_ &&
+            running && power_->supports_wake(selected_)) {
             saver_return_attempted_ = true;
-            power_->close_system_saver(selected_);
+            power_->close_return_saver(selected_, infer_wake && saver_absence_seen_ && !wake_sent_);
+            saver_absence_seen_ = false;
         }
     };
     if (!dark || wake_sent_ || sleeping_ || software_shading() || paused() ||
@@ -933,11 +944,12 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
                         saver_camera_checked_ = true;
                     }
                     if (camera_allows_return(now, true, false)) {
-                        close_saver();
+                        close_saver(true);
                         cancel_saver_candidate();
                     }
                 }
             } else {
+                if (confirmed && !dark) saver_absence_seen_ = false;
                 cancel_saver_candidate();
             }
         } else if (!verifying_dark_) {
@@ -960,10 +972,12 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
             }
             if (!camera_allows_return(now, confirmed, quiet)) return;
             restore_custom(now, WakeCause::return_confirmed);
+            if (confirmed && saver_absence_seen_) close_saver(true, true);
         }
         if (!quiet) {
             camera_.cancel();
             if (confirmed) {
+                saver_absence_seen_ = false;
                 armed_ = true;
                 attempted_ = false;
             }
@@ -1027,6 +1041,10 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
         stop_effect(now);
         wake(state == State::unknown ? WakeCause::recovery :
              confirmed ? WakeCause::return_confirmed : WakeCause::early_evidence);
+        if (confirmed && saver_absence_seen_) {
+            close_saver(true, true);
+            saver_absence_seen_ = false;
+        }
         update_actions(now);
         if (state == State::unknown || state == State::present) {
             armed_ = state == State::present && !locked_;
