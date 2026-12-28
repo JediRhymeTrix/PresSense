@@ -91,6 +91,26 @@ bool kde_wayland_environment() {
     }
 }
 
+// A read-only, no-auto-start probe for a one-shot media action. Do not rely
+// on the event loop having processed the most recent lock or seat change.
+std::string linux_media_session() {
+    return kde_wayland_environment() ? current_session(0) : std::string{};
+}
+
+bool linux_media_unlocked(sd_bus* user_bus, std::uint64_t timeout_usec) noexcept {
+    sd_bus_message* message = nullptr;
+    int result = sd_bus_message_new_method_call(
+        user_bus, &message, screen_service, screen_path, screen_service, "GetActive");
+    if (result >= 0) result = sd_bus_message_set_auto_start(message, 0);
+    sd_bus_message* reply = nullptr;
+    if (result >= 0) result = sd_bus_call(user_bus, message, timeout_usec, nullptr, &reply);
+    sd_bus_message_unref(message);
+    int locked = 1;
+    const bool unlocked = result >= 0 && sd_bus_message_read(reply, "b", &locked) > 0 && !locked;
+    sd_bus_message_unref(reply);
+    return unlocked;
+}
+
 struct LinuxSession::Impl {
     std::string session;
     sd_login_monitor* monitor = nullptr;

@@ -1,3 +1,23 @@
+#[cfg(windows)]
+#[path = "setup_health_carrier.rs"]
+#[allow(dead_code)] // Private process exchange; no native health launch is wired.
+pub(crate) mod setup_health_carrier;
+
+#[cfg(test)]
+#[path = "setup_owner_adapter.rs"]
+mod setup_owner_adapter;
+#[cfg(windows)]
+#[path = "setup_usb_windows.rs"]
+#[allow(dead_code)] // The owner-only provider is not wired to live Setup yet.
+pub(crate) mod setup_usb_windows;
+
+#[cfg(any(test, all(windows, any(debug_assertions, pressense_transient))))]
+#[path = "view_setup.rs"]
+pub(crate) mod view_setup;
+
+#[path = "setup_view.rs"]
+pub(crate) mod setup_view;
+
 use std::path::Path;
 use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc};
 use std::time::Instant;
@@ -69,6 +89,13 @@ pub struct Wizard {
 }
 
 impl Wizard {
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+    pub(crate) fn discard_runtime_verification(&mut self) {
+        self.verified = None;
+        self.health = None;
+        self.heartbeat_only = false;
+    }
+
     pub fn source(&self, port: &str) -> crate::validation::Source {
         let verified = if self.health == Some(true) && self.port == port && !self.simulated {
             self.verified.clone()
@@ -312,60 +339,42 @@ impl Wizard {
         }
     }
 
+    fn clear_port_draft(&mut self, changed_port: bool) {
+        self.known = None;
+        self.confirmed = false;
+        self.recovery_confirmed = false;
+        self.health = None;
+        self.message.clear();
+        if changed_port {
+            self.bridge_missing = false;
+            self.expected = None;
+            self.manual_boot = false;
+        }
+    }
+
     pub fn draw(
         &mut self, ui: &mut egui::Ui, ctx: &egui::Context, executable: &Path, root: &Path,
         ports: &[String], signed: &mut Option<Candidate>, refresh: &mut bool,
     ) -> Option<String> {
         if !self.open { return None; }
         let busy = self.busy();
-        ui.label(if cfg!(target_os = "macos") {
-            "Use a direct USB data cable and approve the accessory while your Mac is unlocked."
-        } else if cfg!(target_os = "linux") {
-            "Use a direct USB data cable. If access is denied, your account must already have permission to open the serial device."
-        } else {
-            "Use a direct USB data cable. Close other serial tools and check Windows recognizes the USB device."
-        });
-        ui.add_enabled_ui(!busy, |ui| {
-            let previous = self.port.clone();
-            let selected = ports.iter().position(|port| *port == self.port);
-            egui::ComboBox::from_id_salt("wizard-port")
-                .selected_text(selected.map_or("Select an Espressif board".into(), |index| port_label(&self.port, index)))
-                .show_ui(ui, |ui| {
-                    for (index, port) in ports.iter().enumerate() {
-                        ui.selectable_value(&mut self.port, port.clone(), port_label(port, index));
+        *refresh = false;
+        for intent in setup_view::port_selector(ui, ports, &self.port, busy).into_iter().flatten() {
+            match intent {
+                setup_view::PortIntent::Select(index) => {
+                    if let Some(port) = ports.get(index).filter(|port| **port != self.port) {
+                        self.port.clone_from(port);
+                        self.clear_port_draft(true);
                     }
-                });
-            if selected.is_none() && ports.len() == 1 {
-                self.port.clone_from(&ports[0]);
-            }
-            *refresh = ui.button("Refresh USB devices").clicked();
-            if previous != self.port || *refresh {
-                self.known = None;
-                self.confirmed = false;
-                self.recovery_confirmed = false;
-                self.health = None;
-                self.message.clear();
-                if previous != self.port {
-                    self.bridge_missing = false;
-                    self.expected = None;
-                    self.manual_boot = false;
+                }
+                setup_view::PortIntent::Refresh => {
+                    *refresh = true;
+                    self.clear_port_draft(false);
                 }
             }
-        });
-        if !busy && self.known.is_none() && !self.write_unresolved && self.health.is_none() {
-            if ports.is_empty() {
-                ui.strong("No compatible USB device found. Check the cable and refresh USB devices.");
-            } else {
-                ui.strong("Already running PresSense?");
-                ui.label("Validate the bridge and radar to check live reports without restarting the board.");
-            }
         }
-        if !busy && !ports.is_empty() {
-            ui.label("Identify and check board enters BOOT and pauses reports. Advanced firmware recovery appears only for a supported PresSense factory layout matching the bundled version. It requires separate confirmation. Missing radar data alone does not indicate a firmware fault.");
-        }
-        if self.manual_boot && !busy && self.known.is_none() {
-            ui.label("If automatic BOOT entry did not work, hold BOOT, tap RESET, release BOOT, then refresh and retry.");
-        }
+        setup_view::identification_help(ui, busy, self.known.is_some(), self.write_unresolved,
+            self.health.is_some(), !ports.is_empty(), self.manual_boot);
         let selected = ports.contains(&self.port);
         if self.expected.is_some() && !busy {
             ui.label("Unplug power before reconnecting radar wiring. Apply power after checking GPIO4 RX, GPIO5 TX, common ground and a stable 5 V radar supply. Tap RESET if the board stayed in BOOT mode.");

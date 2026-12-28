@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.0-alpha.18
+
+- Close the Windows settings window while monitoring in the tray to free its graphics resources. PresSense keeps running; reopen the window from the tray whenever you need it.
+- Keep restart and display checks moving while the settings window is closed. A quit request that cannot finish restoring displays tells you what is still running instead of abandoning the restoration.
+- Keep console and MCP proposals tied to the open review window. Closing during a check cancels it, so reopening does not carry over an approval.
+
+- Optionally pause supported media on confirmed Away, independent of the display action, on Windows or a verified local KDE Plasma Wayland session. Pause is off by default, and the optional Play/Pause mode can start paused media.
+
 ## v0.2.0-alpha.17
 
 - Keep monitoring from the tray without the hidden window continuously requesting CPU time.

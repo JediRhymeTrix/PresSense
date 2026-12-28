@@ -10,6 +10,18 @@ auto_lock_ms=30000
 
 The optional display request protects the desktop session from idle display sleep while presence is confirmed. The system request affects machine-wide idle sleep. These requests release on confirmed departure, unknown or stale data, loss of the session, pause and shutdown. The OS may turn the display off promptly after release if its idle timer is already expired. Keep-awake uses scoped native assertions and is independent of explicit [display sleep and wake](display-controls.md). [Microsoft power requests](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-powersetrequest) · [Apple IOPM assertions](https://developer.apple.com/documentation/iokit/1557134-iopmassertioncreatewithname)
 
+## Pause media when away
+
+Turn on **Pause media when away** in **Settings → Display**. It is off by default. While monitoring, a fresh radar report confirming Away can ask active players to pause once per continuous absence. This is independent of the display action and works with **OS idle**. Uncertain or stale radar readings, locking by itself, and independent OLED Protection do not trigger playback control.
+
+On Windows, **Resume media on return** is off by default and appears only with explicit Pause enabled. It can request Play on the same session after your confirmed return if PresSense observed its Pause request succeed and detected no intervening playback, media, timeline or session change. Player support varies; Windows does not report who issued every playback change. It leaves playback alone if anything is uncertain, the receipt expired, or the session changed. This option is not available in Play/Pause toggle mode, KDE or macOS. If you need to roll back to a build from before this option, turn it off in the newer app first or restore a saved copy of your pre-upgrade profile alongside the matching older desktop and helper.
+
+Leave **Toggle playback instead** off for pause only. Turn it on only if you want Play/Pause for one player. **This can start paused media.** Turning off the parent keeps your toggle choice for next time. The Windows tray and the assignable **Toggle automatic media pause** shortcut change the parent setting. Neither controls playback immediately. Wait for the tray checkmark to update before toggling again. Finish pending Settings edits first.
+
+- Windows uses system media sessions. Toggle targets the current session.
+- On Linux, use Settings in a local KDE Plasma Wayland session. PresSense uses MPRIS on the session bus; it does not require a KWin display action. It skips playback control if it cannot verify the session is active and unlocked. Toggle requires a single eligible player. Resume on return is not available: MPRIS cannot confirm that PresSense caused a pause, or bind Play to the unchanged paused track. A profile copied from Windows still uses Pause without automatic resume.
+- On systems without a supported media adapter, the saved choices are preserved. A player may decline a request or expose no controls.
+
 ## Notifications
 
 Open **Settings → Notifications**. Alerts start off. Existing choices stay as you saved them.

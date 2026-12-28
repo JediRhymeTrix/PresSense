@@ -1,0 +1,61 @@
+# Developer Events
+
+Developer Events is off by default. In a supported Windows build, Developer Settings lets you choose what PresSense shares. **Show debugging tools on Overview** is separate: showing the controls does not enable events, run the radar, start a trace, share a report, or make any network requests.
+
+This guide describes the Developer Events-capable Windows build. If the event controls aren't offered, the package or session doesn't support them. Normal presence detection and display controls still work. macOS and KDE Linux do not yet expose the Windows event producer or local Windows reader.
+
+## Enable and test your setup
+
+1. Open **Developer Settings** and choose **Configure Developer Events**. In the separate Settings window, select **Developer** in the sidebar first. In Classic Settings, expand **Developer Events and webhooks**.
+2. Turn on **Enable Developer Events**. Choose each local reader you want to authorize separately, or add a webhook destination for a specific event type. A saved URL is not shown again. To change it, replace or remove the destination.
+3. Choose **Review changes** and **Save Developer Events settings**. This does not send a test. It retires the previous event scope. Stop and start monitoring in an unlocked local Windows session to use the new settings. Playback, the Overview debugging switch, and notification settings don't enable events.
+4. To see live data locally, open a cursor first. Then move away and return normally with your live, verified radar source. Simulated, preview, and prior events do not send webhooks.
+
+A session lock, console/suspend transition, monitor stop, live source loss or rebind, or relevant policy change may retire a cursor immediately. Start a clean monitoring session and open a new cursor when appropriate. Saving new developer settings does not create a native display action or initialize a destination.
+
+## Choose an event
+
+| Event | When PresSense offers it |
+| --- | --- |
+| `presence.away.confirmed` | Fresh live evidence confirms Away after PresSense has already confirmed that you're present in this monitoring scope. Starting with an empty desk is not an Away event. |
+| `presence.return.confirmed` | Fresh live evidence confirms Return from an Away episode that PresSense observed in the same scope. Reconnecting after a gap is not itself Return. |
+| `display.action.will_run` | The Windows live backend attempts an eligible display action. The event is offered immediately before native dispatch, without waiting for any receiver. This is not an acknowledgment or proof that a panel changed. |
+
+Display actions include sleep, wake, system screensaver start and dismissal, and showing or restoring a software shade in the live presence workflow. Preview and animation frames do not publish separate attempts. Per-output attempts identify only their scope, not the display or output. For example:
+
+```json
+{
+  "schema": 1,
+  "stream_epoch": "8",
+  "sequence": "12",
+  "monotonic_ms": "23041",
+  "event": "display.action.will_run",
+  "display_action": {
+    "operation": "wake",
+    "trigger": "return",
+    "scope": "session"
+  }
+}
+```
+
+Stream epoch, sequence, and time are decimal strings. Use sequence for ordering within one epoch; the timestamp is monotonic and not the wall clock. Supported trigger values are `away`, `return`, `recovery`, `early_evidence`, `manual` and `policy`; supported scopes are `session`, `selected` and `output`. No event includes an account, raw radar frames, camera images, device names, file paths, a URL, or credentials.
+
+## Read locally
+
+CLI access, MCP access, and the local automation feed each require their own saved opt-in. They use the existing authenticated local PresSense connection, not a network listener.
+
+```text
+pressensectl developer events --json
+pressensectl developer events --cursor CURSOR_FROM_THE_FIRST_REPLY --json
+```
+
+The first call returns an opaque cursor starting **now**, with no older rows. Follow it to read new pages in order; a response can legitimately be empty while no events arrive. The separate stdio automation route follows the same request/response pattern with `pressensectl developer stream`. For MCP, call `pressense_developer_events` first with `{}`, and then with `{"cursor":"CURSOR_FROM_THE_FIRST_REPLY"}`. Do not move cursors between surfaces. If a cursor expired or was retired, open a fresh one instead of trying to recover old events.
+
+The event store is bounded. Each response includes loss counters for native drops, gaps in received sequences, and history eviction. It is not a durable audit log or a reliable-delivery channel.
+
+## Webhook destinations
+
+- The destination is the exact URL you saved for that event. PresSense accepts HTTPS with a publicly routable destination. To target a service running on this same PC, explicitly enable the per-destination exception for numeric `http://127.0.0.1` or `http://[::1]`. Other private-network destinations, user-info credentials and redirects are not supported. Public address validation is not a claim about how a VPN routes that address.
+- PresSense sends a versioned JSON POST. A webhook receives the same scalar event shape, not local reader cursor or status information. The endpoint is protected for your Windows account at rest and is not part of the ordinary profile, diagnostic exports, or renderer projections. Only add endpoints you control or trust.
+- Delivery has a short deadline. The display and media actions never wait for delivery, and one failure does not trigger retries or substitute another URL. Full queues can drop new messages, and events older than their original limit are not sent. Turning off the feature cancels work that has not already been submitted; it cannot recall a request a receiver already got.
+

@@ -51,6 +51,9 @@ fn saved_summary(root: &std::path::Path, cmd: Command) -> Answer {
 }
 
 fn available(command: Command) -> bool {
+    if command.developer() {
+        return cfg!(all(windows, feature = "developer-webhooks-transport", any(debug_assertions, feature = "windows-transient-settings")));
+    }
     if saved(command) {
         return true;
     }
@@ -193,18 +196,20 @@ fn usage(scope: &[String]) -> Result<(), Fault> {
     }
     for &cmd in Command::ALL
         .iter()
-        .filter(|&&cmd| matches(cmd.name()) && (available(cmd) || !scope.is_empty()))
+        .filter(|&&cmd| cmd != Command::DeveloperMcp && matches(cmd.name())
+            && (available(cmd) || !scope.is_empty()))
     {
         use Command::*;
         let options = match cmd {
             Acquire => " --seconds 1..900",
             Release => " --lease ID",
-            ConfigDiff | ConfigPlan | ConfigApply => " --absence-ms 1000..3600000",
+            ConfigDiff | ConfigPlan | ConfigApply => " --absence-ms 1000..3600000 | --pause-media-on-idle true|false | --media-pause-toggle true|false | --media-resume-on-return true|false",
             AlertPlan | AlertApply => " --lead-seconds 1..3600",
             OledEdit => " --change JSON (screen, remove_screen, rule, update_rule, remove_rule, policy, app, app_mode, override or shortcut; see oled options and oled.md)",
             InputPlan | Scan | Switch | Cycle => " --slot 1..6",
             ConfigRollback => " --revision NUMBER",
             Decision => " --request ID",
+            DeveloperEvents | DeveloperStream => " [--cursor TOKEN]",
             _ => "",
         };
         found = true;
@@ -235,7 +240,7 @@ fn parse(args: &[String]) -> Result<Request, Fault> {
     let command = Command::ALL
         .iter()
         .copied()
-        .find(|c| c.name() == name)
+        .find(|c| c.name() == name && *c != Command::DeveloperMcp)
         .ok_or(Fault::Invalid)?;
     let mut req = Request::new(command);
     match &args[split..] {
@@ -245,6 +250,15 @@ fn parse(args: &[String]) -> Result<Request, Fault> {
         }
         [key, value] if key == "--absence-ms" => {
             req.edit = Some(Edit::AbsenceMs(value.parse().map_err(|_| Fault::Invalid)?))
+        }
+        [key, value] if key == "--pause-media-on-idle" => {
+            req.edit = Some(Edit::PauseMediaOnIdle(value.parse().map_err(|_| Fault::Invalid)?))
+        }
+        [key, value] if key == "--media-pause-toggle" => {
+            req.edit = Some(Edit::MediaPauseToggle(value.parse().map_err(|_| Fault::Invalid)?))
+        }
+        [key, value] if key == "--media-resume-on-return" => {
+            req.edit = Some(Edit::MediaResumeOnReturn(value.parse().map_err(|_| Fault::Invalid)?))
         }
         [key, value] if key == "--lead-seconds" => {
             req.edit = Some(Edit::LeadSeconds(
@@ -261,12 +275,26 @@ fn parse(args: &[String]) -> Result<Request, Fault> {
             req.edit = Some(Edit::Revision(value.parse().map_err(|_| Fault::Invalid)?))
         }
         [key, value] if key == "--request" => req.edit = Some(Edit::ReviewId(value.clone())),
+        [key, value] if key == "--cursor" => req.edit = Some(Edit::DeveloperCursor(value.clone())),
         [key, value] if key == "--lease" => req.lease = Some(value.clone()),
         _ => return Err(Fault::Invalid),
     }
     req.validate()?;
     Ok(req)
 }
+#[test]
+fn media_flags_are_explicit_and_scoped() {
+    let cli = |s: &str| parse(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+    assert!(matches!(cli("config apply --pause-media-on-idle true").unwrap().edit, Some(Edit::PauseMediaOnIdle(true))));
+    assert!(matches!(cli("config plan --media-pause-toggle false").unwrap().edit, Some(Edit::MediaPauseToggle(false))));
+    assert!(matches!(cli("config plan --media-resume-on-return true").unwrap().edit, Some(Edit::MediaResumeOnReturn(true))));
+    assert!(cli("monitor start --media-resume-on-return true").is_err());
+
+    assert!(cli("config apply --pause-media-on-idle yes").is_err());
+    assert!(cli("config apply --pause-media-on-idle true --media-pause-toggle true").is_err());
+    assert!(cli("monitor start --media-pause-toggle true").is_err());
+}
+
 fn run() -> Result<u8, Fault> {
     let mut args = std::env::args_os()
         .skip(1)
@@ -400,4 +428,15 @@ fn saved_view_does_not_create_a_profile_or_follow_missing_files() {
         saved_summary(root.path(), Command::Config),
         Err(Fault::Unavailable)
     );
+}
+
+#[test]
+fn developer_cli_cursor_scope_is_explicit_and_strict() {
+    let parse = |s: &str| parse(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+    assert!(parse("developer events").is_ok());
+    assert!(parse("developer stream --cursor 0123456789abcdef0123456789abcdef").is_ok());
+    assert!(parse("developer events mcp").is_err());
+    assert!(parse("developer events --cursor 012X").is_err());
+    assert!(parse("monitor start --cursor 0123456789abcdef0123456789abcdef").is_err());
+    assert!(parse("developer events --request 0123456789abcdef0123456789abcdef").is_err());
 }

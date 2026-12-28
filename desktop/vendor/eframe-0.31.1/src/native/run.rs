@@ -131,18 +131,21 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                     save = true;
                     Ok(event_result)
                 }
-                EventResult::Exit => {
-                    exit = true;
-                    Ok(event_result)
-                }
+                EventResult::Exit => Ok(event_result),
             }
         });
 
-        if let Err(err) = combined_result {
-            log::error!("Exiting because of error: {err}");
-            exit = true;
-            self.return_result = Err(err);
-        };
+        match combined_result {
+            // Synchronous Windows repaint can itself accept the root close.
+            // Honor that result just like an Exit received as an input event.
+            Ok(EventResult::Exit) => exit = true,
+            Err(err) => {
+                log::error!("Exiting because of error: {err}");
+                exit = true;
+                self.return_result = Err(err);
+            }
+            _ => {}
+        }
 
         if save {
             log::debug!("Received an EventResult::Save - saving app state");

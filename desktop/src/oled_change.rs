@@ -19,6 +19,27 @@ pub enum Action {
     Only,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackPolicy {
+    #[default]
+    Inherit,
+    Require,
+    Ignore,
+}
+
+impl PlaybackPolicy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Inherit => "Use global setting",
+            Self::Require => "Require playback",
+            Self::Ignore => "Ignore playback",
+        }
+    }
+
+    pub fn is_inherit(&self) -> bool { *self == Self::Inherit }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sources {
@@ -68,11 +89,15 @@ pub enum OledChange {
         exe: String,
         foreground: bool,
         pause: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        playback: Option<PlaybackPolicy>,
     },
     UpdateRule {
         target: String,
         foreground: bool,
         pause: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        playback: Option<PlaybackPolicy>,
     },
     Policy {
         enabled: bool,
@@ -82,11 +107,15 @@ pub enum OledChange {
         exe: String,
         foreground: bool,
         action: Action,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        playback: Option<PlaybackPolicy>,
     },
     AppMode {
         target: String,
         foreground: bool,
         action: Action,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        playback: Option<PlaybackPolicy>,
     },
     Override {
         target: String,
@@ -180,13 +209,39 @@ impl OledChange {
             if matches!(op, "rule" | "update_rule") {
                 props.extend(rule.as_object().unwrap().clone());
             }
+            if matches!(op, "rule" | "update_rule" | "app" | "app_mode") {
+                props.insert("playback".into(), json!({"type":"string","enum":["inherit","require","ignore"],
+                    "description":"Optional. Omit to preserve the current rule choice or use the global setting on a new rule."}));
+            }
             props.insert("op".into(), json!({"const":op,"type":"string"}));
             let required = props
                 .keys()
-                .filter(|k| *k != "brightness")
+                .filter(|k| *k != "brightness" && *k != "playback")
                 .collect::<Vec<_>>();
             variants.push(json!({"type":"object","properties":props,"required":required,"additionalProperties":false}));
         }
         json!({"type":"object","oneOf":variants})
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn app_playback_cli_mcp_schema_is_optional_and_strict() {
+    let base = r#"{"op":"rule","exe":"player.exe","foreground":true,"pause":false}"#;
+    assert!(matches!(serde_json::from_str::<OledChange>(base).unwrap(), OledChange::Rule { playback: None, .. }));
+    for (name, expected) in [("inherit", PlaybackPolicy::Inherit), ("require", PlaybackPolicy::Require), ("ignore", PlaybackPolicy::Ignore)] {
+        let edit = serde_json::json!({"op":"update_rule","target":"0123456789abcdef0123456789abcdef",
+            "foreground":true,"pause":false,"playback":name});
+        let edit: OledChange = serde_json::from_value(edit).unwrap();
+        assert!(edit.valid_shape() && matches!(edit, OledChange::UpdateRule { playback: Some(p), .. } if p == expected));
+    }
+    assert!(serde_json::from_str::<OledChange>(&base.replace("false}", "false,\"playback\":\"video\"}")).is_err());
+    let schema = OledChange::schema();
+    for entry in schema["oneOf"].as_array().unwrap() {
+        let which = entry["properties"]["op"]["const"].as_str().unwrap();
+        if ["rule", "update_rule", "app", "app_mode"].contains(&which) {
+            assert_eq!(entry["properties"]["playback"]["enum"], serde_json::json!(["inherit", "require", "ignore"]));
+            assert!(!entry["required"].as_array().unwrap().contains(&serde_json::json!("playback")));
+        }
     }
 }

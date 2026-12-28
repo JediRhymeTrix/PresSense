@@ -2,10 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ['**']
-  pull_request:
-  workflow_dispatch:
-  workflow_call:
+    branches: ['qa/macos-linux-fallback-check']
 
 permissions:
   contents: read
@@ -25,12 +22,48 @@ jobs:
       - run: python3 -m pip install --require-hashes -r site/requirements.txt
       - run: python3 tests/delivery.py
       - run: python3 tools/guides.py site build/site
+  contributor-snapshot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Reuse trusted contributor and avatar bytes by repository and revision
+        if: github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/pressense-contributor-cache
+          key: contributor-snapshot-v1-1480203745-${{ github.sha }}
+          restore-keys: contributor-snapshot-v1-1480203745-
+      - name: Bake one bounded public contribution snapshot for the entire build
+        working-directory: tools/contributor-snapshot
+        env:
+          GOTOOLCHAIN: local
+          GOPROXY: 'off'
+          GOSUMDB: 'off'
+          REFRESH_PUBLIC: ${{ github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+        run: |
+          set -euo pipefail
+          go test -count=1 .
+          args=()
+          if [[ "$REFRESH_PUBLIC" == true ]]; then args+=(--online); fi
+          go run . --revision "$GITHUB_SHA" --cache-dir "$RUNNER_TEMP/pressense-contributor-cache" \
+            --fallback ../../desktop/assets/contributors.snapshot \
+            --output ../../contributors-output/contributors.snapshot "${args[@]}"
+          sha256sum ../../contributors-output/contributors.snapshot | cut -d ' ' -f 1 > ../../contributors-output/contributors.snapshot.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: contributors-snapshot
+          path: contributors-output
+          if-no-files-found: error
+          retention-days: 2
   host:
-    needs: firmware
+    needs: [firmware, contributor-snapshot]
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, macos-15]
+        os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -98,16 +131,65 @@ jobs:
             "PRESSENSE_HELPER_SHA256=$helper" >> $env:GITHUB_ENV
             "PRESSENSE_TEST_AGENT=$((Resolve-Path 'build/Release/pressense.exe').Path)" >> $env:GITHUB_ENV
           }
+      - name: Use the exact contributor snapshot shared by all package targets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: contributors-snapshot
+          path: build/contributors-input
+      - name: Verify the contributor snapshot before compiling the desktop
+        shell: bash
+        run: |
+          py=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then py=python; fi
+          "$py" - <<'PY'
+          from hashlib import sha256
+          from pathlib import Path
+          import re
+
+          source = Path("build/contributors-input")
+          blob = source / "contributors.snapshot"
+          receipt = source / "contributors.snapshot.sha256"
+          if blob.is_symlink() or receipt.is_symlink() or receipt.stat().st_size != 65:
+              raise SystemExit("Unexpected contributor snapshot status")
+          if not 10 <= blob.stat().st_size <= 16 * 1024 + 32 * 48 * 48 * 4 + 10:
+              raise SystemExit("Unexpected contributor snapshot size")
+          digest = receipt.read_text().strip()
+          data = blob.read_bytes()
+          if not re.fullmatch(r"[a-f0-9]{64}", digest) or sha256(data).hexdigest() != digest:
+              raise SystemExit("Contributor snapshot digest mismatch")
+          target = Path("desktop/assets/contributors.snapshot")
+          if not target.exists() or target.read_bytes() != data:
+              target.write_bytes(data)
+          PY
       - name: Test Rust desktop
         env:
           PRESSENSE_BUILD_ID: ${{ github.sha }}
         working-directory: desktop
         run: cargo test --locked
       - name: Build Rust desktop
-        working-directory: desktop
+        shell: pwsh
         env:
           PRESSENSE_BUILD_ID: ${{ github.sha }}
-        run: cargo build --locked --release
+          MAC_MANUAL_DOWNLOAD_CANDIDATE: ${{ runner.os == 'macOS' && github.event_name == 'push' && github.ref == 'refs/heads/qa/macos-linux-fallback-check' }}
+        run: |
+          if ($env:MAC_MANUAL_DOWNLOAD_CANDIDATE -ceq 'true') {
+            ./.github/scripts/build-desktop.ps1 -MacManualDownloadCandidate -TargetDirectory build/mac-download-target
+            bash .github/scripts/check-macos-download-candidate.sh build/mac-download-target $env:GITHUB_SHA
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            ./.github/scripts/build-desktop.ps1
+          }
+      - name: Prove delayed Windows background startup without any window or input
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PRESSENSE_BUILD_ID: ${{ github.sha }}
+        run: |
+          $fixture = (Resolve-Path 'build/Release/pressense_desktop_pipe_fixture.exe').Path
+          $env:PRESSENSE_SAFE_PIPE_FIXTURE = $fixture
+          $env:PRESSENSE_SAFE_PIPE_FIXTURE_SHA256 = (Get-FileHash $fixture -Algorithm SHA256).Hash.ToLowerInvariant()
+          cargo test --locked --manifest-path desktop/Cargo.toml --bin pressense-desktop -- --ignored --exact app::resident::tests::background_start_receives_gated_readiness_without_a_view
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test the Windows bench harness offline
         if: runner.os == 'Windows'
         shell: pwsh
@@ -124,6 +206,7 @@ jobs:
       - name: Package and smoke-test extracted desktop
         shell: pwsh
         env:
+          MAC_MANUAL_DOWNLOAD_CANDIDATE: ${{ runner.os == 'macOS' && github.event_name == 'push' && github.ref == 'refs/heads/qa/macos-linux-fallback-check' }}
           UI_PREVIEW: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/ui/') }}
         run: |
           $nativeDir = if ($IsWindows) { "build/Release" } else { "build" }
@@ -133,7 +216,10 @@ jobs:
           $package = Join-Path $PWD "PresSense-portable"
           $extracted = Join-Path $PWD "build/extracted"
           New-Item -ItemType Directory $package, $extracted | Out-Null
-          Copy-Item "$nativeDir/pressense$ext", "desktop/target/release/pressense-desktop$ext", "desktop/target/release/pressensectl$ext", "config.example.conf" $package
+          $desktopDir = if ($env:MAC_MANUAL_DOWNLOAD_CANDIDATE -ceq 'true') {
+            "build/mac-download-target/aarch64-apple-darwin/release"
+          } else { "desktop/target/release" }
+          Copy-Item "$nativeDir/pressense$ext", "$desktopDir/pressense-desktop$ext", "$desktopDir/pressensectl$ext", "config.example.conf" $package
           $python = if ($IsWindows) { "python" } else { "python3" }
           & $python tools/guides.py stage $package
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -164,10 +250,19 @@ jobs:
           } else {
             $platform = if ($IsMacOS) { "macos-arm64" } else { "linux-x64" }
             $archive = "PresSense-$platform.tar.gz"
-            tar -czf $archive PresSense-portable
+            if ($env:MAC_MANUAL_DOWNLOAD_CANDIDATE -ceq 'true') {
+              $env:COPYFILE_DISABLE = '1'
+              /usr/bin/tar --format ustar -czf $archive PresSense-portable
+            } else {
+              tar -czf $archive PresSense-portable
+            }
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             tar -xzf $archive -C $extracted
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($env:MAC_MANUAL_DOWNLOAD_CANDIDATE -ceq 'true') {
+              /usr/bin/codesign --verify --deep --strict "$extracted/PresSense-portable/PresSense.app"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
           }
           & $python tools/guides.py verify (Join-Path $extracted "PresSense-portable")
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

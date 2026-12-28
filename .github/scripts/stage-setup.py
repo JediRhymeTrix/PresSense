@@ -8,6 +8,7 @@ import os
 import platform
 import sys
 import tarfile
+import tomllib
 import urllib.request
 from zipfile import ZipFile
 
@@ -39,8 +40,33 @@ def download(url, expected, limit):
     return data
 
 
+def stage_firmware(input_dir, output, expected_version):
+    files = []
+    for target in TARGETS:
+        package = output / target
+        package.mkdir()
+        with ZipFile(input_dir / f"PresSense-{target}-super-mini.zip") as source_zip:
+            if len(set(source_zip.namelist())) != len(source_zip.namelist()):
+                raise ValueError("Firmware archive has duplicate members")
+            for name in [*FILES.values(), "firmware.json"]:
+                if source_zip.getinfo(name).file_size > 1024 * 1024:
+                    raise ValueError("Unexpected size in firmware archive")
+                destination = package / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(source_zip.read(name))
+                files.append(f"{target}/{name}")
+        current, _ = read_package(package, target)
+        if current != expected_version:
+            raise ValueError(f"{target} firmware {current} does not match desktop release {expected_version}")
+    return files
+
+
 def stage(input_dir, output):
+    with (ROOT / "desktop" / "Cargo.toml").open("rb") as manifest:
+        version = tomllib.load(manifest)["package"]["version"]
     output.mkdir(parents=True, exist_ok=False)
+    # Fail before downloading tools or emitting a usable index on release drift.
+    files = stage_firmware(input_dir, output, version)
     suffix, expected = PACKAGES[(platform.system(), platform.machine())]
     source = f"https://github.com/astral-sh/uv/releases/download/{UV}/uv-{suffix}"
     archive = io.BytesIO(download(source, expected, 32 * 1024 * 1024))
@@ -61,25 +87,7 @@ def stage(input_dir, output):
     for name, checksum in LICENSES.items():
         url = f"https://raw.githubusercontent.com/astral-sh/uv/{UV}/{name}"
         (output / ("uv-" + name)).write_bytes(download(url, checksum, 32 * 1024))
-    files = [uv, *("uv-" + name for name in LICENSES)]
-    version = None
-    for target in TARGETS:
-        package = output / target
-        package.mkdir()
-        with ZipFile(input_dir / f"PresSense-{target}-super-mini.zip") as source_zip:
-            if len(set(source_zip.namelist())) != len(source_zip.namelist()):
-                raise ValueError("Firmware archive has duplicate members")
-            for name in [*FILES.values(), "firmware.json"]:
-                if source_zip.getinfo(name).file_size > 1024 * 1024:
-                    raise ValueError("Unexpected size in firmware archive")
-                destination = package / name
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_bytes(source_zip.read(name))
-                files.append(f"{target}/{name}")
-        current, _ = read_package(package, target)
-        if version is not None and version != current:
-            raise ValueError("Firmware packages disagree on release version")
-        version = current
+    files.extend([uv, *("uv-" + name for name in LICENSES)])
     index = json.dumps({"version": version, "files": {
         name: digest((output / name).read_bytes()) for name in files}}, sort_keys=True).encode()
     (output / "files.json").write_bytes(index)

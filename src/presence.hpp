@@ -50,6 +50,9 @@ struct Config {
     PowerPolicy power;
     bool linux_experimental_dpms = false;
     AwayAction away_action = AwayAction::sleep;
+    bool pause_media_on_idle = false;
+    bool media_pause_toggle = false;
+    bool media_resume_on_return = false;
     bool shade_dismiss_input = true;
     bool shade_blank = false;
     std::string wake_route_port;
@@ -149,6 +152,7 @@ public:
     const Presence& presence() const { return presence_; }
     bool paused() const { return paused_; }
     bool display_ok() const { return display_ok_; }
+    bool shade_applied() const { return applied_.opacity > 0; }
 
 private:
     void render(Millis now);

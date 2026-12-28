@@ -12,12 +12,17 @@ enum class HealthProof {
     firmware_mismatch, awaiting_report, attested, timeout,
 };
 
+enum class BridgeBoard : std::uint32_t { unknown = 0, esp32c3 = 1, esp32s3 = 2 };
+enum class BoardRule { require_expected, observe_supported_setup_board };
+
 struct HealthRoute {
     std::string_view configured_port;
     std::string_view opened_port;
     std::string_view board;
     std::string_view firmware;
     std::uint64_t epoch;
+    BoardRule board_rule = BoardRule::require_expected;
+    bool setup_legacy_s3_alpha13 = false;
 };
 
 class RadarHealthProbe {
@@ -27,18 +32,21 @@ public:
 
     static bool supports_route(const HealthRoute& route) {
         return route.epoch != 0 && route.configured_port == route.opened_port &&
-            port_valid(route.opened_port) && (route.board == "esp32s3" || route.board == "esp32c3") &&
+            port_valid(route.opened_port) &&
+            (route.board == "esp32s3" || route.board == "esp32c3" ||
+             (route.board.empty() && route.board_rule == BoardRule::observe_supported_setup_board)) &&
             version_valid(route.firmware);
     }
 
     RadarHealthProbe(HealthRoute route, std::string_view nonce, std::uint64_t now)
-        : epoch_(route.epoch), started_(now), watermark_(now) {
+        : epoch_(route.epoch), started_(now), watermark_(now),
+          setup_legacy_s3_alpha13_(route.setup_legacy_s3_alpha13 && route.firmware == "0.2.0-alpha.18") {
         if (!supports_route(route) || nonce.size() != nonce_.size() ||
             !std::all_of(nonce.begin(), nonce.end(), [](char c) {
                 return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
             })) return;
         std::copy(nonce.begin(), nonce.end(), nonce_.begin());
-        std::copy(route.board.begin(), route.board.end(), board_.begin());
+        expected_board_ = board_family(route.board);
         std::copy(route.firmware.begin(), route.firmware.end(), version_.begin());
         expected_version_size_ = route.firmware.size();
         proof_ = HealthProof::awaiting_reply;
@@ -57,6 +65,10 @@ public:
     }
 
     HealthProof status() const { return proof_; }
+    bool attested_alpha13() const { return proof_ == HealthProof::attested && reported_alpha13_; }
+    BridgeBoard attested_board() const {
+        return proof_ == HealthProof::attested ? reported_board_ : BridgeBoard::unknown;
+    }
 
     void tick(std::uint64_t now) {
         if (now < watermark_) return;
@@ -99,6 +111,12 @@ public:
     }
 
 private:
+    static BridgeBoard board_family(std::string_view board) {
+        if (board == "esp32c3") return BridgeBoard::esp32c3;
+        if (board == "esp32s3") return BridgeBoard::esp32s3;
+        return BridgeBoard::unknown;
+    }
+
     static bool port_valid(std::string_view text) {
         return !text.empty() && text != "auto" && text.size() <= 128 &&
             std::all_of(text.begin(), text.end(), [](unsigned char c) { return c >= 33 && c <= 126; });
@@ -148,13 +166,18 @@ private:
         if (version_end == std::string_view::npos) return;
         const auto version = version_and_mode.substr(0, version_end);
         const auto mode = version_and_mode.substr(version_end + 1);
-        if ((board != "esp32s3" && board != "esp32c3") || !version_valid(version) ||
+        const auto family = board_family(board);
+        if (family == BridgeBoard::unknown || !version_valid(version) ||
             (mode != "ready" && mode != "waiting")) return;
-        if (board != std::string_view(board_.data(), board_.size())) proof_ = HealthProof::board_mismatch;
-        else if (version != std::string_view(version_.data(), expected_version_size_))
+        const bool compatible_alpha13 = setup_legacy_s3_alpha13_ && family == BridgeBoard::esp32s3 &&
+            version == "0.2.0-alpha.13";
+        if (expected_board_ != BridgeBoard::unknown && family != expected_board_) proof_ = HealthProof::board_mismatch;
+        else if (version != std::string_view(version_.data(), expected_version_size_) && !compatible_alpha13)
             proof_ = HealthProof::firmware_mismatch;
         else if (mode == "waiting") proof_ = HealthProof::radar_waiting;
         else {
+            reported_board_ = family;
+            reported_alpha13_ = compatible_alpha13;
             radar_.reset();
             proof_ = HealthProof::awaiting_report;
         }
@@ -163,9 +186,11 @@ private:
     const std::uint64_t epoch_;
     const std::uint64_t started_;
     std::uint64_t watermark_;
+    bool setup_legacy_s3_alpha13_ = false, reported_alpha13_ = false;
     HealthProof proof_ = HealthProof::unsupported_route;
     std::array<char, 8> nonce_{};
-    std::array<char, 7> board_{};
+    BridgeBoard expected_board_{};
+    BridgeBoard reported_board_{};
     std::array<char, 31> version_{};
     std::size_t expected_version_size_ = 0;
     std::array<char, 80> line_{};

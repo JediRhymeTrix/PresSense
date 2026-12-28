@@ -18,6 +18,11 @@ fn hold_ms(draft: &Draft, phase: usize) -> u64 {
         _ => grace(draft, [0, 1, 1, 2, 2, 3][phase]).saturating_add(2000),
     }
 }
+#[cfg(any(test, all(windows, any(debug_assertions, pressense_transient))))]
+pub(crate) fn holdout_minimums(draft: &Draft) -> [u64; 6] {
+    std::array::from_fn(|phase| hold_ms(draft, phase))
+}
+
 const MAX_CAPTURE: u64 = 8_000_000;
 // Match RecordingRun's 30-minute hard stop. Leave time to label phases,
 // finish explicitly, and absorb ordinary UI/serial scheduling delay.
@@ -725,7 +730,7 @@ fn replay(agent: &Path, directory: &Path, trace: &Path, profile: &Draft, stop: O
     bounded(&output_path, MAX_CAPTURE)
 }
 
-fn review_learned(recording: &mut File, learned: &crate::posture_holdout::FrozenPosture,
+pub(crate) fn review_learned(recording: &mut File, learned: &crate::posture_holdout::FrozenPosture,
                   stop: &Receiver<()>) -> Result<crate::posture_holdout::Score, String> {
     if !matches!(stop.try_recv(), Err(TryRecvError::Empty)) { return Err("Verification cancelled.".into()); }
     recording.rewind().map_err(|e| e.to_string())?;
@@ -1005,6 +1010,42 @@ mod tests {
         assert!(!validation.active());
         let (result, exited) = receipt.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(exited && result.unwrap_err().contains("cancelled"));
+    }
+
+    #[test]
+    fn validation_cancel_acknowledges_before_replay_retirement_finishes() {
+        let (stop, cancelled) = mpsc::channel();
+        let (_result, results) = mpsc::channel();
+        let (ready, worker_ready) = mpsc::channel();
+        let (gate, may_finish) = mpsc::channel::<()>();
+        let (retired, worker_retired) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = ready.send(());
+            let stopped = cancelled.recv_timeout(Duration::from_secs(2)).is_ok();
+            let _ = may_finish.recv();
+            let _ = retired.send(stopped);
+        });
+        let mut validation = Validation {
+            checking: Some(ReviewWorker { results, stop, thread: Some(worker) }),
+            ..Default::default()
+        };
+        let started = worker_ready.recv_timeout(Duration::from_secs(2));
+        let (acknowledge, acknowledged) = mpsc::channel();
+        let cancellation = std::thread::spawn(move || {
+            validation.cancel();
+            let _ = acknowledge.send(!validation.active());
+        });
+        let immediate = acknowledged.recv_timeout(Duration::from_secs(2));
+        let still_retiring = matches!(worker_retired.try_recv(), Err(mpsc::TryRecvError::Empty));
+        // Always release the worker before assertions, including if cancel
+        // incorrectly waits on its join handle.
+        drop(gate);
+        let delivered = worker_retired.recv_timeout(Duration::from_secs(2));
+        cancellation.join().unwrap();
+        assert!(started.is_ok());
+        assert_eq!(immediate, Ok(true), "Cancel waited for the replay worker to exit");
+        assert!(still_retiring);
+        assert_eq!(delivered, Ok(true), "Replay worker did not receive cancellation");
     }
 
     #[test]
