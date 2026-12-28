@@ -287,7 +287,7 @@ impl Information {
                 let repaint=ctx.clone();
                 #[cfg(target_os="macos")]
                 let tag=format!("v{}",candidate.version());
-                self.manual_download=DownloadJob::start(candidate.clone(),name.to_owned(),|artifact,live|{
+                self.manual_download=DownloadJob::start(candidate.clone(),name.to_owned(),move |artifact,live|{
                     if !live(){return Err(Error::Cancelled);}
                     let dirs=directories::UserDirs::new().ok_or(Error::Transfer)?;
                     let parent=dirs.download_dir().ok_or(Error::Transfer)?;
