@@ -106,6 +106,8 @@ impl Wizard {
     pub fn last_check(&self) -> &'static str {
         match self.health {
             Some(true) if self.simulated => "Last simulated setup check passed. No hardware was checked.",
+            Some(false) if self.simulated && self.heartbeat_only =>
+                "Simulated heartbeat received, zero fresh radar reports in the example.",
             Some(false) if self.simulated => "The simulated radar check did not pass.",
             Some(true) => "Last setup check passed. The bridge sent a heartbeat and fresh radar reports.",
             Some(false) if self.heartbeat_only => "Radar check failed. Bridge heartbeat received, zero fresh radar reports. Check radar power, common ground, crossed UART and engineering mode.",
