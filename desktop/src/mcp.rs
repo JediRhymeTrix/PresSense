@@ -210,7 +210,8 @@ mod tests {
         for &cmd in Command::ALL {
             let original_read = available(cmd)
                 && matches!(cmd.kind(), Kind::Read | Kind::Local | Kind::PlanOnly)
-                && !matches!(cmd, Command::Validate | Command::Replay | Command::Verify);
+                && !matches!(cmd, Command::Validate | Command::Replay | Command::Verify
+                    | Command::DeveloperEvents | Command::DeveloperStream);
             let original_review = available(cmd)
                 && matches!(cmd, Command::ConfigApply | Command::AlertApply | Command::OledOn
                     | Command::OledOff | Command::OledSetup | Command::OledEdit | Command::Displays);
@@ -296,4 +297,18 @@ fn developer_mcp_tool_has_only_an_optional_opaque_cursor() {
     assert!(request(Command::DeveloperMcp, Some(&json!({"cursor":"0123456789abcdef0123456789abcdef","url":"x"}))).is_none());
     assert_eq!(name(Command::DeveloperMcp), "pressense_developer_events");
     assert!(!allowed(Command::DeveloperEvents) && !allowed(Command::DeveloperStream));
+    assert!(!requestable(Command::DeveloperMcp));
+    let supported = cfg!(all(windows, feature = "developer-webhooks-transport"));
+    assert_eq!(allowed(Command::DeveloperMcp), supported);
+    for review in [false, true] {
+        let listed = tools(review);
+        let developer = listed.iter().filter(|tool| tool["name"] == "pressense_developer_events")
+            .collect::<Vec<_>>();
+        assert_eq!(developer.len(), usize::from(supported));
+        assert!(!listed.iter().any(|tool| tool["name"] == "pressense_developer_stream"));
+        if let Some(tool) = developer.first() {
+            assert_eq!(tool["outputSchema"]["properties"]["command"]["const"], Command::DeveloperMcp.name());
+            assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        }
+    }
 }
