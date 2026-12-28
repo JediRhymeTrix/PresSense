@@ -359,7 +359,7 @@ impl Wizard {
         if !self.open { return None; }
         let busy = self.busy();
         *refresh = false;
-        for intent in setup_view::port_selector(ui, ports, &self.port, busy).into_iter().flatten() {
+        for intent in setup_view::port_selector(ui, ports, &self.port, busy, self.simulated).into_iter().flatten() {
             match intent {
                 setup_view::PortIntent::Select(index) => {
                     if let Some(port) = ports.get(index).filter(|port| **port != self.port) {
@@ -373,10 +373,12 @@ impl Wizard {
                 }
             }
         }
-        setup_view::identification_help(ui, busy, self.known.is_some(), self.write_unresolved,
-            self.health.is_some(), !ports.is_empty(), self.manual_boot);
+        if !self.simulated {
+            setup_view::identification_help(ui, busy, self.known.is_some(), self.write_unresolved,
+                self.health.is_some(), !ports.is_empty(), self.manual_boot);
+        }
         let selected = ports.contains(&self.port);
-        if self.expected.is_some() && !busy {
+        if self.expected.is_some() && !busy && !self.simulated {
             ui.label("Unplug power before reconnecting radar wiring. Apply power after checking GPIO4 RX, GPIO5 TX, common ground and a stable 5 V radar supply. Tap RESET if the board stayed in BOOT mode.");
         }
         if self.write_unresolved && !busy {

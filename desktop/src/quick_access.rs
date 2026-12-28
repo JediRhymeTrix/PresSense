@@ -134,7 +134,13 @@ impl Desktop {
     }
 
     pub(crate) fn overview_monitor_link(&mut self, ui: &mut egui::Ui) -> egui::Response {
-        let link = monitor_status_link(ui, Some(MonitorState::from_menu(self.monitoring_menu())), true);
+        let link = if self.replay.is_some() {
+            ui.link("Replay active")
+        } else if self.input_demo {
+            ui.link("Replay stopped")
+        } else {
+            monitor_status_link(ui, Some(MonitorState::from_menu(self.monitoring_menu())), true)
+        };
         if link.clicked() { self.quick_access_navigate(Destination::Overview); }
         link
     }

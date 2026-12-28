@@ -2339,10 +2339,12 @@ impl Desktop {
         }
         self.tuning.stop();
         self.stop_transport();
-        self.replay = None;
+        let replay_stopped = self.replay.take().is_some();
         self.playing = None;
         self.notice = if native::retiring() {
             "Waiting for the radar helper to close…"
+        } else if replay_stopped || self.input_demo {
+            "Replay stopped."
         } else {
             "Monitoring stopped. PresSense cleared its display action."
         }.into();
@@ -3101,6 +3103,22 @@ impl Desktop {
         let paused = self.prefs.paused && self.live.is_some();
         let hidden = !view && !paused && (self.live.is_some() || demo);
         let (title, reason, next) = match (observation.link, observation.frame.map(|r| r.presence)) {
+            _ if hidden && demo =>
+                ("Replay hidden", "The dashboard only shows replay reports while focused.", "Focus this window to see the replay."),
+            (Link::Stale, _) if demo =>
+                ("Replay signal lost", "The replay has no fresh radar report.", "Wait for the next recorded report."),
+            (_, _) if demo && observation.interrupted =>
+                ("Replay interrupted", "The replay has no fresh radar report.", "Wait for the next recorded report."),
+            (_, Some(Presence::Present)) if demo =>
+                ("Present", "The replay shows someone at the desk.", "Replay is active."),
+            (_, Some(Presence::Pending)) if demo =>
+                ("Checking absence", "The replay is checking an absence.", "Follow the next simulated state."),
+            (_, Some(Presence::Away)) if demo =>
+                ("Away", "The replay shows an absence.", "Follow the next simulated state."),
+            _ if demo =>
+                ("Waiting for replay", "Example reports are playing.", "Watch the next state transition."),
+            _ if self.input_demo =>
+                ("Replay stopped", "No hardware is monitored in simulation.", "Choose Try safe demo to replay example reports."),
             _ if paused =>
                 ("Paused", "The radar stays connected while monitoring is paused.", "Resume here or use Stop monitoring in Tune to release it."),
             _ if hidden =>
@@ -3115,8 +3133,6 @@ impl Desktop {
                 ("Checking absence", "Waiting to confirm you’ve stepped away.", "If the radar detects you again, the timer stops."),
             (_, Some(Presence::Away)) =>
                 ("Away", "The absence delay has passed.", "Monitoring for your return."),
-            _ if demo =>
-                ("Waiting for replay", "Example reports are playing.", "Watch the next state transition."),
             _ if self.live.is_some() =>
                 (if observation.rechecking { "Rechecking radar" } else { "Waiting for radar" },
                  "Waiting for a fresh, validated report. Retrying automatically.",
@@ -4157,6 +4173,38 @@ impl Desktop {
     }
 
     fn devices(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.input_demo || self.replay.is_some() {
+            header(ui, Page::Devices, "No live devices are checked in simulation.");
+            card(ui, |ui| {
+                ui.strong("Simulated diagnostics");
+                if self.input_demo {
+                    muted(ui, "Practice with a simulated bridge. No USB device is opened or validated.");
+                    if !self.wizard.open && ui.button("Practice radar setup").clicked() {
+                        self.open_radar_setup();
+                    }
+                    if self.wizard.open {
+                        if matches!(crate::wizard::setup_view::close(ui, self.wizard.busy()),
+                            Some(crate::wizard::setup_view::Navigation::Close))
+                        {
+                            self.wizard.open = false;
+                        }
+                        let mut refresh = false;
+                        if let Some(port) = self.wizard.draw(ui, ctx, &self.executable, &self.paths.root,
+                            &self.ports, &mut self.candidate, &mut refresh)
+                        {
+                            self.prefs.port = port;
+                            self.notice = "Simulated bridge selected. No hardware was changed.".into();
+                            self.wizard.open = false;
+                        }
+                        if refresh { self.refresh(); }
+                    }
+                    ui.label(self.wizard.last_check());
+                } else {
+                    muted(ui, "Stop the replay in Overview to return to live device setup.");
+                }
+            });
+            return;
+        }
         header(
             ui,
             Page::Devices,
@@ -4273,14 +4321,6 @@ impl Desktop {
                 muted(ui,"Unlock Apple silicon laptops to approve a new accessory. A powered board may have no serial data.");
             }
         });
-        if self.input_demo {
-            card(ui, |ui| {
-                ui.strong("Simulated diagnostics");
-                ui.label(self.wizard.last_check());
-                muted(ui, "Updates and system checks are unavailable in simulation.");
-            });
-            return;
-        }
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong("Doctor · troubleshoot devices");
@@ -7752,11 +7792,11 @@ mod profile_tests {
         let ctx = egui::Context::default();
         let mut app = Desktop::new(&ctx, paths, PathBuf::new(), true, false);
         assert!(app.wizard.simulated);
-        click_control(&ctx, "Set up & validate radar", |ui, ctx| app.devices(ui, ctx));
+        click_control(&ctx, "Practice radar setup", |ui, ctx| app.devices(ui, ctx));
         assert!(app.wizard.open && app.wizard.simulated);
         assert_eq!(app.wizard.port, "simulation");
         click_control(&ctx, "Close setup", |ui, ctx| app.devices(ui, ctx));
-        click_control(&ctx, "Set up & validate radar", |ui, ctx| app.devices(ui, ctx));
+        click_control(&ctx, "Practice radar setup", |ui, ctx| app.devices(ui, ctx));
         assert!(app.wizard.open && !app.wizard.busy());
         click_control(&ctx, "Validate bridge & radar", |ui, ctx| app.devices(ui, ctx));
         app.wizard.advance();
@@ -7780,6 +7820,27 @@ mod profile_tests {
         assert!(app.input_task.is_none() && app.camera_task.is_none() && app.live.is_none());
         assert!(app.tray.is_none() && app.registered_keys.is_none() && app.sharing.is_none());
         assert!(!app.paths.root.exists());
+    }
+
+    #[test]
+    fn demo_replay_status_and_devices_never_claim_live_monitoring() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path().join("absent"), temp.path().join("empty"), true);
+        let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(1060., 1000.), time: 0. };
+        let mut app = Desktop::new(&ui.ctx, paths, PathBuf::new(), true, false);
+        assert!(ui.visible(&mut app, "Replay stopped"));
+        app.use_recording(vec![]);
+        assert!(ui.visible(&mut app, "Replay active"));
+        assert!(!ui.visible(&mut app, "Monitoring stopped"));
+        assert_eq!(app.overview_copy(true, &Observation::default()).title, "Waiting for replay");
+        app.navigate(Page::Devices);
+        assert!(ui.visible(&mut app, "Practice radar setup"));
+        assert!(!ui.visible(&mut app, "Set up & validate radar"));
+        assert!(!ui.visible(&mut app, "Connect a bridge"));
+        ui.click(&mut app, "Practice radar setup");
+        assert!(ui.visible(&mut app, "No USB connection is needed"));
+        assert!(!ui.visible(&mut app, "Use a direct USB data cable"));
+        assert!(app.live.is_none() && app.wizard.simulated);
     }
 
     #[test]
@@ -8046,8 +8107,8 @@ mod profile_tests {
             let mut app = Desktop::new(&ui.ctx, paths, PathBuf::new(), true, false);
             ui.click(&mut app, "Devices");
             for _ in 0..2 {
-                assert!(ui.visible(&mut app, "Setup stops monitoring"));
-                ui.click(&mut app, "Set up & validate radar");
+                assert!(ui.visible(&mut app, "No live devices are checked in simulation."));
+                ui.click(&mut app, "Practice radar setup");
                 assert!(app.wizard.open && app.wizard.simulated);
                 ui.click(&mut app, "Close setup");
                 assert!(!app.wizard.open);
@@ -8065,20 +8126,16 @@ mod profile_tests {
             let mut app = Desktop::new(&ui.ctx, paths, PathBuf::new(), true, false);
             app.prefs.port = "simulation".into();
             ui.click(&mut app, "Devices");
-            ui.click(&mut app, "Set up & validate radar");
+            ui.click(&mut app, "Practice radar setup");
             assert_eq!(app.wizard.port, "simulation");
             ui.click(&mut app, "Close setup");
             ui.click(&mut app, "Overview");
             assert!(app.page == Page::Live && !app.wizard.open);
             ui.click(&mut app, "Devices");
-            ui.scroll(&mut app, -1200.);
-            if ui.visible(&mut app, "Back to radar setup") {
-                ui.click(&mut app, "Back to radar setup");
-                for _ in 0..12 { ui.draw(&mut app, vec![]); }
-            } else {
-                ui.scroll(&mut app, 1200.);
-            }
-            ui.click(&mut app, "Set up & validate radar");
+            assert!(ui.visible(&mut app, "Simulated diagnostics"));
+            assert!(!ui.visible(&mut app, "Set up & validate radar"));
+            assert!(!ui.visible(&mut app, "Start monitoring"));
+            ui.click(&mut app, "Practice radar setup");
             assert!(app.wizard.open && !app.wizard.busy());
             // Platform guidance can place this action below a compact viewport.
             for _ in 0..8 {
@@ -8249,7 +8306,7 @@ mod profile_tests {
             app.replay = Some(Replay { timeline: vec![], start: Instant::now(), cursor: 0,
                 sensor: Sensor::default(), stale: replay_timeout(false) });
             let hidden = draw(&mut app, false, Link::default());
-            assert!(hidden.contains("Telemetry hidden") && hidden.matches("Hidden while unfocused").count() == 3, "{hidden}");
+            assert!(hidden.contains("Replay hidden") && hidden.matches("Hidden while unfocused").count() == 3, "{hidden}");
             assert!(!hidden.contains("None") && !hidden.contains("List displays") && !hidden.contains("Simulation"));
             let active = draw(&mut app, true, Link::Tracking);
             assert!(active.contains("Synthetic replay") && active.contains("Simulation"), "{active}");
@@ -8663,7 +8720,7 @@ mod profile_tests {
             let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(1060., 1100.), time: 0. };
             let mut app = Desktop::new(&ui.ctx, paths, PathBuf::new(), true, false);
             ui.click(&mut app, "Devices");
-            ui.click(&mut app, "Set up & validate radar");
+            ui.click(&mut app, "Practice radar setup");
             app.wizard.mock_rom(board);
             ui.click(&mut app, "Identify and check board");
             app.wizard.advance();

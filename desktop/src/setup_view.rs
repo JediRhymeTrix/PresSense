@@ -22,9 +22,11 @@ fn initial_selection(ports: &[String], selected: Option<usize>) -> Option<usize>
 }
 
 pub(super) fn port_selector(
-    ui: &mut egui::Ui, ports: &[String], port: &str, busy: bool,
+    ui: &mut egui::Ui, ports: &[String], port: &str, busy: bool, simulated: bool,
 ) -> [Option<PortIntent>; 2] {
-    ui.label(if cfg!(target_os = "macos") {
+    ui.label(if simulated {
+        "Select the simulated bridge to practice. No USB connection is needed."
+    } else if cfg!(target_os = "macos") {
         "Use a direct USB data cable and approve the accessory while your Mac is unlocked."
     } else if cfg!(target_os = "linux") {
         "Use a direct USB data cable. If access is denied, your account must already have permission to open the serial device."
@@ -43,7 +45,7 @@ pub(super) fn port_selector(
                 }
             });
         selected = initial_selection(ports, selected);
-        ui.button("Refresh USB devices").clicked()
+        ui.button(if simulated { "Refresh simulated bridge" } else { "Refresh USB devices" }).clicked()
     }).inner;
     [
         selected.filter(|next| Some(*next) != before).map(PortIntent::Select),
@@ -81,7 +83,7 @@ mod tests {
         let mut effects = [None; 2];
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                effects = port_selector(ui, &["fixture".into()], "", false);
+                effects = port_selector(ui, &["fixture".into()], "", false, false);
             });
         });
         assert_eq!(effects, [Some(PortIntent::Select(0)), None]);
