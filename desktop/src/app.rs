@@ -2382,7 +2382,7 @@ impl Desktop {
     }
 
     fn display_group_reopen_message() -> &'static str {
-        "Saved display settings are not available for another change. Finish the pending save or quit and reopen PresSense."
+        "Saved display settings are not available for another change. Wait for any pending save to finish. Quit and reopen PresSense if the settings are still unavailable."
     }
 
     fn overview_debug_settings(&mut self, ui: &mut egui::Ui) {
