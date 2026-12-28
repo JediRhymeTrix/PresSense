@@ -7959,6 +7959,16 @@ mod profile_tests {
             }
         }
 
+        #[cfg(windows)]
+        fn reveal(&mut self, app: &mut Desktop, label: &str, wheel: f32) {
+            for _ in 0..8 {
+                if self.draw(app, vec![]).iter().any(|(text, _)| text == label) { return; }
+                self.scroll(app, wheel);
+            }
+            assert!(self.draw(app, vec![]).iter().any(|(text, _)| text == label),
+                "could not scroll {label} into view");
+        }
+
         fn scroll(&mut self, app: &mut Desktop, distance: f32) {
             let pos = egui::pos2(self.size.x / 2., self.size.y - 80.);
             self.draw(app, vec![egui::Event::PointerMoved(pos), egui::Event::MouseWheel {
@@ -9036,8 +9046,11 @@ mod profile_tests {
             assert!(!ui.draw(&mut app,vec![]).is_empty());
         }
         assert!(ui.visible(&mut app,"Checking screens"));
+        ui.reveal(&mut app,"App rules",-220.);
         ui.click(&mut app,"App rules");
+        ui.reveal(&mut app,"Choose running app",-220.);
         assert!(ui.visible(&mut app,"Choose running app"));
+        ui.reveal(&mut app,"App rules",220.);
         ui.click(&mut app,"App rules");
         assert!(app.display_scan.is_some());
         app.display_scan.as_mut().unwrap().expire_for_test();
@@ -9120,11 +9133,16 @@ mod profile_tests {
         let mut ui=Workspace{ctx:Default::default(),size:egui::vec2(600.,800.),time:0.};
         let mut app=Desktop::new(&ui.ctx,paths.clone(),PathBuf::new(),true,false);
         app.page=Page::Settings;
+        ui.reveal(&mut app,"Protect by default",-220.);
         assert!(ui.visible(&mut app,"Protect by default"));
+        ui.reveal(&mut app,"Find screens",-220.);
         ui.click(&mut app,"Find screens");
+        ui.reveal(&mut app,"Add Desk display · simulated",-220.);
         ui.click(&mut app,"Add Desk display · simulated");
+        ui.reveal(&mut app,"Protect by default",220.);
         ui.click(&mut app,"Protect by default");
         assert!(app.oled.settings.enabled && app.oled.settings.screens.len()==1);
+        ui.reveal(&mut app,"Force off",220.);
         ui.click(&mut app,"Force off");
         assert!(!app.oled.settings.armed() && app.oled.settings.enabled);
         ui.click(&mut app,"Force on");
@@ -9135,6 +9153,7 @@ mod profile_tests {
         let stored=std::fs::read(&file).unwrap();
         let id=app.oled.settings.screens[0].id.clone();
         ui.size=egui::vec2(650.,1600.);
+        ui.scroll(&mut app,2000.);
         for (label,brightness) in [
             ("Display 1  SDR",true),
             ("Display 1  Advanced color (blackout only)",false),
