@@ -388,7 +388,7 @@ void DisplayFleet::observe_verified(Millis now, const Sample& sample, std::uint6
 
 bool DisplayFleet::learned_external_return(Millis now) {
     if (learned_.mode() != calibrated::LearnedController::Mode::active || !power_) return false;
-    if (session_display_ == SessionDisplay::off && !wake_sent_) return true;
+    if (session_display_ == SessionDisplay::off && !wake_sent_ && !saver_woke_this_return_) return true;
     if (locked_ || defaults_.away_action != AwayAction::system_screensaver) return false;
     if (!saver_sample_at_ || (now >= *saver_sample_at_ && now - *saver_sample_at_ >= 250)) {
         saver_sample_at_ = now;
@@ -463,6 +463,7 @@ bool DisplayFleet::dispatch_learned(Millis now, calibrated::LearnedDirection dir
     using calibrated::LearnedDirection;
     if (direction == LearnedDirection::away) {
         if (locked_) return false;
+        saver_woke_this_return_ = false;
         // With no auto-lock competing for this report, order media before
         // the learned physical display action. Own saver proof is the only
         // exception, and may not extend the original report deadline.
@@ -503,9 +504,9 @@ bool DisplayFleet::dispatch_learned(Millis now, calibrated::LearnedDirection dir
 
     pending_learned_sleep_ = false;
     if (!media_resume_pending_ && !media_resume_returned_) cancel_media_pause();
-    const bool request_wake = session_display_ == SessionDisplay::off ||
+    const bool request_wake = !saver_woke_this_return_ && (session_display_ == SessionDisplay::off ||
         ((sleeping_ || software_shading()) && session_display_ != SessionDisplay::on &&
-         session_display_ != SessionDisplay::dim);
+         session_display_ != SessionDisplay::dim));
     const bool had_overlay = software_shading();
     if (had_overlay && !request_wake) custom_wake_ = CustomWake::already_on;
     if (had_overlay) stop_effect(now); // accepted logical Return always releases our own overlay
@@ -529,7 +530,7 @@ bool DisplayFleet::dispatch_learned(Millis now, calibrated::LearnedDirection dir
     if (running && !locked_ && !saver_return_attempted_) {
         saver_return_attempted_ = true;
         close_accepted = power_->request_return_saver_close(selected_,
-            genuine_return && !request_wake && !wake_sent_);
+            genuine_return && !request_wake && !wake_sent_ && !saver_woke_this_return_, saver_woke_this_return_);
         if (close_accepted) saver_cached_running_ = false;
     }
     if ((request_wake || running) && !wake_accepted && !close_accepted && !had_overlay) return false;
@@ -849,25 +850,36 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
     // already-qualified verifier but cannot promote a cached Present reading.
     const bool dark = session_display_ == SessionDisplay::off;
     const bool system_saver = defaults_.away_action == AwayAction::system_screensaver;
-    if (paused() || locked_ || just_locked || state == State::unknown || backend_failed_)
+    if (paused() || locked_ || just_locked || state == State::unknown || backend_failed_) {
         saver_absence_seen_ = false;
-    else if (report && quiet)
+        saver_woke_this_return_ = false;
+        if (!system_saver) cancel_saver_candidate();
+    } else if (report && quiet) {
         saver_absence_seen_ = true;
-    const bool saver_running = (system_saver || (dark && confirmed && saver_absence_seen_ && !wake_sent_ &&
-        power_->supports_learned_saver())) && power_->saver_running();
+        saver_woke_this_return_ = false;
+    }
+    const bool external_candidate = !system_saver && !sleeping_ && !software_shading() &&
+        confirmed && saver_absence_seen_ && !saver_woke_this_return_ && (report || saver_positive_) &&
+        power_->supports_learned_saver();
+    // Probe a non-owned saver once on qualified return, not while the
+    // listener sits Present/Away or waits for an optional camera result.
+    const bool saver_running = system_saver ? power_->saver_running() :
+        external_candidate && (saver_positive_ || power_->saver_running());
     legacy_saver_running_ = saver_running;
     if (!saver_running) saver_return_attempted_ = false;
     const auto close_saver = [&](bool infer_wake = false, bool probe_owned_return = false) {
-        const bool running = saver_running || (probe_owned_return &&
+        const bool running = saver_running || (probe_owned_return && !external_candidate &&
             power_->supports_learned_saver() && power_->saver_running());
         if (!locked_ && !just_locked && !saver_return_attempted_ &&
             running && power_->supports_wake(selected_)) {
             saver_return_attempted_ = true;
-            power_->close_return_saver(selected_, infer_wake && saver_absence_seen_ && !wake_sent_);
+            power_->close_return_saver(selected_,
+                infer_wake && saver_absence_seen_ && !wake_sent_ && !saver_woke_this_return_,
+                saver_woke_this_return_);
             saver_absence_seen_ = false;
         }
     };
-    if (!dark || wake_sent_ || sleeping_ || software_shading() || paused() ||
+    if (!dark || wake_sent_ || saver_woke_this_return_ || sleeping_ || software_shading() || paused() ||
         state == State::unknown || !power_->healthy() || selected_.empty()) {
         cancel_dark_candidate();
     } else {
@@ -902,7 +914,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
             return; // Do not issue redundant standby to an already dark console.
         }
     }
-    if (system_saver) {
+    if (system_saver || (external_candidate && saver_running && !dark)) {
         if ((!confirmed && !return_evidence) || paused() || locked_ || just_locked || backend_failed_)
             cancel_saver_candidate();
         if (paused() || locked_ || just_locked || state == State::unknown || backend_failed_) {
@@ -912,7 +924,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
         if (quiet) {
             cancel_saver_candidate();
             wake_vetoed_ = false;
-            if (!dark && !saver_start_attempted_ && power_->supports_wake(selected_)) {
+            if (system_saver && !dark && !saver_start_attempted_ && power_->supports_wake(selected_)) {
                 const auto decision = check_departure(now);
                 if (decision != CameraDecision::waiting && decision != CameraDecision::hold) {
                     saver_start_attempted_ = true;

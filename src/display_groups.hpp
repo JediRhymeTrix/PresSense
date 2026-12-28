@@ -100,10 +100,10 @@ public:
     virtual bool request_system_saver_close(std::span<const std::string>) { return false; }
     // Only a native backend with verified saver authority may infer a wake
     // without a display-off observation. Ordinary saver-close stays unchanged.
-    virtual void close_return_saver(std::span<const std::string> displays, bool) {
+    virtual void close_return_saver(std::span<const std::string> displays, bool, bool&) {
         close_system_saver(displays);
     }
-    virtual bool request_return_saver_close(std::span<const std::string> displays, bool) {
+    virtual bool request_return_saver_close(std::span<const std::string> displays, bool, bool&) {
         return request_system_saver_close(displays);
     }
 };
@@ -256,6 +256,7 @@ private:
     bool saver_start_attempted_ = false;
     bool saver_return_attempted_ = false;
     bool saver_absence_seen_ = false;
+    bool saver_woke_this_return_ = false;
     bool saver_camera_checked_ = false;
     bool saver_cached_running_ = false;
     bool legacy_saver_running_ = false;

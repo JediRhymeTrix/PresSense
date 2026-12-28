@@ -582,10 +582,13 @@ public:
         if (supports_wake(selected) && saver && trusted && !secure && unique && unlocked) { events += 'C'; saver = false; }
     }
     bool supports_learned_saver() const override { return layered_saver; }
-    void close_return_saver(std::span<const std::string> selected, bool infer_wake) override {
+    void close_return_saver(std::span<const std::string> selected, bool infer_wake, bool& wake_attempted) override {
         const bool trusted_attempt = layered_saver && infer_wake && saver_close_eligible(selected);
         close_system_saver(selected);
-        if (trusted_attempt) (void)wake_displays_for(WakeCause::return_confirmed);
+        if (trusted_attempt) {
+            wake_attempted = true;
+            (void)wake_displays_for(WakeCause::return_confirmed);
+        }
     }
     bool layered_saver = false;
     bool saver = false;
@@ -1612,6 +1615,25 @@ void layered_saver_return() {
     // Known Off wake is independent: a secure saver must never cause it
     // to fail or receive a close, even when the configured action was OS idle.
     cfg.away_action = AwayAction::os_idle;
+    {
+        CustomBench os;
+        os.layered_saver = true;
+        DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
+        departure(desk, 0);
+        desk.observe(1100, {});
+        os.saver = true;
+        desk.observe(1200, occupied());
+        desk.observe(1300, occupied());
+        const auto due = 1300 + cfg.return_ms;
+        desk.observe(due - 1, occupied());
+        check(os.events.empty()); // qualifying return is not enough before the saver delay
+        desk.observe(due, occupied());
+        for (Millis now = 1500; now < 1800; now += 100) desk.observe(now, occupied());
+        check(os.events == "CW");
+        desk.session_display(SessionDisplay::off); // delayed notification, same return
+        for (Millis now = 1800; now < 2400; now += 100) desk.observe(now, occupied());
+        check(os.events == "CW");
+    }
     for (const bool secure : {false, true}) {
         CustomBench os;
         os.layered_saver = true;

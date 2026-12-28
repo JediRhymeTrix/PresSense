@@ -252,14 +252,15 @@ public:
     }
 
     bool request_system_saver_close(std::span<const std::string> selected) override {
-        return request_return_saver_close(selected, false);
+        bool wake_attempted = false;
+        return request_return_saver_close(selected, false, wake_attempted);
     }
 
-    void close_return_saver(std::span<const std::string> selected, bool infer_wake) override {
-        (void)request_return_saver_close(selected, infer_wake);
+    void close_return_saver(std::span<const std::string> selected, bool infer_wake, bool& wake_attempted) override {
+        (void)request_return_saver_close(selected, infer_wake, wake_attempted);
     }
 
-    bool request_return_saver_close(std::span<const std::string> selected, bool infer_wake) override {
+    bool request_return_saver_close(std::span<const std::string> selected, bool infer_wake, bool& wake_attempted) override {
         SaverScope scope{*this, selected};
         WindowsSaverClose saver(check_saver_scope, &scope, (developer_ || infer_wake) ? saver_dispatch : nullptr);
         SaverCloseEpisode episode; // DisplayFleet owns the one attempt per observed episode.
@@ -268,7 +269,10 @@ public:
         // out or the saver exited during the send. Keep all native wake work
         // outside the saver identity-check/close dispatch boundary.
         if (infer_wake && scope.trusted_close_attempted && active_console(false) &&
-            supports_wake(selected)) (void)wake_displays_for(WakeCause::return_confirmed);
+            supports_wake(selected)) {
+            wake_attempted = true;
+            (void)wake_displays_for(WakeCause::return_confirmed);
+        }
         std::cerr << (result == SaverCloseResult::dispatched ? "Windows saver close dispatched.\n" :
                      result == SaverCloseResult::failed ? "Windows saver close failed or timed out.\n" :
                      "Windows saver close refused: Wallpaper Engine fullscreen saver could not be verified.\n");
