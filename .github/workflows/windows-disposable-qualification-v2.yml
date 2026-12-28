@@ -94,15 +94,16 @@ jobs:
           subject-path: ${{ runner.temp }}/windows-disposable-qualification-v2.json
           predicate-type: https://github.com/JediRhymeTrix/PresSense/attestations/windows-disposable-qualification/v2
           predicate-path: ${{ runner.temp }}/role6-v2-predicate.json
-      - name: Require live original signed window
+      - name: Require live original signed window and stage exact bundle bytes
         env:
           APPROVED_EXPIRY: ${{ needs.observe.outputs.expires }}
-        run: python3 -B tools/update-verifier/role6_v2_hosted.py expiry
+          ROLE6_V2_ATTEST_BUNDLE_PATH: ${{ steps.sign.outputs.bundle-path }}
+        run: python3 -B tools/update-verifier/role6_v2_hosted.py bundle
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: windows-disposable-qualification-v2-evidence
           path: |
             ${{ runner.temp }}/windows-disposable-qualification-v2.json
-            ${{ steps.sign.outputs.bundle-path }}
+            ${{ runner.temp }}/role6-v2-attestation.jsonl
           if-no-files-found: error
           retention-days: 1
