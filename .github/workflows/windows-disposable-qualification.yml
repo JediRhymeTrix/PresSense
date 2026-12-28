@@ -1,0 +1,113 @@
+# Review-only future activation patch. Default-disabled; requires separately approved exact inputs.
+name: Protected Windows disposable qualification issuer
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        type: string
+        required: true
+      solo-kickoff-id:
+        type: string
+        required: true
+      solo-nonce:
+        type: string
+        required: true
+permissions: {}
+jobs:
+  preflight:
+    if: github.repository_id == '1480203745' && github.repository == 'JediRhymeTrix/PresSense' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1 && github.actor_id == '41898282' && vars.PS_DISPOSABLE_QUALIFICATION_ENABLED == 'true' && vars.PS_DISPOSABLE_PINNED_COMMIT == github.sha && vars.PS_DISPOSABLE_ENVIRONMENT_ID == '32366095919'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Refuse a missing or mismatched existing environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISPOSABLE_PINNED_COMMIT: ${{ vars.PS_DISPOSABLE_PINNED_COMMIT }}
+          DISPOSABLE_CHILD_WORKFLOW: ${{ vars.PS_DISPOSABLE_CHILD_WORKFLOW }}
+          DISPOSABLE_KICKOFF_WORKFLOW: ${{ vars.PS_DISPOSABLE_KICKOFF_WORKFLOW }}
+          DISPOSABLE_ENVIRONMENT_ID: '32366095919'
+          DISPOSABLE_KICKOFF_ID: ${{ inputs.solo-kickoff-id }}
+        run: python -B tools/update-verifier/disposable_capsule_observer.py prejob
+  observe:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    environment: windows-disposable-qualification
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 5
+    outputs:
+      body: ${{ steps.observe.outputs.body }}
+      digest: ${{ steps.observe.outputs.digest }}
+      expires: ${{ steps.observe.outputs.expires }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: observe
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISPOSABLE_APPROVED_TEMPLATE: ${{ vars.PS_DISPOSABLE_APPROVED_TEMPLATE }}
+          DISPOSABLE_APPROVAL_ARTIFACT_ID: ${{ vars.PS_DISPOSABLE_APPROVAL_ARTIFACT_ID }}
+          DISPOSABLE_APPROVAL_RUN_ID: ${{ vars.PS_DISPOSABLE_APPROVAL_RUN_ID }}
+          DISPOSABLE_APPROVAL_ARCHIVE_SHA256: ${{ vars.PS_DISPOSABLE_APPROVAL_ARCHIVE_SHA256 }}
+          DISPOSABLE_APPROVED_SCOPE: ${{ vars.PS_DISPOSABLE_APPROVED_SCOPE }}
+          DISPOSABLE_PINNED_COMMIT: ${{ vars.PS_DISPOSABLE_PINNED_COMMIT }}
+          DISPOSABLE_CHILD_WORKFLOW: ${{ vars.PS_DISPOSABLE_CHILD_WORKFLOW }}
+          DISPOSABLE_KICKOFF_WORKFLOW: ${{ vars.PS_DISPOSABLE_KICKOFF_WORKFLOW }}
+          DISPOSABLE_ENVIRONMENT_ID: '32366095919'
+          DISPOSABLE_KICKOFF_ID: ${{ inputs.solo-kickoff-id }}
+          DISPOSABLE_NONCE: ${{ inputs.solo-nonce }}
+          DISPOSABLE_TAG: ${{ inputs.tag }}
+        run: python -B tools/update-verifier/disposable_capsule_observer.py
+  attest:
+    needs: observe
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    timeout-minutes: 3
+    steps:
+      - id: subject
+        env:
+          APPROVED_BODY: ${{ needs.observe.outputs.body }}
+          APPROVED_DIGEST: ${{ needs.observe.outputs.digest }}
+          APPROVED_EXPIRY: ${{ needs.observe.outputs.expires }}
+        run: |
+          set -euo pipefail
+          [[ $APPROVED_EXPIRY =~ ^[1-9][0-9]{0,11}$ ]]
+          [[ $APPROVED_DIGEST =~ ^[0-9a-f]{64}$ ]]
+          [[ $APPROVED_BODY =~ ^[A-Za-z0-9+/=]{1,5464}$ ]]
+          test "$(date -u +%s)" -lt "$APPROVED_EXPIRY"
+          mkdir -m 700 "$RUNNER_TEMP/disposable-capsule"
+          cd "$RUNNER_TEMP/disposable-capsule"
+          printf '%s' "$APPROVED_BODY" | base64 -d > windows-disposable-qualification.json
+          test "$(wc -c < windows-disposable-qualification.json)" -le 4096
+          printf '%s  %s\n' "$APPROVED_DIGEST" windows-disposable-qualification.json | sha256sum -c --strict
+          printf '%s' '{"schema":"windows-disposable-qualification-v1"}' > predicate.json
+          test "$(date -u +%s)" -lt "$APPROVED_EXPIRY"
+      - id: sign
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ runner.temp }}/disposable-capsule/windows-disposable-qualification.json
+          predicate-type: https://github.com/JediRhymeTrix/PresSense/attestations/windows-disposable-qualification/v1
+          predicate-path: ${{ runner.temp }}/disposable-capsule/predicate.json
+      - name: Require still-current issuance
+        env:
+          APPROVED_EXPIRY: ${{ needs.observe.outputs.expires }}
+        run: test "$(date -u +%s)" -lt "$APPROVED_EXPIRY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-disposable-qualification-evidence
+          path: |
+            ${{ runner.temp }}/disposable-capsule/windows-disposable-qualification.json
+            ${{ steps.sign.outputs.bundle-path }}
+          if-no-files-found: error
+          retention-days: 1
