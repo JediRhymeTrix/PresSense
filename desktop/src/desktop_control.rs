@@ -282,6 +282,19 @@ impl ReadTask {
 #[test]
 fn desktop_answers_status_while_an_offline_helper_is_delayed() {
     use std::{sync::mpsc, time::Duration};
+    // The real owner's one-slot queue is shared per process. Run this
+    // fixture independently of the other parallel owner-queue tests.
+    const CHILD: &str = "PRESSENSE_TEST_OFFLINE_HELPER_OWNER";
+    const CASE: &str = "app::desktop_control::desktop_answers_status_while_an_offline_helper_is_delayed";
+    if std::env::var_os(CHILD).as_deref() != Some(std::ffi::OsStr::new("1")) {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", CASE]).env(CHILD, "1");
+        let report = owner::run_bounded(&mut child, Instant::now() + Duration::from_secs(10),
+            &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert!(String::from_utf8_lossy(&report.stdout).contains("1 passed; 0 failed"),
+            "isolated owner-status fixture did not run: {:?}", report.stdout);
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     let ctx = egui::Context::default();
     let paths = super::Paths::new("unused".into(), root.path().into(), true);
