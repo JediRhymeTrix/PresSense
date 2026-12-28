@@ -1,3 +1,4 @@
+# INACTIVE review draft; based on public probe 2826c5b. Do not dispatch.
 name: Solo approval probe child
 run-name: Solo approval probe ${{ inputs.kickoff_run_id }} / ${{ inputs.nonce }}
 on:
@@ -19,6 +20,7 @@ jobs:
     timeout-minutes: 3
     permissions:
       actions: read
+      contents: read
     env:
       GH_TOKEN: ${{ github.token }}
       PROTECTED_SHA: ${{ inputs.protected_sha }}
@@ -35,28 +37,54 @@ jobs:
           [[ "$PROTECTED_SHA" =~ ^[a-f0-9]{40}$ && "$GITHUB_SHA" == "$PROTECTED_SHA" ]]
           [[ "$KICKOFF_ID" =~ ^[1-9][0-9]*$ && "$NONCE" =~ ^[a-f0-9]{64}$ ]]
           repo='repos/JediRhymeTrix/PresSense/actions/runs'
-          parent="$(gh api --method GET "$repo/$KICKOFF_ID")"
-          child="$(gh api --method GET "$repo/$GITHUB_RUN_ID")"
+          export GH_PROMPT_DISABLED=1
+          read_api() { gh api --hostname github.com --method GET -H 'X-GitHub-Api-Version: 2026-03-10' "$1"; }
+          env_endpoint='repos/JediRhymeTrix/PresSense/environments/presense-solo-approval-probe'
+          read_api "$env_endpoint" | jq -e '.id == 32357652770 and .name == "presense-solo-approval-probe"' >/dev/null
+          read_api 'repos/JediRhymeTrix/PresSense/branches/main' | jq -e --arg sha "$PROTECTED_SHA" '.name == "main" and .protected == true and .commit.sha == $sha' >/dev/null
+          parent="$(read_api "$repo/$KICKOFF_ID/attempts/1")"
+          child="$(read_api "$repo/$GITHUB_RUN_ID/attempts/1")"
           selectors='(.id | tostring) == $id and .repository.id == 1480203745 and .head_repository.id == 1480203745 and .run_attempt == 1 and .event == "workflow_dispatch" and .head_branch == "main" and .head_sha == $sha and .path == $path'
           jq -e --arg id "$KICKOFF_ID" --arg sha "$PROTECTED_SHA" --arg path '.github/workflows/solo-approval-probe-kickoff.yml' "$selectors"' and .actor.id == 26216205 and .triggering_actor.id == 26216205' <<<"$parent" >/dev/null
           jq -e --arg id "$GITHUB_RUN_ID" --arg sha "$PROTECTED_SHA" --arg path '.github/workflows/solo-approval-probe-child.yml' --arg title "Solo approval probe $KICKOFF_ID / $NONCE" "$selectors"' and .display_title == $title' <<<"$child" >/dev/null
           jq -c '{id, run_attempt, head_sha, actor:(.actor|{id,login,type}), triggering_actor:(.triggering_actor|{id,login,type})}' <<<"$child" | tee -a "$GITHUB_STEP_SUMMARY"
-          jq -e '.actor.type == "Bot" and .triggering_actor.type == "Bot" and .actor.id == .triggering_actor.id and (.actor.id | type == "number" and . > 0 and . != 26216205) and .actor.login == "github-actions[bot]" and .triggering_actor.login == "github-actions[bot]"' <<<"$child" >/dev/null
+          jq -e '.actor.type == "Bot" and .triggering_actor.type == "Bot" and .actor.id == 41898282 and .triggering_actor.id == 41898282 and .actor.login == "github-actions[bot]" and .triggering_actor.login == "github-actions[bot]"' <<<"$child" >/dev/null
   owner-gate:
     needs: identify
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     permissions:
       actions: read
+      contents: read
     environment: presense-solo-approval-probe
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Check canonical approval history
+      - name: Check exact policy and native approval using the scoped token
         if: runner.environment == 'github-hosted'
         shell: bash
         run: |
           set -euo pipefail
-          history="$(gh api --method GET "repos/JediRhymeTrix/PresSense/actions/runs/$GITHUB_RUN_ID/approvals")"
-          jq -ce '[.[] | select(.state == "approved" and .user.id == 26216205 and any(.environments[]; .name == "presense-solo-approval-probe")) | {state, owner:(.user|{id,login}), environments:[.environments[].name]}] | select(length == 1)' <<<"$history" | tee -a "$GITHUB_STEP_SUMMARY"
-          echo 'SOLO_PROBE_APPROVAL_OBSERVED (no signing, no deployment)' >>"$GITHUB_STEP_SUMMARY"
+          export GH_PROMPT_DISABLED=1
+          read_api() { gh api --hostname github.com --method GET -H 'X-GitHub-Api-Version: 2026-03-10' "$1"; }
+          repo='repos/JediRhymeTrix/PresSense'
+          env_name='presense-solo-approval-probe'
+          env_id=32357652770
+          endpoint="$repo/environments/$env_name"
+          read_api "$endpoint" | jq -e --arg name "$env_name" --argjson id "$env_id" '
+            .id == $id and .name == $name and has("can_admins_bypass") and .can_admins_bypass == false
+            and .deployment_branch_policy.custom_branch_policies == true
+            and .deployment_branch_policy.protected_branches == false
+            and ([.protection_rules[] | select(.type == "required_reviewers")] |
+              length == 1 and .[0].prevent_self_review == true and (.[0].reviewers |
+                length == 1 and .[0].type == "User" and .[0].reviewer.id == 26216205
+                and .[0].reviewer.type == "User"))' >/dev/null
+          read_api "$endpoint/deployment-branch-policies" | jq -e '
+            .total_count == 1 and (.branch_policies | length == 1 and .[0].type == "branch"
+              and .[0].name == "main")' >/dev/null
+          read_api "$repo/actions/runs/$GITHUB_RUN_ID/approvals" |
+            jq -e --arg name "$env_name" --argjson id "$env_id" '
+              [.[] | select(any(.environments[]; .id == $id and .name == $name))] |
+              length == 1 and .[0].state == "approved" and .[0].user.id == 26216205
+              and .[0].user.type == "User"' >/dev/null
+          printf 'POLICY_VISIBILITY_OK: current child %s, inert environment %s; no signing or release\n' "$GITHUB_RUN_ID" "$env_id" >> "$GITHUB_STEP_SUMMARY"
