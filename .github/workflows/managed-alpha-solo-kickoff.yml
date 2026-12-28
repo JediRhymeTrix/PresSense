@@ -1,3 +1,4 @@
+# Legacy hosted raw role6 v1 is permanently disabled; it contains native scope facts.
 # Review-only future activation patch. Default-disabled; requires separately approved exact inputs.
 name: Managed Alpha solo kickoff
 on:
@@ -10,7 +11,7 @@ on:
 permissions: {}
 jobs:
   kickoff:
-    if: github.repository == 'JediRhymeTrix/PresSense' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.actor_id == '26216205' && github.run_attempt == 1 && inputs.phase == 'disposable-qualification' && vars.PS_DISPOSABLE_QUALIFICATION_ENABLED == 'true' && vars.PS_DISPOSABLE_PINNED_COMMIT == github.sha && vars.PS_DISPOSABLE_ENVIRONMENT_ID == '32366095919'
+    if: ${{ false && github.repository == 'JediRhymeTrix/PresSense' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.actor_id == '26216205' && github.run_attempt == 1 && inputs.phase == 'disposable-qualification' && vars.PS_DISPOSABLE_QUALIFICATION_ENABLED == 'true' && vars.PS_DISPOSABLE_PINNED_COMMIT == github.sha && vars.PS_DISPOSABLE_ENVIRONMENT_ID == '32366095919' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 6
     permissions:

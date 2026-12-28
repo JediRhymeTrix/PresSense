@@ -1,0 +1,108 @@
+name: Protected Windows disposable qualification v2 signer
+on:
+  workflow_dispatch:
+    inputs:
+      kickoff-id:
+        type: string
+        required: true
+permissions: {}
+jobs:
+  preflight:
+    if: github.repository_id == '1480203745' && github.repository == 'JediRhymeTrix/PresSense' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && vars.PS_ROLE6_V2_ENABLED == 'true' && vars.PS_ROLE6_V2_SOURCE_COMMIT == github.sha && vars.PS_ROLE6_V2_ENVIRONMENT_ID == '32415283730' && github.actor_id == '41898282'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Refuse an unexpected original invocation or protected environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROLE6_V2_SOURCE_COMMIT: ${{ vars.PS_ROLE6_V2_SOURCE_COMMIT }}
+          ROLE6_V2_SOURCE_TREE: ${{ vars.PS_ROLE6_V2_SOURCE_TREE }}
+          ROLE6_V2_COMMITMENT: ${{ vars.PS_ROLE6_V2_COMMITMENT }}
+          ROLE6_V2_ENVIRONMENT_ID: ${{ vars.PS_ROLE6_V2_ENVIRONMENT_ID }}
+          ROLE6_V2_APPROVAL_ARTIFACT_ID: ${{ vars.PS_ROLE6_V2_APPROVAL_ARTIFACT_ID }}
+          ROLE6_V2_APPROVAL_RUN_ID: ${{ vars.PS_ROLE6_V2_APPROVAL_RUN_ID }}
+          ROLE6_V2_APPROVAL_WORKFLOW_ID: ${{ vars.PS_ROLE6_V2_APPROVAL_WORKFLOW_ID }}
+          ROLE6_V2_APPROVAL_ARCHIVE_SHA256: ${{ vars.PS_ROLE6_V2_APPROVAL_ARCHIVE_SHA256 }}
+          ROLE6_V2_APPROVAL_LEAF_SHA256: ${{ vars.PS_ROLE6_V2_APPROVAL_LEAF_SHA256 }}
+          ROLE6_V2_WORKFLOW_ID: ${{ vars.PS_ROLE6_V2_WORKFLOW_ID }}
+          ROLE6_V2_KICKOFF_WORKFLOW_ID: ${{ vars.PS_ROLE6_V2_KICKOFF_WORKFLOW_ID }}
+          ROLE6_V2_TAG: ${{ vars.PS_ROLE6_V2_TAG }}
+          ROLE6_V2_KICKOFF_ID: ${{ inputs.kickoff-id }}
+        run: python3 -B tools/update-verifier/role6_v2_hosted.py preflight
+  observe:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    environment: windows-disposable-qualification-v2
+    timeout-minutes: 4
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      body: ${{ steps.observe.outputs.body }}
+      digest: ${{ steps.observe.outputs.digest }}
+      expires: ${{ steps.observe.outputs.expires }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: observe
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROLE6_V2_SOURCE_COMMIT: ${{ vars.PS_ROLE6_V2_SOURCE_COMMIT }}
+          ROLE6_V2_SOURCE_TREE: ${{ vars.PS_ROLE6_V2_SOURCE_TREE }}
+          ROLE6_V2_COMMITMENT: ${{ vars.PS_ROLE6_V2_COMMITMENT }}
+          ROLE6_V2_ENVIRONMENT_ID: ${{ vars.PS_ROLE6_V2_ENVIRONMENT_ID }}
+          ROLE6_V2_APPROVAL_ARTIFACT_ID: ${{ vars.PS_ROLE6_V2_APPROVAL_ARTIFACT_ID }}
+          ROLE6_V2_APPROVAL_RUN_ID: ${{ vars.PS_ROLE6_V2_APPROVAL_RUN_ID }}
+          ROLE6_V2_APPROVAL_WORKFLOW_ID: ${{ vars.PS_ROLE6_V2_APPROVAL_WORKFLOW_ID }}
+          ROLE6_V2_APPROVAL_ARCHIVE_SHA256: ${{ vars.PS_ROLE6_V2_APPROVAL_ARCHIVE_SHA256 }}
+          ROLE6_V2_APPROVAL_LEAF_SHA256: ${{ vars.PS_ROLE6_V2_APPROVAL_LEAF_SHA256 }}
+          ROLE6_V2_WORKFLOW_ID: ${{ vars.PS_ROLE6_V2_WORKFLOW_ID }}
+          ROLE6_V2_KICKOFF_WORKFLOW_ID: ${{ vars.PS_ROLE6_V2_KICKOFF_WORKFLOW_ID }}
+          ROLE6_V2_TAG: ${{ vars.PS_ROLE6_V2_TAG }}
+          ROLE6_V2_KICKOFF_ID: ${{ inputs.kickoff-id }}
+          ROLE6_V2_POLICY_ENABLED: ${{ vars.PS_ROLE6_V2_ENABLED }}
+          ROLE6_V2_SIGNER_WORKFLOW: .github/workflows/windows-disposable-qualification-v2.yml
+        run: python3 -B tools/update-verifier/role6_public_envelope_observer.py
+  attest:
+    needs: observe
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Materialize public-only checked evidence
+        env:
+          APPROVED_BODY: ${{ needs.observe.outputs.body }}
+          APPROVED_DIGEST: ${{ needs.observe.outputs.digest }}
+          APPROVED_EXPIRY: ${{ needs.observe.outputs.expires }}
+        run: python3 -B tools/update-verifier/role6_v2_hosted.py subject
+      - id: sign
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ runner.temp }}/windows-disposable-qualification-v2.json
+          predicate-type: https://github.com/JediRhymeTrix/PresSense/attestations/windows-disposable-qualification/v2
+          predicate-path: ${{ runner.temp }}/role6-v2-predicate.json
+      - name: Require live original signed window
+        env:
+          APPROVED_EXPIRY: ${{ needs.observe.outputs.expires }}
+        run: python3 -B tools/update-verifier/role6_v2_hosted.py expiry
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-disposable-qualification-v2-evidence
+          path: |
+            ${{ runner.temp }}/windows-disposable-qualification-v2.json
+            ${{ steps.sign.outputs.bundle-path }}
+          if-no-files-found: error
+          retention-days: 1

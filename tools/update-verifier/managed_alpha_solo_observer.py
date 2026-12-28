@@ -96,6 +96,69 @@ def observe_phase(read,*,phase,source,tag,scope_sha,release_id,release_source,cu
     No publication rights. This source does not wire or authorize dispatch.
     """
     expect_scope(phase,source,tag,scope_sha,release_id,release_source)
+    return _observe(read, phase=phase, role=PHASES[phase], source=source, tag=tag,
+        scope_sha=scope_sha, release_id=release_id, release_source=release_source,
+        current_id=current_id, kickoff_id=kickoff_id, current_workflow_id=current_workflow_id,
+        witness_workflow_id=witness_workflow_id, environment_id=environment_id, now=now,
+        child_nonce=child_nonce, prepared=phase=="disposable-qualification")
+
+
+PREDECESSOR_WITNESS = ".github/workflows/windows-predecessor-solo-kickoff.yml"
+PREDECESSOR_ARTIFACT = "windows-predecessor-solo-kickoff"
+PREDECESSOR_PHASE = "predecessor-custody-quit-only"
+PREDECESSOR_ROLE = (".github/workflows/windows-predecessor-custody-quit-only.yml",
+                    "observe", "windows-predecessor-custody-quit-only")
+
+
+def observe_predecessor(read, *, source, tag, scope_sha, current_id, kickoff_id,
+                        current_workflow_id, witness_workflow_id, environment_id, now, child_nonce):
+    require(SHA.fullmatch(source) and TAG.fullmatch(tag) and len(tag)<=64
+            and DIGEST.fullmatch(scope_sha) and environment_id != 32366095919)
+    return _observe(read, phase=PREDECESSOR_PHASE, role=PREDECESSOR_ROLE, source=source,
+        tag=tag, scope_sha=scope_sha, release_id=None, release_source=None,
+        current_id=current_id, kickoff_id=kickoff_id, current_workflow_id=current_workflow_id,
+        witness_workflow_id=witness_workflow_id, environment_id=environment_id, now=now,
+        child_nonce=child_nonce, prepared=True)
+
+
+RUNNER_SETUP_PHASE = "predecessor-runner-setup-only"
+RUNNER_SETUP_ROLE = (".github/workflows/windows-predecessor-runner-setup-only.yml",
+                     "observe", "windows-predecessor-runner-setup-only")
+RUNNER_SETUP_WITNESS = ".github/workflows/windows-predecessor-runner-setup-kickoff.yml"
+RUNNER_SETUP_ARTIFACT = "windows-predecessor-runner-setup-kickoff"
+
+
+def observe_runner_setup(read, *, source, tag, scope_sha, current_id, kickoff_id,
+                         current_workflow_id, witness_workflow_id, environment_id, now, child_nonce):
+    require(SHA.fullmatch(source) and TAG.fullmatch(tag) and len(tag)<=64
+            and DIGEST.fullmatch(scope_sha) and environment_id != 32366095919)
+    return _observe(read, phase=RUNNER_SETUP_PHASE, role=RUNNER_SETUP_ROLE, source=source,
+        tag=tag, scope_sha=scope_sha, release_id=None, release_source=None,
+        current_id=current_id, kickoff_id=kickoff_id, current_workflow_id=current_workflow_id,
+        witness_workflow_id=witness_workflow_id, environment_id=environment_id, now=now,
+        child_nonce=child_nonce, prepared=True)
+
+
+DISPOSABLE_V2_PHASE = "disposable-qualification-v2"
+DISPOSABLE_V2_ROLE = (".github/workflows/windows-disposable-qualification-v2.yml",
+                      "observe", "windows-disposable-qualification-v2")
+DISPOSABLE_V2_WITNESS = ".github/workflows/windows-disposable-qualification-v2-kickoff.yml"
+DISPOSABLE_V2_ARTIFACT = "windows-disposable-qualification-v2-kickoff"
+
+
+def observe_disposable_v2(read, *, source, tag, scope_sha, current_id, kickoff_id,
+                          current_workflow_id, witness_workflow_id, environment_id, now):
+    require(SHA.fullmatch(source) and TAG.fullmatch(tag) and len(tag) <= 64 and DIGEST.fullmatch(scope_sha))
+    return _observe(read, phase=DISPOSABLE_V2_PHASE, role=DISPOSABLE_V2_ROLE, source=source,
+        tag=tag, scope_sha=scope_sha, release_id=None, release_source=None,
+        current_id=current_id, kickoff_id=kickoff_id, current_workflow_id=current_workflow_id,
+        witness_workflow_id=witness_workflow_id, environment_id=environment_id, now=now,
+        child_nonce=scope_sha, prepared=True, witness=(DISPOSABLE_V2_WITNESS, DISPOSABLE_V2_ARTIFACT))
+
+
+def _observe(read, *, phase, role, source, tag, scope_sha, release_id, release_source,
+             current_id, kickoff_id, current_workflow_id, witness_workflow_id,
+             environment_id, now, child_nonce, prepared, witness=None):
     require(all(positive_id(v) for v in (current_id,kickoff_id,current_workflow_id,witness_workflow_id,environment_id))
             and bool(DIGEST.fullmatch(child_nonce or "")) and current_id!=kickoff_id and current_workflow_id!=witness_workflow_id)
     clock=(lambda: datetime.now(timezone.utc).timestamp()) if now is None else lambda:now
@@ -104,9 +167,15 @@ def observe_phase(read,*,phase,source,tag,scope_sha,release_id,release_source,cu
     require(repo.get("id")==REPO_ID and repo.get("full_name")==REPO and repo.get("default_branch")=="main"
             and repo.get("visibility")=="public" and repo.get("fork") is False
             and branch.get("name")=="main" and branch.get("protected") is True)
-    path,job_name,env_name=PHASES[phase]
+    path,job_name,env_name=role
     end=f"/actions/runs/{current_id}"
     start=f"/actions/runs/{kickoff_id}"
+    predecessor = role == PREDECESSOR_ROLE
+    setup = role == RUNNER_SETUP_ROLE
+    witness_path = RUNNER_SETUP_WITNESS if setup else PREDECESSOR_WITNESS if predecessor else WITNESS
+    artifact_name = RUNNER_SETUP_ARTIFACT if setup else PREDECESSOR_ARTIFACT if predecessor else ARTIFACT
+    if witness is not None:
+        witness_path, artifact_name = witness
     kickoff=read.json(api_path(start+"/attempts/1"))
     run=read.json(api_path(end+"/attempts/1"))
     workflow=read.json(api_path(f"/actions/workflows/{current_workflow_id}"))
@@ -114,7 +183,7 @@ def observe_phase(read,*,phase,source,tag,scope_sha,release_id,release_source,cu
     require(kickoff.get("id")==kickoff_id and run.get("id")==current_id
             and kickoff.get("status")=="completed" and kickoff.get("conclusion")=="success"
             and run.get("status")=="in_progress"
-            and observed_run(kickoff,wk,WITNESS,witness_workflow_id,source,OWNER_ID,"User")
+            and observed_run(kickoff,wk,witness_path,witness_workflow_id,source,OWNER_ID,"User")
             and observed_run(run,workflow,path,current_workflow_id,source,BOT_ID,"Bot",BOT_LOGIN))
     def job_for(prefix,run_id,name,done):
         data=read.json(api_path(prefix+"/attempts/1/jobs?per_page=100"))
@@ -141,14 +210,14 @@ def observe_phase(read,*,phase,source,tag,scope_sha,release_id,release_source,cu
                 and read.json(api_path(f"/commits/{tag}")).get("sha")==release_source)
     listing=read.json(api_path(start+"/artifacts?per_page=100"))
     artifacts=listing.get("artifacts",[])
-    witness=[x for x in artifacts if x.get("name")==ARTIFACT]
+    witness=[x for x in artifacts if x.get("name")==artifact_name]
     require(listing.get("total_count")==len(artifacts) and len(witness)==1 and positive_id(witness[0].get("id"))
             and bool(re.fullmatch("sha256:[0-9a-f]{64}",witness[0].get("digest") or "")))
     artifact_id=witness[0]["id"]
     artifact_sha=witness[0]["digest"][7:]
     item=read.json(api_path(f"/actions/artifacts/{artifact_id}"))
     ref=item.get("workflow_run") or {}
-    require(item.get("id")==artifact_id and item.get("name")==ARTIFACT and item.get("expired") is False
+    require(item.get("id")==artifact_id and item.get("name")==artifact_name and item.get("expired") is False
             and item.get("digest")=="sha256:"+artifact_sha and ref.get("id")==kickoff_id
             and ref.get("repository_id")==REPO_ID and ref.get("head_repository_id")==REPO_ID and ref.get("head_sha")==source)
     started,ended,created=map(utc,(origin_job["started_at"],origin_job["completed_at"],item["created_at"]))
@@ -157,13 +226,13 @@ def observe_phase(read,*,phase,source,tag,scope_sha,release_id,release_source,cu
     require(0<len(outer)<=16384 and sha256(outer).hexdigest()==artifact_sha)
     with zipfile.ZipFile(BytesIO(outer)) as catalog:
         choices=catalog.infolist()
-        require(len(choices)==1 and choices[0].filename==LEAF and 0<choices[0].file_size<=4096)
+        require(len(choices)==1 and choices[0].filename==artifact_name+".json" and 0<choices[0].file_size<=4096)
         raw=catalog.read(choices[0])
     record=json.loads(raw,object_pairs_hook=unique)
     require(json.dumps(record,sort_keys=True,separators=(",",":")).encode()==raw)
     shape=dict(schema=1,phase=phase,repository_id=REPO_ID,ref=REF,source=source,tag=tag,scope_sha256=scope_sha,
         release_id=release_id,release_source=release_source,kickoff_id=kickoff_id,kickoff_attempt=1,child_id=current_id,child_attempt=1)
-    extra={"prepared_template_sha256","approval_artifact_id","approval_archive_sha256"} if phase=="disposable-qualification" else set()
+    extra={"prepared_template_sha256","approval_artifact_id","approval_archive_sha256"} if prepared else set()
     if extra:
         require(bool(DIGEST.fullmatch(record.get("prepared_template_sha256") or ""))
                 and bool(DIGEST.fullmatch(record.get("approval_archive_sha256") or ""))
