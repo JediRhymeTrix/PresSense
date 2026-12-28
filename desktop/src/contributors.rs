@@ -3,7 +3,7 @@ use eframe::egui;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-const BUNDLED: &[u8] = include_bytes!("../assets/contributors.snapshot");
+const BUNDLED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/contributors.snapshot"));
 const MAGIC: &[u8] = b"PSCO1\n";
 const REPO_ID: u64 = 1480203745;
 const OWNER_ID: u64 = 26216205;

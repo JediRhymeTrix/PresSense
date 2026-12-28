@@ -25,7 +25,25 @@ fn disposable_native_pins(input: &str) -> Option<[&str; 4]> {
     }).then_some(values)
 }
 
+fn bundle_contributors() {
+    const OPT_IN: &str = "PRESSENSE_BUNDLE_GENERATED_CONTRIBUTORS";
+    const BUNDLED: &str = "assets/contributors.snapshot";
+    const GENERATED: &str = "../build/contributor-snapshot/snapshot.bin";
+    println!("cargo:rerun-if-env-changed={OPT_IN}");
+    let input = if std::env::var(OPT_IN).as_deref() == Ok("1") { GENERATED } else { BUNDLED };
+    println!("cargo:rerun-if-changed={input}");
+    let bytes = std::fs::read(input).expect("read contributor snapshot");
+    assert!(!bytes.is_empty() && bytes.len() <= 10 + 16 * 1024 + 32 * 48 * 48 * 4,
+        "invalid contributor snapshot size");
+    let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo build output directory"))
+        .join("contributors.snapshot");
+    if !std::fs::read(&output).is_ok_and(|old| old == bytes) {
+        std::fs::write(output, bytes).expect("embed contributor snapshot");
+    }
+}
+
 fn main() {
+    bundle_contributors();
     developer_events_build::emit();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
         && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")

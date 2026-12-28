@@ -25,8 +25,30 @@ jobs:
       - run: python3 -m pip install --require-hashes -r site/requirements.txt
       - run: python3 tests/delivery.py
       - run: python3 tools/guides.py site build/site
+      - name: Restore public contributor snapshot cache
+        if: github.repository == 'JediRhymeTrix/PresSense' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/pressense-contributors-cache
+          key: pressense-contributors-v1-${{ github.sha }}
+          restore-keys: pressense-contributors-v1-
+      - name: Prepare one contributor snapshot for all platforms
+        shell: bash
+        env:
+          REFRESH_CONTRIBUTORS: ${{ github.repository == 'JediRhymeTrix/PresSense' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+        run: |
+          args=()
+          if [[ "$REFRESH_CONTRIBUTORS" == true ]]; then args+=(--online); fi
+          bash .github/scripts/stage-contributors.sh "$GITHUB_SHA" "$RUNNER_TEMP/pressense-contributors-cache" "$RUNNER_TEMP/pressense-contributors/snapshot.bin" "${args[@]}"
+      - name: Retain shared contributor build input
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: internal-contributor-snapshot
+          path: ${{ runner.temp }}/pressense-contributors/snapshot.bin
+          if-no-files-found: error
+          retention-days: 2
   host:
-    needs: firmware
+    needs: [firmware, documentation]
     strategy:
       fail-fast: false
       matrix:
@@ -35,6 +57,7 @@ jobs:
     timeout-minutes: 45
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
+      PRESSENSE_BUNDLE_GENERATED_CONTRIBUTORS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -82,6 +105,11 @@ jobs:
           path: build/firmware-input
           pattern: PresSense-firmware-*
           merge-multiple: false
+      - name: Get the shared contributor build input
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: internal-contributor-snapshot
+          path: build/contributor-snapshot
       - name: Stage firmware and pinned setup launcher
         shell: pwsh
         run: |
