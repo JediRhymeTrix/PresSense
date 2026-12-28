@@ -94,7 +94,7 @@ def approval(env, read, clock):
 
 
 def dispatch(env, workflow_id, kickoff):
-    request = canonical({"ref":"main", "inputs":{"kickoff-id":str(kickoff)}, "return_run_details":True})
+    request = canonical({"ref":"main", "inputs":{"kickoff-id":str(kickoff)}})
     answer = subprocess.run(["gh", "api", "--hostname", "github.com", "--method", "POST",
         "-H", "X-GitHub-Api-Version: 2026-03-10", api_path(f"/actions/workflows/{workflow_id}/dispatches"),
         "--input", "-"], input=request, capture_output=True, timeout=40, env=env)
@@ -160,15 +160,36 @@ def subject(env, clock):
     return raw
 
 
+def stage_attestation_bundle(root, source, expires, clock):
+    # actions/attest v4.2.2 writes one JSON line to a fresh RUNNER_TEMP
+    # child directory under its "attestation.json" filename. The native
+    # collector's private archive contract uses a .jsonl leaf instead.
+    root = root.resolve(strict=True)
+    resolved = source.resolve(strict=True)
+    require(clock() < expires and source.name == "attestation.json"
+            and not source.is_symlink() and resolved.parent.parent == root
+            and resolved.is_file())
+    with resolved.open("rb") as incoming:
+        raw = incoming.read(192 * 1024 + 1)
+    require(0 < len(raw) <= 192 * 1024 and raw.endswith(b"\n")
+            and raw.count(b"\n") == 1 and clock() < expires)
+    # Do not parse/re-encode or trust the signature here. Role 9 authenticates
+    # the original Sigstore bytes; this step only preserves the framing.
+    with (root / "role6-v2-attestation.jsonl").open("xb") as staged:
+        staged.write(raw)
+    require(clock() < expires)
+
+
 def main():
     try:
         require(len(sys.argv) == 2)
         mode = sys.argv[1]
         env, clock = os.environ, time.time
-        if mode == "expiry":
-            require(clock() < numeric(env["APPROVED_EXPIRY"]))
-            return
         root = Path(env["RUNNER_TEMP"])
+        if mode == "bundle":
+            stage_attestation_bundle(root, Path(env["ROLE6_V2_ATTEST_BUNDLE_PATH"]),
+                                     numeric(env["APPROVED_EXPIRY"]), clock)
+            return
         if mode == "subject":
             raw = subject(env, clock)
             (root / (MODE + ".json")).write_bytes(raw)
