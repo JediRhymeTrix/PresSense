@@ -1,0 +1,12 @@
+# Registration only. Adding variables cannot enable this workflow.
+# Replace this inert job only in a separate reviewed activation change.
+name: Reserved Windows predecessor custody authority
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  registration-only:
+    if: ${{ false }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 1
