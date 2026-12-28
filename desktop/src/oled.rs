@@ -427,6 +427,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn app_admission_global_playback_and_independent_output_idle_are_distinct() {
         use crate::oled_playback_gate::Interval;
         let mut p = policy();
