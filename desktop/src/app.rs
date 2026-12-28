@@ -8161,9 +8161,9 @@ mod profile_tests {
             ui.scroll(&mut app, -1200.);
             ui.click(&mut app, "Advanced firmware recovery");
             ui.scroll(&mut app, -1200.);
-            ui.click(&mut app, "Reflash current firmware");
+            ui.click(&mut app, "Practice recovery write");
             assert!(!app.wizard.busy());
-            let consent = "I confirm a same-version recovery write to this board. The radar is disconnected and USB is secure.";
+            let consent = "Confirm the simulated same-version recovery.";
             // The macOS accessory guidance can push the checkbox above the viewport.
             if !ui.visible(&mut app, consent) { ui.scroll(&mut app, 160.); }
             ui.click(&mut app, consent);
@@ -8179,7 +8179,7 @@ mod profile_tests {
             app.wizard.simulated = true;
             ui.scroll(&mut app, -1200.);
             assert!(!ui.draw(&mut app, vec![]).iter().any(|(text, _)|
-                text == "Advanced firmware recovery" || text == "Reflash current firmware"));
+                text == "Advanced firmware recovery" || text == "Practice recovery write"));
             app.wizard.assert_recovery_cleared();
             assert!(!app.wizard.busy() && app.live.is_none() && !app.paths.root.exists());
         }
@@ -8724,13 +8724,16 @@ mod profile_tests {
             app.wizard.mock_rom(board);
             ui.click(&mut app, "Identify and check board");
             app.wizard.advance();
+            assert!(ui.visible(&mut app, "board identified"));
+            assert!(!ui.visible(&mut app, "tap RESET"));
+            assert!(!ui.visible(&mut app, "radar is disconnected"));
             ui.click(&mut app, "Advanced firmware recovery");
-            ui.click(&mut app, "Reflash current firmware");
+            ui.click(&mut app, "Practice recovery write");
             assert!(!app.wizard.busy());
             app.wizard.assert_recoveries(0);
-            ui.click(&mut app, "I confirm a same-version recovery write to this board. The radar is disconnected and USB is secure.");
+            ui.click(&mut app, "Confirm the simulated same-version recovery.");
             app.wizard.assert_recovery_armed();
-            ui.click(&mut app, "Reflash current firmware");
+            ui.click(&mut app, "Practice recovery write");
             assert!(app.wizard.busy());
             app.wizard.assert_recoveries(1);
             // Replay the pointer at the old button while pending and after completion.
@@ -8743,10 +8746,15 @@ mod profile_tests {
                     }]);
                 }
                 assert_eq!(app.wizard.busy(), pending);
-                assert!(!ui.visible(&mut app, "Reflash current firmware"));
+                assert!(!ui.visible(&mut app, "Practice recovery write"));
                 app.wizard.assert_recoveries(1);
             }
-            assert!(ui.visible(&mut app, "passed flash readback"));
+            assert!(ui.visible(&mut app, "No firmware was written"));
+            assert!(!ui.visible(&mut app, "Leave the board connected"));
+            ui.click(&mut app, "Validate bridge & radar");
+            app.wizard.advance();
+            assert!(ui.visible(&mut app, "Simulated validation passed"));
+            assert!(!ui.visible(&mut app, "Reconnect the radar"));
             assert!(!app.paths.root.exists());
         }
     }
