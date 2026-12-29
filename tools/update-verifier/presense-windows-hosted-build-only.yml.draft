@@ -1,0 +1,98 @@
+# Review only: target .github/workflows/presense-windows-hosted-build-only.yml
+name: PresSense protected Windows hosted build only
+on:
+  workflow_dispatch:
+    inputs:
+      kickoff-id:
+        type: string
+        required: true
+permissions: {}
+jobs:
+  build-hosted-windows:
+    if: ${{ false && github.repository_id == '1480203745' && github.repository == 'JediRhymeTrix/PresSense' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '41898282' }}
+    runs-on: windows-2022
+    environment: managed-windows-offline-build
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      artifact_id: ${{ steps.archive.outputs.artifact-id }}
+      archive_digest: ${{ steps.archive.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Read the independently approved original hosted run and materialize its reviewed inputs
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED_HOSTED_KICKOFF_ID: ${{ inputs.kickoff-id }}
+          PS_HOSTED_ORIGINAL_RUN_PLAN_SHA256: ${{ vars.PS_HOSTED_ORIGINAL_RUN_PLAN_SHA256 }}
+          PS_HOSTED_ORIGINAL_RUN_PLAN: ${{ vars.PS_HOSTED_ORIGINAL_RUN_PLAN }}
+          PS_HOSTED_BUILD_ONLY_PLAN_SHA256: ${{ vars.PS_HOSTED_BUILD_ONLY_PLAN_SHA256 }}
+          PS_HOSTED_INPUT_ARTIFACT_ID: ${{ vars.PS_HOSTED_INPUT_ARTIFACT_ID }}
+          PS_HOSTED_INPUT_ORIGINAL_RUN_ID: ${{ vars.PS_HOSTED_INPUT_ORIGINAL_RUN_ID }}
+          PS_HOSTED_INPUT_ORIGINAL_COMMIT: ${{ vars.PS_HOSTED_INPUT_ORIGINAL_COMMIT }}
+          PS_HOSTED_INPUT_ARCHIVE_SHA256: ${{ vars.PS_HOSTED_INPUT_ARCHIVE_SHA256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]{0,15}$') { throw 'Invalid original build run' }
+          $plan = Join-Path $env:RUNNER_TEMP "presense-hosted-original-plan-$env:GITHUB_RUN_ID.json"
+          $out = [IO.File]::Open($plan,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+          try {
+            $raw = [Text.Encoding]::UTF8.GetBytes($env:PS_HOSTED_ORIGINAL_RUN_PLAN)
+            $out.Write($raw,0,$raw.Length)
+          } finally { $out.Dispose() }
+          python -B .github/scripts/observe-hosted-windows-build-only.py $plan $env:PS_HOSTED_ORIGINAL_RUN_PLAN_SHA256 active
+          python -B .github/scripts/materialize-reviewed-hosted-windows-inputs.py
+      - name: Build only from independently held original inputs
+        shell: pwsh
+        env:
+          PS_HOSTED_BUILD_ONLY_PLAN_SHA256: ${{ vars.PS_HOSTED_BUILD_ONLY_PLAN_SHA256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]{0,15}$') { throw 'Invalid original build run' }
+          $root = Join-Path 'C:\PresSense-Hosted-Build-Only' $env:GITHUB_RUN_ID
+          python -B .github/scripts/build-reviewed-hosted-windows-only.py (Join-Path $root 'inputs') (Join-Path $root 'scratch') (Join-Path $root 'presense-windows-hosted-build-only.zip')
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        id: archive
+        with:
+          name: presense-windows-hosted-build-only-${{ github.run_id }}
+          path: C:/PresSense-Hosted-Build-Only/${{ github.run_id }}/presense-windows-hosted-build-only.zip
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 1
+  attest-hosted-windows:
+    if: ${{ false && github.repository_id == '1480203745' && github.repository == 'JediRhymeTrix/PresSense' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '41898282' }}
+    needs: build-hosted-windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Independently re-observe hosted-only source, job, approval, and artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED_HOSTED_KICKOFF_ID: ${{ inputs.kickoff-id }}
+          HOSTED_BUILD_ARTIFACT_ID: ${{ needs.build-hosted-windows.outputs.artifact_id }}
+          HOSTED_BUILD_ARTIFACT_DIGEST: ${{ needs.build-hosted-windows.outputs.archive_digest }}
+          PS_HOSTED_ORIGINAL_RUN_PLAN_SHA256: ${{ vars.PS_HOSTED_ORIGINAL_RUN_PLAN_SHA256 }}
+          PS_HOSTED_ORIGINAL_RUN_PLAN: ${{ vars.PS_HOSTED_ORIGINAL_RUN_PLAN }}
+        run: |
+          set -euo pipefail
+          python3 -B -c 'import os; from pathlib import Path; out=Path(os.environ["RUNNER_TEMP"])/"reviewed-original-run-plan.json"; stream=out.open("xb"); stream.write(os.environ["PS_HOSTED_ORIGINAL_RUN_PLAN"].encode("ascii")); stream.close()'
+          python3 -B .github/scripts/observe-hosted-windows-build-only.py "$RUNNER_TEMP/reviewed-original-run-plan.json" "$PS_HOSTED_ORIGINAL_RUN_PLAN_SHA256" attest "$HOSTED_BUILD_ARTIFACT_ID" "$HOSTED_BUILD_ARTIFACT_DIGEST" "$RUNNER_TEMP/presense-hosted-build-only-attest-$GITHUB_RUN_ID"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ runner.temp }}/presense-hosted-build-only-attest-${{ github.run_id }}/presense-windows-hosted-build-only.zip
+          predicate-type: https://github.com/JediRhymeTrix/PresSense/attestations/windows-hosted-build-only/v1
+          predicate-path: ${{ runner.temp }}/presense-hosted-build-only-attest-${{ github.run_id }}/windows-hosted-build-only-predicate.json
