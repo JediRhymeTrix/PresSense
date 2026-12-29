@@ -96,6 +96,12 @@ impl Session{
             receive().as_deref()!=Some(&format!("ACTIVE {}",self.token)){std::process::exit(41)}
         self.ready=true;
     }
+    pub(crate) fn committed(&self) -> bool { self.ready }
+    #[cfg(test)]
+    pub(crate) fn ready_fixture(ready: bool) -> Self {
+        Self { token:String::new(),ready,busy:None,offer:None,
+            requested:None,epoch:0,pending_epoch:0,status:String::new() }
+    }
     fn action(&mut self,ctx:&egui::Context,command:String){
         if self.busy.is_some(){return}
         self.pending_epoch=self.epoch;

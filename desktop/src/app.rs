@@ -512,6 +512,8 @@ pub struct Desktop {
     input_demo: bool,
     #[cfg(windows)]
     hdr_format: crate::hdr_manager::Manager,
+    #[cfg(windows)]
+    hdr_waits_for_user_commit: bool,
     recording: Option<Vec<(u64, Event)>>,
     simulated_input: usize,
     sim_preview: Option<Instant>,
@@ -1200,8 +1202,25 @@ impl Desktop {
     }
 
     #[cfg(windows)]
-    pub(crate) fn authorize_committed_hdr_entry(&mut self) {
+    pub(crate) fn authorize_committed_hdr_entry(&mut self, per_user_successor: bool) {
+        // The pilot's OPEN allows a trial window, not device ownership.
+        if per_user_successor {
+            self.hdr_waits_for_user_commit = true;
+        } else {
+            self.hdr_format.authorize_committed_entry();
+        }
+    }
+
+    #[cfg(all(windows, feature = "verified-app-updates"))]
+    fn authorize_hdr_after_user_commit(&mut self) -> bool {
+        if !self.hdr_waits_for_user_commit
+            || !self.user_update.as_ref().is_some_and(crate::user_update::Session::committed)
+        {
+            return false;
+        }
+        self.hdr_waits_for_user_commit = false;
         self.hdr_format.authorize_committed_entry();
+        true
     }
 
     pub(crate) fn new_inner(
@@ -1302,6 +1321,8 @@ impl Desktop {
             input_demo: demo,
             #[cfg(windows)]
             hdr_format: crate::hdr_manager::Manager::default(),
+            #[cfg(windows)]
+            hdr_waits_for_user_commit: false,
             recording: None,
             simulated_input: 0,
             sim_preview: None,
@@ -10410,4 +10431,26 @@ fn hdr_hotkey_epoch_does_not_replay_a_queued_press_after_target_turnover() {
     assert!(!scope.accepts(next));
     assert!(scope.sync(Some("A")));
     assert!(!scope.accepts(old));
+}
+
+#[cfg(all(test, windows, feature = "verified-app-updates"))]
+#[test]
+fn hdr_per_user_successor_does_not_admit_saved_management_before_active() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(temp.path().join("unused"), temp.path().to_owned(), true);
+    crate::hdr_manager::Manager::fixture_saved_management(&paths);
+    let ctx = egui::Context::default();
+    let mut app = Desktop::new_inner(&ctx, paths.clone(), PathBuf::new(), false, false, true);
+    // Missing, pending, and committed sessions test the main admission latch.
+    app.authorize_committed_hdr_entry(true);
+    assert!(!app.authorize_hdr_after_user_commit());
+    app.user_update = Some(crate::user_update::Session::ready_fixture(false));
+    assert!(!app.authorize_hdr_after_user_commit());
+    app.hdr_format.tick(&ctx, &paths, true);
+    app.hdr_format.fixture_assert_parked(&ctx, &paths);
+    app.user_update = Some(crate::user_update::Session::ready_fixture(true));
+    assert!(app.authorize_hdr_after_user_commit());
+    assert!(app.hdr_format.fixture_authorized());
+    assert!(!app.authorize_hdr_after_user_commit());
+    // No ACTIVE fixtures invoke a display or hotkey registration.
 }

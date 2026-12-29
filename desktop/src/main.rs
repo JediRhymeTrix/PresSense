@@ -615,7 +615,11 @@ fn run(args: Args,
         ..Default::default()
     };
     #[cfg(all(windows, feature = "verified-app-updates"))]
-    let regular_only = managed.is_some() || user_update::entering();
+    let per_user_startup = user_update::entering();
+    #[cfg(all(windows, not(feature = "verified-app-updates")))]
+    let per_user_startup = false;
+    #[cfg(all(windows, feature = "verified-app-updates"))]
+    let regular_only = managed.is_some() || per_user_startup;
     #[cfg(all(windows, not(feature = "verified-app-updates")))]
     let regular_only = false;
     let initialize = move |ctx: &egui::Context| {
@@ -644,7 +648,7 @@ fn run(args: Args,
             // Entry passed the native pre-main disposable guard. For a
             // managed successor, the original ACK and verified active-session
             // projection are established before Rust admits this owner.
-            if !stopped_view_fixture { desktop.authorize_committed_hdr_entry(); }
+            if !stopped_view_fixture { desktop.authorize_committed_hdr_entry(per_user_startup); }
             desktop.start_control(ctx);
         }
         #[cfg(all(windows, debug_assertions))]

@@ -250,6 +250,7 @@ impl eframe::App for View {
         #[cfg(feature = "verified-app-updates")]
         if !app.closing && !app.hidden {
             if let Some(session)=app.user_update.as_mut(){session.first_frame();}
+            if app.authorize_hdr_after_user_commit() { ctx.request_repaint(); }
         }
         if app.hidden { self.0.closing_view.set(true); }
         if let Some(due) = self.0.schedule.next() {

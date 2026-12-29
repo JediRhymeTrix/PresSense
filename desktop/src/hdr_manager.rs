@@ -549,6 +549,24 @@ impl Manager {
 
     pub(crate) fn authorize_committed_entry(&mut self) { self.authorized_entry = true; }
 
+    #[cfg(all(test, feature = "verified-app-updates"))]
+    pub(crate) fn fixture_saved_management(paths: &native::Paths) {
+        let mut configuration = Settings::default();
+        configuration.displays.insert(r"\\?\display#fixture#ready#guid".into(), DisplaySettings { manage: true, playback: false });
+        save(paths, &configuration, &None).unwrap();
+    }
+
+    #[cfg(all(test, feature = "verified-app-updates"))]
+    pub(crate) fn fixture_assert_parked(&mut self, ctx: &egui::Context, paths: &native::Paths) {
+        assert!(!self.authorized_entry);
+        assert!(!self.send(ctx, paths, Request::Check));
+        assert!(!self.initialized && self.state.is_none() && self.inflight.is_none() && self.due.is_none());
+        assert!(self.quick_menu().is_none() && self.quick_hotkey_target().is_none());
+    }
+
+    #[cfg(all(test, feature = "verified-app-updates"))]
+    pub(crate) fn fixture_authorized(&self) -> bool { self.authorized_entry }
+
     // This identity intentionally ignores a pending worker: blocking a hotkey
     // press while busy does not surrender a valid registration.
     pub(crate) fn quick_hotkey_target(&self) -> Option<&str> {
