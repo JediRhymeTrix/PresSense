@@ -65,9 +65,7 @@ def stage_release(tag, source, stage, tools, output, embedded_pins, *, setup_exp
                  and set(stage.iterdir()) == {stage / n for n in leaves}
                  and set(tools.iterdir()) == {tools / n for n in enrollment.TOOLS},
                  "exact application and companion images required")
-    from contextlib import nullcontext
-    core_hold = nullcontext({}) if full else hold_compiled_outputs({n:stage/n for n in core.FILES})
-    with (core_hold as images,
+    with (hold_compiled_outputs({n:stage/n for n in core.FILES}) as images,
           hold_compiled_outputs({n:tools/n for n in enrollment.TOOLS}) as helpers):
         core.require({n:row[2] for n,row in helpers.items()} == embedded_pins
                      and len({row[2] for row in (*images.values(), *helpers.values())}) == 7,
