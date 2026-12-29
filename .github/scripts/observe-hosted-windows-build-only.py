@@ -402,6 +402,7 @@ def main(argv=None):
                 and os.environ.get("GITHUB_REF")=="refs/heads/main" and os.environ.get("GITHUB_REF_PROTECTED")=="true"
                 and os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch" and os.environ.get("GITHUB_RUN_ATTEMPT")=="1"
                 and os.environ.get("GITHUB_SHA")==scope.source_commit and os.environ.get("GITHUB_RUN_ID")==str(scope.original_run)
+                and os.environ.get("APPROVED_HOSTED_KICKOFF_ID")==str(scope.owner_kickoff)
                 and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted","requires actual reviewed original hosted job")
         if args.phase=="active":
             require(not args.output and os.environ.get("RUNNER_OS")=="Windows","wrong compile phase host")
