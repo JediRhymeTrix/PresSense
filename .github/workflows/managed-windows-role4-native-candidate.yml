@@ -1,0 +1,57 @@
+name: Original Windows Go-only Role4 candidate
+on:
+  workflow_dispatch:
+    inputs:
+      kickoff-id:
+        description: Exact original protected Main owner kickoff for this candidate (no private bytes)
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: hosted-native-role4-candidate-${{ inputs.kickoff-id }}
+  cancel-in-progress: false
+jobs:
+  native-role4-candidate:
+    if: ${{ github.repository == 'JediRhymeTrix/PresSense' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '41898282' && vars.PS_STOCK_ROLE4_REVIEW_SOURCE == github.sha }}
+    environment: managed-windows-offline-build
+    runs-on: windows-2022
+    timeout-minutes: 27
+    permissions:
+      contents: read
+      actions: read
+    env:
+      PS_STOCK_ROLE4_REVIEW_SOURCE: ${{ vars.PS_STOCK_ROLE4_REVIEW_SOURCE }}
+      ROLE4_NATIVE_KICKOFF: ${{ inputs.kickoff-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify original approved public tools and materialize the exact held inputs
+        id: material
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -I -S -B .github/scripts/materialize-hosted-role4-candidate.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Measure one Go-only candidate without exporting the image
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROLE4_MATERIAL_ROOT: ${{ steps.material.outputs.root }}
+        run: |
+          $root = $env:ROLE4_MATERIAL_ROOT
+          if ($root -cnotmatch '^C:\\PresSense-Qualification-Scratch\\stock-original\\[1-9][0-9]{0,15}$') {
+            throw 'Protected Role4 input material did not return its fixed NTFS root.'
+          }
+          $executable = Join-Path -Path $root -ChildPath 'python\python.exe'
+          & $executable -I -S -B .github/scripts/run-hosted-role4-candidate.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Retain exact Role4 candidate measurement (metadata only)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: presense-role4-native-candidate-measurement-v1-${{ github.run_id }}
+          path: ${{ runner.temp }}/presense-role4-native-candidate-measurement-v1.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 1

@@ -4,6 +4,8 @@ Use the complete portable desktop archive for your platform. It includes both fa
 
 ## Check an installed bridge
 
+The bundled firmware matches the desktop release. Replacing the desktop does not flash an existing bridge. Keep a working bridge connected and validate it before deciding whether to update. Firmware writes always need separate confirmation. If you change the firmware on a bridge with a learned profile, verify the profile against the new firmware before using it again.
+
 Keep the radar connected. Open **Devices → Set up & validate radar**, select the matching USB data port and choose **Validate bridge & radar**. Setup stops monitoring and releases the port. If the check passes, choose **Use this bridge**, then open **Overview → Start monitoring**. This saves the port. Validation applies to this session only. If the check fails, see Troubleshoot below before deciding whether to install firmware.
 
 ## Install on a blank board, update or recover firmware

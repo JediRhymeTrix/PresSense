@@ -2,7 +2,7 @@
 use super::{inputs, shortcuts, Desktop};
 use crate::{
     control::{Answer, Fault, OledChange},
-    oled::{app_name, Action, Overrides, Settings},
+    oled::{app_name, Action, Overrides, PlaybackPolicy, Settings},
 };
 use eframe::egui;
 use serde_json::json;
@@ -71,7 +71,7 @@ impl Desktop {
             for (id, settings) in &rule.overrides {
                 overrides.push(json!({"screen":token("screen",id)?,"settings":settings}));
             }
-            rules.push(json!({"target":token("rule",&rule.exe)?,"foreground":rule.foreground,"pause":rule.action==Action::Off,"action":rule.action,"overrides":overrides}));
+            rules.push(json!({"target":token("rule",&rule.exe)?,"foreground":rule.foreground,"pause":rule.action==Action::Off,"action":rule.action,"playback":rule.playback,"overrides":overrides}));
         }
         let options=
             json!({"screens":screens,"rules":rules,"enabled":self.oled.settings.armed(),"default_enabled":self.oled.settings.enabled,"mode":self.oled.settings.mode,
@@ -194,18 +194,21 @@ impl Desktop {
                 }
                 let name = app_name(exe).ok_or(Fault::Invalid)?;
                 let action = rule_action(change);
+                let playback = rule_playback(change);
                 if let Some(rule) = next.apps.iter_mut().find(|r| r.exe == name) {
                     rule.foreground = *foreground;
                     rule.action = action;
+                    if let Some(playback) = playback { rule.playback = playback; }
                 } else {
                     next.apps.push(crate::oled::Rule {
                         exe: name.clone(),
                         foreground: *foreground,
                         action,
+                        playback: playback.unwrap_or_default(),
                         overrides: Default::default(),
                     });
                 }
-                describe_app(&name, *foreground, action)
+                describe_app(&name, *foreground, action, playback)
             }
             UpdateRule { target, .. }
             | AppMode { target, .. }
@@ -221,7 +224,9 @@ impl Desktop {
                     UpdateRule { foreground, .. } | AppMode { foreground, .. } => {
                         rule.foreground = *foreground;
                         rule.action = rule_action(change);
-                        describe_app(&rule.exe, *foreground, rule.action)
+                        let playback = rule_playback(change);
+                        if let Some(playback) = playback { rule.playback = playback; }
+                        describe_app(&rule.exe, *foreground, rule.action, playback)
                     }
                     Override {
                         screen, settings, ..
@@ -350,8 +355,16 @@ fn rule_action(change: &OledChange) -> Action {
         _ => unreachable!(),
     }
 }
-fn describe_app(name: &str, foreground: bool, action: Action) -> String {
-    match action {
+fn rule_playback(change: &OledChange) -> Option<PlaybackPolicy> {
+    use OledChange::*;
+    match change {
+        Rule { playback, .. } | UpdateRule { playback, .. } | App { playback, .. } | AppMode { playback, .. } => *playback,
+        _ => None,
+    }
+}
+
+fn describe_app(name: &str, foreground: bool, action: Action, playback: Option<PlaybackPolicy>) -> String {
+    let mut description = match action {
         Action::Off | Action::Only => describe_rule(name, foreground, action == Action::Off),
         _ => format!(
             "{} when {name} is {}?",
@@ -362,7 +375,12 @@ fn describe_app(name: &str, foreground: bool, action: Action) -> String {
             },
             if foreground { "in front" } else { "running" }
         ),
+    };
+    if let Some(choice) = playback {
+        description.push_str(&format!(
+            " Software Blackout playback: {}. Playback may come from any supported app.", choice.label()));
     }
+    description
 }
 fn describe_overrides(o: &Overrides) -> String {
     let mut parts = vec![];

@@ -1,0 +1,62 @@
+name: Original public Windows Role4 compiler inputs
+on:
+  workflow_dispatch:
+    inputs:
+      review-kickoff:
+        description: Completed exact protected Main detached review kickoff
+        required: true
+        type: string
+      review-run:
+        description: Completed independently owner-approved detached Role4 link review
+        required: true
+        type: string
+      review-plan-sha256:
+        description: Exact original detached compiler review plan digest
+        required: true
+        type: string
+      approved-python:
+        description: Exact independently reviewed official PSF archive and portable Python inventory
+        required: true
+        type: string
+      approved-python-sha256:
+        description: Exact independently reviewed portable Python policy SHA-256
+        required: true
+        type: string
+permissions: {}
+jobs:
+  prepare-role4-public-inputs:
+    if: ${{ github.repository == 'JediRhymeTrix/PresSense' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '26216205' && vars.PS_STOCK_ROLE4_REVIEW_SOURCE == github.sha }}
+    runs-on: windows-2022
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    env:
+      PS_STOCK_ROLE4_REVIEW_SOURCE: ${{ vars.PS_STOCK_ROLE4_REVIEW_SOURCE }}
+      ROLE4_PUBLIC_REVIEW_KICKOFF: ${{ inputs.review-kickoff }}
+      ROLE4_PUBLIC_REVIEW_RUN: ${{ inputs.review-run }}
+      ROLE4_PUBLIC_PRIOR_PLAN_SHA256: ${{ inputs.review-plan-sha256 }}
+      ROLE4_PUBLIC_APPROVED_PYTHON: ${{ inputs.approved-python }}
+      ROLE4_PUBLIC_APPROVED_PYTHON_SHA256: ${{ inputs.approved-python-sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Read or stage only the exact public compiler inputs
+        id: prepare
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          & 'C:\hostedtoolcache\windows\Python\3.12.10\x64\python.exe' -I -S -B .github/scripts/prepare-role4-public-compiler-inputs.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Retain reviewed public tools, never PresSense role binaries
+        id: artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: presense-role4-native-candidate-public-inputs
+          path: ${{ steps.prepare.outputs.directory }}
+          if-no-files-found: error
+          overwrite: false
+          include-hidden-files: true
+          retention-days: 1

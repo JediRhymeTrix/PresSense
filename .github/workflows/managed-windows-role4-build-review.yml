@@ -1,0 +1,28 @@
+name: Original stock Role 4 link review
+on:
+  workflow_dispatch:
+    inputs:
+      kickoff-id:
+        description: Original linked protected Main owner kickoff run
+        type: string
+        required: true
+permissions: {}
+jobs:
+  review-role4-build:
+    if: ${{ github.repository == 'JediRhymeTrix/PresSense' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '41898282' && vars.PS_STOCK_ROLE4_REVIEW_SOURCE == github.sha }}
+    environment: managed-windows-offline-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify only the exact original build review and source/toolchain digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PS_STOCK_ROLE4_REVIEW_SOURCE: ${{ vars.PS_STOCK_ROLE4_REVIEW_SOURCE }}
+          ROLE4_KICKOFF: ${{ inputs.kickoff-id }}
+        run: python3 -B tools/update-verifier/stock_role4_link_kickoff.py review

@@ -47,6 +47,8 @@ impl Desktop {
             Err(Fault::Timeout)
         } else if !owner::active() || self.input_demo || self.closing {
             Err(Fault::Denied)
+        } else if job.request.command.developer() {
+            self.read_owned_developer_events(&job.request)
         } else if matches!(job.request.command, Command::Validate | Command::Replay) {
             ReadTask {
                 job,
@@ -67,6 +69,29 @@ impl Desktop {
         };
         let _ = job.reply.send(answer);
     }
+    #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+    fn read_owned_developer_events(&self, request: &crate::control::Request) -> Answer {
+        use crate::{control::Edit, developer_event_store::Denial, developer_event_wire::EventSurface};
+        let surface = match request.command {
+            Command::DeveloperEvents => EventSurface::CliRead,
+            Command::DeveloperMcp => EventSurface::McpRead,
+            Command::DeveloperStream => EventSurface::Developer,
+            _ => return Err(Fault::Invalid),
+        };
+        let token = match &request.edit {
+            Some(Edit::DeveloperCursor(token)) => Some(token.as_str()),
+            None => None,
+            _ => return Err(Fault::Invalid),
+        };
+        self.developer_events.read_local(surface, token).map_err(|reason| match reason {
+            Denial::Disabled => Fault::Unavailable, Denial::LocalReadNotEnabled => Fault::Denied,
+            Denial::Retired => Fault::Conflict, Denial::Malformed => Fault::Invalid,
+        })
+    }
+
+    #[cfg(not(all(windows, feature = "developer-webhooks-transport")))]
+    fn read_owned_developer_events(&self, _: &crate::control::Request) -> Answer { Err(Fault::Unsupported) }
+
     fn command(&mut self, command: Command, ctx: &egui::Context) -> Answer {
         use Command::*;
         if matches!(command, Pause | Resume) {
@@ -180,7 +205,7 @@ fn paired_transport_fixture() {
     app.input_demo = false;
     if std::env::var_os("PRESSENSE_TEST_OLED_FULL").is_some() {
         app.oled.settings.apps = (0..32).map(|i| crate::oled::Rule {
-            exe: format!("private{i}.exe"), foreground: true, action:crate::oled::Action::Off,overrides:Default::default(),
+            exe: format!("private{i}.exe"), foreground: true, action:crate::oled::Action::Off, playback: Default::default(),overrides:Default::default(),
         }).collect();
     }
     let log = root.path().join("sink");
@@ -257,6 +282,19 @@ impl ReadTask {
 #[test]
 fn desktop_answers_status_while_an_offline_helper_is_delayed() {
     use std::{sync::mpsc, time::Duration};
+    // The real owner's one-slot queue is shared per process. Run this
+    // fixture independently of the other parallel owner-queue tests.
+    const CHILD: &str = "PRESSENSE_TEST_OFFLINE_HELPER_OWNER";
+    const CASE: &str = "app::desktop_control::desktop_answers_status_while_an_offline_helper_is_delayed";
+    if std::env::var_os(CHILD).as_deref() != Some(std::ffi::OsStr::new("1")) {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", CASE]).env(CHILD, "1");
+        let report = owner::run_bounded(&mut child, Instant::now() + Duration::from_secs(10),
+            &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert!(String::from_utf8_lossy(&report.stdout).contains("1 passed; 0 failed"),
+            "isolated owner-status fixture did not run: {:?}", report.stdout);
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     let ctx = egui::Context::default();
     let paths = super::Paths::new("unused".into(), root.path().into(), true);

@@ -7,6 +7,16 @@ on:
         description: 'New experimental version (for example, v0.2.0-alpha.1)'
         required: true
         type: string
+      stock_first:
+        description: Request the separately approved exact lower stock FIRST prerelease
+        required: false
+        type: boolean
+        default: false
+      stock_first_preflight:
+        description: Verify reviewed stock inputs without building, signing, or publishing
+        required: false
+        type: boolean
+        default: false
       publish:
         description: Publish the prerelease after all checks
         type: boolean
@@ -21,7 +31,7 @@ concurrency:
 
 jobs:
   eligibility:
-    if: github.repository == 'JediRhymeTrix/PresSense' && github.ref == 'refs/heads/main'
+    if: github.repository == 'JediRhymeTrix/PresSense' && github.ref == 'refs/heads/main' && !inputs.stock_first_preflight && (!inputs.publish || inputs.tag != 'v0.1.999-alpha.1') && (!inputs.stock_first || (github.actor_id == '26216205' && github.run_attempt == 1 && github.ref_protected && inputs.tag == 'v0.1.999-alpha.1' && vars.PS_INITIAL_STOCK_APPROVED_SOURCE == github.sha && !inputs.publish))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -70,7 +80,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
   publish:
-    if: inputs.publish
+    if: inputs.publish && !inputs.stock_first && !inputs.stock_first_preflight && inputs.tag != 'v0.1.999-alpha.1'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -92,3 +102,196 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: bash .github/scripts/publish-prerelease.sh
+  stock-first-preflight:
+    if: ${{ github.actor_id == '26216205' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.stock_first_preflight && !inputs.stock_first && !inputs.publish && inputs.tag == 'v0.1.999-alpha.1' && vars.PS_INITIAL_STOCK_APPROVED_SOURCE == github.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      STOCK_FIRST_PREFLIGHT: 'true'
+      STOCK_FIRST_EXPLICIT_OPT_IN: 'false'
+      ORDINARY_PUBLISH: 'false'
+      RELEASE_TAG: ${{ inputs.tag }}
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Read independent native receipts and exact earlier hosted originals
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/stage-protected-stock-first.py --approved-artifact-ids
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ steps.scope.outputs.portable_artifact_id }}
+          repository: JediRhymeTrix/PresSense
+          run-id: ${{ steps.scope.outputs.build_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/stock-preflight-portables
+      - name: Independently measure original portable and native PE bytes without staging
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/stage-protected-stock-first.py --verify-held-preflight "$RUNNER_TEMP/stock-preflight-portables"
+  managed-alpha-provenance:
+    if: ${{ github.actor_id == '26216205' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.stock_first && !inputs.publish && inputs.tag == 'v0.1.999-alpha.1' && vars.PS_INITIAL_STOCK_APPROVED_SOURCE == github.sha }}
+    needs: [eligibility]
+    outputs:
+      asset-artifact-id: ${{ steps.reviewed-stock-receipt.outputs.artifact-id }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      STOCK_FIRST_EXPLICIT_OPT_IN: ${{ inputs.stock_first }}
+      ORDINARY_PUBLISH: ${{ inputs.publish }}
+      RELEASE_TAG: ${{ inputs.tag }}
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Resolve independently approved source and artifact identities
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # This fails closed until the separately protected observer is provisioned.
+          python3 .github/scripts/stage-protected-stock-first.py --approved-artifact-ids
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ steps.scope.outputs.portable_artifact_id }}
+          repository: JediRhymeTrix/PresSense
+          run-id: ${{ steps.scope.outputs.build_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/stock-portables
+      - name: Assemble and measure the three exact FIRST subjects
+        id: stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/stage-protected-stock-first.py "$RUNNER_TEMP/stock-portables" "$RUNNER_TEMP/stock-release" | tee "$RUNNER_TEMP/stock-stage.json"
+          shopt -s nullglob
+          cd "$RUNNER_TEMP/stock-release"
+          [[ -f "PresSense-$RELEASE_TAG-windows-x64-managed.zip" ]]
+          [[ -f "PresSense-$RELEASE_TAG-windows-x64-first-enrollment.zip" ]]
+          [[ -f update-index.json ]]
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          seal = json.loads((Path(os.environ["RUNNER_TEMP"]) / "stock-stage.json").read_bytes())
+          pins = {"managed": seal["managed"]["sha256"], "index": seal["index_sha256"], "archive": seal["archive_sha256"]}
+          assert all(re.fullmatch(r"[0-9a-f]{64}", v) for v in pins.values())
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as out:
+              for k, v in pins.items():
+                  print(f"{k}=sha256:{v}", file=out)
+          PY
+      - id: managed
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-name: PresSense-${{ inputs.tag }}-windows-x64-managed.zip
+          subject-digest: ${{ steps.stage.outputs.managed }}
+      - id: index
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-name: update-index.json
+          subject-digest: ${{ steps.stage.outputs.index }}
+      - id: archive
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-name: PresSense-${{ inputs.tag }}-windows-x64-first-enrollment.zip
+          subject-digest: ${{ steps.stage.outputs.archive }}
+      - name: Retain exactly three bundles for immutable readback
+        env:
+          MANAGED_BUNDLE: ${{ steps.managed.outputs.bundle-path }}
+          INDEX_BUNDLE: ${{ steps.index.outputs.bundle-path }}
+          ARCHIVE_BUNDLE: ${{ steps.archive.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/stock-provenance"
+          cp -- "$MANAGED_BUNDLE" "$RUNNER_TEMP/stock-provenance/managed.sigstore.json"
+          cp -- "$INDEX_BUNDLE" "$RUNNER_TEMP/stock-provenance/index.sigstore.json"
+          cp -- "$ARCHIVE_BUNDLE" "$RUNNER_TEMP/stock-provenance/archive.sigstore.json"
+      - name: Transfer the checked assets and seal to the separate publisher
+        id: reviewed-stock-receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: stock-first-reviewed-release-input
+          path: |
+            ${{ runner.temp }}/stock-release
+            ${{ runner.temp }}/stock-stage.json
+            ${{ runner.temp }}/stock-provenance
+          if-no-files-found: error
+          overwrite: false
+  publish-stock-first:
+    if: ${{ github.actor_id == '26216205' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.stock_first && !inputs.publish && inputs.tag == 'v0.1.999-alpha.1' && vars.PS_INITIAL_STOCK_APPROVED_SOURCE == github.sha }}
+    needs: [build, managed-alpha-provenance]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      STOCK_FIRST_EXPLICIT_OPT_IN: ${{ inputs.stock_first }}
+      ORDINARY_PUBLISH: ${{ inputs.publish }}
+      RELEASE_TAG: ${{ inputs.tag }}
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.managed-alpha-provenance.outputs.asset-artifact-id }}
+          path: ${{ runner.temp }}/stock-reviewed-input
+      - name: Verify protected attestations, hold sealed assets, and publish exact reviewed stock subjects
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          STOCK_VERIFIER_SHA256: ${{ vars.PS_INITIAL_STOCK_LOCAL_VERIFIER_SHA256 }}
+        run: |
+          python3 -B .github/scripts/prepare-stock-first-publication.py --publish-checked \
+            "$RUNNER_TEMP/stock-reviewed-input" "$RUNNER_TEMP/stock-first-verified-payload" \
+            "$RUNNER_TEMP/approved-stock-release-seed-inputs/stock-build-readback" "$STOCK_VERIFIER_SHA256"
+  produce-initial-stock-commissioning-seed:
+    if: ${{ github.actor_id == '26216205' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.stock_first && !inputs.publish && inputs.tag == 'v0.1.999-alpha.1' && vars.PS_INITIAL_STOCK_APPROVED_SOURCE == github.sha }}
+    needs: [publish-stock-first, managed-alpha-provenance]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      STOCK_FIRST_EXPLICIT_OPT_IN: ${{ inputs.stock_first }}
+      ORDINARY_PUBLISH: ${{ inputs.publish }}
+      RELEASE_TAG: ${{ inputs.tag }}
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.managed-alpha-provenance.outputs.asset-artifact-id }}
+          path: ${{ runner.temp }}/stock-reviewed-input
+      - name: Verify exact immutable stock prerelease and produce its two reviewed seed leaves
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STOCK_SEED_POLICY_SHA256: ${{ vars.PS_INITIAL_STOCK_REVIEW_POLICY_SHA256 }}
+          STOCK_SEED_STAGE_SHA256: ${{ vars.PS_INITIAL_STOCK_STAGE_SHA256 }}
+          STOCK_SEED_VERIFIER_SHA256: ${{ vars.PS_INITIAL_STOCK_LOCAL_VERIFIER_SHA256 }}
+          STOCK_SEED_CORE_MANIFEST_SHA256: ${{ vars.PS_INITIAL_STOCK_CORE_MANIFEST_SHA256 }}
+        run: |
+          python3 -B tools/update-verifier/produce_initial_stock_release_seed.py \
+            "$RUNNER_TEMP/approved-stock-release-seed-inputs" "$RUNNER_TEMP/stock-commissioning-seed" "$RUNNER_TEMP/stock-reviewed-input"
+      - name: Retain the exact seed in the same original release run
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: presense-stock-compiler-and-release-review
+          path: ${{ runner.temp }}/stock-commissioning-seed
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 3

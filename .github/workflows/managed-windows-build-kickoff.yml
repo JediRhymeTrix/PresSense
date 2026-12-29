@@ -1,0 +1,84 @@
+name: Protected original stock compiler kickoff
+on:
+  workflow_dispatch:
+    inputs:
+      intent:
+        description: Exact reviewed compiler/source/native-custody digests; no binary carrier
+        type: string
+        required: true
+      intent_sha256:
+        type: string
+        required: true
+permissions: {}
+concurrency:
+  group: stock-hosted-original-${{ github.run_id }}-${{ github.run_attempt }}
+  cancel-in-progress: false
+jobs:
+  kickoff:
+    if: ${{ github.repository == 'JediRhymeTrix/PresSense' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '26216205' && vars.PS_INITIAL_STOCK_APPROVED_SOURCE == github.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      actions: write
+    env:
+      STOCK_ORIGINAL_INTENT: ${{ inputs.intent }}
+      STOCK_ORIGINAL_INTENT_SHA256: ${{ inputs.intent_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify owner-reviewed exact prior compiler inputs and stock C
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/kickoff-stock-hosted-original.py prepare
+      - name: Reserve the exact original stock compile kickoff
+        id: spent
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: presense-stock-hosted-kickoff-spent-v1
+          path: ${{ runner.temp }}/presense-stock-hosted-kickoff-spent-v1.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 1
+      - name: Dispatch only the exact stock child and retain the returned ID
+        id: child
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STOCK_FRESH_CLAIM_ID: ${{ steps.spent.outputs.artifact-id }}
+          STOCK_FRESH_CLAIM_SHA256: ${{ steps.spent.outputs.artifact-digest }}
+        run: python3 -B .github/scripts/kickoff-stock-hosted-original.py dispatch
+      - name: Retain the actual returned child witness
+        id: witness
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: presense-stock-hosted-original-witness-${{ github.run_id }}
+          path: ${{ runner.temp }}/presense-stock-hosted-original-witness-v1.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 1
+      - name: Verify the immutable witness and construct only the exact approval plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STOCK_ORIGINAL_CHILD: ${{ steps.child.outputs.child_id }}
+          STOCK_WITNESS_ID: ${{ steps.witness.outputs.artifact-id }}
+          STOCK_WITNESS_SHA256: ${{ steps.witness.outputs.artifact-digest }}
+        run: python3 -B .github/scripts/kickoff-stock-hosted-original.py pack
+      - name: Retain exact original plan for native GitHub owner review
+        id: approval
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: presense-stock-hosted-original-plan-${{ steps.child.outputs.child_id }}
+          path: ${{ runner.temp }}/presense-stock-hosted-same-run-plan-v1.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 1
+      - name: Seal exact child plan without prompting for approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STOCK_ORIGINAL_CHILD: ${{ steps.child.outputs.child_id }}
+          STOCK_APPROVAL_PLAN_ID: ${{ steps.approval.outputs.artifact-id }}
+          STOCK_APPROVAL_PLAN_SHA256: ${{ steps.approval.outputs.artifact-digest }}
+          STOCK_APPROVAL_POLICY_SHA256: ${{ steps.plan.outputs.policy_sha256 }}
+        run: python3 -B .github/scripts/kickoff-stock-hosted-original.py seal

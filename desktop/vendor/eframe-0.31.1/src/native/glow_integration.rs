@@ -7,6 +7,21 @@
 
 #![allow(clippy::undocumented_unsafe_blocks)]
 
+#[cfg(all(windows, debug_assertions))]
+mod focus_probe {
+    use std::{sync::{OnceLock, atomic::{AtomicUsize, Ordering}}, time::Instant};
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static LINES: AtomicUsize = AtomicUsize::new(0);
+    pub(super) fn log(stage: &str, event: impl std::fmt::Display) {
+        if *ENABLED.get_or_init(|| std::env::var_os("PRESSENSE_FOCUS_PROBE").as_deref() == Some(std::ffi::OsStr::new("1")))
+            && LINES.fetch_add(1, Ordering::Relaxed) < 96
+        {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr().lock(), "PresSense native: focus {stage} at {:?} {event}", Instant::now());
+        }
+    }
+}
+
 use std::{cell::RefCell, num::NonZeroU32, rc::Rc, sync::Arc, time::Instant};
 
 use egui_winit::ActionRequested;
@@ -718,6 +733,14 @@ impl GlowWinitRunning<'_> {
                 ))?;
 
             gl_surface.swap_buffers(context)?;
+            #[cfg(all(windows, debug_assertions))]
+            if viewport_id == ViewportId::ROOT {
+                focus_probe::log("root-presented", window.has_focus());
+            }
+            #[cfg(windows)]
+            if viewport_id == ViewportId::ROOT {
+                app.presense_root_swap_complete();
+            }
             frame_timer.resume();
         }
 
@@ -774,7 +797,16 @@ impl GlowWinitRunning<'_> {
 
         match event {
             winit::event::WindowEvent::Focused(new_focused) => {
+                #[cfg(all(windows, debug_assertions))]
+                if viewport_id == Some(ViewportId::ROOT) {
+                    focus_probe::log("winit-root", new_focused);
+                }
                 glutin.focused_viewport = new_focused.then(|| viewport_id).flatten();
+                // PresSense Overview switches subscription and its focus
+                // indicator in this frame. Deliver actual root focus edges
+                // immediately on Windows, without waiting for sensor I/O or an
+                // unrelated redraw. The input event is passed to egui below.
+                repaint_asap = cfg!(windows) && viewport_id == Some(ViewportId::ROOT);
             }
 
             winit::event::WindowEvent::Resized(physical_size) => {
@@ -852,12 +884,10 @@ impl GlowWinitRunning<'_> {
             log::trace!("Ignoring event: no viewport_id");
         }
 
-        if event_response.repaint {
-            if repaint_asap {
-                EventResult::RepaintNow(window_id)
-            } else {
-                EventResult::RepaintNext(window_id)
-            }
+        if repaint_asap && (event_response.repaint || matches!(event, winit::event::WindowEvent::Focused(_))) {
+            EventResult::RepaintNow(window_id)
+        } else if event_response.repaint {
+            EventResult::RepaintNext(window_id)
         } else {
             EventResult::Wait
         }

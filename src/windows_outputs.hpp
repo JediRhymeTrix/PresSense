@@ -150,6 +150,24 @@ inline MonitorRect monitor_bounds(const Output& output) {
     return target;
 }
 
+inline const Output& software_blackout_target(const std::wstring& path, const std::vector<Output>& outputs) {
+    const auto& target = unique_output(path, outputs);
+    if (!target.available || (!target.known_sdr && !advanced_blackout(target, outputs))) {
+        throw std::runtime_error("software blackout route unavailable");
+    }
+    return target;
+}
+
+struct SoftwareBlackoutRoute {
+    MonitorRect bounds;
+    bool sdr;
+};
+
+inline SoftwareBlackoutRoute software_blackout_route(const std::wstring& path, const std::vector<Output>& outputs) {
+    const auto& match = software_blackout_target(path, outputs);
+    return {monitor_bounds(match), match.known_sdr};
+}
+
 inline MonitorRect resolve_monitor(const std::wstring& path, bool require_sdr) {
     const auto outputs = active_outputs();
     const auto& match = unique_output(path, outputs);

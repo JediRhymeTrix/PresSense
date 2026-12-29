@@ -53,7 +53,23 @@ public:
     }
 
     State state() const { return state_; }
+    BridgeBoard verified_board() const {
+        return state_ == State::ready ? probe_.attested_board() : BridgeBoard::unknown;
+    }
+    bool verified_alpha13() const { return state_ == State::ready && probe_.attested_alpha13(); }
     HealthProof reported_health() const { return probe_.status(); }
+
+    // Negative evidence only, after the nonce request is known written. A
+    // pending or failed write must never produce a device-specific diagnosis.
+    std::optional<HealthProof> settled_rejection() const {
+        if (state_ != State::rejected || !settled_write_) return std::nullopt;
+        switch (probe_.status()) {
+        case HealthProof::firmware_mismatch:
+        case HealthProof::board_mismatch:
+        case HealthProof::radar_waiting: return probe_.status();
+        default: return std::nullopt;
+        }
+    }
 
 private:
     bool current(std::uint64_t epoch, std::uint64_t now) {
@@ -87,4 +103,29 @@ private:
     bool started_write_{};
     bool settled_write_{};
 };
+// Setup discards the proof-completing batch and requires two new reports.
+class FreshSetupRadar {
+public:
+    static constexpr std::uint64_t timeout_ms = 1500;
+
+    FreshSetupRadar(std::uint64_t epoch, std::uint64_t proof_at) : epoch_(epoch), proof_at_(proof_at) {}
+
+    void receive(std::uint64_t epoch, std::uint64_t now, std::span<const std::uint8_t> bytes) {
+        if (retired_ || epoch != epoch_ || now <= proof_at_ || now - proof_at_ >= timeout_ms) return;
+        for (auto byte : bytes) {
+            if (reports_ == 2) break;
+            if (radar_.push(byte)) ++reports_;
+        }
+    }
+
+    void retire() { retired_ = true; }
+    bool ready() const { return !retired_ && reports_ == 2; }
+
+private:
+    const std::uint64_t epoch_, proof_at_;
+    RadarParser radar_;
+    unsigned reports_ = 0;
+    bool retired_ = false;
+};
+
 } // namespace pressense::calibrated

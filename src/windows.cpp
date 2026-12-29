@@ -3,6 +3,8 @@
 #include "desktop_bridge.hpp"
 #include "display_groups.hpp"
 #include "monitor_input.hpp"
+#include "media_pause.hpp"
+#include "media_resume_signal.hpp"
 #include "calibration.hpp"
 #include "session.hpp"
 #include "windows_saver_close.hpp"
@@ -10,7 +12,9 @@
 #include "calibrated_capture_proof.hpp"
 
 #include <windows.h>
-#include "windows_health_write.hpp"
+#include "windows_serial_transport.hpp"
+#include "windows_verified_preview.hpp"
+#include "windows_developer_revoke.hpp"
 #include <dbt.h>
 #include <highlevelmonitorconfigurationapi.h>
 #include <lowlevelmonitorconfigurationapi.h>
@@ -32,6 +36,9 @@
 namespace {
 
 using namespace pressense;
+using windows_serial_detail::Serial;
+using windows_serial_detail::port_path;
+using windows_serial_detail::verify_capture_handle;
 
 constexpr wchar_t control_class[] = L"PresSenseControl";
 constexpr wchar_t shade_class[] = L"PresSenseShade";
@@ -87,9 +94,30 @@ LRESULT CALLBACK shade_proc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
 
 bool session_unlocked() { return session_available(false); }
 
+namespace {
+void offer_display_event(DesktopBridge* bridge, developer::DisplayAction action,
+                         developer::Trigger trigger, developer::Scope scope) noexcept {
+    if (!bridge) return;
+    const auto epoch = bridge->developer_stream_epoch();
+    if (epoch) bridge->offer_developer(epoch, GetTickCount64(), developer::WillDispatch{action, trigger, scope});
+}
+
+constexpr developer::Trigger developer_wake_trigger(WakeCause cause) noexcept {
+    switch (cause) {
+        case WakeCause::return_confirmed: return developer::Trigger::returning;
+        case WakeCause::early_evidence: return developer::Trigger::early_evidence;
+        case WakeCause::recovery: return developer::Trigger::recovery;
+        case WakeCause::manual: return developer::Trigger::manual;
+        case WakeCause::none: return developer::Trigger::policy;
+    }
+    return developer::Trigger::policy;
+}
+}
+
 class NativePresenceActions final : public ActionBackend, public ConsoleDisplayPower {
 public:
-    NativePresenceActions(HWND window, const bool& inactive) : window_(window), inactive_(inactive) {}
+    NativePresenceActions(HWND window, const bool& inactive, DesktopBridge* developer = nullptr)
+        : window_(window), inactive_(inactive), developer_(developer) {}
 
     bool set(IdleRequest kind, bool enabled) override {
         return (kind == IdleRequest::display ? display_ : system_).set(enabled);
@@ -162,15 +190,58 @@ public:
 
     bool supports_learned_saver() const override { return true; }
 
-    void start_system_saver(std::span<const std::string> selected) override {
-        (void)request_system_saver_start(selected);
+    void cancel_media_pause() noexcept override {
+        accepted_media_saver_.reset();
+        if (resume_) resume_->revoke();
+        resume_.reset();
+        media_pause_.cancel();
+    }
+
+    bool media_resume_supported() const noexcept override { return true; }
+    void pause_media_with_resume(MediaDeadline cutoff, bool accepted_saver) noexcept override {
+        auto start = std::move(accepted_media_saver_);
+        if ((!accepted_saver || start) && active_console(false)) {
+            try {
+                resume_ = std::make_shared<MediaResumeSignal>(MediaClock::now() + std::chrono::minutes(30));
+                media_pause_.request(false, cutoff, accepted_saver ? MediaIdleOrigin::accepted_saver :
+                                     MediaIdleOrigin::ordinary, std::move(start), resume_);
+            } catch (...) {
+                // Resume setup is optional; do not suppress ordinary Pause.
+                media_pause_.request(false, cutoff, accepted_saver ? MediaIdleOrigin::accepted_saver :
+                                     MediaIdleOrigin::ordinary, std::move(start));
+            }
+        }
+    }
+    void media_return_tentative() noexcept override { if (resume_) resume_->tentative_return(); }
+    void media_return_confirmed(MediaDeadline cutoff) noexcept override {
+        if (resume_) resume_->confirmed_return(MediaClock::now(), cutoff);
+    }
+
+    void pause_current_media(bool toggle, MediaDeadline cutoff) noexcept override {
+        if (active_console(false)) media_pause_.request(toggle, cutoff);
+    }
+
+    void pause_media_for_accepted_saver(bool toggle, MediaDeadline cutoff) noexcept override {
+        auto start = std::move(accepted_media_saver_);
+        if (start && active_console(false))
+            media_pause_.request(toggle, cutoff, MediaIdleOrigin::accepted_saver, std::move(start));
     }
 
     bool request_system_saver_start(std::span<const std::string> selected) override {
+        return request_system_saver_start_for_idle(selected, false);
+    }
+
+    bool request_system_saver_start_for_idle(std::span<const std::string> selected, bool media_armed) override {
+        accepted_media_saver_.reset();
         SaverScope scope{*this, selected};
-        WindowsSaverClose saver(check_saver_scope, &scope);
+        WindowsSaverClose saver(check_saver_scope, &scope, developer_ ? saver_dispatch : nullptr);
         if (saver.running()) return false;
-        const bool dispatched = saver.start(window_);
+        SaverStartIdentity start;
+        const bool dispatched = saver.start(window_, media_armed ? &start : nullptr);
+        if (dispatched && media_armed && start.image) {
+            try { accepted_media_saver_ = std::make_shared<SaverStartIdentity>(std::move(start)); }
+            catch (...) {} // No matching proof means no saver-media work.
+        }
         std::cerr << (dispatched ? "Windows saver start requested.\n" :
                      "Windows saver start refused: policy, scope or configured image unavailable.\n");
         return dispatched;
@@ -181,10 +252,27 @@ public:
     }
 
     bool request_system_saver_close(std::span<const std::string> selected) override {
+        bool wake_attempted = false;
+        return request_return_saver_close(selected, false, wake_attempted);
+    }
+
+    void close_return_saver(std::span<const std::string> selected, bool infer_wake, bool& wake_attempted) override {
+        (void)request_return_saver_close(selected, infer_wake, wake_attempted);
+    }
+
+    bool request_return_saver_close(std::span<const std::string> selected, bool infer_wake, bool& wake_attempted) override {
         SaverScope scope{*this, selected};
-        WindowsSaverClose saver(check_saver_scope, &scope);
+        WindowsSaverClose saver(check_saver_scope, &scope, (developer_ || infer_wake) ? saver_dispatch : nullptr);
         SaverCloseEpisode episode; // DisplayFleet owns the one attempt per observed episode.
         const auto result = episode.confirmed_return(saver, true);
+        // Retain the verified saver context even if cooperative Close timed
+        // out or the saver exited during the send. Keep all native wake work
+        // outside the saver identity-check/close dispatch boundary.
+        if (infer_wake && scope.trusted_close_attempted && active_console(false) &&
+            supports_wake(selected)) {
+            wake_attempted = true;
+            (void)wake_displays_for(WakeCause::return_confirmed);
+        }
         std::cerr << (result == SaverCloseResult::dispatched ? "Windows saver close dispatched.\n" :
                      result == SaverCloseResult::failed ? "Windows saver close failed or timed out.\n" :
                      "Windows saver close refused: Wallpaper Engine fullscreen saver could not be verified.\n");
@@ -192,22 +280,42 @@ public:
     }
 
     bool sleep_displays() override {
+        developer_action(developer::DisplayAction::Sleep, developer::Trigger::away);
         (void)DefWindowProcW(window_, WM_SYSCOMMAND, SC_MONITORPOWER, 2);
         return true; // Dispatch has no panel acknowledgement.
     }
 
-    bool wake_displays() override {
+    bool wake_displays() override { return wake_displays_for(WakeCause::none); }
+
+    bool wake_displays_for(WakeCause cause) override {
+        developer_action(developer::DisplayAction::Wake, developer_wake_trigger(cause));
         (void)DefWindowProcW(window_, WM_SYSCOMMAND, SC_MONITORPOWER, static_cast<LPARAM>(-1));
         // One-shot request only. Acceptance does not confirm panel illumination.
         return SetThreadExecutionState(ES_DISPLAY_REQUIRED) != 0;
     }
 
 private:
+    void developer_action(developer::DisplayAction action, developer::Trigger trigger) const noexcept {
+        offer_display_event(developer_, action, trigger, developer::Scope::session);
+    }
+
+    static void saver_dispatch(void* context, WindowsSaverClose::Dispatch dispatch) noexcept {
+        auto& scope = *static_cast<SaverScope*>(context);
+        const bool starting = dispatch == WindowsSaverClose::Dispatch::start;
+        if (!starting) scope.trusted_close_attempted = true;
+        scope.power.developer_action(starting ? developer::DisplayAction::SaverStart : developer::DisplayAction::SaverDismiss,
+            starting ? developer::Trigger::away : developer::Trigger::returning);
+    }
+    std::shared_ptr<const SaverStartIdentity> accepted_media_saver_;
+    MediaPauseWorker media_pause_;
+    std::shared_ptr<MediaResumeSignal> resume_;
     HWND window_;
     const bool& inactive_;
+    DesktopBridge* developer_ = nullptr;
     struct SaverScope {
         const NativePresenceActions& power;
         std::span<const std::string> selected;
+        bool trusted_close_attempted = false;
     };
     static bool check_saver_scope(void* value) {
         const auto& scope = *static_cast<const SaverScope*>(value);
@@ -221,7 +329,8 @@ private:
 
 class NativeDisplay : public Display {
 public:
-    explicit NativeDisplay(const char* path, bool report) : report_(report) {
+    explicit NativeDisplay(const char* path, bool report, DesktopBridge* developer = nullptr)
+        : report_(report), developer_(developer) {
         if (!path) return;
         path_ = parse_monitor_path(path);
         window_.value = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
@@ -239,6 +348,7 @@ public:
             return true;
         }
         if (percent == 0) {
+            if (shaded_) shade_event(developer::DisplayAction::ShadeRestore);
             ShowWindow(window_.value, SW_HIDE);
             ownership_.reset();
             shaded_ = false;
@@ -265,16 +375,26 @@ public:
             !set_coverage(shade)) return false;
         const auto alpha = static_cast<BYTE>((255 * percent + 50) / 100);
         if (!SetLayeredWindowAttributes(window_.value, 0, alpha, LWA_ALPHA)) return false;
-        if (!shaded_ && !SetWindowPos(window_.value, HWND_TOPMOST, bounds_.left, bounds_.top,
-                                     bounds_.right - bounds_.left, bounds_.bottom - bounds_.top,
-                                     SWP_NOACTIVATE | SWP_SHOWWINDOW)) return false;
+        if (!shaded_) {
+            shade_event(developer::DisplayAction::ShadeApply);
+            if (!SetWindowPos(window_.value, HWND_TOPMOST, bounds_.left, bounds_.top,
+                              bounds_.right - bounds_.left, bounds_.bottom - bounds_.top,
+                              SWP_NOACTIVATE | SWP_SHOWWINDOW)) return false;
+        }
         ownership_ = std::move(claim);
         shaded_ = true;
         return true;
     }
 
 private:
+    void shade_event(developer::DisplayAction action) const noexcept {
+        // Turning visible render on/off is the effect. Animation frames,
+        // opacity adjustments on an already-shown window and dry-run aren't.
+        offer_display_event(developer_, action, developer::Trigger::policy, developer::Scope::individual_output);
+    }
+
     bool report_;
+    DesktopBridge* developer_ = nullptr;
 
     bool set_coverage(Shade shade) {
         const auto coverage = shade.coverage;
@@ -345,143 +465,15 @@ private:
     Animation pattern_ = Animation::instant;
 };
 
-std::wstring port_path(const char* port) {
-    const std::string_view name(port);
-    unsigned index = 0;
-    if (!name.starts_with("COM") || name.size() <= 3 || name.size() > 8 ||
-        name[3] < '1' || name[3] > '9') {
-        throw std::runtime_error("expected COM followed by a positive port number");
-    }
-    for (const char digit : name.substr(3)) {
-        if (digit < '0' || digit > '9') throw std::runtime_error("invalid COM port");
-        index = index * 10 + static_cast<unsigned>(digit - '0');
-    }
-    return L"\\\\.\\COM" + std::to_wstring(index);
-}
 
-HANDLE open_port(const std::wstring& device) {
-    const auto handle = CreateFileW(device.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                                    OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) system_error("opening USB COM port");
-    return handle;
-}
-
-class Serial {
-public:
-    explicit Serial(const std::wstring& port)
-        : port_(open_port(port)), event(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
-        if (!event.value) system_error("creating serial event");
-
-        DCB settings{};
-        settings.DCBlength = sizeof(settings);
-        if (!GetCommState(port_.value, &settings)) system_error("reading COM settings");
-        settings.BaudRate = CBR_115200;
-        settings.ByteSize = 8;
-        settings.Parity = NOPARITY;
-        settings.StopBits = ONESTOPBIT;
-        settings.fBinary = TRUE;
-        settings.fParity = FALSE;
-        settings.fOutxCtsFlow = FALSE;
-        settings.fOutxDsrFlow = FALSE;
-        settings.fDtrControl = DTR_CONTROL_DISABLE;
-        settings.fRtsControl = RTS_CONTROL_DISABLE;
-        settings.fDsrSensitivity = FALSE;
-        settings.fOutX = FALSE;
-        settings.fInX = FALSE;
-        settings.fErrorChar = FALSE;
-        settings.fNull = FALSE;
-        settings.fAbortOnError = FALSE;
-        COMMTIMEOUTS timeouts{};
-        if (!SetCommState(port_.value, &settings) || !SetCommTimeouts(port_.value, &timeouts)) {
-            system_error("configuring USB COM port");
-        }
-        operation_.hEvent = event.value;
-        purge();
-    }
-
-    ~Serial() {
-        health_.invalidate();
-        if (pending_) {
-            CancelIoEx(port_.value, &operation_);
-            DWORD discarded = 0;
-            GetOverlappedResult(port_.value, &operation_, &discarded, TRUE);
-        }
-    }
-
-    void purge() {
-        health_.invalidate(); // Cancel only this inquiry, never abort or clear unrelated TX.
-        if (!PurgeComm(port_.value, PURGE_RXABORT | PURGE_RXCLEAR)) system_error("flushing USB input");
-        if (pending_) {
-            DWORD discarded = 0;
-            GetOverlappedResult(port_.value, &operation_, &discarded, TRUE);
-            pending_ = false;
-        }
-        next_size_ = 1;
-    }
-
-    // Called only by the explicit learned-route attach path. True means
-    // complete or queued, never proof of identity or a successful reply.
-    bool begin_health_request(std::span<const char, 14> packet, Millis now) noexcept {
-        return health_.begin(packet, now);
-    }
-    // A failed inquiry is not proof that no bytes went out. Never retry on
-    // this handle. Only a failed policy rollback also invalidates serial reads.
-    bool health_transport_trusted() const noexcept { return health_.trusted(); }
-    bool take_health_write_failure() noexcept {
-        service_health_write();
-        return health_.take_failure();
-    }
-    void service_health_write() noexcept {
-        if (health_.signal()) health_.service(GetTickCount64());
-    }
-    HANDLE health_signal() const noexcept { return health_.signal(); }
-    DWORD health_wait(DWORD other) const noexcept {
-        return health_.signal() ? health_.limit(other, GetTickCount64()) : other;
-    }
-
-    HANDLE port() const { return port_.value; }
-    HANDLE signal() const { return event.value; }
-    bool pending() const { return pending_; }
-
-    // Start with a one-byte interruptible read. Drain the bytes already queued in a
-    // second read, capped at a fixed buffer size, before waiting for the next byte.
-    std::optional<std::span<const std::uint8_t>> begin() {
-        ResetEvent(event.value);
-        DWORD used = 0;
-        if (ReadFile(port_.value, bytes_.data(), next_size_, &used, &operation_)) return complete(used);
-        if (GetLastError() != ERROR_IO_PENDING) system_error("reading USB input");
-        pending_ = true;
-        return std::nullopt;
-    }
-
-    std::span<const std::uint8_t> finish() {
-        DWORD used = 0;
-        const auto success = GetOverlappedResult(port_.value, &operation_, &used, FALSE);
-        pending_ = false;
-        if (!success) system_error("completing USB read");
-        return complete(used);
-    }
-
-private:
-    std::span<const std::uint8_t> complete(DWORD used) {
-        COMSTAT status{};
-        DWORD errors = 0;
-        if (!ClearCommError(port_.value, &errors, &status)) system_error("checking USB input");
-        if (used == 0 || errors != 0) throw std::runtime_error("USB read stopped or reported a line error");
-        next_size_ = std::clamp<DWORD>(status.cbInQue, 1, static_cast<DWORD>(bytes_.size()));
-        return {bytes_.data(), used};
-    }
-
-    Handle port_;
-    WindowsHealthWrite health_{port_.value};
-    Handle event;
-    OVERLAPPED operation_{};
-    std::array<std::uint8_t, 256> bytes_{};
-    DWORD next_size_ = 1;
-    bool pending_ = false;
-};
 
 struct Control {
+    DesktopBridge* developer = nullptr;
+
+    void retire_developer() const {
+        if (developer) developer->retire_developer();
+    }
+
     bool dismiss_shade = false;
     bool quit = false;
     bool changed_display = false;
@@ -538,10 +530,12 @@ LRESULT CALLBACK control_proc(HWND window, UINT message, WPARAM wparam, LPARAM l
         return TRUE;
     case WM_WTSSESSION_CHANGE:
         if (wparam == WTS_SESSION_LOCK || wparam == WTS_SESSION_UNLOCK) {
+            controls->retire_developer();
             controls->locked = wparam == WTS_SESSION_LOCK;
             controls->lock_changed = true;
         } else if (wparam == WTS_CONSOLE_DISCONNECT || wparam == WTS_REMOTE_DISCONNECT ||
                    wparam == WTS_CONSOLE_CONNECT || wparam == WTS_REMOTE_CONNECT) {
+            controls->retire_developer();
             controls->inactive = wparam != WTS_CONSOLE_CONNECT;
             controls->console_changed = true;
             controls->reset = true;
@@ -558,6 +552,7 @@ LRESULT CALLBACK control_proc(HWND window, UINT message, WPARAM wparam, LPARAM l
         }
         if (wparam == PBT_APMSUSPEND || wparam == PBT_APMRESUMEAUTOMATIC ||
             wparam == PBT_APMRESUMESUSPEND) {
+            controls->retire_developer();
             controls->suspended = wparam == PBT_APMSUSPEND;
             controls->suspended_boundary = true;
             controls->reset = true;
@@ -797,6 +792,15 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
     register_windows();
     std::unique_ptr<Serial> serial;
     Control controls;
+    if (bridge.developer_capable()) controls.developer = &bridge;
+    Handle developer_revoke(bridge.developer_capable() ? developer::open_live_revoke_event() : nullptr);
+    if (bridge.developer_capable() && !developer_revoke.value) bridge.retire_developer();
+    const auto service_developer_revoke = [&] {
+        if (!developer_revoke.value || WaitForSingleObject(developer_revoke.value, 0) == WAIT_TIMEOUT) return;
+        bridge.retire_developer();
+        CloseHandle(developer_revoke.value);
+        developer_revoke.value = nullptr;
+    };
     Window control{CreateWindowExW(0, control_class, L"PresSense", WS_OVERLAPPED,
                                   0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), &controls)};
     if (!control.value) system_error("creating control window");
@@ -831,18 +835,29 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
         system_error("registering Ctrl+Alt+F8 through F11");
     }
 
-    NativeDisplay display(monitor_path, !bridge.enabled());
-    NativePresenceActions power(control.value, controls.inactive);
+    auto* developer_display = bridge.developer_capable() ? &bridge : nullptr;
+    NativeDisplay display(monitor_path, !bridge.enabled(), developer_display);
+    NativePresenceActions power(control.value, controls.inactive, bridge.developer_capable() ? &bridge : nullptr);
     power.allow_software_shade(config.away_action == AwayAction::software_shade);
     PresenceActions actions(config.power, power);
     WindowsCameraProbe camera;
     DisplayFleet agent(config, display, group_path ? read_display_groups(group_path) : std::vector<DisplayBinding>{},
-        [&](const char* id) { return std::make_unique<NativeDisplay>(id, !bridge.enabled()); },
+        [&](const char* id) { return std::make_unique<NativeDisplay>(id, !bridge.enabled(), developer_display); },
         system_reduced_motion(), &actions, &power, monitor_path, &camera,
         [&](Millis time, CameraPhase phase, CameraResult verdict, Millis elapsed) {
             if (bridge.enabled()) bridge.camera(time, phase, verdict, elapsed);
             else std::cout << "camera " << name(phase) << ' ' << name(verdict) << ' ' << elapsed << "ms" << std::endl;
         });
+    if (bridge.developer_capable()) {
+        agent.attach_developer_tap(&bridge,
+            [](const void* sink) noexcept {
+                return static_cast<const DesktopBridge*>(sink)->developer_stream_epoch();
+            },
+            [](void* sink, std::uint64_t epoch, Millis stamp, developer::Payload event) noexcept {
+                static_cast<DesktopBridge*>(sink)->offer_developer(epoch, stamp, event);
+            });
+    }
+
     bridge.on_control([window = control.value](char command) {
         PostMessageW(window, WM_APP + 6, static_cast<WPARAM>(command), 0);
     });
@@ -948,6 +963,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
         }
     };
     const auto feed = [&](std::span<const std::uint8_t> bytes) {
+        service_developer_revoke(); // also handle the immediate-read fast path
         if (controls.paused() || !sensor.begin_batch(generation, GetTickCount64())) return;
         if (serial->take_health_write_failure()) {
             learned_probe.write_failed(generation);
@@ -1006,6 +1022,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
               << ". Ctrl+Alt+F8 calibrate, F9 pause, F10 reload, F11 status. Ctrl+C exits.\n";
     try {
         for (;;) {
+            service_developer_revoke();
             MSG message{};
             int dispatched = 0;
             for (; dispatched < 32 && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++dispatched) {
@@ -1051,6 +1068,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 agent.display_woke();
             }
             if (controls.changed_display) {
+                bridge.retire_developer();
                 forget_learned();
                 agent.reset(GetTickCount64(), Reason::display_changed);
                 bridge.event(GetTickCount64(), controls.paused() ? Link::hold : serial ? Link::resumed : Link::lost);
@@ -1062,6 +1080,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 trace_state();
             }
             if (controls.lock_changed) {
+                bridge.retire_developer();
                 if (!controls.locked) {
                     // A normal OS unlock resets logical evidence. Keep only
                     // already-proven source identity on this same live handle.
@@ -1078,6 +1097,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 trace_state();
             }
             if (controls.reset) {
+                bridge.retire_developer();
                 const bool retain = controls.manual_boundary && !controls.suspended_boundary &&
                     !controls.inactive && serial && serial->health_transport_trusted() &&
                     !serial->health_signal() && learned_probe.matches_verified_source(config.calibration, port, generation);
@@ -1106,6 +1126,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 if (!serial) acquire();
             }
             if (controls.feature_reload) {
+                bridge.retire_developer();
                 controls.feature_reload = false;
                 try {
                     const auto candidate = bind_wake_route(read_config(config_path), port);
@@ -1127,6 +1148,7 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                 } catch (const std::exception&) {}
             }
             if (controls.reload) {
+                bridge.retire_developer();
                 controls.reload = false;
                 try {
                     auto candidate = bind_wake_route(read_config(config_path), port);
@@ -1225,13 +1247,14 @@ int live(const char* port, const char* config_path, const char* monitor_path, co
                         continue;
                     }
                 }
-                std::array<HANDLE, 3> events{};
+                std::array<HANDLE, 4> events{};
                 const bool serial_pending = serial && serial->pending();
                 DWORD count = 0;
                 if (serial && serial->health_signal()) events[count++] = serial->health_signal();
                 const DWORD read_index = count;
                 if (serial_pending) events[count++] = serial->signal();
                 if (const auto pending = camera.signal()) events[count++] = pending;
+                if (developer_revoke.value) events[count++] = developer_revoke.value;
                 auto wait = timeout(agent, calibration);
                 if (const auto deadline = learned_probe.deadline()) {
                     const auto now = GetTickCount64();
@@ -1295,52 +1318,8 @@ int record_serial(const char* port) {
     return 0;
 }
 
-// This runs on the already-owned exclusive Serial object. It never opens,
-// resets or purges a device. A new connection must use a new nonce and proof.
-static bool verify_capture_handle(Serial& serial, const char* port, const char* board,
-                                  const char* firmware, const pressense::DesktopBridge* preview) {
-    using pressense::calibrated::OwnedCaptureProof;
-    std::array<char, 8> nonce{};
-    std::random_device random;
-    std::uniform_int_distribution<unsigned> nibble(0, 15);
-    for (char& c : nonce) c = "0123456789abcdef"[nibble(random)];
-    constexpr std::uint64_t epoch = 1; // one handle and one proof in this process
-    const auto started = GetTickCount64();
-    OwnedCaptureProof proof({port, port, board, firmware, epoch},
-                            std::string_view(nonce.data(), nonce.size()), started);
-    const auto request = proof.request(epoch, started);
-    if (!request || !serial.begin_health_request(*request, started)) return false;
-    while (proof.state() == OwnedCaptureProof::State::verifying && (!preview || !preview->stopping())) {
-        const bool failed = serial.take_health_write_failure() || !serial.health_transport_trusted();
-        proof.service(epoch, GetTickCount64(), failed ? OwnedCaptureProof::WriteStatus::failed :
-            serial.health_signal() ? OwnedCaptureProof::WriteStatus::pending : OwnedCaptureProof::WriteStatus::complete);
-        if (proof.state() != OwnedCaptureProof::State::verifying) break;
-        if (!serial.pending()) {
-            if (const auto data = serial.begin()) {
-                (void)proof.receive(epoch, GetTickCount64(), *data);
-                continue;
-            }
-        }
-        const auto ready = WaitForSingleObject(serial.signal(), serial.health_wait(25));
-        if (ready == WAIT_TIMEOUT) continue;
-        if (ready != WAIT_OBJECT_0) system_error("waiting for verified radar data");
-        (void)proof.receive(epoch, GetTickCount64(), serial.finish());
-    }
-    return proof.state() == OwnedCaptureProof::State::ready;
-}
-
-int record_serial_verified(const char* port, const char* board, const char* firmware,
-                           pressense::DesktopBridge* preview) {
+static int record_attested_serial(Serial& serial, pressense::DesktopBridge* preview) {
     using namespace pressense;
-    if (!calibrated::RadarHealthProbe::supports_route({port, port, board, firmware, 1})) {
-        std::cerr << "The selected bridge metadata cannot be verified for learned capture.\n";
-        return 2;
-    }
-    Serial serial(port_path(port));
-    if (!verify_capture_handle(serial, port, board, firmware, preview)) {
-        std::cerr << "Could not verify the selected bridge board, firmware and fresh radar reports.\n";
-        return 2;
-    }
     const auto read_batch = [&](auto&& consume, unsigned long wait_ms = 100) {
         if (!serial.pending()) {
             if (const auto data = serial.begin()) { consume(*data); return; }
@@ -1358,47 +1337,27 @@ int record_serial_verified(const char* port, const char* board, const char* firm
             bool paused() const { return false; }
             bool display_ok() const { return false; }
         } view;
-        RadarParser parser;
-        // The proof batch is discarded. Bound startup independently of proof
-        // and normal streaming, including silent or malformed reads.
-        const auto verified_at = GetTickCount64();
-        constexpr std::uint64_t first_report_ms = 1500;
-        bool awaiting_first = true;
-        preview->event(verified_at, Link::attached);
+        using namespace verified_preview;
         try {
-            while (!preview->stopping()) {
-                const auto now = GetTickCount64();
-                const auto elapsed = now - verified_at;
-                if (awaiting_first && elapsed >= first_report_ms) {
-                    preview->event(now, Link::lost);
-                    std::cerr << "Verified bridge, but no fresh preview report within 1500 ms. Check radar power and UART, then validate again.\n";
-                    return 2;
-                }
-                const auto wait_ms = awaiting_first
-                    ? static_cast<unsigned long>(std::min<std::uint64_t>(100, first_report_ms - elapsed))
-                    : 100UL;
-                read_batch([&](const auto bytes) {
-                    const auto received = GetTickCount64();
-                    if (preview->stopping() || (awaiting_first &&
-                        (received <= verified_at || received - verified_at >= first_report_ms))) return;
-                    for (const auto byte : bytes) {
-                        if (const auto report = parser.push(byte)) {
-                            const auto at = GetTickCount64();
-                            if (preview->stopping() || (awaiting_first && at - verified_at >= first_report_ms)) return;
-                            view.state.observe(at, report->sample);
-                            if (preview->preview_frame(at, view, report->sample, verified_at,
-                                    first_report_ms, awaiting_first, [] { return GetTickCount64(); })) {
-                                awaiting_first = false;
-                            }
-                        }
-                    }
-                }, wait_ms);
+            const auto result = stream([&] { return serial.current(); },
+                [&] { return preview->stopping(); }, [] { return GetTickCount64(); }, read_batch,
+                [&](auto at) { preview->event(at, Link::attached); return true; },
+                [&](auto at, const Sample& sample, auto verified_at, bool first) {
+                    view.state.observe(at, sample);
+                    if (!serial.current()) return SinkResult::stop;
+                    return preview->preview_frame(at, view, sample, verified_at, first_report_ms, first,
+                        [] { return GetTickCount64(); }) ? SinkResult::accept : SinkResult::drop;
+                });
+            if (result == Result::first_report_timeout) {
+                preview->event(GetTickCount64(), Link::lost);
+                std::cerr << "Verified bridge, but no fresh preview report within 1500 ms. Check radar power and UART, then validate again.\n";
+                return 2;
             }
         } catch (const std::runtime_error&) {
             preview->event(GetTickCount64(), Link::lost);
             throw;
         }
-        return 0;
+        return serial.current() ? 0 : 2;
     }
     // Keep the file empty until same-handle verification succeeds. Receipt of
     // the flush is how the desktop starts its own operator countdown.
@@ -1412,6 +1371,38 @@ int record_serial_verified(const char* port, const char* board, const char* firm
     run.recording.finish(run.now());
     return 0;
 }
+
+int record_serial_verified(const char* port, const char* board, const char* firmware,
+                           pressense::DesktopBridge* preview) {
+    using namespace pressense;
+    if (!calibrated::RadarHealthProbe::supports_route({port, port, board, firmware, 1})) {
+        std::cerr << "The selected bridge metadata cannot be verified for learned capture.\n";
+        return 2;
+    }
+    Serial serial(port_path(port));
+    if (!verify_capture_handle(serial, port, board, firmware,
+                               [preview] { return preview && preview->stopping(); })) {
+        std::cerr << "Could not verify the selected bridge board, firmware and fresh radar reports.\n";
+        return 2;
+    }
+    return record_attested_serial(serial, preview);
+}
+
+namespace pressense::exact_serial {
+int record_verified(const SelectHealthRoute& select, const ContinueHealth& allowed, DesktopBridge& preview) {
+    try {
+        Transaction transport;
+        const auto selected = negotiate(transport, select, allowed);
+        if (!selected) return 2;
+        Serial serial(transport, allowed);
+        if (!verify_capture_handle(serial, selected->port.c_str(), selected->board.c_str(),
+                                   selected->firmware.c_str(), [&preview] { return preview.stopping(); })) return 2;
+        return record_attested_serial(serial, &preview);
+    } catch (...) {
+        return 2;
+    }
+}
+} // namespace pressense::exact_serial
 
 int screensaver_status() {
     const auto query = [](UINT action) -> std::optional<bool> {

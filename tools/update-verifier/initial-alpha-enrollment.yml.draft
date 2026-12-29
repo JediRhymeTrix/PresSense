@@ -1,0 +1,56 @@
+# INACTIVE SOURCE REVIEW ONLY. Target: .github/workflows/initial-alpha-enrollment.yml
+name: Protected initial Alpha commissioning (review only)
+on: workflow_dispatch
+permissions: {}
+jobs:
+  attest-initial-alpha:
+    if: ${{ false && github.repository_id == '1480203745' && github.repository == 'JediRhymeTrix/PresSense' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '41898282' }}
+    environment: initial-alpha-enrollment
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      subject_b64: ${{ steps.check.outputs.subject_b64 }}
+      subject_sha256: ${{ steps.check.outputs.subject_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Confirm exact immutable stock release and original owner approval
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/update-verifier/initial_alpha_enrollment_intake.py
+  attest:
+    if: ${{ false && github.repository_id == '1480203745' && github.repository == 'JediRhymeTrix/PresSense' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '41898282' }}
+    needs: attest-initial-alpha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Materialize only the exact verified public commissioning subject
+        env:
+          CHECKED_SUBJECT_B64: ${{ needs.attest-initial-alpha.outputs.subject_b64 }}
+          CHECKED_SUBJECT_SHA256: ${{ needs.attest-initial-alpha.outputs.subject_sha256 }}
+        run: python3 -B tools/update-verifier/initial_alpha_enrollment_render.py
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        id: sign
+        with:
+          subject-path: ${{ runner.temp }}/initial-alpha-enrollment.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: initial-alpha-enrollment-evidence
+          path: |
+            ${{ runner.temp }}/initial-alpha-enrollment.json
+            ${{ steps.sign.outputs.bundle-path }}
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 1

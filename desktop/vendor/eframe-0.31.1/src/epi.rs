@@ -148,6 +148,12 @@ pub trait App {
     /// (A "viewport" in egui means an native OS window).
     fn update(&mut self, ctx: &egui::Context, frame: &mut Frame);
 
+    /// Called after the Windows Glow root surface successfully swaps buffers.
+    /// Used by the private PresSense diagnostic; not a compositor or scanout timestamp.
+    #[cfg(windows)]
+    fn presense_root_swap_complete(&mut self) {}
+
+
     /// Get a handle to the app.
     ///
     /// Can be used from web to interact or other external context.

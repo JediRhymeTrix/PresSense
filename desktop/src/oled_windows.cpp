@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "windows_outputs.hpp"
+#include "oled_playback_cover.hpp"
 #include <highlevelmonitorconfigurationapi.h>
 #include <physicalmonitorenumerationapi.h>
 #include <tlhelp32.h>
@@ -82,10 +83,8 @@ extern "C" bool ps_oled_route(const char* id, Route* out) noexcept {
     try {
         if (!ps_oled_desktop()) return false;
         const auto outputs = active_outputs();
-        const auto& match = unique_output(parse_monitor_path(id), outputs);
-        if (!match.available || (!match.known_sdr && !advanced_blackout(match, outputs))) return false;
-        const auto m = monitor_bounds(match);
-        *out = {m.rect, m.monitor, match.known_sdr};
+        const auto route = software_blackout_route(parse_monitor_path(id), outputs);
+        *out = {route.bounds.rect, route.bounds.monitor, route.sdr};
         return true;
     } catch (...) {return false;}
 }
@@ -147,22 +146,62 @@ extern "C" bool ps_oled_show(HWND window, const Route* route) {
     return true;
 }
 
+extern "C" bool ps_oled_raise_guarded(HWND window, const void* context, bool (*current)(const void*)) {
+    if (!context || !current) return false;
+    return pressense::guarded_playback_raise(
+        [] { return !display_changed && ps_oled_desktop(); },
+        [&] { return current(context); }, [&] { return ps_oled_raise(window); });
+}
+
+// Playback-sensitive route only. The borrowed synchronous callback checks
+// the current permit; it never runs media-provider or device operations.
+extern "C" bool ps_oled_show_playback(HWND window, const Route* route,
+    const void* context, bool (*current)(const void*)) {
+    const auto r = route->rect;
+    if (!context || !current) return false;
+    return pressense::guarded_playback_cover(
+        [] { return !display_changed && ps_oled_desktop(); },
+        [&] { return current(context); },
+        [&] { return SetWindowPos(window, HWND_TOPMOST, r.left, r.top, r.right-r.left,
+            r.bottom-r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW) != 0; },
+        [&] { return ps_oled_raise(window); },
+        [&] { UpdateWindow(window); });
+}
+
 extern "C" void ps_oled_close(HWND window) { if(window) DestroyWindow(window); }
 
 // Only executable base names leave this adapter. Never inspect window text.
-extern "C" bool ps_oled_foreground(wchar_t* name) {
-    auto hwnd=GetForegroundWindow();
+static bool foreground_name(HWND hwnd, DWORD expected, HANDLE exact, wchar_t* name) {
     DWORD pid=0;
-    if (!hwnd || !GetWindowThreadProcessId(hwnd,&pid)) return false;
-    HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+    if (!hwnd || !GetWindowThreadProcessId(hwnd,&pid) || (expected && pid != expected)) return false;
+    if (expected) {
+        DWORD own_session = 0, app_session = 0;
+        if (!ps_oled_desktop() || !ProcessIdToSessionId(GetCurrentProcessId(), &own_session) ||
+            !ProcessIdToSessionId(pid, &app_session) || own_session != app_session ||
+            hwnd != GetForegroundWindow() || !exact || GetProcessId(exact) != expected ||
+            WaitForSingleObject(exact, 0) != WAIT_TIMEOUT) return false;
+    }
+    HANDLE process=exact ? exact : OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
     if(!process)return false;
     std::array<wchar_t,32768> path{};
     DWORD size=static_cast<DWORD>(path.size());
     const auto ok=QueryFullProcessImageNameW(process,0,path.data(),&size);
-    CloseHandle(process);
-    if(!ok || hwnd!=GetForegroundWindow())return false;
+    DWORD unchanged = 0;
+    const bool scoped = !expected || (ps_oled_desktop() && GetWindowThreadProcessId(hwnd, &unchanged) &&
+                                       unchanged == expected && GetProcessId(process) == expected &&
+                                       WaitForSingleObject(process, 0) == WAIT_TIMEOUT);
+    if (!exact) CloseHandle(process);
+    if(!ok || !scoped || hwnd!=GetForegroundWindow())return false;
     const auto slash=std::wcsrchr(path.data(),L'\\');
     return slash && wcscpy_s(name,MAX_PATH,slash+1)==0;
+}
+
+extern "C" bool ps_oled_foreground(wchar_t* name) {
+    return foreground_name(GetForegroundWindow(), 0, nullptr, name);
+}
+
+extern "C" bool ps_oled_foreground_scoped(HWND hwnd, DWORD pid, HANDLE exact, wchar_t* name) {
+    return pid != 0 && foreground_name(hwnd, pid, exact, name);
 }
 
 extern "C" bool ps_oled_apps(void* data, void (*receive)(void*, const wchar_t*,size_t)) {

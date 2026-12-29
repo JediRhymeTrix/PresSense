@@ -1,4 +1,4 @@
-"""Detect a hidden PresSense root spinning a core. Run with monitoring already active."""
+"""Detect excessive path CPU in tray mode with monitoring already active."""
 import argparse
 import ctypes as ct
 from ctypes import wintypes as wt
@@ -10,7 +10,7 @@ def check(cpu_seconds, elapsed):
     if elapsed < 5:
         raise ValueError("Need at least five seconds of hidden monitoring.")
     if cpu_seconds > elapsed / 4:
-        raise RuntimeError("Hidden UI used over a quarter of one CPU core.")
+        raise RuntimeError("Background PresSense used over a quarter of one CPU core.")
 
 
 def main():
@@ -45,13 +45,18 @@ def main():
 
     def sample():
         roots.clear()
-        if not user.EnumWindows(inspect, 0) or len(roots) != 1:
-            raise RuntimeError("Could not identify the root.")
+        if not user.EnumWindows(inspect, 0) or len(roots) > 1:
+            raise RuntimeError("Could not identify the desktop window state.")
+        if not app.is_running() or app.children() != [helper]:
+            raise RuntimeError("Monitoring process changed.")
+        if not roots:
+            # The resident desktop destroys its graphics window in tray mode.
+            # Gate all desktop threads together rather than guessing a thread.
+            usage = app.cpu_times()
+            return None, usage.user + usage.system, time.monotonic()
         hwnd, tid = roots[0]
         if user.IsWindowVisible(wt.HWND(hwnd)) or user.IsIconic(wt.HWND(hwnd)):
             raise RuntimeError("Close to tray first.")
-        if not app.is_running() or app.children() != [helper]:
-            raise RuntimeError("Monitoring process changed.")
         thread, = [t for t in app.threads() if t.id == tid]
         return (hwnd, tid), thread.user_time + thread.system_time, time.monotonic()
 
@@ -61,7 +66,8 @@ def main():
         current, total, end = sample()
         if current != identity:
             raise RuntimeError("Window changed.")
-    print(f"UI thread used {total - cpu:.3f} CPU seconds over {end - start:.3f} seconds.")
+    scope = "Renderer-free desktop" if identity is None else "Hidden UI thread"
+    print(f"{scope} used {total - cpu:.3f} CPU seconds over {end - start:.3f} seconds.")
     check(total - cpu, end - start)
 
 

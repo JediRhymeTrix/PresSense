@@ -156,9 +156,14 @@ def observe_disposable_v2(read, *, source, tag, scope_sha, current_id, kickoff_i
         child_nonce=scope_sha, prepared=True, witness=(DISPOSABLE_V2_WITNESS, DISPOSABLE_V2_ARTIFACT))
 
 
+def normalize_stock_enrollment_path(run, expected, enabled):
+    if enabled and run.get("path")==expected+"@main":
+        return dict(run,path=expected)
+    return run
+
 def _observe(read, *, phase, role, source, tag, scope_sha, release_id, release_source,
              current_id, kickoff_id, current_workflow_id, witness_workflow_id,
-             environment_id, now, child_nonce, prepared, witness=None):
+             environment_id, now, child_nonce, prepared, witness=None, stock_enrollment=False):
     require(all(positive_id(v) for v in (current_id,kickoff_id,current_workflow_id,witness_workflow_id,environment_id))
             and bool(DIGEST.fullmatch(child_nonce or "")) and current_id!=kickoff_id and current_workflow_id!=witness_workflow_id)
     clock=(lambda: datetime.now(timezone.utc).timestamp()) if now is None else lambda:now
@@ -176,6 +181,13 @@ def _observe(read, *, phase, role, source, tag, scope_sha, release_id, release_s
     artifact_name = RUNNER_SETUP_ARTIFACT if setup else PREDECESSOR_ARTIFACT if predecessor else ARTIFACT
     if witness is not None:
         witness_path, artifact_name = witness
+    if stock_enrollment:
+        require(phase=="enrollment" and environment_id==32358575995
+                and path==".github/workflows/initial-alpha-enrollment.yml"
+                and witness_path==".github/workflows/initial-alpha-enrollment-kickoff.yml")
+    def check_run(value, workflow, expected, ident, actor_id, actor_type, login=None):
+        return observed_run(normalize_stock_enrollment_path(value, expected, stock_enrollment),
+                            workflow, expected, ident, source, actor_id, actor_type, login)
     kickoff=read.json(api_path(start+"/attempts/1"))
     run=read.json(api_path(end+"/attempts/1"))
     workflow=read.json(api_path(f"/actions/workflows/{current_workflow_id}"))
@@ -183,8 +195,8 @@ def _observe(read, *, phase, role, source, tag, scope_sha, release_id, release_s
     require(kickoff.get("id")==kickoff_id and run.get("id")==current_id
             and kickoff.get("status")=="completed" and kickoff.get("conclusion")=="success"
             and run.get("status")=="in_progress"
-            and observed_run(kickoff,wk,witness_path,witness_workflow_id,source,OWNER_ID,"User")
-            and observed_run(run,workflow,path,current_workflow_id,source,BOT_ID,"Bot",BOT_LOGIN))
+            and check_run(kickoff,wk,witness_path,witness_workflow_id,OWNER_ID,"User")
+            and check_run(run,workflow,path,current_workflow_id,BOT_ID,"Bot",BOT_LOGIN))
     def job_for(prefix,run_id,name,done):
         data=read.json(api_path(prefix+"/attempts/1/jobs?per_page=100"))
         jobs=data.get("jobs",[])

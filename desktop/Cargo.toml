@@ -1,12 +1,29 @@
 [package]
 name = "pressense-desktop"
-version = "0.2.0-alpha.17"
+version = "0.1.999-alpha.1"
 edition = "2021"
 rust-version = "1.88"
 publish = false
 default-run = "pressense-desktop"
 
+[features]
+default = ["informational-update-check"]
+# Public metadata only; entirely independent of enrollment/install authority.
+informational-update-check = ["dep:reqwest", "dep:rustls", "dep:tokio", "dep:webpki-roots"]
+# Explicit local archive staging only. No managed update or native launch.
+manual-app-download = ["informational-update-check", "dep:flate2", "dep:tar"]
+# Private opt-in; do not enable by default until full qualification.
+windows-transient-settings = []
+# Optional Windows release transport; never turns on Developer Events at runtime.
+developer-webhooks-transport = ["dep:reqwest", "dep:hickory-resolver", "dep:tokio", "dep:rustls", "dep:webpki-roots", "windows-sys/Win32_System_SystemInformation", "windows-sys/Win32_Security_Cryptography"]
+# Private macOS Sparkle linking fixture; the installed update route is disabled.
+macos-sparkle-qualification = []
+# Private qualification link only; no automatic verifier invocation.
+verified-app-updates = ["dep:flate2", "dep:crc32fast"]
+
 [dependencies]
+flate2 = { version = "=1.1.11", optional = true }
+tar = { version = "=0.4.47", default-features = false, optional = true }
 eframe = { version = "=0.31.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 directories = "6"
 ed25519-dalek = "2.2"
@@ -17,6 +34,12 @@ serde_json = "1"
 serialport = { version = "4.8", default-features = false }
 sha2 = "0.10"
 tempfile = "3"
+url = "=2.5.9"
+hickory-resolver = { version = "=0.26.4", optional = true, default-features = false, features = ["tokio","system-config"] }
+reqwest = { version = "=0.13.5", optional = true, default-features = false, features = ["rustls-no-provider", "hickory-dns"] }
+rustls = { version = "=0.23.49", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "=1.55.1", optional = true, default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
+webpki-roots = { version = "=1.0.12", optional = true }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = { version = "=0.20.1", default-features = false }
@@ -30,9 +53,10 @@ strip = "symbols"
 
 [target.'cfg(windows)'.dependencies]
 getrandom = "0.2"
+crc32fast = { version = "=1.5.6", optional = true }
 raw-window-handle = "=0.6.2"
 winit = { version = "=0.30.13", default-features = false }
-windows-sys = { version = "=0.61.2", features = ["Win32_UI_Shell", "Win32_UI_Controls_Dialogs", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_UI_HiDpi"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_UI_Shell", "Win32_UI_Controls_Dialogs", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_Accessibility", "Win32_Devices_DeviceAndDriverInstallation"] }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "=3.0.12"

@@ -20,6 +20,26 @@ namespace pressense {
 
 namespace wallpaper_saver {
 inline bool desktop(std::wstring_view name) { return name == L"Screen-saver"; }
+// This only classifies a route; it never bypasses the live trusted-saver,
+// local console, nonsecure resume and cancellation checks.
+inline bool media_saver_desktop(bool accepted_saver, std::wstring_view name) {
+    return accepted_saver && desktop(name);
+}
+
+enum class MediaDesktop { default_desktop, saver_desktop, unavailable };
+inline MediaDesktop media_input_desktop(std::wstring_view name) {
+    if (name == L"Default") return MediaDesktop::default_desktop;
+    if (desktop(name)) return MediaDesktop::saver_desktop;
+    return MediaDesktop::unavailable;
+}
+
+template <typename Preflight, typename ReadDesktop>
+MediaDesktop media_default_after_preflight(bool accepted_saver, Preflight verified, ReadDesktop read) {
+    if (!verified()) return MediaDesktop::unavailable;
+    const auto current = read();
+    return !accepted_saver && current == MediaDesktop::saver_desktop ?
+        MediaDesktop::unavailable : current;
+}
 
 inline bool window(std::wstring_view name, bool unowned_root, LONG_PTR style,
                    const RECT& bounds, const RECT& screen) {
@@ -28,6 +48,14 @@ inline bool window(std::wstring_view name, bool unowned_root, LONG_PTR style,
            EqualRect(&bounds, &screen);
 }
 } // namespace wallpaper_saver
+
+struct SaverStartIdentity {
+    struct HandleCloser { void operator()(void* h) const { CloseHandle(h); } };
+    using Handle = std::unique_ptr<void, HandleCloser>;
+    std::wstring configured_path;
+    Handle image;
+    bool nonsecure = false;
+};
 
 class WindowsSaverClose {
     struct HandleCloser { void operator()(void* h) const { CloseHandle(h); } };
@@ -47,8 +75,11 @@ class WindowsSaverClose {
     };
 
 public:
+    enum class Dispatch { start, close };
     using ScopeCheck = bool (*)(void*);
-    WindowsSaverClose(ScopeCheck scope, void* state) : scope_(scope), state_(state) {}
+    using BeforeDispatch = void (*)(void*, Dispatch) noexcept;
+    WindowsSaverClose(ScopeCheck scope, void* state, BeforeDispatch before = nullptr)
+        : scope_(scope), state_(state), before_(before) {}
 
     static bool configured() { return !configured_path().empty(); }
     static bool close_supported() {
@@ -59,9 +90,9 @@ public:
 
     static bool running() { return get_flag(SPI_GETSCREENSAVERRUNNING) == true; }
 
-    bool start(HWND owner) const {
+    bool start(HWND owner, SaverStartIdentity* accepted = nullptr) const {
         if (!start_eligible()) return false;
-        const auto path = configured_path();
+        auto path = configured_path();
         auto image = open_image(path);
         if (!image || !trusted_image(image.get(), path) ||
             configured_path() != path || !start_eligible()) return false;
@@ -69,7 +100,13 @@ public:
         if (!GetWindowThreadProcessId(owner, &pid) || pid != GetCurrentProcessId()) return false;
         const auto secure = get_flag(SPI_GETSCREENSAVESECURE);
         if (!secure || !start_eligible() || configured_path() != path) return false;
+        if (before_) before_(state_, Dispatch::start);
         (void)DefWindowProcW(owner, WM_SYSCOMMAND, SC_SCREENSAVE | (*secure ? SCF_ISSECURE : 0), 0);
+        if (accepted) {
+            accepted->configured_path = std::move(path);
+            accepted->image.reset(image.release());
+            accepted->nonsecure = !*secure;
+        }
         return true;
     }
 
@@ -109,7 +146,23 @@ public:
         return result;
     }
 
-    bool revalidate_and_close_once(const Target& target) const {
+    static bool current_accepted_nonsecure(const SaverStartIdentity& start) {
+        if (!start.nonsecure || !start.image || start.configured_path != configured_path() ||
+            get_flag(SPI_GETSCREENSAVESECURE) != false || !policy_allows_close()) return false;
+        const auto image = open_image(start.configured_path);
+        return image && same_image(start.image.get(), image.get()) &&
+            start.configured_path == configured_path();
+    }
+
+    bool same_accepted_start(const SaverStartIdentity& start, const Target& target) const {
+        return start.nonsecure && start.image && target.image &&
+            start.configured_path == target.configured_path &&
+            same_image(start.image.get(), target.image.get());
+    }
+
+    // Purely read-only, also used by the media worker while it retains
+    // this exact target's desktop, image and process handles.
+    bool revalidate_exact_target(const Target& target) const {
         if (!context().eligible() || configured_path() != target.configured_path ||
             WaitForSingleObject(target.process.get(), 0) != WAIT_TIMEOUT) return false;
         const auto current_image = open_image(target.configured_path);
@@ -128,7 +181,13 @@ public:
         if (GetWindowThreadProcessId(target.window, &pid) != target.thread || pid != target.pid ||
             WaitForSingleObject(target.process.get(), 0) != WAIT_TIMEOUT || !saver_window(target.window))
             return false;
+        return true;
+    }
+
+    bool revalidate_and_close_once(const Target& target) const {
+        if (!revalidate_exact_target(target)) return false;
         DWORD_PTR result = 0;
+        if (before_) before_(state_, Dispatch::close);
         return SendMessageTimeoutW(target.window, WM_CLOSE, 0, 0,
                                   SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, 750, &result) != 0;
     }
@@ -322,6 +381,7 @@ private:
 
     ScopeCheck scope_;
     void* state_;
+    BeforeDispatch before_;
 };
 
 } // namespace pressense
