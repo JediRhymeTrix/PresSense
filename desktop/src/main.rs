@@ -6,6 +6,25 @@ mod control;
 mod app_update_sparkle_macos;
 
 
+#[cfg(windows)]
+mod hdr_manager;
+#[cfg(all(windows, any(test, pressense_hdr_playback)))]
+mod hdr_etw_fixture;
+#[cfg(windows)]
+mod hdr_preference;
+#[cfg(all(windows, any(test, pressense_hdr_playback)))]
+mod hdr_etw_windows;
+#[cfg(all(windows, any(test, pressense_hdr_playback)))]
+mod hdr_playback;
+#[cfg(all(windows, pressense_hdr_playback))]
+mod hdr_playback_runtime;
+#[cfg(windows)]
+mod hdr_preference_windows;
+#[cfg(all(windows, any(test, pressense_hdr_playback)))]
+mod hdr_simulation_panel;
+#[cfg(windows)]
+mod hdr_process_windows;
+
 mod profile_fields;
 #[cfg(windows)]
 mod owner;
@@ -596,7 +615,11 @@ fn run(args: Args,
         ..Default::default()
     };
     #[cfg(all(windows, feature = "verified-app-updates"))]
-    let regular_only = managed.is_some() || user_update::entering();
+    let per_user_startup = user_update::entering();
+    #[cfg(all(windows, not(feature = "verified-app-updates")))]
+    let per_user_startup = false;
+    #[cfg(all(windows, feature = "verified-app-updates"))]
+    let regular_only = managed.is_some() || per_user_startup;
     #[cfg(all(windows, not(feature = "verified-app-updates")))]
     let regular_only = false;
     let initialize = move |ctx: &egui::Context| {
@@ -621,7 +644,13 @@ fn run(args: Args,
         }
         if let Some(events) = recording { desktop.use_recording(events); }
         #[cfg(windows)]
-        if paired { desktop.start_control(ctx); }
+        if paired {
+            // Entry passed the native pre-main disposable guard. For a
+            // managed successor, the original ACK and verified active-session
+            // projection are established before Rust admits this owner.
+            if !stopped_view_fixture { desktop.authorize_committed_hdr_entry(per_user_startup); }
+            desktop.start_control(ctx);
+        }
         #[cfg(all(windows, debug_assertions))]
         if stopped_view_fixture { desktop.bind_stopped_view_fixture()?; }
         if args.tune { desktop.open_tuning(); }

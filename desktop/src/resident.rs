@@ -180,7 +180,7 @@ impl Resident {
         let mut app = self.model.borrow_mut();
         if app.closing { app.update_information.retire(); }
         app.update_information.collect();
-        if self.topology_dirty.replace(false) { app.invalidate_display_view(); }
+        if self.topology_dirty.replace(false) { app.note_display_topology_changed(); }
         let _ = self.owner_context.run(owner_input(Some(self.theme.get())), |ctx| app.update_window(ctx, None));
     }
 
@@ -245,11 +245,12 @@ impl eframe::App for View {
         // Win32 may deliver messages during a native display/tray call. Keep
         // those hooks shallow; only the frame or the dormant pump owns Desktop.
         let mut app = self.0.model.borrow_mut();
-        if self.0.topology_dirty.replace(false) { app.invalidate_display_view(); }
+        if self.0.topology_dirty.replace(false) { app.note_display_topology_changed(); }
         app.update_window(ctx, Some(frame));
         #[cfg(feature = "verified-app-updates")]
         if !app.closing && !app.hidden {
             if let Some(session)=app.user_update.as_mut(){session.first_frame();}
+            if app.authorize_hdr_after_user_commit() { ctx.request_repaint(); }
         }
         if app.hidden { self.0.closing_view.set(true); }
         if let Some(due) = self.0.schedule.next() {
@@ -1298,6 +1299,17 @@ pub(crate) fn run_with_mode(
                             #[cfg(feature = "developer-webhooks-transport")]
                             app.revoke_developer_events();
                         }),
+                        Intent::Hdr { generation: _, follow } => {
+                            let admitted = admissible.and_then(|(proof, epoch)| {
+                                let focused = view.setup_health_guard(proof)?;
+                                let guard: crate::alerts::PreviewGuard = std::sync::Arc::new(move || focused()
+                                    && unsafe { ps_view_topology_epoch() } == epoch && crate::owner::active());
+                                Some(app.hdr_quick(&state.owner_context, follow, Some(guard)))
+                            }).unwrap_or(false);
+                            quick_reply = Some((request.generation, LifecycleReply {
+                                request: request.id, epoch: request.focus_epoch, admitted,
+                            }));
+                        }
                         Intent::Monitoring(expected) => {
                             let admitted = admissible.and_then(|(proof, epoch)| {
                                 let focused = view.setup_health_guard(proof)?;
@@ -2089,7 +2101,7 @@ pub(crate) fn run_with_mode(
                         blank: app.profile.value("shade_blank") == "true",
                         opacity: app.profile.number("opacity").min(95) as u8,
                     }),
-                    shortcuts: Some(crate::app::shortcut_settings_view::ViewState::from_saved(&app.saved_prefs.shortcuts, app.scoped_shortcut_mask())),
+                    shortcuts: Some(crate::app::shortcut_settings_view::ViewState::with_hdr(&app.saved_prefs.shortcuts, app.scoped_shortcut_mask(), app.hdr_shortcut_visible())),
                     shortcuts_editable: can_save && topology.is_some() && pending_settings.is_none()
                         && app.scoped_settings_ready() && !app.split_stopped_fixture,
 

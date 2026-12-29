@@ -113,11 +113,17 @@ def smoke(exe, expect_release_developer=False):
     review_rows = list(map(json.loads, opted.stdout.splitlines()))
     review_tools = review_rows[2]["result"]["tools"]
     writes = {t["name"] for t in review_tools if not t["annotations"]["readOnlyHint"]}
-    assert writes == ({"pressense_config_apply", "pressense_alert_apply", "pressense_oled_enable", "pressense_oled_disable", "pressense_oled_setup", "pressense_oled_edit", "pressense_display_list"} if sys.platform == "win32" else set())
+    assert writes == ({
+        "pressense_config_apply", "pressense_alert_apply", "pressense_oled_enable",
+        "pressense_oled_disable", "pressense_oled_setup", "pressense_oled_edit",
+        "pressense_display_list", "pressense_hdr_edit", "pressense_hdr_setup",
+    } if sys.platform == "win32" else set())
     assert review_rows[4]["error"]["code"] == -32602
     if sys.platform == "win32":
         names = {t["name"] for t in tools}
         assert "pressense_oled_options" in names and "pressense_oled_edit" not in names
+        assert {"pressense_hdr_options", "pressense_hdr_status"} <= names
+        assert not {"pressense_hdr_edit", "pressense_hdr_setup"} & names
         edit = next(t for t in review_tools if t["name"] == "pressense_oled_edit")
         variants = edit["inputSchema"]["properties"]["change"]["oneOf"]
         assert {item["properties"]["op"]["const"] for item in variants} == {

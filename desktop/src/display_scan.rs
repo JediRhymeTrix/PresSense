@@ -979,6 +979,10 @@ impl Desktop {
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = cancelled.clone();
         let (send, result) = mpsc::sync_channel(1);
+        if matches!(edit, Edit::Shortcut(binding) if binding.index() == crate::shortcuts::HDR)
+            && !self.hdr_shortcut_visible() {
+            return Err("HDR format management is off.".into());
+        }
         let shortcut = matches!(edit, Edit::Shortcut(_)).then(|| super::shortcut_save::Admission::capture(self, ctx));
         let shortcut_worker = shortcut.is_some();
         let run = move || {

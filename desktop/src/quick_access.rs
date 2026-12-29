@@ -3,7 +3,7 @@ use eframe::egui;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Destination {
-    Overview, Monitoring, Camera, Media, Oled, Inputs,
+    Overview, Monitoring, Camera, Media, Oled, Inputs, Hdr,
 }
 
 impl Destination {
@@ -15,8 +15,22 @@ impl Destination {
             Self::Media => "Open presence media settings",
             Self::Oled => "Open OLED protection settings",
             Self::Inputs => "Open monitor input settings",
+            Self::Hdr => "Open Monitors / HDR format",
         }
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn hdr_row(ui: &mut egui::Ui, hdr: &crate::hdr_manager::QuickMenu, enabled: bool, chord: Option<&str>) -> (bool, bool, bool) {
+    ui.horizontal_wrapped(|ui| {
+        let text = if hdr.label.is_empty() { "Toggle Dolby Vision".to_owned() }
+            else { format!("Toggle Dolby Vision ({})", hdr.label) };
+        let toggled = input_button(ui, &text, enabled && hdr.ready, chord);
+        let follow = hdr.follow && ui.add_enabled(enabled, egui::Button::new("Follow automation")).clicked();
+        let jump = settings_link(ui, Destination::Hdr);
+        if !hdr.ready && !hdr.reason.is_empty() { ui.weak(&hdr.reason); }
+        (toggled, follow, jump)
+    }).inner
 }
 
 pub(crate) fn away_media_label(toggle: bool) -> &'static str {
@@ -123,7 +137,7 @@ impl Desktop {
     fn quick_access_navigate(&mut self, destination: Destination) {
         self.navigate(match destination {
             Destination::Overview => Page::Live,
-            Destination::Inputs => Page::Monitors,
+            Destination::Inputs | Destination::Hdr => Page::Monitors,
             _ => Page::Settings,
         });
         if destination == Destination::Camera {
@@ -175,6 +189,13 @@ impl Desktop {
                         }
                         if settings_link(ui, Destination::Media) { destination = Some(Destination::Media); }
                     });
+                }
+                #[cfg(windows)]
+                if let Some(hdr) = self.hdr_format.quick_menu() {
+                    let (toggle, follow, link) = hdr_row(ui, &hdr, available, hint(shortcuts::HDR_KEY));
+                    if toggle { action = Some(Action::HdrQuick { generation: hdr.generation, follow: false }); }
+                    if follow { action = Some(Action::HdrQuick { generation: hdr.generation, follow: true }); }
+                    if link { destination = Some(Destination::Hdr); ui.close_menu(); }
                 }
                 #[cfg(any(windows, target_os = "macos"))]
                 ui.horizontal(|ui| {
@@ -232,6 +253,10 @@ pub(crate) struct Hints {
     pub camera: Option<String>,
     pub media: Option<String>,
     pub oled: Option<String>,
+    #[serde(default)]
+    pub hdr: Option<crate::hdr_manager::QuickMenu>,
+    #[serde(default)]
+    pub hdr_chord: Option<String>,
     pub inputs: [Option<String>; crate::inputs::SLOTS * 2],
 }
 
@@ -251,6 +276,8 @@ impl Hints {
             camera: bounded_hint(keys.get("camera_master")),
             media: bounded_hint(keys.get(crate::profile_fields::MEDIA_ENABLED)),
             oled: bounded_hint(keys.get("oled")),
+            hdr: app.hdr_format.quick_menu(),
+            hdr_chord: bounded_hint(keys.get(shortcuts::HDR_KEY)),
             inputs: std::array::from_fn(|slot| bounded_hint(inputs.get(crate::inputs::BINDINGS[slot].0))),
         }
     }
@@ -306,7 +333,7 @@ impl MonitorState {
 #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Intent { Monitoring(MonitorState), Quit }
+pub(crate) enum Intent { Monitoring(MonitorState), Hdr { generation: u64, follow: bool }, Quit }
 
 #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -315,6 +342,8 @@ pub(crate) struct Lifecycle {
     pub revision: [u8; 32],
     pub monitoring: Option<MonitorState>,
     pub quit: bool,
+    #[serde(default)]
+    pub hdr: Option<(u64, bool, bool)>,
 }
 
 #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
@@ -323,6 +352,8 @@ impl Lifecycle {
         revision == self.revision && match intent {
             Intent::Monitoring(expected) => self.monitoring == Some(expected),
             Intent::Quit => self.quit,
+            Intent::Hdr { generation, follow } => self.hdr.is_some_and(|(current, toggle, resume)|
+                current == generation && if follow {resume} else {toggle}),
         }
     }
 }
@@ -356,7 +387,9 @@ impl Desktop {
             .chain_update(self.scoped_revision(crate::view_settings::Revision::Preferences))
             .chain_update(self.split_exit_epoch.to_le_bytes())
             .chain_update(topology.to_le_bytes()).finalize().into();
-        Lifecycle { revision, monitoring, quit: quiet && !self.split_stopped_fixture
+        let hdr = self.hdr_format.quick_menu().filter(|_| ready)
+            .map(|hdr| (hdr.generation, hdr.ready, hdr.follow));
+        Lifecycle { revision, monitoring, hdr, quit: quiet && !self.split_stopped_fixture
             && !self.input_demo && !self.closing && !self.tray_quit_blocked() }
     }
 
@@ -381,7 +414,7 @@ impl Desktop {
 #[cfg(all(test, windows, any(debug_assertions, pressense_transient)))]
 #[test]
 fn quick_access_lifecycle_rejects_cross_state_revision_and_quit() {
-    let current = Lifecycle { revision: [7; 32], monitoring: Some(MonitorState::Paused), quit: false };
+    let current = Lifecycle { revision: [7; 32], monitoring: Some(MonitorState::Paused), quit: false, hdr: None };
     assert!(current.permits([7; 32], Intent::Monitoring(MonitorState::Paused)));
     assert!(!current.permits([7; 32], Intent::Monitoring(MonitorState::Stopped)));
     assert!(!current.permits([1; 32], Intent::Monitoring(MonitorState::Paused)));
@@ -431,6 +464,7 @@ pub(crate) fn monitoring_action(
         acted
     } else {
         let response = ui.add_enabled(enabled, button);
+        super::presentation::outline_action(ui, &response);
         match shortcut {
             Some(key) => response.on_hover_text(format!("Shortcut: {key}")).clicked(),
             None => response.clicked(),
@@ -513,7 +547,7 @@ pub(crate) fn hero_controls(ui: &mut egui::Ui, header: egui::Rect, menu: impl Fn
     // Ghost affordance matches the eyebrow; focus and hover still use normal
     // egui controls and the popup retains its original menu styling.
     anchor.visuals_mut().button_frame = false;
-    let size = egui::vec2(if narrow { 24. } else { 68. }, header.height());
+    let size = egui::vec2(if narrow { 24. } else { 76. }, header.height());
     let widget = egui::Button::new("").min_size(size).frame(false);
     let button = egui::menu::menu_custom_button(&mut anchor, widget, |ui| {
         ui.spacing_mut().interact_size.y = original_height;
@@ -521,12 +555,13 @@ pub(crate) fn hero_controls(ui: &mut egui::Ui, header: egui::Rect, menu: impl Fn
         ui.visuals_mut().button_frame = original_frame;
         menu(ui);
     }).response;
+    anchor.painter().rect_filled(button.rect, 6., accent.gamma_multiply(0.09));
     if button.hovered() || button.has_focus() {
-        anchor.painter().rect_stroke(button.rect, 3., egui::Stroke::new(1., accent), egui::StrokeKind::Inside);
+        anchor.painter().rect_stroke(button.rect, 6., egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside);
     }
     if !narrow {
         anchor.painter().text(button.rect.left_center() + egui::vec2(5., 0.),
-            egui::Align2::LEFT_CENTER, "Controls", egui::FontId::proportional(11.), accent);
+            egui::Align2::LEFT_CENTER, "Controls", egui::FontId::proportional(12.), accent);
     }
     anchor.painter().extend(controls_glyph(button.rect, narrow, accent));
     button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Quick settings"));
@@ -688,4 +723,30 @@ fn quick_presence_classic_status_text_goes_to_overview_by_pointer_and_keyboard()
         assert!(app.live.is_none());
         assert!(app.tray_rx.try_recv().is_err(), "navigation must not enqueue any monitoring action");
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn hdr_quick_controls_reject_stale_generation_and_missing_focus_admission() {
+    let live = Lifecycle { revision:[7;32], monitoring:None, quit:false, hdr:Some((42,true,false)) };
+    assert!(live.permits([7;32], Intent::Hdr{generation:42, follow:false}));
+    assert!(!live.permits([7;32], Intent::Hdr{generation:41, follow:false}));
+    assert!(!live.permits([7;32], Intent::Hdr{generation:42, follow:true}));
+    assert!(!live.permits([6;32], Intent::Hdr{generation:42, follow:false}));
+    let hidden=Lifecycle{hdr:None,..live};
+    assert!(!hidden.permits([7;32], Intent::Hdr{generation:42, follow:false}));
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn hdr_quick_row_accepts_narrow_cjk_display_label_without_editing_any_state() {
+    let ctx=egui::Context::default();
+    let profile=crate::hdr_manager::QuickMenu{label:"\u{663e}\u{793a}\u{5668} OLED".into(),ready:true,
+        follow:true,reason:String::new(),generation:2};
+    let input=egui::RawInput{ screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(220.,300.))), ..Default::default() };
+    let _=ctx.run(input,|ctx| {
+        egui::CentralPanel::default().show(ctx,|ui| {
+            assert_eq!(hdr_row(ui,&profile,true,Some("Ctrl+Alt+F9")),(false,false,false));
+        });
+    });
 }

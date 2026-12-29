@@ -135,6 +135,8 @@ impl Desktop {
         let snapshot = self.snapshot_for_review()?;
         let text = match (&request.command, &request.edit) {
             (OledEdit,Some(Edit::Oled(change)))=>self.oled_proposal(change)?.text,
+            (HdrEdit,Some(Edit::Hdr(change)))=>self.hdr_format.proposal(change)?,
+            (HdrSetup,None)=>"Open Monitors to check or manage the Windows HDR format preference? No display setting changes are made by opening this view.".into(),
             (OledSetup,None)=>"Open OLED protection in Settings? Choose your screens, timing and app rules there.".into(),
             (OledOn,None) if !self.oled.settings.armed() && self.oled.settings.screens.iter().any(|s|s.enabled)=>{
                 let screens=self.oled.settings.screens.iter().filter(|s|s.enabled).count();
@@ -530,6 +532,15 @@ impl Desktop {
             (OledEdit,Some(Edit::Oled(change)))=> {
                 self.commit_oled(change,&r.text,ctx)?;
                 return Ok("saved")
+            }
+            (HdrEdit,Some(Edit::Hdr(change)))=>{
+                let owner = self.worker_context(ctx);
+                self.hdr_format.commit(&owner, &self.paths, change, &r.text)?;
+                return Ok("queued")
+            }
+            (HdrSetup,None)=>{
+                self.navigate(super::Page::Monitors);
+                return Ok("handed_off")
             }
             (OledSetup,None)=>{
                 self.navigate(super::Page::Settings);

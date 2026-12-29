@@ -1,0 +1,53 @@
+name: Build and retain verified bridge firmware
+description: Same checked default bridge used by ordinary CI and protected full managed release.
+inputs:
+  target:
+    description: Exact ESP32 Super Mini target
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Build default USB bridge
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        source /opt/esp/idf/export.sh
+        test "$(git -C /opt/esp/idf rev-parse HEAD)" = 296b6eab9445fd720e71aecab961e2d3fbca9944
+        idf.py -C firmware -B "$PWD/firmware/build-$TARGET" -DIDF_TARGET="$TARGET" \
+          "-DSDKCONFIG=$PWD/firmware/build-$TARGET/sdkconfig" build
+    - name: Build Bluetooth commissioning variant
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        source /opt/esp/idf/export.sh
+        idf.py -C firmware -B "$PWD/firmware/build-commissioning-$TARGET" -DIDF_TARGET="$TARGET" \
+          "-DSDKCONFIG=$PWD/firmware/build-commissioning-$TARGET/sdkconfig" \
+          -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.commissioning" build
+    - name: Run firmware safeguards and package target-checked images
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        source /opt/esp/idf/export.sh
+        python -m unittest discover -s tools/firmware -v
+        if python -I tools/firmware/pressense_flash.py probe --port pressense-no-physical-device > /tmp/pressense-probe.json; then
+          echo "A non-device unexpectedly passed the ROM check"
+          exit 1
+        fi
+        python -c 'import json; from pathlib import Path; result=json.loads(Path("/tmp/pressense-probe.json").read_text()); assert "Connect exactly one" in result["error"] or "no longer matches" in result["error"], result'
+        esptool.py --chip "$TARGET" image_info "firmware/build-$TARGET/bootloader/bootloader.bin"
+        esptool.py --chip "$TARGET" image_info "firmware/build-$TARGET/pressense_bridge.bin"
+        python .github/scripts/package-firmware.py "firmware/build-$TARGET" \
+          "PresSense-$TARGET-super-mini.zip" --target "$TARGET"
+        mkdir "firmware/package-$TARGET"
+        python -m zipfile -e "PresSense-$TARGET-super-mini.zip" "firmware/package-$TARGET"
+        PYTHONPATH=tools/firmware python -c 'from pathlib import Path; from sys import argv; from pressense_flash import read_package; read_package(Path(argv[1]), argv[2])' "firmware/package-$TARGET" "$TARGET"
+    - name: Retain verified default firmware
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: PresSense-firmware-${{ inputs.target }}
+        path: PresSense-${{ inputs.target }}-super-mini.zip
+        if-no-files-found: error
+        retention-days: 14

@@ -1,11 +1,13 @@
 # Signed Windows prerelease procedure
 
-The independent approval and publication boundary is a single run of [Release](../../.github/workflows/release.yml) per version. Only the two tags in [the reviewed policy](managed-release-policy.json) use this path.
+The independent approval and publication boundary is a single run of [Release](../../.github/workflows/release.yml) per version. Only the exact tags in [the reviewed policy](managed-release-policy.json) use this path.
 
 | Order | Protected main version | Kickoff phase | Signed subjects |
 | --- | --- | --- | --- |
 | 1 | v0.1.999-alpha.1 | first | Windows managed ZIP, update-index.json, FIRST ZIP |
 | 2 | v0.2.0-alpha.18 | candidate | Windows managed ZIP, update-index.json |
+| QA (only if separately approved for publication) | v0.2.0-alpha.19 | candidate | Windows managed ZIP, Alpha update-index.json |
+| Beta candidate | v0.2.0-beta.1 | candidate | Windows managed ZIP, Beta update-index.json |
 
 ## Review and publish each version
 
@@ -22,4 +24,6 @@ Use the independently authenticated lower launcher in a new standard-user Window
 
 For the controlled rollback trial the operator starts this launcher with the one-session rollback-first option. Choose Alpha in Settings and select Check now. Match the verified Alpha.18 tag, release ID, index ID, package ID and SHA-256 against the immutable upper release. Select Install and restart. The trial stops the real candidate before Ready. Confirm the original executable, profile digest and ready lower window. Check the same release again from the restored Settings page and approve a fresh Install and restart. Confirm a new consent ID, committed upper and visible healthy window on the same installation. Retain the local history and rollback records privately.
 
-The pilot supports this exact pair only. Keep Beta policy and privileged commissioning separate. Future signed pairs need an explicit reviewed version and channel policy and compatible launcher. Follow the [product release gates](../../docs/releases.md) for the combined build and obtain a distinct owner decision before Beta.
+The Alpha.1-to-Alpha.18 pilot supports only that pair. Packaging a new release does not authorize an installation. Keep Beta policy and privileged commissioning separate. Future signed pairs need an explicit reviewed version and channel policy and compatible launcher. Follow the [product release gates](../../docs/releases.md) for the combined build and obtain a distinct owner decision before Beta.
+
+The Release workflow only stages Beta as an immutable prerelease, never as the latest or a final release. After valid acceptance of that exact candidate and separate final owner approval, the owner edits the existing Beta release by its numeric ID to clear only the prerelease flag. Before and after the edit, confirm the same immutable release ID, tag and commit, signed subject and bundle IDs and SHA-256 hashes, inventory, title, and notes. Do not rebuild, replace assets, or retag. The staged prerelease is public; do not stage without authorization to expose the exact files.

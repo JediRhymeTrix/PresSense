@@ -1,6 +1,6 @@
 [package]
 name = "pressense-desktop"
-version = "0.2.0-alpha.18"
+version = "0.2.0-alpha.19"
 edition = "2021"
 rust-version = "1.88"
 publish = false
@@ -14,6 +14,8 @@ informational-update-check = ["dep:reqwest", "dep:rustls", "dep:tokio", "dep:web
 manual-app-download = ["informational-update-check", "dep:flate2", "dep:tar"]
 # Private opt-in; do not enable by default until full qualification.
 windows-transient-settings = []
+# Additional local fixture selector. Managed Windows A uses its existing exact feature profile.
+windows-hdr-playback-qualification = []
 # Optional Windows release transport; never turns on Developer Events at runtime.
 developer-webhooks-transport = ["dep:reqwest", "dep:hickory-resolver", "dep:tokio", "dep:rustls", "dep:webpki-roots", "windows-sys/Win32_System_SystemInformation", "windows-sys/Win32_Security_Cryptography"]
 # Private macOS Sparkle linking fixture; the installed update route is disabled.
@@ -56,7 +58,7 @@ getrandom = "0.2"
 crc32fast = { version = "=1.5.6", optional = true }
 raw-window-handle = "=0.6.2"
 winit = { version = "=0.30.13", default-features = false }
-windows-sys = { version = "=0.61.2", features = ["Win32_UI_Shell", "Win32_UI_Controls_Dialogs", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_Accessibility", "Win32_Devices_DeviceAndDriverInstallation"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_UI_Shell", "Win32_UI_Controls_Dialogs", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_Accessibility", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Display", "Win32_System_RemoteDesktop", "Win32_System_Diagnostics_ToolHelp", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_Globalization", "Win32_Security", "Win32_System_Time", "Win32_System_Diagnostics_Etw", "Win32_System_Com"] }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "=3.0.12"

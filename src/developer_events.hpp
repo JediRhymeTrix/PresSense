@@ -15,6 +15,8 @@ namespace pressense::developer {
 // These are effects of the committed controller, never raw observations. No
 // string supplied by a sensor, display, user, file, or HTTP target enters an event.
 enum class Direction : std::uint8_t { away, returning };
+// Desktop-owned records belong to the Rust registry, not the native PSE1 wire.
+#define PRESSENSE_DESKTOP_DEVELOPER_EVENT(id, wire, settings, cli, mcp, developer, webhook)
 enum class EventName : std::uint8_t {
 #define PRESSENSE_DEVELOPER_EVENT(id, wire, settings, cli, mcp, developer, webhook) id,
 #define PRESSENSE_DEVELOPER_ACTION(id, wire)
@@ -80,6 +82,8 @@ inline constexpr std::uint32_t schema_version = 1;
     }
     return "";
 }
+
+#undef PRESSENSE_DESKTOP_DEVELOPER_EVENT
 
 // Feed only accepted presence changes from one continuous monitoring epoch.
 // A loss or pause breaks the episode; reconnection is not itself a Return.

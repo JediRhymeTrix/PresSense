@@ -96,6 +96,12 @@ impl Session{
             receive().as_deref()!=Some(&format!("ACTIVE {}",self.token)){std::process::exit(41)}
         self.ready=true;
     }
+    pub(crate) fn committed(&self) -> bool { self.ready }
+    #[cfg(test)]
+    pub(crate) fn ready_fixture(ready: bool) -> Self {
+        Self { token:String::new(),ready,busy:None,offer:None,
+            requested:None,epoch:0,pending_epoch:0,status:String::new() }
+    }
     fn action(&mut self,ctx:&egui::Context,command:String){
         if self.busy.is_some(){return}
         self.pending_epoch=self.epoch;
@@ -112,18 +118,18 @@ impl Session{
         self.offer=None; self.requested=None; self.epoch=self.epoch.wrapping_add(1);
     }
     pub(crate) fn render(&mut self,info:&mut Information,ui:&mut egui::Ui,ctx:&egui::Context){
-        let alpha=|track| track==Channel::Alpha;
-        let edit=info.render_for_owner(ui,ctx,alpha(info.committed_track()),self.busy.is_some());
+        let beta=|track| track==Channel::Beta;
+        let edit=info.render_for_owner(ui,ctx,beta(info.committed_track()),self.busy.is_some());
         match edit{
             Some(InfoEdit::Preferences(_))=>{self.cancel();self.status.clear();}
-            Some(InfoEdit::Check) if alpha(info.committed_track()) && self.ready=>{
+            Some(InfoEdit::Check) if beta(info.committed_track()) && self.ready=>{
                 self.cancel();
                 self.status="Verifying the GitHub release and package...".into();
                 self.action(ctx,format!("CHECK {}",self.token));
             }
             _=>{}
         }
-        if !alpha(info.committed_track()){return}
+        if !beta(info.committed_track()){return}
         if !self.status.is_empty(){ui.label(&self.status);}
         let Some(ref o)=self.offer else{return};
         ui.strong(format!("Verified update {}",o.tag));
@@ -149,7 +155,7 @@ impl Session{
         self.status="Could not verify this update. Check again.".into();
         let reply=received?;
         match reply.result.as_str(){
-            "Offer" if reply.tag=="v0.2.0-alpha.18" && reply.release>0 && reply.index>0 && reply.managed>0 &&
+            "Offer" if reply.tag=="v0.2.0-beta.1" && reply.release>0 && reply.index>0 && reply.managed>0 &&
                 reply.index!=reply.managed && hex(&reply.digest,64) && hex(&reply.commit,40) && hex(&reply.id,48)=>{
                     self.status.clear();self.offer=Some(reply);
                 }

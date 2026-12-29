@@ -8,7 +8,8 @@ import sys
 
 import package_windows as core
 import package_windows_first_enrollment as enrollment
-from release_subjects import LOWER, UPPER, stage_release
+from release_subjects import MANAGED_TAGS, stage_release
+from managed_full_archive import TAGS as FULL_TAGS, stage_resources
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / ".github/scripts"
@@ -29,10 +30,11 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def compile_subjects(source, tag, package, camera, scratch, target_dir):
+def compile_subjects(source, tag, package, camera, scratch, target_dir, *, setup=None):
     """Offline compilation. Producer and reader observe the same public end products."""
-    core.require(os.name == "nt" and tag in (LOWER, UPPER) and camera.resolve(strict=True) == camera
-                 and not scratch.exists() and not package.exists(), "unexpected compile scope")
+    core.require(os.name == "nt" and tag in MANAGED_TAGS and camera.resolve(strict=True) == camera
+                 and not scratch.exists() and not package.exists() and (tag in FULL_TAGS) == (setup is not None),
+                 "unexpected compile scope")
     env = {k:v for k,v in os.environ.items()
            if not k.upper().startswith(("GH_", "GITHUB_", "ACTIONS_", "RUNNER_", "PRESSENSE_", "PS_"))}
     env.update(CARGO_NET_OFFLINE="true", CARGO_BUILD_JOBS="4", CARGO_TARGET_DIR=str(target_dir),
@@ -71,6 +73,11 @@ def compile_subjects(source, tag, package, camera, scratch, target_dir):
     run("cmake", "--build", native, "--config", "Release", "--target", "pressense",
         "--parallel", "4")
     binaries = native / "Release"
+    stage.mkdir()
+    setup_pin = None
+    if setup is not None:
+        setup_pin = stage_resources(binaries / "camera", setup, stage, tag)
+        env["PRESSENSE_SETUP_INDEX"] = setup_pin
     run("go", "build", "-tags=presense_user_launcher,presense_user_entry",
         "-mod=readonly", "-trimpath", "-buildvcs=false", "-ldflags", "-s -w -H windowsgui",
         "-o", binaries/"pressense-launcher.exe", ".", cwd=ROOT/"tools/update-verifier")
@@ -83,9 +90,8 @@ def compile_subjects(source, tag, package, camera, scratch, target_dir):
             "--target", TARGET, "--message-format=json-render-diagnostics", cwd=desktop, log=log)
     managed = target_dir / TARGET / "release"
     run(sys.executable, "-B", check, report, desktop / "Cargo.toml", managed)
-    stage.mkdir()
     for name in core.FILES:
         directory = binaries if name in {"pressense.exe", "pressense-launcher.exe"} else managed
         shutil.copyfile(directory/name, stage/name)
     check_source()
-    return stage_release(tag, source, stage, tools, package, pins)
+    return stage_release(tag, source, stage, tools, package, pins, setup_expect=setup_pin)

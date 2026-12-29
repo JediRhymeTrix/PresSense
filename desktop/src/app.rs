@@ -26,33 +26,9 @@ pub(crate) mod camera_settings_view;
 #[path = "background_settings_view.rs"]
 pub(crate) mod background_settings_view;
 
-struct Palette {
-    back: Color32,
-    panel: Color32,
-    border: Color32,
-    text: Color32,
-    muted: Color32,
-    mint: Color32,
-    amber: Color32,
-    hero: Color32,
-}
-
-fn palette(dark: bool) -> Palette {
-    let rgb = Color32::from_rgb;
-    if dark {
-        Palette {
-            back: rgb(15, 22, 23), panel: rgb(23, 33, 34), border: rgb(49, 68, 68),
-            text: rgb(244, 249, 244), muted: rgb(165, 187, 182), mint: rgb(139, 228, 183),
-            amber: rgb(255, 200, 116), hero: rgb(25, 57, 51),
-        }
-    } else {
-        Palette {
-            back: rgb(238, 244, 239), panel: rgb(251, 253, 249), border: rgb(188, 205, 194),
-            text: rgb(23, 43, 35), muted: rgb(73, 97, 86), mint: rgb(19, 94, 64),
-            amber: rgb(113, 64, 8), hero: rgb(215, 240, 225),
-        }
-    }
-}
+#[path = "presentation.rs"]
+mod presentation;
+use presentation::{action_button, card, colors, theme, visual_palette};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Appearance { System, Light, Dark, Oled }
@@ -114,32 +90,6 @@ impl Appearance {
             _ => self,
         }
     }
-
-    fn palette(self) -> Palette {
-        let mut colors = palette(self != Self::Light);
-        if self == Self::Oled {
-            colors.back = Color32::BLACK;
-            colors.panel = Color32::from_rgb(13, 17, 17);
-            colors.border = Color32::from_gray(71);
-            colors.hero = Color32::from_rgb(16, 43, 34);
-            colors.text = Color32::from_rgb(243, 250, 247);
-            colors.muted = Color32::from_rgb(177, 198, 190);
-            colors.mint = Color32::from_rgb(125, 245, 189);
-            colors.amber = Color32::from_rgb(255, 200, 113);
-        }
-        colors
-    }
-}
-
-fn visual_palette(visuals: &egui::Visuals) -> Palette {
-    let mode = if !visuals.dark_mode { Appearance::Light }
-        else if visuals.extreme_bg_color == Color32::BLACK { Appearance::Oled }
-        else { Appearance::Dark };
-    mode.palette()
-}
-
-fn colors(ui: &egui::Ui) -> Palette {
-    visual_palette(ui.visuals())
 }
 
 pub fn build_label() -> String {
@@ -498,6 +448,9 @@ pub struct Desktop {
     input_draft: Targets,
     input_epoch: u64,
     shortcut_epoch: u64,
+    #[cfg(windows)]
+    hdr_hotkey_scope: HdrHotkeyScope,
+    hdr_registered_epoch: Option<u64>,
     #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
     input_routes_quarantined: bool,
     #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
@@ -507,6 +460,10 @@ pub struct Desktop {
     input_last_request: Option<Instant>,
     recorder: shortcuts::Recorder,
     input_demo: bool,
+    #[cfg(windows)]
+    hdr_format: crate::hdr_manager::Manager,
+    #[cfg(windows)]
+    hdr_waits_for_user_commit: bool,
     recording: Option<Vec<(u64, Event)>>,
     simulated_input: usize,
     sim_preview: Option<Instant>,
@@ -648,17 +605,20 @@ fn appearance_picker(ui: &mut egui::Ui, ctx: &egui::Context, current: Appearance
         let mut selected = current;
         ui.add_enabled_ui(!busy, |ui| egui::ComboBox::from_id_salt("appearance-picker")
             .selected_text(format!("Theme · {}", selected.label()))
-            .width(122.)
+            .width(136.)
             .show_ui(ui, |ui| {
                 for option in Appearance::ALL {
                     let response = ui.add(egui::Button::new(format!("     {}", option.label()))
-                        .selected(selected == option).min_size(Vec2::new(104., 25.)));
+                        .selected(selected == option).corner_radius(7).min_size(Vec2::new(118., 30.)));
                     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected == option, option.label()));
                     let swatches = option.resolve(ctx.system_theme()).palette();
-                    let center = response.rect.left_center() + Vec2::new(12., 0.);
-                    ui.painter().circle_filled(center, 6., swatches.back);
-                    ui.painter().circle_stroke(center, 6., Stroke::new(1_f32, swatches.border));
-                    ui.painter().circle_filled(center + Vec2::new(2., -1.), 2., swatches.mint);
+                    let center = response.rect.left_center() + Vec2::new(14., 0.);
+                    let tile = egui::Rect::from_center_size(center, Vec2::new(18., 16.));
+                    ui.painter().rect(tile, 4., swatches.back, Stroke::new(1., swatches.outline), egui::StrokeKind::Inside);
+                    ui.painter().rect_filled(tile.shrink(4.), 2., swatches.mint);
+                    if response.has_focus() {
+                        ui.painter().rect_stroke(response.rect, 7., Stroke::new(2., colors(ui).mint), egui::StrokeKind::Outside);
+                    }
                     if response.clicked() {
                         selected = option;
                         ui.close_menu();
@@ -677,52 +637,6 @@ pub(crate) fn view_appearance_picker(
         Appearance::System => Theme::System, Appearance::Light => Theme::Light,
         Appearance::Dark => Theme::Dark, Appearance::Oled => Theme::Oled,
     }
-}
-
-fn theme(ctx: &egui::Context, appearance: Appearance) {
-    let light = appearance == Appearance::Light;
-    let colors = appearance.palette();
-    ctx.set_theme(if light { egui::Theme::Light } else { egui::Theme::Dark });
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(10., 9.);
-    style.spacing.button_padding = Vec2::new(12., 8.);
-    style.spacing.interact_size.y = 30.;
-    for role in [egui::TextStyle::Body, egui::TextStyle::Button] {
-        style.text_styles.insert(role, egui::FontId::proportional(14.));
-    }
-    style.visuals = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
-    style.visuals.panel_fill = colors.back;
-    style.visuals.window_fill = colors.panel;
-    style.visuals.extreme_bg_color = colors.back;
-    style.visuals.override_text_color = Some(colors.text);
-    style.visuals.selection.bg_fill = colors.hero;
-    if appearance == Appearance::Oled {
-        let widgets = &mut style.visuals.widgets;
-        widgets.inactive.weak_bg_fill = colors.panel;
-        widgets.inactive.bg_stroke = Stroke::new(1_f32, colors.border);
-        widgets.hovered.weak_bg_fill = colors.hero;
-        widgets.hovered.bg_fill = colors.hero;
-        widgets.hovered.bg_stroke = Stroke::new(1_f32, colors.mint);
-        widgets.active.weak_bg_fill = colors.hero;
-        widgets.active.bg_fill = colors.hero;
-        widgets.active.bg_stroke = Stroke::new(2_f32, colors.mint);
-        style.visuals.selection.stroke = Stroke::new(1_f32, colors.mint);
-        style.visuals.hyperlink_color = colors.mint;
-        style.visuals.warn_fg_color = colors.amber;
-    }
-    ctx.set_style(style);
-}
-
-fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
-    Frame::new()
-        .fill(colors(ui).panel)
-        .corner_radius(12)
-        .stroke(Stroke::new(1_f32, colors(ui).border))
-        .inner_margin(16)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            content(ui);
-        });
 }
 
 #[cfg(windows)]
@@ -862,14 +776,10 @@ fn quick_icon(ui: &mut egui::Ui, icon: QuickIcon, label: &str) -> egui::Response
     response.on_hover_text(label)
 }
 
-fn action_button<'a>(ui: &egui::Ui, text: &'a str) -> egui::Button<'a> {
-    egui::Button::new(RichText::new(text).color(colors(ui).back).strong())
-        .fill(colors(ui).mint)
-        .stroke(Stroke::NONE)
-}
-
 pub(crate) fn action(ui: &mut egui::Ui, text: &str) -> bool {
-    ui.add(action_button(ui, text)).clicked()
+    let response = ui.add(action_button(ui, text));
+    presentation::outline_action(ui, &response);
+    response.clicked()
 }
 
 fn show_native_calibration(view: bool, demo: bool, live: bool, paused: bool) -> bool {
@@ -938,9 +848,9 @@ fn saver_configured(status: &str) -> bool {
 }
 
 fn header(ui: &mut egui::Ui, page: Page, subtitle: &str) {
-    ui.label(RichText::new(page.label()).size(32.).strong());
+    presentation::page_title(ui, page);
     muted(ui, subtitle);
-    ui.add_space(10.);
+    ui.add_space(5.);
 }
 
 struct ProfileEdit<'a> {
@@ -1194,6 +1104,28 @@ impl Desktop {
         Self::new_inner(ctx, paths, executable, demo, background, false)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn authorize_committed_hdr_entry(&mut self, per_user_successor: bool) {
+        // The pilot's OPEN allows a trial window, not device ownership.
+        if per_user_successor {
+            self.hdr_waits_for_user_commit = true;
+        } else {
+            self.hdr_format.authorize_committed_entry();
+        }
+    }
+
+    #[cfg(all(windows, feature = "verified-app-updates"))]
+    fn authorize_hdr_after_user_commit(&mut self) -> bool {
+        if !self.hdr_waits_for_user_commit
+            || !self.user_update.as_ref().is_some_and(crate::user_update::Session::committed)
+        {
+            return false;
+        }
+        self.hdr_waits_for_user_commit = false;
+        self.hdr_format.authorize_committed_entry();
+        true
+    }
+
     pub(crate) fn new_inner(
         ctx: &egui::Context, paths: Paths, executable: PathBuf,
         demo: bool, background: bool, scratch: bool,
@@ -1278,6 +1210,9 @@ impl Desktop {
             input_targets,
             input_epoch: 1,
             shortcut_epoch: 1,
+            #[cfg(windows)]
+            hdr_hotkey_scope: HdrHotkeyScope::default(),
+            hdr_registered_epoch: None,
             #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
             input_routes_quarantined: false,
             #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
@@ -1287,6 +1222,10 @@ impl Desktop {
             input_last_request: None,
             recorder: Default::default(),
             input_demo: demo,
+            #[cfg(windows)]
+            hdr_format: crate::hdr_manager::Manager::default(),
+            #[cfg(windows)]
+            hdr_waits_for_user_commit: false,
             recording: None,
             simulated_input: 0,
             sim_preview: None,
@@ -1502,6 +1441,42 @@ impl Desktop {
         })
     }
 
+    fn hdr_hotkey_epoch(&self) -> Option<u64> {
+        #[cfg(windows)] { self.hdr_hotkey_scope.epoch() }
+        #[cfg(not(windows))] { None }
+    }
+
+    #[cfg(windows)]
+    fn sync_hdr_hotkey(&mut self, ctx: &egui::Context) -> bool {
+        let target = (!self.closing && !self.input_demo && self.replay.is_none())
+            .then(|| self.hdr_format.quick_hotkey_target()).flatten();
+        if !self.hdr_hotkey_scope.sync(target) { return false; }
+        // A topology change cannot activate unsaved shortcut edits.
+        let keys = inputs::bindings(&self.saved_prefs.shortcuts, &self.input_targets);
+        self.replace_shortcuts(keys, self.input_epoch, ctx);
+        self.refresh_tray_inputs();
+        self.refresh_tray();
+        true
+    }
+
+    fn validate_shortcut_draft(&self, keys: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+        let mut keys = inputs::bindings(keys, &self.input_targets);
+        shortcuts::without_dormant_hdr(&mut keys, self.hdr_hotkey_epoch().is_some());
+        shortcuts::validate(&keys)
+    }
+
+    fn hdr_shortcut_visible(&self) -> bool {
+        #[cfg(windows)] { self.hdr_format.quick_menu().is_some() }
+        #[cfg(not(windows))] { false }
+    }
+
+    #[cfg(windows)]
+    fn hdr_quick(&mut self, ctx: &egui::Context, follow: bool, guard: Option<crate::alerts::PreviewGuard>) -> bool {
+        if self.closing || self.input_demo || self.replay.is_some() { return false; }
+        let owner = self.worker_context(ctx);
+        self.hdr_format.quick_action(&owner, &self.paths, follow, guard)
+    }
+
     fn apply_shortcuts(&mut self, ctx: &egui::Context) -> bool {
         let keys = inputs::bindings(&self.prefs.shortcuts, &self.input_targets);
         let applied = self.replace_shortcuts(keys, self.input_epoch, ctx);
@@ -1512,11 +1487,22 @@ impl Desktop {
 
     fn replace_shortcuts(
         &mut self,
-        keys: std::collections::BTreeMap<String, String>,
+        mut keys: std::collections::BTreeMap<String, String>,
         epoch: u64,
         ctx: &egui::Context,
     ) -> bool {
+        let hdr_epoch = self.hdr_hotkey_epoch();
+        shortcuts::without_dormant_hdr(&mut keys, hdr_epoch.is_some());
+        if hdr_epoch != self.hdr_registered_epoch {
+            self.active_keys.remove(shortcuts::HDR_KEY);
+            // A dormant chord may now belong to another saved action.
+            // Restore that unrelated set if the newly eligible key conflicts.
+            if shortcuts::validate(&keys).is_err() {
+                keys.remove(shortcuts::HDR_KEY);
+            }
+        }
         if keys == self.active_keys && epoch == self.shortcut_epoch &&
+            hdr_epoch == self.hdr_registered_epoch &&
             (keys.is_empty() || self.registered_keys.is_some()) {
             return true;
         }
@@ -1527,8 +1513,9 @@ impl Desktop {
         self.registered_keys = None;
         let repaint = self.worker_context(ctx);
         let register = |values, generation| {
-            Shortcuts::register(values, &repaint, self.action_tx.clone(), self.window_route.clone(), generation)
+            Shortcuts::register(values, &repaint, self.action_tx.clone(), self.window_route.clone(), generation, hdr_epoch)
         };
+        self.hdr_registered_epoch = hdr_epoch;
         match register(&keys, epoch) {
             Ok(registered) => {
                 self.active_keys = keys;
@@ -1865,6 +1852,8 @@ impl Desktop {
             #[cfg(windows)]
             tray.oled(self.oled.settings.armed());
             #[cfg(windows)]
+            tray.hdr(self.hdr_format.quick_menu(), self.displayed_shortcuts());
+            #[cfg(windows)]
             tray.media(
                 profile.value(crate::profile_fields::MEDIA_ENABLED) == "true",
                 profile.value(crate::profile_fields::MEDIA_TOGGLE) == "true",
@@ -1942,6 +1931,7 @@ impl Desktop {
         if !shortcuts::supported(index) {
             return;
         }
+        if index == shortcuts::HDR { return; } // Only a target-bound HdrHotkey may toggle.
         #[cfg(windows)]
         if index == shortcuts::OLED {
             if !self.input_demo {
@@ -2666,6 +2656,12 @@ impl Desktop {
     }
 
     #[cfg(windows)]
+    fn note_display_topology_changed(&mut self) {
+        self.invalidate_display_view();
+        self.hdr_format.hotkey_topology_changed();
+    }
+
+    #[cfg(windows)]
     fn display_refresh_due(&mut self, focused: bool) -> bool {
         if !focused {
             if self.display_view.is_some() { self.invalidate_display_view(); }
@@ -2808,7 +2804,7 @@ impl Desktop {
             |restore| {
                 if !restore { check_preferences_revision(&paths.prefs, &self.saved_prefs)?; }
                 if !keys_changed { return Ok(()); }
-                if demo { return shortcuts::validate(&proposed); }
+                if demo { return self.validate_shortcut_draft(&self.shortcut_draft); }
                 let keys = if restore { &previous } else { &proposed };
                 if self.replace_shortcuts(keys.clone(), self.input_epoch, ctx) {
                     Ok(())
@@ -3174,21 +3170,25 @@ impl Desktop {
             None
         };
         self.quick_access_anchor(ui, quick_access::Destination::Overview);
-        ui.heading(RichText::new("Presence overview").size(30.));
+        presentation::page_title(ui, Page::Live);
         let demo = self.replay.is_some();
         let detail = detail.filter(|_| view && (demo || !self.prefs.paused));
         let calibration = calibration.filter(|_| show_native_calibration(view, demo, self.live.is_some(), self.prefs.paused));
         let color = colors(ui);
-        Frame::new().fill(color.hero).corner_radius(18).inner_margin(22)
+        let padding = if ui.available_width() < 580. { 14 } else { 22 };
+        Frame::new().fill(color.hero).corner_radius(18).inner_margin(padding)
+            .stroke(Stroke::new(1., color.mint.gamma_multiply(0.24)))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 let compact = ui.available_width() < 535.;
+                if compact { ui.spacing_mut().item_spacing.y = 5.; }
                 let header_bounds = ui.available_rect_before_wrap();
                 let mut eyebrow = None;
                 let mut status_text = None;
                 let mut body = |ui: &mut egui::Ui| {
-                    eyebrow = Some(ui.label(RichText::new(if demo { "SIMULATED RADAR" } else { "PRESENCE STATE" }).size(11.).strong().color(color.mint)).rect);
-                    let title = ui.label(RichText::new(title).size(if compact { 31. } else { 40. }).strong()).rect;
+                    eyebrow = Some(ui.label(RichText::new(if demo { "SIMULATED RADAR" } else { "PRESENCE STATE" })
+                        .size(12.).extra_letter_spacing(1.25).line_height(Some(22.)).color(color.mint)).rect);
+                    let title = ui.label(RichText::new(title).size(if compact { 30. } else { 39. }).color(color.text)).rect;
                     let reason = ui.label(RichText::new(reason.as_str()).color(color.muted)).rect;
                     let next = ui.label(RichText::new(next).strong()).rect;
                     status_text = Some(title.union(reason).union(next));
@@ -3251,10 +3251,8 @@ impl Desktop {
                 };
                 if compact {
                     body(ui);
-                    if let Some((depth, area)) = depth.zip(status_text.and_then(|text|
-                        range_blip::free_gutter(header_bounds.right(), text)))
-                    {
-                        range_blip::paint(ui, area, Some(depth));
+                    if let Some(area) = status_text.and_then(|text| range_blip::free_gutter(header_bounds.right(), text)) {
+                        range_blip::paint(ui, area, depth);
                     }
                 } else {
                     ui.columns(2, |columns| {
@@ -3269,7 +3267,7 @@ impl Desktop {
                     let header = egui::Rect::from_min_max(rect.min, egui::pos2(header_bounds.right(), rect.bottom()));
                     self.overview_quick_menu(ui, ctx, header, view);
                 }
-                ui.add_space(8.);
+                if !compact { ui.add_space(8.); }
                 ui.horizontal_wrapped(|ui| {
                     if demo {
                         if ui.button("Stop demo").clicked() { self.restore(); }
@@ -3304,10 +3302,9 @@ impl Desktop {
                         }
                     }
                     if self.live.is_none() && !demo && ui.button("Try safe demo").clicked() { self.demo(); }
-                    if action(ui, "Tune presence") { self.navigate(Page::Tune); }
+                    if ui.button("Tune presence").clicked() { self.navigate(Page::Tune); }
                 });
             });
-        ui.add_space(12.);
         let ownership = match link {
             Link::Tracking if self.recording.is_some() => "Local replay",
             Link::Tracking if demo => "Synthetic replay",
@@ -3331,7 +3328,6 @@ impl Desktop {
         if view {
             if let Some(reading) = reading {
                 card(ui, |ui| {
-                    ui.strong("Motion and still energy by gate");
                     graph(ui, Some(reading));
                 });
             }
@@ -5130,11 +5126,13 @@ impl Desktop {
         });
         card(ui, |ui| {
             let before = (!self.notice.is_empty()).then(|| self.shortcut_draft.clone());
-            let monitors = shortcut_settings_view::render(ui, &mut self.recorder, &mut self.shortcut_draft);
+            let hdr_visible = self.hdr_shortcut_visible();
+            let hdr_registered = self.displayed_shortcuts().get(shortcuts::HDR_KEY).is_some_and(|chord| !chord.trim().is_empty());
+            let monitors = shortcut_settings_view::render(ui, &mut self.recorder, &mut self.shortcut_draft, hdr_visible, hdr_registered);
             if monitors { self.navigate(Page::Monitors); }
             if let Some(previous) = before.filter(|keys| keys != &self.shortcut_draft) {
                 // Only update an error from this draft; owner registration/save failures stay visible.
-                let validate = |keys| shortcuts::validate(&inputs::bindings(keys, &self.input_targets));
+                let validate = |keys| self.validate_shortcut_draft(keys);
                 if validate(&previous).err().as_deref() == Some(self.notice.as_str()) {
                     self.notice = validate(&self.shortcut_draft).err().unwrap_or_default();
                     ui.ctx().request_repaint();
@@ -5186,10 +5184,20 @@ impl Desktop {
                 }
                 muted(ui, "Selection changes this preview only. No display commands are sent.");
             });
+            #[cfg(windows)]
+            card(ui, |ui| self.hdr_format.preview(ui, ctx, &self.paths));
             return;
         }
         self.quick_access_anchor(ui, quick_access::Destination::Inputs);
         card(ui, |ui| self.input_settings(ui, ctx));
+        self.quick_access_anchor(ui, quick_access::Destination::Hdr);
+        #[cfg(windows)]
+        {
+            let owner = self.worker_context(ctx);
+            card(ui, |ui| self.hdr_format.view(ui, &owner, &self.paths, || pick_file(&mut String::new())));
+        }
+        #[cfg(not(windows))]
+        card(ui, |ui| { ui.strong("HDR format"); muted(ui, "Managing the system HDR format preference is available on supported Windows displays."); });
         ui.collapsing("Display timing", |ui| {
             muted(ui, "This is the refresh rate set by your system. The panel’s live rate may differ.");
             if cfg!(windows) {
@@ -5211,7 +5219,7 @@ impl Desktop {
     fn display_feedback(&mut self, result: Result<(), String>) {
         if let Err(error) = result {
             self.notice = error;
-        } else if shortcuts::validate(&inputs::bindings(&self.shortcut_draft, &self.input_targets))
+        } else if self.validate_shortcut_draft(&self.shortcut_draft)
             .err().as_deref() != Some(self.notice.as_str()) {
             self.notice.clear();
         }
@@ -5261,62 +5269,57 @@ impl Desktop {
     }
 
     fn navigation(&mut self, ctx: &egui::Context, compact: bool) {
+        let animate = self.applied_appearance != Appearance::Oled && ctx.style().animation_time > 0.
+            && self.profile.value("reduced_motion") != "true";
         if compact {
             egui::TopBottomPanel::top("compact-navigation")
                 // Reserve both tab rows and the status link on the first frame.
-                .default_height(144.)
+                .default_height(118.)
                 .frame(Frame::new().fill(visual_palette(&ctx.style().visuals).panel).inner_margin(10))
                 .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6., 5.);
                     for row in Page::ALL.chunks(3) {
                         ui.columns(3, |columns| {
                             for (column, &page) in columns.iter_mut().zip(row) {
-                                self.navigation_button(column, page, true);
+                                self.navigation_button(column, page, true, animate);
                             }
                         });
                     }
-                    self.overview_monitor_link(ui);
+                    ui.spacing_mut().interact_size.y = 18.;
                     ui.horizontal_wrapped(|ui| {
+                        // Keep the status dot with its label in a wrapping toolbar.
+                        ui.allocate_ui_with_layout(Vec2::new(146., 30.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            self.overview_monitor_link(ui);
+                        });
                         self.navigation_actions(ui, ctx);
-                        muted(ui, &build_label());
+                        presentation::build_stamp(ui);
                     });
                 });
         } else {
             egui::SidePanel::left("navigation")
                 .resizable(false)
-                .exact_width(180.)
-                .frame(Frame::new().fill(visual_palette(&ctx.style().visuals).panel).inner_margin(16))
+                .exact_width(184.)
+                .frame(Frame::new().fill(visual_palette(&ctx.style().visuals).panel).inner_margin(13))
                 .show(ctx, |ui| {
-                    ui.label(RichText::new("PresSense").size(27.).strong());
-                    muted(ui, "Presence workspace");
-                    ui.add_space(18.);
-                    for page in Page::ALL { self.navigation_button(ui, page, false); }
-                    ui.add_space(5.);
+                    let short = ui.available_height() < 525.;
+                    ui.spacing_mut().item_spacing.y = if short { 4. } else { 7. };
+                    presentation::wordmark(ui);
+                    ui.add_space(if short { 2. } else { 12. });
+                    for page in Page::ALL { self.navigation_button(ui, page, false, animate); }
+                    ui.separator();
                     self.overview_monitor_link(ui);
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                        muted(ui, &build_label());
+                        presentation::build_stamp(ui);
                         self.navigation_actions(ui, ctx);
                     });
                 });
         }
     }
 
-    fn navigation_button(&mut self, ui: &mut egui::Ui, page: Page, compact: bool) {
-        let selected = self.page == page;
-        let label = page.navigation_label();
-        let response = ui.add(egui::Button::new("").selected(selected)
-            .min_size(Vec2::new(ui.available_width(), if compact { 43. } else { 32. })));
-        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, page.label()));
-        let color = if selected { colors(ui).mint } else { colors(ui).text };
-        let origin = if compact { response.rect.center_top() + Vec2::new(0., 12.) }
-            else { response.rect.left_center() + Vec2::new(15., 0.) };
-        page.paint_glyph(ui, origin, color);
-        let (point, align) = if compact {
-            (response.rect.center_bottom() - Vec2::new(0., 5.), egui::Align2::CENTER_BOTTOM)
-        } else {
-            (response.rect.left_center() + Vec2::new(31., 0.), egui::Align2::LEFT_CENTER)
-        };
-        ui.painter().text(point, align, label, egui::FontId::proportional(13.), color);
-        if response.on_hover_text(page.label()).clicked() { self.navigate(page); }
+    fn navigation_button(&mut self, ui: &mut egui::Ui, page: Page, compact: bool, animate: bool) {
+        if presentation::tab(ui, page, self.page == page, compact, animate).clicked() {
+            self.navigate(page);
+        }
     }
 
     #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
@@ -5884,6 +5887,26 @@ impl Desktop {
                 }
                 Action::Restore => self.toggle_presence(ctx),
                 Action::Shortcut(index) => self.toggle_feature(index, ctx),
+                #[cfg(windows)]
+                Action::HdrHotkey { epoch, registration } => {
+                    self.sync_hdr_hotkey(ctx);
+                    #[cfg(any(debug_assertions, pressense_transient))]
+                    let admitted = registration.is_some_and(|(actor, token)| self.registered_keys.as_ref()
+                        .is_some_and(|keys| keys.accepts_registered(shortcuts::HDR, actor, token)));
+                    #[cfg(not(any(debug_assertions, pressense_transient)))]
+                    let admitted = registration.is_none() && self.registered_keys.is_some();
+                    if admitted && self.hdr_hotkey_scope.accepts(epoch)
+                        && self.hdr_registered_epoch == Some(epoch)
+                        && self.active_keys.get(shortcuts::HDR_KEY).is_some_and(|key| !key.trim().is_empty()) {
+                        self.hdr_quick(ctx, false, None);
+                    }
+                }
+                #[cfg(windows)]
+                Action::HdrQuick { generation, follow } => {
+                    if self.hdr_format.quick_menu().is_some_and(|menu| menu.generation == generation) {
+                        self.hdr_quick(ctx, follow, None);
+                    }
+                }
                 #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
                 Action::RegisteredShortcut { index, actor, token } => {
                     if self.registered_keys.as_ref().is_some_and(|keys| keys.accepts_registered(index, actor, token)) {
@@ -6005,7 +6028,7 @@ pub(crate) fn run_window(
                         if let Some(state) = hook_slot.try_borrow().ok().and_then(|slot| slot.upgrade()) {
                             if state.route.owns_window(message.hwnd) {
                                 state.run(|app| {
-                                    app.invalidate_display_view();
+                                    app.note_display_topology_changed();
                                     state.ctx.request_repaint_of(egui::ViewportId::ROOT);
                                 });
                             }
@@ -6127,6 +6150,8 @@ fn app_update_managed_default_regular_settings_never_advertises_install() {
 
 impl Drop for Desktop {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        self.hdr_format.finish(&self.paths);
         self.window_route.clear_root();
     }
 }
@@ -6152,6 +6177,19 @@ impl Desktop {
                     && self.can_close_after_edits(ctx) && self.begin_orderly_quit(ctx,false) {
                     if let Some(session)=self.user_update.as_ref(){ session.accepted_quit(&id); }
                 }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let owner = self.worker_context(ctx);
+            #[cfg(feature = "developer-webhooks-transport")]
+            self.hdr_format.set_events(&self.developer_events);
+            let before = self.hdr_format.quick_menu();
+            self.hdr_format.tick(&owner, &self.paths, !self.closing && !self.input_demo);
+            let after = self.hdr_format.quick_menu();
+            let rebound = self.sync_hdr_hotkey(&owner);
+            if !rebound && before != after {
+                if let Some(tray) = &self.tray { tray.hdr(after, self.displayed_shortcuts()); }
             }
         }
         #[cfg(all(any(target_os="linux",all(target_os="macos",target_arch="aarch64")),feature="manual-app-download",feature="informational-update-check"))]
@@ -7062,8 +7100,9 @@ impl Desktop {
                     });
                 });
         }
+        let margin = if ctx.screen_rect().width() < 760. { 12 } else { 22 };
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(visual_palette(&ctx.style().visuals).back).inner_margin(22))
+            .frame(Frame::new().fill(visual_palette(&ctx.style().visuals).back).inner_margin(margin))
             .show(ctx, |ui| {
                 if self.page == Page::Tune && self.tuning.validation.active() {
                     // A retry can collapse a long review. Keep recording independent of the editor's scroll offset.
@@ -7074,8 +7113,10 @@ impl Desktop {
                 }
                 if self.page == Page::Tune {
                     let height = (ui.available_height() * 0.40).min(218.);
+                    // Reserve space for incoming evidence during capture so the controls stay put.
+                    let preview = self.sim_preview.is_some() || self.tuning.has_live() || self.tuning.frame.is_some();
                     egui::ScrollArea::vertical().id_salt(("tuning-readout", self.tuning.validation.learned_review.is_some(), self.tuning.posture_preview.active())).max_height(height)
-                        .auto_shrink([false, false]).show(ui, |ui| self.tuning_readout(ui, now));
+                        .auto_shrink([false, !preview]).show(ui, |ui| self.tuning_readout(ui, now));
                 }
                 egui::ScrollArea::vertical()
                     .id_salt(self.page.label())
@@ -7132,71 +7173,99 @@ fn presence_title(value: Presence) -> &'static str {
 fn overview_metrics(ui: &mut egui::Ui, ownership: &str, gate: &str, policy: Option<&str>,
                     demo: bool, display_fault: bool) {
     let display = policy.unwrap_or(if demo { "Simulation" } else { "Inactive" });
-    let metrics = [("Sensor owner", ownership), ("Qualified gate", gate), ("Display policy", display)];
-    if ui.available_width() >= 550. {
-        ui.columns(3, |cols| {
-            for (col, (label, value)) in cols.iter_mut().zip(metrics) { metric(col, label, value); }
+    let metrics = [
+        ("Sensor owner", ownership, Page::Devices),
+        ("Qualified gate", gate, Page::Tune),
+        ("Display policy", display, Page::Monitors),
+    ];
+    if ui.available_width() >= 375. {
+        let c = colors(ui);
+        let roomy = ui.available_width() >= 575.;
+        card(ui, |ui| {
+            ui.columns(3, |cols| {
+                for (i, (col, (label, value, icon))) in cols.iter_mut().zip(metrics).enumerate() {
+                    col.spacing_mut().item_spacing.y = 4.;
+                    col.spacing_mut().interact_size.y = 16.;
+                    if i > 0 {
+                        let start = col.next_widget_position() - Vec2::new(5., 0.);
+                        col.painter().vline(start.x, start.y..=start.y + 35., Stroke::new(1., c.border));
+                    }
+                    col.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.;
+                        if roomy {
+                            let (rect, _) = ui.allocate_exact_size(Vec2::new(19., 16.), Sense::hover());
+                            icon.paint_glyph(ui, rect.center(), c.blue);
+                        }
+                        ui.label(RichText::new(label).size(13.).color(c.muted));
+                    });
+                    col.label(RichText::new(value).size(if roomy { 17. } else { 14. }).color(c.text));
+                }
+            });
         });
     } else {
-        ui.horizontal_wrapped(|ui| {
-            for (label, value) in metrics { ui.label(format!("{label} · {value}")); }
-        });
+        for (label, value, _) in metrics { ui.label(format!("{label} · {value}")); }
     }
     if policy.is_some() && display_fault {
         muted(ui, "Display action unavailable · check output selection and session access.");
     }
 }
 
-fn metric(ui: &mut egui::Ui, label: &str, value: &str) {
-    card(ui, |ui| {
-        muted(ui, label);
-        ui.label(RichText::new(value).size(16.).strong());
-    });
-}
-
 fn graph(ui: &mut egui::Ui, reading: Option<Reading>) {
-    graph_height(ui, reading, 157.);
+    let c = colors(ui);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().interact_size.y = 18.;
+        ui.label(RichText::new("Motion and still energy by gate").size(15.).color(c.text));
+        for (label, color) in [("Motion (left)", c.mint), ("Still (right)", c.amber)] {
+            ui.add(egui::Label::new(RichText::new(label).size(13.).color(color)).extend());
+        }
+    });
+    graph_height(ui, reading, if ui.available_width() < 520. { 126. } else { 157. });
 }
 
 fn graph_height(ui: &mut egui::Ui, reading: Option<Reading>, height: f32) {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    if !ui.is_rect_visible(rect) { return; }
     let bottom = rect.bottom() - 22.;
     let top = rect.top() + 8.;
-    let width = rect.width() / 9.;
+    let c = colors(ui);
+    let axis = height > 90. && rect.width() > 300.;
+    let left = rect.left() + if axis { 32. } else { 0. };
+    let width = (rect.right() - left) / 9.;
     let painter = ui.painter();
-    for fraction in [0., 0.25, 0.5, 0.75, 1.] {
-        let y = egui::lerp(bottom..=top, fraction);
-        painter.line_segment(
-            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-            Stroke::new(1_f32, colors(ui).border),
-        );
+    for percent in [0, 25, 50, 75, 100] {
+        let y = egui::lerp(bottom..=top, percent as f32 / 100.);
+        painter.hline(left..=rect.right(), y, Stroke::new(1., c.border));
+        if axis {
+            painter.text(egui::pos2(left - 8., y), egui::Align2::RIGHT_CENTER,
+                percent, egui::FontId::monospace(11.), c.muted);
+        }
     }
     for gate in 0..9 {
-        let center = rect.left() + (gate as f32 + 0.5) * width;
+        let center = left + (gate as f32 + 0.5) * width;
         let highlighted = reading.and_then(|reading| reading.gate) == Some(gate as u8);
         if highlighted {
             let column = egui::Rect::from_min_max(
-                egui::pos2(center - width * 0.39, top),
-                egui::pos2(center + width * 0.39, bottom),
+                egui::pos2(center - width * 0.39, top - 3.),
+                egui::pos2(center + width * 0.39, bottom + 2.),
             );
-            painter.rect_filled(column, 4., Color32::from_rgb(30, 47, 53));
+            painter.rect(column, 5., c.hero, Stroke::new(1., c.mint.gamma_multiply(0.55)),
+                egui::StrokeKind::Inside);
         }
         if let Some(reading) = reading {
-            for (offset, energy, color) in [
-                (-0.11, reading.motion[gate], colors(ui).mint),
-                (0.11, reading.still[gate], colors(ui).amber),
+            let bar = (width * 0.16).min(16.);
+            for (side, energy, color) in [
+                (-1., reading.motion[gate], c.mint),
+                (1., reading.still[gate], c.amber),
             ] {
-                let x = center + offset * width;
+                if energy == 0 { continue; }
+                let x = center + side * bar * 0.68;
                 let y = bottom - (bottom - top) * f32::from(energy) / 100.;
-                painter.rect_filled(
-                    egui::Rect::from_min_max(
-                        egui::pos2(x - width * 0.08, y),
-                        egui::pos2(x + width * 0.08, bottom),
-                    ),
-                    2.,
-                    color,
+                let bounds = egui::Rect::from_min_max(
+                    egui::pos2(x - bar * 0.5, y),
+                    egui::pos2(x + bar * 0.5, bottom),
                 );
+                painter.rect_filled(bounds, 2., color);
             }
         }
         painter.text(
@@ -7204,7 +7273,7 @@ fn graph_height(ui: &mut egui::Ui, reading: Option<Reading>, height: f32) {
             egui::Align2::CENTER_CENTER,
             gate,
             egui::FontId::monospace(12.),
-            if highlighted { colors(ui).mint } else { colors(ui).muted },
+            if highlighted { c.mint } else { c.muted },
         );
     }
     if let Some(reading) = reading {
@@ -10243,4 +10312,74 @@ pub(crate) fn fixture_managed_check_dispatch_quit(root: &std::path::Path,
     app.advance_dormant_quit(&ctx, Instant::now());
     assert!(app.resident_exit_ready && acknowledged.load(Ordering::Acquire) == 1);
     println!("PASS exact supervised Check and real Review controls through held-stage dispatch to canonical Desktop Quit; fixture ACK, no restart");
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct HdrHotkeyScope {
+    target: Option<String>,
+    epoch: Option<u64>,
+    serial: u64,
+}
+
+#[cfg(windows)]
+impl HdrHotkeyScope {
+    fn sync(&mut self, target: Option<&str>) -> bool {
+        if target == self.target.as_deref() { return false; }
+        self.target = target.map(str::to_owned);
+        self.epoch = target.and_then(|_| self.serial.checked_add(1));
+        if let Some(epoch) = self.epoch { self.serial = epoch; }
+        true
+    }
+
+    fn epoch(&self) -> Option<u64> { self.epoch }
+    fn accepts(&self, epoch: u64) -> bool { self.epoch == Some(epoch) }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn hdr_hotkey_epoch_does_not_replay_a_queued_press_after_target_turnover() {
+    let mut scope = HdrHotkeyScope::default();
+    assert!(scope.epoch().is_none());
+    assert!(scope.sync(Some("A")));
+    let old = scope.epoch().unwrap();
+    assert!(!scope.sync(Some("A")), "same eligible target, even during a worker request");
+    assert!(scope.accepts(old));
+    let canonical = shortcuts::hdr_activation(shortcuts::HDR, Some(old), Some((123, 456))).unwrap();
+    let ordinary = shortcuts::hdr_activation(shortcuts::HDR, Some(old), None).unwrap();
+    assert!(shortcuts::hdr_activation(shortcuts::HDR, None, Some((123, 456))).is_none());
+    assert!(shortcuts::hdr_activation(0, Some(old), None).is_none());
+    assert!(scope.sync(Some("B")));
+    for (event, actor) in [(canonical, Some((123, 456))), (ordinary, None)] {
+        let Action::HdrHotkey { epoch, registration } = event else { panic!("unscoped shortcut"); };
+        assert_eq!(registration, actor);
+        assert!(!scope.accepts(epoch));
+    }
+    let next = scope.epoch().unwrap();
+    assert!(scope.sync(None));
+    assert!(!scope.accepts(next));
+    assert!(scope.sync(Some("A")));
+    assert!(!scope.accepts(old));
+}
+
+#[cfg(all(test, windows, feature = "verified-app-updates"))]
+#[test]
+fn hdr_per_user_successor_does_not_admit_saved_management_before_active() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(temp.path().join("unused"), temp.path().to_owned(), true);
+    crate::hdr_manager::Manager::fixture_saved_management(&paths);
+    let ctx = egui::Context::default();
+    let mut app = Desktop::new_inner(&ctx, paths.clone(), PathBuf::new(), false, false, true);
+    // Missing, pending, and committed sessions test the main admission latch.
+    app.authorize_committed_hdr_entry(true);
+    assert!(!app.authorize_hdr_after_user_commit());
+    app.user_update = Some(crate::user_update::Session::ready_fixture(false));
+    assert!(!app.authorize_hdr_after_user_commit());
+    app.hdr_format.tick(&ctx, &paths, true);
+    app.hdr_format.fixture_assert_parked(&ctx, &paths);
+    app.user_update = Some(crate::user_update::Session::ready_fixture(true));
+    assert!(app.authorize_hdr_after_user_commit());
+    assert!(app.hdr_format.fixture_authorized());
+    assert!(!app.authorize_hdr_after_user_commit());
+    // No ACTIVE fixtures invoke a display or hotkey registration.
 }

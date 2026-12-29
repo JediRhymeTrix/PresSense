@@ -23,7 +23,7 @@ pub(crate) const MAX_AGE: Duration = Duration::from_secs(5);
 const ATTEMPT_LIMIT: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
-pub struct Rules([Option<Endpoint>; 3]);
+pub struct Rules([Option<Endpoint>; EventName::ALL.len()]);
 
 impl Rules {
     pub fn is_empty(&self) -> bool { self.0.iter().all(Option::is_none) }
@@ -39,6 +39,8 @@ impl Rules {
             EventName::PresenceAway => 0,
             EventName::PresenceReturn => 1,
             EventName::DisplayWillRun => 2,
+            EventName::HdrPreferenceWillChange => 3,
+            EventName::HdrPreferenceChanged => 4,
         }
     }
 }
@@ -120,7 +122,7 @@ struct Job { event: Event, occurred: Instant }
 
 struct Worker {
     epoch: NonZeroU64,
-    enabled: [bool; 3],
+    enabled: [bool; EventName::ALL.len()],
     cancel: Arc<Cancellation>,
     stats: Arc<Counters>,
     input: Option<SyncSender<Job>>,

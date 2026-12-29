@@ -1,6 +1,6 @@
 <p align="center"><img width="92" src="docs/media/pressense-mark.svg" alt=""></p>
 <h1 align="center">PresSense</h1>
-<p align="center"><strong>An OLED protection toolkit with local presence detection.</strong></p>
+<p align="center"><strong>The all-in-one OLED protection toolkit built around local presence detection.</strong></p>
 <p align="center">
 <a href="https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml/badge.svg?branch=main"></a>
 <a href="docs/desktop.md"><img alt="Native Rust desktop" src="docs/media/native.svg"></a>
@@ -48,11 +48,16 @@ There's no sensor or live display action in the replay. From the extracted folde
 
 In **Presence overview**, try the built-in replay. Open **Tune presence** to [practice a capture and recover from mistakes](docs/desktop-tuning.md#practice-without-hardware). To set up hardware, launch the app normally and select **Devices → Set up & validate radar**. The wizard identifies your board, prepares its own flashing tools, offers matching firmware and checks the bridge and radar separately. [Setup guide](docs/FIRMWARE-START-HERE.md) · [Board wiring](docs/compatibility.md#wire-and-power-the-radar)
 
-Use `--portable ./profile` if you want settings beside the extracted app. Portable mode disables login-launch changes. Windows and Linux packages are unsigned. The macOS app is signed ad hoc, without Apple Developer ID or notarization.
+Use `--portable ./profile` if you want settings beside the extracted app. Portable mode disables login-launch changes. Ordinary Windows and Linux archives are unsigned. Eligible Windows builds use a separate signed in-app update path; see [updating PresSense](docs/releases.md). The macOS app is signed ad hoc, without Apple Developer ID or notarization.
 
 Optional local camera checks run on Windows 11 x64, macOS, and KDE Plasma Wayland x64. A clear no-person result vetoes radar-triggered display wake until a fresh absence and return. Windows and macOS also support global shortcuts. [Camera and shortcut setup](docs/camera-presence.md)
 
 ## Make the desk respond to you
+
+- **OLED protection that fits the app.** Set different idle behavior for individual Windows displays and tune exceptions per app instead of applying one rule to games, video, and work.
+- **Media follows presence, not your display action.** [Pause supported playback while away](docs/presence-actions.md#pause-media-when-away), and optionally resume only playback PresSense paused. Platform and player support vary.
+- **HDR that follows the app.** On supported Windows displays, [prefer HDR10 or Dolby Vision](docs/desktop.md#hdr-format-on-windows) while a selected app runs, without changing the main HDR switch. Optional playback matching is experimental and off by default.
+- **Automate from your own tools.** Use the [CLI and local MCP](docs/cli.md), or opt into [developer events and webhooks](docs/developer-events.md).
 
 | What you want | What PresSense provides |
 | --- | --- |

@@ -14,7 +14,9 @@ pub fn action_label(label: &str, keys: &BTreeMap<String, String>, action: &str) 
 
 pub const OLED:usize=8;
 pub const MEDIA: usize = 9;
-pub const FEATURES: [(&str, &str); 10] = [
+pub const HDR: usize = 10;
+pub const HDR_KEY: &str = "hdr_toggle";
+pub const FEATURES: [(&str, &str); 11] = [
     ("pause", "Pause / resume presence monitoring"),
     ("camera_master", "Toggle camera use"),
     ("camera_pre_sleep", "Toggle camera check when I step away"),
@@ -25,6 +27,7 @@ pub const FEATURES: [(&str, &str); 10] = [
     ("away_action", "Toggle presence display sleep"),
     ("oled", "Toggle OLED protection"),
     (crate::profile_fields::MEDIA_ENABLED, "Toggle automatic media pause"),
+    (HDR_KEY, "Toggle Dolby Vision"),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -236,6 +239,7 @@ fn recorder_accepts_shift_tab_and_escape_discards_a_draft() {
 pub fn supported(index: usize) -> bool {
     crate::platform::SUPPORTED && index < FEATURES.len() && (index != OLED || cfg!(windows))
         && (index != MEDIA || crate::profile_fields::media_session_eligible())
+        && (index != HDR || cfg!(windows))
 }
 
 const ACTION_COUNT: usize = FEATURES.len() + inputs::BINDINGS.len();
@@ -347,6 +351,15 @@ mod handoff {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn hdr_activation(index: usize, epoch: Option<u64>, registration: Option<(u64, i32)>) -> Option<Action> {
+    (index == HDR).then_some(epoch).flatten().map(|epoch| Action::HdrHotkey { epoch, registration })
+}
+
+pub(crate) fn without_dormant_hdr(keys: &mut BTreeMap<String, String>, eligible: bool) {
+    if !eligible { keys.remove(HDR_KEY); }
+}
+
 pub struct Shortcuts {
     _native: native::Registered,
 }
@@ -358,6 +371,7 @@ impl Shortcuts {
         output: Sender<Action>,
         route: crate::platform::WindowRoute,
         input_epoch: u64,
+        hdr_epoch: Option<u64>,
     ) -> Result<Option<Self>, String> {
         let bindings = validate_impl(values, true)?;
         if bindings.is_empty() {
@@ -368,11 +382,23 @@ impl Shortcuts {
         let registered = {
             let _ = input_epoch; // Windows carries the actual registrar token instead.
             native::Registered::new(&bindings, move |index, actor, token| {
-                route.dispatch(&repaint, &output, Action::RegisteredShortcut { index, actor, token });
+                if index == HDR {
+                    if let Some(action) = hdr_activation(index, hdr_epoch, Some((actor, token))) {
+                        route.dispatch(&repaint, &output, action);
+                    }
+                } else {
+                    route.dispatch(&repaint, &output, Action::RegisteredShortcut { index, actor, token });
+                }
             })
         };
         #[cfg(not(all(windows, any(debug_assertions, pressense_transient))))]
         let registered = native::Registered::new(&bindings, move |id| {
+            #[cfg(windows)]
+            if id == HDR {
+                if let Some(action) = hdr_activation(id, hdr_epoch, None) { route.dispatch(&repaint, &output, action); }
+                return;
+            }
+            let _ = hdr_epoch;
             route.dispatch(&repaint, &output, activation(id, input_epoch));
         });
         registered.map(|native| Some(Self { _native: native }))
@@ -396,11 +422,17 @@ impl Shortcuts {
 
     #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
     pub(crate) fn start_empty(
-        ctx: &egui::Context, output: Sender<Action>, route: crate::platform::WindowRoute, until: std::time::Instant,
+        ctx: &egui::Context, output: Sender<Action>, route: crate::platform::WindowRoute, until: std::time::Instant, hdr_epoch: Option<u64>,
     ) -> Result<Self, String> {
         let repaint = ctx.clone();
         let native = native::Registered::start_empty(until, move |index, actor, token| {
-            route.dispatch(&repaint, &output, Action::RegisteredShortcut { index, actor, token });
+            if index == HDR {
+                if let Some(action) = hdr_activation(index, hdr_epoch, Some((actor, token))) {
+                    route.dispatch(&repaint, &output, action);
+                }
+            } else {
+                route.dispatch(&repaint, &output, Action::RegisteredShortcut { index, actor, token });
+            }
         })?;
         Ok(Self { _native: native })
     }
@@ -2183,4 +2215,36 @@ fn labels_use_current_registered_value_and_drop_unbound_hints() {
     let keys = serde_json::from_slice(&encoded).unwrap();
     assert_eq!(action_label("Resume monitoring", &keys, "pause"), "Resume monitoring · Ctrl+Backtick");
     assert_eq!(action_label("Use camera for presence checks", &keys, "camera_master"), "Use camera for presence checks");
+}
+
+#[cfg(test)]
+#[test]
+fn hdr_dormant_shortcut_does_not_reserve_a_chord_for_unrelated_settings() {
+    let key = "Ctrl+Alt+F9";
+    let saved = BTreeMap::from([(HDR_KEY.to_owned(), key.into()), ("pause".to_owned(), key.into())]);
+    let mut active = saved.clone();
+    without_dormant_hdr(&mut active, false);
+    assert!(validate(&active).is_ok());
+    assert!(!active.contains_key(HDR_KEY));
+    assert_eq!(active.get("pause").map(String::as_str), Some(key));
+    assert_eq!(saved.get(HDR_KEY).map(String::as_str), Some(key));
+
+    let mut eligible = saved.clone();
+    without_dormant_hdr(&mut eligible, true);
+    assert_eq!(eligible, saved);
+    if cfg!(windows) {
+        assert!(validate(&eligible).unwrap_err().contains("conflicts"));
+    } else {
+        // Unsupported HDR may be saved, but must never claim a native chord.
+        assert_eq!(validate_impl(&eligible, true).unwrap(), validate_impl(&active, true).unwrap());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn hdr_shortcut_is_unassigned_and_collision_checked_with_existing_actions() {
+    assert_eq!(FEATURES[HDR],(HDR_KEY,"Toggle Dolby Vision"));
+    assert!(!crate::native::Preferences::default().shortcuts.contains_key(HDR_KEY));
+    let bindings=BTreeMap::from([(HDR_KEY.to_owned(),"Ctrl+Alt+F9".into()),("input_1".into(),"Ctrl+Alt+F9".into())]);
+    assert!(validate_impl(&bindings,false).is_err());
 }

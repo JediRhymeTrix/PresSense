@@ -74,6 +74,8 @@ The pipe ACL is local to the current user. The transport checks the peer path, s
 
 ## Documentation and delivery
 
+Keep platform and evidence boundaries visible in the README, site, help, and release notes. For updates, distinguish public release discovery, signed Windows installation on an eligible build, Linux checksum-verified download and extraction on supported portable builds, and manual browser downloads. An integration test of the signed rollback and retry pair qualifies that pair, not every release or platform. Publish resource figures only from the actual quiet background-monitoring measurement for the candidate; record the build, platform, enabled features, sampling interval, and metric definitions with the result.
+
 ```sh
 python -m pip install --require-hashes -r site/requirements.txt
 python tests/delivery.py
@@ -102,3 +104,7 @@ The Rust policy in `desktop/src/oled.rs` consumes monotonic samples. Its Windows
 ### Developer Events
 
 See [Developer Events](developer-events.md) for the Windows event schema, the paired read-only CLI and MCP cursor contract, and destination and delivery limits. These events do not replace the local telemetry or device APIs.
+
+## Windows HDR format qualification
+
+See [HDR format qualification](hdr-format-qualification.md) and the [user guide](hdr-format.md). Experimental playback matching requires local opt-in and a qualified Windows source. Process-level trace events cannot independently identify concurrent renderer lifecycles, so unknown or ambiguous endings never trigger guessed HDR10. No trace opens by default. Console and MCP proposals cannot bypass existing local owner review.

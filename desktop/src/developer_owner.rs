@@ -122,6 +122,14 @@ impl DeveloperOwner {
         Some(self.hooks.submit(record, occurred))
     }
 
+    pub(crate) fn publish_hdr(&mut self, scope: LiveScope,
+        payload: crate::developer_event_wire::EventPayload, clock: OriginClock,
+    ) -> Option<Admission> {
+        if self.active != Some(scope) { return None; }
+        let record = self.events.local_hdr(scope.stream_epoch, clock.native_now_ms, payload)?;
+        Some(self.hooks.submit(record, clock.at))
+    }
+
     pub fn open_cursor(&self, surface: EventSurface) -> Result<Cursor, Denial> {
         self.events.open_cursor(surface)
     }

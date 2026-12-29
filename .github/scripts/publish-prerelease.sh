@@ -5,15 +5,18 @@ repo="$GITHUB_REPOSITORY"
 tag="$RELEASE_TAG"
 source_sha="$GITHUB_SHA"
 mode="${1:-}"
-if [[ "$mode" == --managed-candidate && "$tag" != v0.2.0-alpha.18 && "$tag" != v0.1.999-alpha.1 ]] ||
-   [[ "$tag" == v0.2.0-alpha.18 && "$mode" != --managed-candidate && "$mode" != --dry-run ]]; then
-  echo "The managed Alpha.18 tag requires the reviewed candidate publisher" >&2
-  exit 1
-fi
-if [[ "$tag" == v0.1.999-alpha.1 && "$mode" != --managed-candidate && "$mode" != --dry-run ]]; then
-  echo "The lower FIRST tag requires the reviewed managed publisher" >&2
-  exit 1
-fi
+case "$tag" in
+  v0.1.999-alpha.1|v0.2.0-alpha.18|v0.2.0-alpha.19|v0.2.0-beta.1)
+    if [[ "$mode" != --managed-candidate && "$mode" != --dry-run ]]; then
+      echo "The exact managed tag requires the reviewed managed publisher" >&2
+      exit 1
+    fi ;;
+  *)
+    if [[ "$mode" == --managed-candidate ]]; then
+      echo "The tag is not eligible for this managed release workflow" >&2
+      exit 1
+    fi ;;
+esac
 if [[ "$repo" != "JediRhymeTrix/PresSense" || "$GITHUB_REF" != "refs/heads/main" ]] ||
    [[ "$(gh api "repos/$repo" --jq '.full_name == "JediRhymeTrix/PresSense" and (.visibility == "private" or .visibility == "public") and .default_branch == "main"')" != true ]]; then
   echo "A release requires JediRhymeTrix/PresSense and its default main branch" >&2
@@ -45,6 +48,9 @@ else
 fi
 
 title="PresSense $tag · Experimental preview"
+if [[ "$tag" == v0.2.0-beta.1 ]]; then
+  title="PresSense $tag · Public Beta"
+fi
 release_api="repos/$repo/releases"
 notes_prefix="$GITHUB_SERVER_URL/$repo/actions/runs/"
 awk -v heading="## $tag" '$0 == heading { active=1; next } /^## / { active=0 } active' CHANGELOG.md > release-notes.md

@@ -15,7 +15,7 @@ fn read_contract(src: &str) -> (Vec<Entry<'_>>, Vec<Entry<'_>>) {
         let (kind, value) = line.split_once('(').expect("event descriptor macro");
         let values: Vec<_> = value.strip_suffix(')').expect("event descriptor terminator").split(',').map(str::trim).collect();
         let event = match kind {
-            "PRESSENSE_DEVELOPER_EVENT" => true,
+            "PRESSENSE_DEVELOPER_EVENT" | "PRESSENSE_DESKTOP_DEVELOPER_EVENT" => true,
             "PRESSENSE_DEVELOPER_ACTION" => false,
             _ => panic!("unknown developer descriptor kind"),
         };

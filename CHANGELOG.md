@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.0-alpha.19
+
+- Choose HDR10 or Dolby Vision on supported Windows displays, or set per-app rules that follow running apps in the background. The optional global shortcut, Controls and tray entry switch just the chosen quick-control display.
+
 ## v0.2.0-alpha.18
 
 - Allow a separately approved Windows pilot to check the managed Alpha.18 package on an enrolled installation. Downloading the package alone grants no installation authority.

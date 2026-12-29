@@ -133,6 +133,8 @@ impl Desktop {
         }
         Ok(match command {
             OledStatus => self.oled.summary(),
+            HdrStatus => self.hdr_format.summary(),
+            HdrOptions => self.hdr_format.options(),
             OledOptions => return self.oled_options(),
             Status | Monitor | Radar | Pause | Resume => {
                 json!({"monitor":match self.monitoring_menu(){

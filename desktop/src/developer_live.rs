@@ -18,6 +18,8 @@ struct State {
     saving: bool,
     #[cfg(all(windows, feature = "developer-webhooks-transport"))]
     cursors: Vec<Subscription>,
+    #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+    hdr_drops: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 #[cfg(all(windows, feature = "developer-webhooks-transport"))]
@@ -26,6 +28,13 @@ struct Subscription {
     surface: EventSurface,
     next: Cursor,
     expires: std::time::Instant,
+}
+
+#[cfg(all(windows, feature = "developer-webhooks-transport"))]
+#[derive(Clone)]
+pub(crate) struct HdrScope {
+    scope: LiveScope,
+    drops: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Clone)]
@@ -38,6 +47,8 @@ impl Default for LiveEvents {
             generation: Some(1), saving: false,
             #[cfg(all(windows, feature = "developer-webhooks-transport"))]
             cursors: Vec::new(),
+            #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+            hdr_drops: None,
         })))
     }
 }
@@ -81,6 +92,8 @@ impl LiveEvents {
         }
         state.highest = scope.stream_epoch.get();
         state.current = Some(scope);
+        #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+        { state.hdr_drops = Some(Arc::new(std::sync::atomic::AtomicU64::new(0))); }
         Some(HelperLease { events: self.clone(), scope, session_current, pending: Some((plan, Box::new(sender))) })
     }
 
@@ -102,6 +115,7 @@ impl LiveEvents {
         // Open only at the current watermark; retained rows are never replayed
         // by an arbitrary underlying epoch or raw sequence supplied by a peer.
         let start = state.owner.open_cursor(surface)?;
+        let hdr_dropped = state.hdr_drops.as_ref().map_or(0, |count| count.load(std::sync::atomic::Ordering::Relaxed));
         let now = Instant::now();
         state.cursors.retain(|c| c.next.epoch == start.epoch && now < c.expires);
         if let Some(token) = token {
@@ -115,6 +129,7 @@ impl LiveEvents {
             state.cursors[i].next.after = after;
             state.cursors[i].expires = now + LIFETIME;
             page["cursor"] = serde_json::json!(token);
+            page["observed_loss"]["desktop_hdr_dropped"] = serde_json::json!(hdr_dropped.to_string());
             Ok(page)
         } else {
             let mut bytes = [0; 16];
@@ -129,7 +144,32 @@ impl LiveEvents {
             let mut page = state.owner.read(surface, start, MAX_PAGE)?;
             state.cursors.push(Subscription { surface, token: token.clone(), next: start, expires: now + LIFETIME });
             page["cursor"] = serde_json::json!(token);
+            page["observed_loss"]["desktop_hdr_dropped"] = serde_json::json!(hdr_dropped.to_string());
             Ok(page)
+        }
+    }
+
+    #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+    pub(crate) fn hdr_scope(&self) -> Option<HdrScope> {
+        let state = self.0.try_lock().ok()?;
+        if state.saving || !state.owner.observing() { return None; }
+        Some(HdrScope { scope: state.current?, drops: state.hdr_drops.as_ref()?.clone() })
+    }
+
+    #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+    pub(crate) fn publish_hdr(&self, scope: &HdrScope, payload: crate::developer_event_wire::EventPayload) {
+        if !crate::owner::active() { return; }
+        let Ok(mut state) = self.0.try_lock() else {
+            use std::sync::atomic::Ordering::Relaxed;
+            let _ = scope.drops.fetch_update(Relaxed, Relaxed, |value| value.checked_add(1));
+            return;
+        };
+        if !state.saving && state.current == Some(scope.scope) {
+            let clock = OriginClock {
+                native_now_ms: unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() },
+                at: std::time::Instant::now(),
+            };
+            let _ = state.owner.publish_hdr(scope.scope, payload, clock);
         }
     }
 
@@ -154,7 +194,7 @@ impl State {
         self.current = None;
         self.owner.retire();
         #[cfg(all(windows, feature = "developer-webhooks-transport"))]
-        self.cursors.clear();
+        { self.cursors.clear(); self.hdr_drops = None; }
     }
 }
 

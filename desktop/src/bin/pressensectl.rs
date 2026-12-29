@@ -81,7 +81,7 @@ fn capabilities() -> Value {
             })
         })
         .collect::<Vec<_>>();
-    json!({"platform":std::env::consts::OS,"commands":rows})
+    json!({"platform":std::env::consts::OS,"commands":rows, "features": {"display.hdr_preference":{"platform_supported":available(Command::HdrStatus), "status":"hdr status", "options":"hdr options", "owner_review":"hdr edit"}}})
 }
 fn setup(exe: &std::path::Path) -> Result<bundle::Assets, Fault> {
     let directory = bundle::Assets::directory(exe).map_err(|_| Fault::Internal)?;
@@ -205,6 +205,7 @@ fn usage(scope: &[String]) -> Result<(), Fault> {
             Release => " --lease ID",
             ConfigDiff | ConfigPlan | ConfigApply => " --absence-ms 1000..3600000 | --pause-media-on-idle true|false | --media-pause-toggle true|false | --media-resume-on-return true|false",
             AlertPlan | AlertApply => " --lead-seconds 1..3600",
+            HdrEdit => " --change JSON (see hdr options and hdr-format.md)",
             OledEdit => " --change JSON (screen, remove_screen, rule, update_rule, remove_rule, policy, app, app_mode, override or shortcut; see oled options and oled.md)",
             InputPlan | Scan | Switch | Cycle => " --slot 1..6",
             ConfigRollback => " --revision NUMBER",
@@ -264,6 +265,9 @@ fn parse(args: &[String]) -> Result<Request, Fault> {
             req.edit = Some(Edit::LeadSeconds(
                 value.parse().map_err(|_| Fault::Invalid)?,
             ))
+        }
+        [key,value] if command==Command::HdrEdit && key=="--change" && value.len()<=2048=>{
+            req.edit=Some(Edit::Hdr(serde_json::from_str(value).map_err(|_|Fault::Invalid)?))
         }
         [key,value] if key=="--change" && value.len()<=2048=>{
             req.edit=Some(Edit::Oled(serde_json::from_str(value).map_err(|_|Fault::Invalid)?))
@@ -363,6 +367,7 @@ fn run() -> Result<u8, Fault> {
         Ok(req) => (req.command.name(), execute(req)),
         Err(Fault::Invalid) => {
             let name = match args.as_slice() {
+                [group, op, ..] if group == "hdr" && op == "edit" => Command::HdrEdit.name(),
                 [group, op, ..] if group == "oled" && op == "edit" => Command::OledEdit.name(),
                 [group, op, ..] if group == "review" && op == "status" => Command::Decision.name(),
                 _ => return Err(Fault::Invalid),
@@ -439,4 +444,18 @@ fn developer_cli_cursor_scope_is_explicit_and_strict() {
     assert!(parse("developer events --cursor 012X").is_err());
     assert!(parse("monitor start --cursor 0123456789abcdef0123456789abcdef").is_err());
     assert!(parse("developer events --request 0123456789abcdef0123456789abcdef").is_err());
+}
+
+#[test]
+fn hdr_cli_edits_are_typed_and_never_accept_remote_paths() {
+    let parse_change = |body:&str| parse(&["hdr".into(),"edit".into(),"--change".into(),body.into()]);
+    let id = "33333333333333333333333333333333";
+    assert!(parse_change(&format!(r#"{{"op":"set_override","revision":"{id}","id":"{id}","mode":"dolby_vision"}}"#)).is_ok());
+    for invalid in [
+        format!(r#"{{"op":"set_override","revision":"{id}","id":"{id}","mode":"auto"}}"#),
+        format!(r#"{{"op":"set_managed","revision":"{id}","id":"{id}","enabled":true,"approved":true}}"#),
+        format!(r#"{{"op":"add_rule","revision":"{id}","app_id":"C:/foo.exe","display_id":"{id}","mode":"hdr10","enabled":true}}"#),
+    ] {
+        assert!(parse_change(&invalid).is_err());
+    }
 }
