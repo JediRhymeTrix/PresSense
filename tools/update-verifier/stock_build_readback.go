@@ -54,7 +54,7 @@ func parseBuildReadback(in io.Reader, candidate bool) (stockBuildReadback, error
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || !alphaTag.MatchString(req.Tag) || !hash40.MatchString(req.Commit) ||
+	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || (!candidate && !alphaTag.MatchString(req.Tag)) || !hash40.MatchString(req.Commit) ||
 		req.Commit == "0000000000000000000000000000000000000000" || req.Run == 0 ||
 		req.Run >= 10_000_000_000_000_000 {
 		return req, denied
@@ -66,7 +66,9 @@ func parseBuildReadback(in io.Reader, candidate bool) (stockBuildReadback, error
 	names := []string{"PresSense-" + req.Tag + "-windows-x64-managed.zip", "update-index.json",
 		"PresSense-" + req.Tag + "-windows-x64-first-enrollment.zip"}
 	if candidate {
-		if req.Tag != "v0.2.0-alpha.18" {
+		switch req.Tag {
+		case "v0.2.0-alpha.18", "v0.2.0-alpha.19", "v0.2.0-beta.1":
+		default:
 			return req, denied
 		}
 		names = names[:2]

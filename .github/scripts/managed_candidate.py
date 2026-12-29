@@ -1,4 +1,4 @@
-"""Owner-reviewed final managed release subjects for the two Windows pilot versions."""
+"""Owner-reviewed final managed Windows release subjects."""
 import hashlib
 import json
 import os
@@ -13,7 +13,7 @@ import tomllib
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from managed_review import (BOT_ID, RELEASE, ROOT, artifact_sha, check_context, corroborate,
                             api_path, encode, hex_id, number, owner_review, require, retained, review_text, root_dir, release_phase)
-from candidate_payload import LOWER, UPPER
+from candidate_payload import LOWER, MANAGED_TAGS
 from release_subjects import subjects as subject_names, keys, check_release
 from compile_managed_release import compile_subjects, policy_sha
 from managed_alpha_solo_observer import unique
@@ -27,7 +27,7 @@ PROOFS = "managed-candidate-provenance"
 def candidate_state(env, job):
     source, run = check_context(env, RELEASE, job, BOT_ID)
     tag = env["RELEASE_TAG"]
-    require(tag in (LOWER, UPPER) and env["CANDIDATE_OPT_IN"] == "true"
+    require(tag in MANAGED_TAGS and env["CANDIDATE_OPT_IN"] == "true"
             and env["BUILD_POLICY_SHA256"] == policy_sha()
             and env["ORDINARY_STOCK"] == "false" and env["CANDIDATE_PUBLISH"] in {"true", "false"})
     version = tomllib.loads((ROOT / "desktop/Cargo.toml").read_text(encoding="utf8"))["package"]["version"]
@@ -86,7 +86,7 @@ def approved(env, job):
 
 def readback(exe, digest, tag, commit, run, subjects):
     """Run the reviewed SDK verifier without a GitHub token or a caller-selected trust root."""
-    require(tag in (LOWER, UPPER) and hex_id(digest, 64) and exe.resolve(strict=True) == exe)
+    require(tag in MANAGED_TAGS and hex_id(digest, 64) and exe.resolve(strict=True) == exe)
     with exe.open("rb") as f:
         st = os.fstat(f.fileno())
         require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and 0 < st.st_size <= 96 * 1024 * 1024

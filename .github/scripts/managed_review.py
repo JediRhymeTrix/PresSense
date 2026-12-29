@@ -11,7 +11,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "tools/update-verifier"), str(ROOT / "tools/managed-update")]
 from alpha_solo_commission import BOT_ID, OWNER_ID, REPO, REPO_ID, REF
-from candidate_payload import LOWER, UPPER
+from candidate_payload import LOWER, MANAGED_TAGS
 from initial_alpha_commission_kickoff_pack import original_run, record_path
 from initial_alpha_commission_subject import require, hex_id
 from initial_alpha_original_transport import (artifact_sha, read_original_artifact, returned_id,
@@ -25,7 +25,7 @@ PHASES = ("rehearse", "first", "candidate")
 
 
 def release_phase(tag, publish):
-    require(tag in (LOWER, UPPER) and publish in ("true", "false"))
+    require(tag in MANAGED_TAGS and publish in ("true", "false"))
     return ("first" if tag == LOWER else "candidate") if publish == "true" else "rehearse"
 
 

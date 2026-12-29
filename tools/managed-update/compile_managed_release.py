@@ -8,7 +8,7 @@ import sys
 
 import package_windows as core
 import package_windows_first_enrollment as enrollment
-from release_subjects import LOWER, UPPER, stage_release
+from release_subjects import MANAGED_TAGS, stage_release
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / ".github/scripts"
@@ -31,7 +31,7 @@ def digest(path):
 
 def compile_subjects(source, tag, package, camera, scratch, target_dir):
     """Offline compilation. Producer and reader observe the same public end products."""
-    core.require(os.name == "nt" and tag in (LOWER, UPPER) and camera.resolve(strict=True) == camera
+    core.require(os.name == "nt" and tag in MANAGED_TAGS and camera.resolve(strict=True) == camera
                  and not scratch.exists() and not package.exists(), "unexpected compile scope")
     env = {k:v for k,v in os.environ.items()
            if not k.upper().startswith(("GH_", "GITHUB_", "ACTIONS_", "RUNNER_", "PRESSENSE_", "PS_"))}

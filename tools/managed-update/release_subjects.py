@@ -9,7 +9,7 @@ import stat
 
 import package_windows as core
 import package_windows_first_enrollment as enrollment
-from candidate_payload import (INDEX, LOWER, UPPER, REPO, asset, canonical, checked_candidate,
+from candidate_payload import (INDEX, LOWER, MANAGED_TAGS, REPO, asset, canonical, checked_candidate,
                                core_manifest, inspect_archive, stage_candidate)
 from reviewed_product_build_inputs import hold_compiled_outputs
 from stock_enrollment_payload import verify_stock_enrollment_payload
@@ -59,7 +59,7 @@ def _stage_first(source, stage, tools, output, images, helpers):
 
 def stage_release(tag, source, stage, tools, output, embedded_pins):
     """Hold the exact seven compiler outputs until all final subjects are reread."""
-    core.require(tag in (LOWER, UPPER) and set(stage.iterdir()) == {stage / n for n in core.FILES}
+    core.require(tag in MANAGED_TAGS and set(stage.iterdir()) == {stage / n for n in core.FILES}
                  and set(tools.iterdir()) == {tools / n for n in enrollment.TOOLS},
                  "exact application and companion images required")
     with (hold_compiled_outputs({n:stage/n for n in core.FILES}) as images,
@@ -70,7 +70,7 @@ def stage_release(tag, source, stage, tools, output, embedded_pins):
         if tag == LOWER:
             pins = _stage_first(source, stage, tools, output, images, helpers)
         else:
-            record, raw = stage_candidate(images, source, output)
+            record, raw = stage_candidate(images, tag, source, output)
             pins = dict(managed=record["sha256"], index=core.digest((output / INDEX).read_bytes()),
                         manifest=core.digest(raw))
         check_release(output, tag, source, pins)
@@ -81,8 +81,8 @@ def check_release(folder, tag, source, pins):
     core.require(set(pins) == set(keys(tag)) and len(set(pins.values())) == len(pins)
                  and all(core.HASH.fullmatch(pin) and int(pin,16) for pin in pins.values()),
                  "wrong final subject approval")
-    if tag == UPPER:
-        return checked_candidate(folder, source, pins)
+    if tag != LOWER:
+        return checked_candidate(folder, tag, source, pins)
     lock = core.windows_stage if os.name == "nt" else core.posix_stage
     with lock(folder) as (names, opened):
         expected = set(subjects(LOWER).values())

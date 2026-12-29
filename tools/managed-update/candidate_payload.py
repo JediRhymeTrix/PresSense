@@ -11,6 +11,10 @@ from stock_enrollment_payload import _stored
 
 LOWER = "v0.1.999-alpha.1"
 UPPER = "v0.2.0-alpha.18"
+QA = "v0.2.0-alpha.19"
+BETA = "v0.2.0-beta.1"
+CANDIDATE_CHANNELS = {UPPER: "alpha", QA: "alpha", BETA: "beta"}
+MANAGED_TAGS = (LOWER, *CANDIDATE_CHANNELS)
 INDEX = "update-index.json"
 REPO = "JediRhymeTrix/PresSense"
 
@@ -20,7 +24,7 @@ def canonical(value):
 
 
 def asset(tag):
-    core.require(tag in {LOWER, UPPER}, "unsupported pilot package")
+    core.require(tag in MANAGED_TAGS, "unsupported managed package")
     return f"PresSense-{tag}-windows-x64-managed.zip"
 
 
@@ -81,30 +85,31 @@ def package_holds(images, tag, source, output):
 
 
 def candidate_index(record):
-    """Only the managed Windows row is eligible for the purpose-limited pilot."""
-    core.require(record["tag"] == UPPER and record["asset"] == asset(UPPER)
+    """Bind the reviewed tag and channel to its sole managed Windows asset."""
+    tag = record["tag"]
+    core.require(tag in CANDIDATE_CHANNELS and record["asset"] == asset(tag)
                  and record["target"] == core.TARGET, "wrong candidate")
-    row = dict(version=UPPER[1:], **{key: record[key] for key in ("target", "asset", "size", "sha256")})
-    return canonical(dict(schema=1, repository=REPO, tag=UPPER, channel="alpha",
+    row = dict(version=tag[1:], **{key: record[key] for key in ("target", "asset", "size", "sha256")})
+    return canonical(dict(schema=1, repository=REPO, tag=tag, channel=CANDIDATE_CHANNELS[tag],
                           source_commit=record["commit"], artifacts=[row]))
 
 
-def stage_candidate(images, source, output):
+def stage_candidate(images, tag, source, output):
     output.mkdir()
-    record, manifest = package_holds(images, UPPER, source, output)
+    record, manifest = package_holds(images, tag, source, output)
     with (output / INDEX).open("xb") as handle:
         handle.write(candidate_index(record))
     return record, manifest
 
 
-def checked_candidate(root, source, expected):
+def checked_candidate(root, tag, source, expected):
     """Independently reconstruct all three pins from a fresh artifact download."""
     lock = core.windows_stage if os.name == "nt" else core.posix_stage
     with lock(root) as (names, opened):
-        leaves = {asset(UPPER), INDEX}
+        leaves = {asset(tag), INDEX}
         core.require(set(names()) == leaves, "unexpected candidate files")
-        with opened(asset(UPPER)) as subject:
-            record, manifest = inspect_archive(subject, UPPER, source)
+        with opened(asset(tag)) as subject:
+            record, manifest = inspect_archive(subject, tag, source)
         with opened(INDEX) as stream:
             info = os.fstat(stream.fileno())
             raw = stream.read(8193)

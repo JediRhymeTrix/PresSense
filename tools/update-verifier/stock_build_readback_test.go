@@ -69,7 +69,17 @@ func TestCandidateAndEnrollmentSubjectsAreDisjoint(t *testing.T) {
 	if buildReadbackCLI(bytes.NewReader(raw), &out, true) != 1 || out.Len() != 0 {
 		t.Fatal("unsigned candidate accepted")
 	}
-	for _, bad := range []string{"v0.1.999-alpha.1", "v0.2.0-beta.1", "v0.2.0-alpha.19"} {
+	for _, reviewed := range []string{"v0.2.0-alpha.19", "v0.2.0-beta.1"} {
+		canonical := strings.ReplaceAll(string(raw), tag, reviewed)
+		parsed, err := parseBuildReadback(strings.NewReader(canonical), true)
+		if err != nil || parsed.Tag != reviewed || len(parsed.Subjects) != 2 {
+			t.Fatal("reviewed two-subject candidate refused", reviewed, err)
+		}
+		if _, err := parseStockBuildReadback(strings.NewReader(canonical)); err == nil {
+			t.Fatal("candidate admitted as FIRST", reviewed)
+		}
+	}
+	for _, bad := range []string{"v0.1.999-alpha.1", "v0.2.0-beta.2", "v0.2.0-alpha.20"} {
 		if _, err := parseBuildReadback(strings.NewReader(strings.ReplaceAll(string(raw), tag, bad)), true); err == nil {
 			t.Fatal("other tag admitted", bad)
 		}
