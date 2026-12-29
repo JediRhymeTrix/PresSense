@@ -126,9 +126,16 @@ func (e *userEngine) snapshot(prior userSlot, offer *userOffer) (userPending, er
 	return p, e.receipt("pending", p.Next.Version, p.Consent)
 }
 
+// Keep process retirement independent of the candidate's Ready result and
+// startup error. An empty job must be observed before touching the profile.
+type userRetirement struct {
+	started bool
+	empty   bool
+}
+
 // The child is the exact held PE. It must wait for the launcher before
 // opening the profile. Both channels are anonymous and private to this launch.
-func (e *userEngine) runSlot(slot userSlot, pending *userPending) (ready bool, next *userOffer, err error) {
+func (e *userEngine) runSlot(slot userSlot, pending *userPending, retired *userRetirement) (ready bool, next *userOffer, err error) {
 	held, err := slot.hold(e.root)
 	if err != nil {
 		return false, nil, err
@@ -154,6 +161,7 @@ func (e *userEngine) runSlot(slot userSlot, pending *userPending) (ready bool, n
 	if err = cmd.Start(); err != nil {
 		return false, nil, err
 	}
+	retired.started = true
 	waited := false
 	defer func() {
 		if !waited {
@@ -171,6 +179,7 @@ func (e *userEngine) runSlot(slot userSlot, pending *userPending) (ready bool, n
 				return
 			}
 			if uint32(accounting[5]) == 0 {
+				retired.empty = true
 				return
 			}
 			if time.Now().After(deadline) {
@@ -348,7 +357,16 @@ func (e *userEngine) run() error {
 		if pending != nil {
 			current = pending.Next
 		}
-		ready, next, err := e.runSlot(current, pending)
+		var retired userRetirement
+		ready, next, err := e.runSlot(current, pending, &retired)
+		if retired.started && !retired.empty {
+			// Leave the durable pending record and snapshot intact. Do not
+			// restore, relaunch or start a second transaction on a live tree.
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("application retirement not confirmed")
+		}
 		if pending != nil && !ready {
 			if err = userRecover(e.root, active, *pending); err != nil {
 				return err
