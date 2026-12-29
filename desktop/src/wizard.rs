@@ -1,3 +1,23 @@
+#[cfg(windows)]
+#[path = "setup_health_carrier.rs"]
+#[allow(dead_code)] // Private process exchange; no native health launch is wired.
+pub(crate) mod setup_health_carrier;
+
+#[cfg(test)]
+#[path = "setup_owner_adapter.rs"]
+mod setup_owner_adapter;
+#[cfg(windows)]
+#[path = "setup_usb_windows.rs"]
+#[allow(dead_code)] // The owner-only provider is not wired to live Setup yet.
+pub(crate) mod setup_usb_windows;
+
+#[cfg(any(test, all(windows, any(debug_assertions, pressense_transient))))]
+#[path = "view_setup.rs"]
+pub(crate) mod view_setup;
+
+#[path = "setup_view.rs"]
+pub(crate) mod setup_view;
+
 use std::path::Path;
 use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc};
 use std::time::Instant;
@@ -69,6 +89,13 @@ pub struct Wizard {
 }
 
 impl Wizard {
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+    pub(crate) fn discard_runtime_verification(&mut self) {
+        self.verified = None;
+        self.health = None;
+        self.heartbeat_only = false;
+    }
+
     pub fn source(&self, port: &str) -> crate::validation::Source {
         let verified = if self.health == Some(true) && self.port == port && !self.simulated {
             self.verified.clone()
@@ -78,9 +105,15 @@ impl Wizard {
 
     pub fn last_check(&self) -> &'static str {
         match self.health {
+            Some(true) if self.simulated => "Last simulated setup check passed. No hardware was checked.",
+            Some(false) if self.simulated && self.heartbeat_only =>
+                "Simulated heartbeat received, zero fresh radar reports in the example.",
+            Some(false) if self.simulated => "The simulated radar check did not pass.",
             Some(true) => "Last setup check passed. The bridge sent a heartbeat and fresh radar reports.",
             Some(false) if self.heartbeat_only => "Radar check failed. Bridge heartbeat received, zero fresh radar reports. Check radar power, common ground, crossed UART and engineering mode.",
             Some(false) => "Last setup check failed. Check the bridge, wiring and radar mode before retrying.",
+            None if self.simulated && self.busy() => "Simulated setup is in progress. No hardware is being checked.",
+            None if self.simulated => "Choose Validate bridge & radar to practice checking the simulated connection.",
             None if self.busy() => "Setup is in progress. See the current step above.",
             None => "Choose Validate bridge & radar in setup to check the live connection.",
         }
@@ -94,7 +127,9 @@ impl Wizard {
         *self = Self { simulated: self.simulated, ..Self::default() };
         self.open = true;
         self.started = Some(Instant::now());
-        self.log(&format!("PresSense {}; {} {}; {} matching USB data interfaces.",
+        let inventory = if self.simulated { "simulated bridge entries; no USB interfaces checked" }
+            else { "matching USB data interfaces" };
+        self.log(&format!("PresSense {}; {} {}; {} {inventory}.",
             env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH, ports.len()));
         if let [only] = ports {
             self.port.clone_from(only);
@@ -134,7 +169,8 @@ impl Wizard {
                 Job::Inspect { .. } => ResultKind::Inspected(Inspect::simulated()),
                 Job::Install { .. } => ResultKind::Installed(Board::S3, firmware::VerifiedWrite { version, manual_reset: false }),
                 Job::Health { .. } => ResultKind::Health(Observed {
-                    target: Some(Board::S3.target().into()), version: Some(version), bridge: Some(true),
+                    target: Some(self.expected.as_ref().map_or(Board::S3, |(board, _)| *board).target().into()),
+                    version: Some(version), bridge: Some(true),
                     radar_mode: Some("ready".into()), reports: Some(2), state: None, device: None,
                     usb: None, diagnostic: None, error: None, runtime: None, flash_mib: None,
                 }),
@@ -251,12 +287,14 @@ impl Wizard {
                     error
                 }
                 Ok(ResultKind::Inspected(known)) => {
-                    let message = format!("ROM verified {} · 4 MiB · {}. ROM identification does not verify a running heartbeat. If BOOT is active, tap RESET without holding BOOT before Validate.", known.board.label(),
+                    let message = if self.simulated {
+                        format!("Simulated {} board identified. Choose Validate bridge & radar to practice a heartbeat check.", known.board.label())
+                    } else { format!("ROM verified {} · 4 MiB · {}. ROM identification does not verify a running heartbeat. If BOOT is active, tap RESET without holding BOOT before Validate.", known.board.label(),
                         match (known.state.as_str(), &known.version) {
                             ("pressense", Some(version)) => format!("installed PresSense {version}"),
                             ("blank", _) => "blank factory app".into(),
                             _ => "different firmware".into(),
-                        });
+                        }) };
                     self.bridge_missing = known.state != "pressense";
                     self.write_unresolved = false;
                     self.known = Some(known);
@@ -268,7 +306,9 @@ impl Wizard {
                     self.bridge_missing = false;
                     self.write_unresolved = false;
                     self.expected = Some((board, version.clone()));
-                    if write.manual_reset {
+                    if self.simulated {
+                        format!("Practice write for {version} completed. No firmware was written. Continue to the simulated validation.")
+                    } else if write.manual_reset {
                         format!("Firmware {version} passed flash readback. Automatic restart failed. Tap RESET without holding BOOT, then validate the bridge and radar. No rewrite is needed.")
                     } else {
                         format!("Firmware {version} passed flash readback. If the board is still in BOOT mode, tap RESET. Reconnect the radar safely, then select Validate bridge & radar.")
@@ -286,6 +326,9 @@ impl Wizard {
         let count = observed.reports.unwrap_or(0);
         let Some(target) = observed.target.as_deref().and_then(Board::from_target) else {
             self.health = Some(false);
+            if self.simulated {
+                return format!("The simulated bridge did not report a heartbeat. Observed {count} example reports.");
+            }
             return format!("No bridge heartbeat. Observed {count} valid radar reports. If the device is in BOOT mode, tap RESET. Check the USB data path and firmware version.");
         };
         let Some(version) = observed.version.filter(|value| Version::parse(value).is_ok()) else {
@@ -300,7 +343,10 @@ impl Wizard {
         self.heartbeat_only = count == 0;
         self.health = Some(ready);
         self.verified = ready.then(|| (target.target().to_owned(), version.clone()));
-        if ready {
+        if self.simulated {
+            if ready { format!("Simulated validation passed with {count} example radar reports. No hardware was checked.") }
+            else { format!("The simulated radar check failed. Observed {count} fresh radar reports in the example.") }
+        } else if ready {
             format!("Verified {} firmware {version} and {count} fresh radar reports. Display settings were not exercised.", target.label())
         } else {
             let reason = if observed.radar_mode.as_deref() == Some("waiting") {
@@ -312,62 +358,46 @@ impl Wizard {
         }
     }
 
+    fn clear_port_draft(&mut self, changed_port: bool) {
+        self.known = None;
+        self.confirmed = false;
+        self.recovery_confirmed = false;
+        self.health = None;
+        self.message.clear();
+        if changed_port {
+            self.bridge_missing = false;
+            self.expected = None;
+            self.manual_boot = false;
+        }
+    }
+
     pub fn draw(
         &mut self, ui: &mut egui::Ui, ctx: &egui::Context, executable: &Path, root: &Path,
         ports: &[String], signed: &mut Option<Candidate>, refresh: &mut bool,
     ) -> Option<String> {
         if !self.open { return None; }
         let busy = self.busy();
-        ui.label(if cfg!(target_os = "macos") {
-            "Use a direct USB data cable and approve the accessory while your Mac is unlocked."
-        } else if cfg!(target_os = "linux") {
-            "Use a direct USB data cable. If access is denied, your account must already have permission to open the serial device."
-        } else {
-            "Use a direct USB data cable. Close other serial tools and check Windows recognizes the USB device."
-        });
-        ui.add_enabled_ui(!busy, |ui| {
-            let previous = self.port.clone();
-            let selected = ports.iter().position(|port| *port == self.port);
-            egui::ComboBox::from_id_salt("wizard-port")
-                .selected_text(selected.map_or("Select an Espressif board".into(), |index| port_label(&self.port, index)))
-                .show_ui(ui, |ui| {
-                    for (index, port) in ports.iter().enumerate() {
-                        ui.selectable_value(&mut self.port, port.clone(), port_label(port, index));
+        *refresh = false;
+        for intent in setup_view::port_selector(ui, ports, &self.port, busy, self.simulated).into_iter().flatten() {
+            match intent {
+                setup_view::PortIntent::Select(index) => {
+                    if let Some(port) = ports.get(index).filter(|port| **port != self.port) {
+                        self.port.clone_from(port);
+                        self.clear_port_draft(true);
                     }
-                });
-            if selected.is_none() && ports.len() == 1 {
-                self.port.clone_from(&ports[0]);
-            }
-            *refresh = ui.button("Refresh USB devices").clicked();
-            if previous != self.port || *refresh {
-                self.known = None;
-                self.confirmed = false;
-                self.recovery_confirmed = false;
-                self.health = None;
-                self.message.clear();
-                if previous != self.port {
-                    self.bridge_missing = false;
-                    self.expected = None;
-                    self.manual_boot = false;
+                }
+                setup_view::PortIntent::Refresh => {
+                    *refresh = true;
+                    self.clear_port_draft(false);
                 }
             }
-        });
-        if !busy && self.known.is_none() && !self.write_unresolved && self.health.is_none() {
-            if ports.is_empty() {
-                ui.strong("No compatible USB device found. Check the cable and refresh USB devices.");
-            } else {
-                ui.strong("Already running PresSense?");
-                ui.label("Validate the bridge and radar to check live reports without restarting the board.");
-            }
         }
-        if !busy && !ports.is_empty() {
-            ui.label("Identify and check board enters BOOT and pauses reports. Advanced firmware recovery appears only for a supported PresSense factory layout matching the bundled version. It requires separate confirmation. Missing radar data alone does not indicate a firmware fault.");
-        }
-        if self.manual_boot && !busy && self.known.is_none() {
-            ui.label("If automatic BOOT entry did not work, hold BOOT, tap RESET, release BOOT, then refresh and retry.");
+        if !self.simulated {
+            setup_view::identification_help(ui, busy, self.known.is_some(), self.write_unresolved,
+                self.health.is_some(), !ports.is_empty(), self.manual_boot);
         }
         let selected = ports.contains(&self.port);
-        if self.expected.is_some() && !busy {
+        if self.expected.is_some() && !busy && !self.simulated {
             ui.label("Unplug power before reconnecting radar wiring. Apply power after checking GPIO4 RX, GPIO5 TX, common ground and a stable 5 V radar supply. Tap RESET if the board stayed in BOOT mode.");
         }
         if self.write_unresolved && !busy {
@@ -379,7 +409,8 @@ impl Wizard {
         if let Some(task) = &self.task {
             ui.spinner();
             if task.writing {
-                ui.label("A write may be in progress. Leave the board connected until readback completes.");
+                ui.label(if self.simulated { "Simulating a firmware write. No device is connected." }
+                    else { "A write may be in progress. Leave the board connected until readback completes." });
             } else if ui.button("Cancel check").clicked() {
                 task.cancel.store(true, Ordering::Release);
             }
@@ -396,7 +427,8 @@ impl Wizard {
             if ui.add_enabled(selected && !busy, egui::Button::new("Identify and check board")).clicked() {
                 self.inspect(executable, root, true, ctx);
             }
-            if self.manual_boot && ui.add_enabled(selected && !busy, egui::Button::new("Retry in BOOT mode")).clicked() {
+            if self.manual_boot && ui.add_enabled(selected && !busy, egui::Button::new(
+                if self.simulated { "Retry simulated identification" } else { "Retry in BOOT mode" })).clicked() {
                 self.inspect(executable, root, false, ctx);
             }
             if ui.add_enabled(selected && !busy && !self.bridge_missing && !self.write_unresolved,
@@ -415,35 +447,41 @@ impl Wizard {
             let signed_available = signed.as_ref().is_some_and(|item|
                 item.channel == crate::updates::Channel::Firmware && item.target == known.board.target() &&
                 installed.as_ref().is_some_and(|version| version < &item.version));
-            ui.label(match known.state.as_str() {
+            ui.label(if self.simulated { "This is a firmware practice scenario. Nothing is written to a real device." }
+            else { match known.state.as_str() {
                 "blank" => "Initial install writes the bootloader, factory partition table and bridge app.",
                 "foreign" => "Initial install replaces the existing factory firmware. Copy it with its own tools first if you need to preserve it.",
                 _ => "An update replaces only the PresSense factory app. The layout and current version are verified again.",
-            });
+            } });
             let recovery_available = known.recovery_eligible();
             if begun || signed_available {
                 ui.add_enabled(!busy, egui::Checkbox::new(&mut self.confirmed,
-                    "I confirm this board and firmware write. The radar is disconnected and the USB connection is secure."));
+                    if self.simulated { "Confirm the simulated firmware write." }
+                    else { "I confirm this board and firmware write. The radar is disconnected and the USB connection is secure." }));
             } else {
-                ui.label("The installed version is equal or newer. Tap RESET and validate without writing.");
+                ui.label(if self.simulated { "The simulated version is current. Practice validation without a write." }
+                    else { "The installed version is equal or newer. Tap RESET and validate without writing." });
             }
             if begun && ui.add_enabled(self.confirmed && selected && !busy,
-                egui::Button::new(format!("Write bundled {bundled}"))).clicked()
+                egui::Button::new(if self.simulated { format!("Practice write of {bundled}") }
+                    else { format!("Write bundled {bundled}") })).clicked()
             {
                 self.install(None, false, executable, root, ctx);
             }
             if signed_available && ui.add_enabled(self.confirmed && selected && !busy,
-                egui::Button::new("Apply verified signed update")).clicked()
+                egui::Button::new(if self.simulated { "Practice update" } else { "Apply verified signed update" })).clicked()
             {
                 self.install(signed.take(), false, executable, root, ctx);
             }
             if recovery_available {
                 ui.collapsing("Advanced firmware recovery", |ui| {
-                    ui.label("Rewrites only the matching factory app. A working bridge with no fresh radar reports can still have a wiring or radar-mode problem.");
+                    ui.label(if self.simulated { "Practice recovering the simulated bridge. No firmware will be written." }
+                        else { "Rewrites only the matching factory app. A working bridge with no fresh radar reports can still have a wiring or radar-mode problem." });
                     ui.add_enabled(!busy, egui::Checkbox::new(&mut self.recovery_confirmed,
-                        "I confirm a same-version recovery write to this board. The radar is disconnected and USB is secure."));
+                        if self.simulated { "Confirm the simulated same-version recovery." }
+                        else { "I confirm a same-version recovery write to this board. The radar is disconnected and USB is secure." }));
                     if ui.add_enabled(self.recovery_confirmed && selected && !busy,
-                        egui::Button::new("Reflash current firmware")).clicked() {
+                        egui::Button::new(if self.simulated { "Practice recovery write" } else { "Reflash current firmware" })).clicked() {
                         self.install(None, true, executable, root, ctx);
                     }
                 });
@@ -491,6 +529,28 @@ pub fn packaged_smoke(executable: &Path, root: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unverified_setup_and_inventory_distinguish_practice_from_live() {
+        let mut simulated = Wizard { simulated: true, ..Wizard::default() };
+        let mut live = Wizard::default();
+        let original = "Choose Validate bridge & radar in setup to check the live connection.";
+        let practice = "Choose Validate bridge & radar to practice checking the simulated connection.";
+        assert_eq!(live.last_check(), original);
+        assert_eq!(simulated.last_check(), practice);
+        live.start(&["fixture".into()]);
+        simulated.start(&["simulation".into()]);
+        assert!(live.messages[0].ends_with("1 matching USB data interfaces."));
+        assert!(simulated.messages[0].ends_with("1 simulated bridge entries; no USB interfaces checked."));
+        simulated.validate(Path::new("unused"), Path::new("unused"), &egui::Context::default());
+        assert_eq!(simulated.last_check(), "Simulated setup is in progress. No hardware is being checked.");
+        simulated.advance();
+        assert!(simulated.last_check().contains("No hardware was checked"));
+        // Refresh uses this same reset and must not return to live guidance.
+        simulated.clear_port_draft(false);
+        assert_eq!(simulated.last_check(), practice);
+        assert_eq!(live.last_check(), original);
+    }
 
     fn reading(bridge: bool, reports: u16, target: Option<&str>) -> Observed {
         Observed {

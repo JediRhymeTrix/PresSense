@@ -4,6 +4,10 @@ set -euo pipefail
 repo="$GITHUB_REPOSITORY"
 tag="$RELEASE_TAG"
 source_sha="$GITHUB_SHA"
+if [[ "$tag" == v0.1.999-alpha.1 && "${1:-}" != --dry-run ]]; then
+  echo "The exact lower stock FIRST tag is reserved for the protected stock publisher" >&2
+  exit 1
+fi
 if [[ "$repo" != "JediRhymeTrix/PresSense" || "$GITHUB_REF" != "refs/heads/main" ]] ||
    [[ "$(gh api "repos/$repo" --jq '.full_name == "JediRhymeTrix/PresSense" and (.visibility == "private" or .visibility == "public") and .default_branch == "main"')" != true ]]; then
   echo "A release requires JediRhymeTrix/PresSense and its default main branch" >&2

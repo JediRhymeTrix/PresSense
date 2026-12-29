@@ -93,6 +93,53 @@ fn cycle_order(targets: &Targets, slot: usize) -> Result<String, String> {
     Ok(codes.join(","))
 }
 
+/// Determine which saved hotkeys would operate a different target. The
+/// scoped owner must turn over their native registration identities before
+/// exposing the new routes. A label-only change does not affect a binding.
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+pub(crate) fn changed_input_hotkeys(before: &Targets, after: &Targets) -> [bool; SLOTS * 2] {
+    fn direct(target: &Target) -> Option<(String, String)> {
+        target.active().then(|| (target.monitor.trim().to_ascii_lowercase(), target.destination.trim().to_ascii_uppercase()))
+    }
+    fn cycle(targets: &Targets, owner: usize) -> Option<(String, String)> {
+        if !targets[owner].active() { return None; }
+        let monitor = targets[owner].monitor.trim().to_ascii_lowercase();
+        cycle_order(targets, owner).ok().map(|order| (monitor, order))
+    }
+    std::array::from_fn(|binding| {
+        if binding < SLOTS {
+            let left = &before[binding];
+            let right = &after[binding];
+            (!left.shortcut.trim().is_empty() || !right.shortcut.trim().is_empty())
+                && (left.shortcut.trim() != right.shortcut.trim() || direct(left) != direct(right))
+        } else {
+            let owner = binding - SLOTS;
+            let left = before[owner].cycle_shortcut.trim();
+            let right = after[owner].cycle_shortcut.trim();
+            (!left.is_empty() || !right.is_empty()) && (left != right || cycle(before, owner) != cycle(after, owner))
+        }
+    })
+}
+
+#[cfg(all(windows, any(debug_assertions, pressense_transient), test))]
+#[test]
+fn only_affected_input_hotkeys_need_new_native_identity() {
+    let mut saved = Targets::default();
+    for (slot, (monitor, code)) in [("panel-a", "11"), ("panel-a", "12"), ("panel-b", "0F")].into_iter().enumerate() {
+        saved[slot] = Target { label: format!("Input {slot}"), monitor: monitor.into(), destination: code.into(),
+            shortcut: format!("Ctrl+Alt+{slot}"), cycle_shortcut: String::new() };
+    }
+    saved[0].cycle_shortcut = "Ctrl+Alt+F1".into();
+    let mut next = saved.clone();
+    next[0].label = "Console".into();
+    next[2].destination = "0f".into();
+    assert!(!changed_input_hotkeys(&saved, &next).into_iter().any(|changed| changed));
+    next[1].destination = "10".into();
+    let changed = changed_input_hotkeys(&saved, &next);
+    assert_eq!(changed.iter().enumerate().filter_map(|(index, &yes)| yes.then_some(index)).collect::<Vec<_>>(),
+        [1, SLOTS]);
+}
+
 pub fn validate_targets(targets: &Targets) -> Result<(), String> {
     for (slot, target) in targets.iter().enumerate() {
         target.validate()?;
@@ -193,6 +240,11 @@ fn shortcut_name(name: &str) -> bool {
 
 #[cfg(any(windows, target_os = "macos"))]
 fn command(exe: &Path, args: &[&str], write: bool) -> Result<String, String> {
+    command_checked(exe, args, write, || true, || {})
+}
+
+fn command_checked(exe: &Path, args: &[&str], write: bool, admit: impl FnOnce() -> bool,
+    launched: impl FnOnce()) -> Result<String, String> {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
@@ -205,12 +257,9 @@ fn command(exe: &Path, args: &[&str], write: bool) -> Result<String, String> {
     let capture = |file: &tempfile::NamedTempFile| {
         file.reopen().map(Stdio::from).map_err(|error| error.to_string())
     };
-    let mut child = crate::native::command(exe)
-        .args(args)
-        .stdout(capture(&stdout)?)
-        .stderr(capture(&stderr)?)
-        .spawn()
-        .map_err(|error| format!("Could not start display control. {error}"))?;
+    let mut process = crate::native::command(exe);
+    process.args(args).stdout(capture(&stdout)?).stderr(capture(&stderr)?);
+    let mut child = launch_checked(&mut process, admit, launched)?;
     let deadline = Instant::now() + Duration::from_secs(8);
     let status = loop {
         match child.try_wait() {
@@ -243,6 +292,27 @@ fn command(exe: &Path, args: &[&str], write: bool) -> Result<String, String> {
             detail
         })
     }
+}
+
+fn launch_checked(process: &mut std::process::Command, admit: impl FnOnce() -> bool,
+    launched: impl FnOnce()) -> Result<std::process::Child, String>
+{
+    if !admit() { return Err("Monitor input dispatch is no longer authorized.".into()); }
+    let child = process.spawn().map_err(|error| format!("Could not start display control. {error}"))?;
+    launched();
+    Ok(child)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn monitor_dispatch_guard_is_adjacent_to_spawn_and_reports_only_actual_launch() {
+    let owner = tempfile::tempdir().unwrap();
+    let missing = owner.path().join("no-helper.exe");
+    let mut command = std::process::Command::new(missing);
+    let denied = launch_checked(&mut command, || false, || panic!("denied command cannot spawn"));
+    assert_eq!(denied.unwrap_err(), "Monitor input dispatch is no longer authorized.");
+    let failed = launch_checked(&mut command, || true, || panic!("failed spawn cannot acknowledge launch"));
+    assert!(failed.unwrap_err().contains("Could not start display control"));
 }
 
 #[cfg(any(windows, test))]
@@ -407,17 +477,21 @@ pub fn choices(text: &str, windows: bool) -> Vec<(String, String)> {
         if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_hexdigit()) || code == "00" || !seen.insert(code.clone()) {
             return vec![];
         }
-        let label = match code.as_str() {
-            "0F" => "DisplayPort 1",
-            "10" => "DisplayPort 2",
-            "11" => "HDMI 1",
-            "12" => "HDMI 2",
-            "1B" => "Possible USB-C",
-            _ => "Unidentified input",
-        };
-        rows.push((format!("{label} ({code})"), code));
+        let value = u8::from_str_radix(&code, 16).expect("validated input byte");
+        rows.push((input_code_label(value), code));
     }
     rows
+}
+
+fn input_name(code: u8) -> &'static str {
+    match code {
+        0x0f => "DisplayPort 1", 0x10 => "DisplayPort 2", 0x11 => "HDMI 1", 0x12 => "HDMI 2",
+        0x1b => "Possible USB-C", _ => "Unidentified input",
+    }
+}
+
+pub(crate) fn input_code_label(code: u8) -> String {
+    format!("{} ({code:02X})", input_name(code))
 }
 
 #[test]
@@ -451,6 +525,33 @@ pub fn list_displays(agent: &Path) -> Result<String, String> {
         let _ = agent;
         Err("Active display paths are listed here on Windows.".into())
     }
+}
+
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+pub(crate) fn inspect_input_monitor_checked(agent: &Path, monitor: &str, admit: impl FnOnce() -> bool,
+    launched: impl FnOnce()) -> Result<String, String>
+{
+    let monitor = monitor.trim();
+    if monitor.is_empty() || !monitor.is_ascii() || monitor.len() > 512 || monitor.chars().any(char::is_control) {
+        return Err("Select a checked monitor.".into());
+    }
+    command_checked(agent, &["monitor-inputs", monitor], false, admit, launched)
+}
+
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+pub(crate) fn perform_saved_checked(agent: &Path, targets: &Targets, slot: usize, cycle: bool,
+    admit: impl FnOnce() -> bool, launched: impl FnOnce()) -> Result<(String, bool), String>
+{
+    let target = targets.get(slot).ok_or("Invalid monitor input slot.")?;
+    target.validate()?;
+    if !target.active() { return Err("This monitor input target is disabled.".into()); }
+    let output = if cycle {
+        let order = cycle_order(targets, slot)?;
+        command_checked(agent, &["monitor-cycle", target.monitor.trim(), &order], true, admit, launched)?
+    } else {
+        command_checked(agent, &["monitor-input", target.monitor.trim(), target.destination.trim()], true, admit, launched)?
+    };
+    windows_result(&output).map(|message| (message, matches!(output.as_str(), "unchanged" | "confirmed")))
 }
 
 pub fn perform(agent: &Path, target: &Target) -> Result<String, String> {

@@ -1,3 +1,18 @@
+#[cfg(any(test, all(windows, any(debug_assertions, pressense_transient))))]
+#[path = "view_tune_pipe.rs"]
+pub(crate) mod view_tune_pipe;
+#[cfg(any(test, all(windows, any(debug_assertions, pressense_transient))))]
+#[path = "view_tune_holdout.rs"]
+pub(crate) mod view_tune_holdout;
+
+#[cfg(any(test, all(windows, any(debug_assertions, pressense_transient))))]
+#[path = "view_tune.rs"]
+pub(crate) mod view_tune;
+
+#[cfg(any(test, all(windows, any(debug_assertions, pressense_transient))))]
+#[path = "tune_owner.rs"]
+pub(crate) mod tune_owner;
+
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -30,12 +45,106 @@ pub struct Tuning {
     local_attached: bool,
     generation: Option<u64>,
     verified_preview: Option<crate::validation::Source>,
-    live: Option<(Live, tempfile::TempDir, Draft)>,
+    live: Option<(PreviewLive, Option<tempfile::TempDir>, Draft)>,
+    preview_wake: Option<egui::Context>,
+}
+
+struct PreviewLive {
+    inbox: std::sync::Arc<std::sync::Mutex<crate::telemetry::Inbox>>,
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stale: Duration,
+    route: Preferences,
+    _backend: PreviewBackend,
+}
+
+#[allow(dead_code)] // Backend value retains the exact owned lifecycle.
+enum PreviewBackend {
+    Legacy(Live),
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+    Exact(view_tune_pipe::paired::OwnerPreview),
+}
+
+impl PreviewLive {
+    fn launch_route(&self) -> &Preferences { &self.route }
+
+    fn revoke_before_retiring(self, retire: impl FnOnce(Self)) {
+        #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+        if let PreviewBackend::Exact(exact) = &self._backend { exact.revoke(); }
+        retire(self);
+    }
+}
+
+impl From<Live> for PreviewLive {
+    fn from(live: Live) -> Self {
+        Self { inbox: live.inbox.clone(), finished: live.finished.clone(), stale: live.stale,
+            route: live.launch_route().clone(), _backend: PreviewBackend::Legacy(live) }
+    }
+}
+
+pub(crate) struct PreparedPreview {
+    live: Option<(PreviewLive, Option<tempfile::TempDir>, Draft)>,
+    verified: Option<crate::validation::Source>,
+    wake: egui::Context,
+}
+
+impl PreparedPreview {
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+    pub(crate) fn start_exact(
+        source: crate::setup_health_peer::SavedTuneSource, draft: Draft, ctx: &egui::Context, until: Instant,
+        stop: std::sync::Arc<view_tune_pipe::paired::StopPortal>, guard: crate::alerts::PreviewGuard,
+        receipt: impl FnOnce() -> Option<crate::view_tune_connection::PinnedSourceFiles> + Send + 'static,
+    ) -> Result<Self, String> {
+        let stale = Duration::from_millis(draft.stale);
+        let route = Preferences { port: source.port().to_owned(), ..Default::default() };
+        let verified = Some(source.evidence());
+        let wake = ctx.clone();
+        let transport = view_tune_pipe::paired::OwnerPreview::start(source, stale, until, stop, guard, receipt, move || wake.request_repaint())
+            .map_err(|_| "Could not start the private verified tuning preview.")?;
+        let live = PreviewLive { inbox: transport.inbox.clone(), finished: transport.finished.clone(),
+            stale, route, _backend: PreviewBackend::Exact(transport) };
+        Ok(Self { live: Some((live, None, draft)), verified, wake: ctx.clone() })
+    }
+
+    pub(crate) fn start(paths: &Paths, port: &str, ctx: &egui::Context,
+        verified: Option<crate::validation::Source>, draft: Draft, admit: impl FnOnce() -> bool,
+    ) -> Result<Self, String> {
+        let folder = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let scratch = Paths::new(paths.agent.clone(), folder.path().to_owned(), true);
+        std::fs::write(&scratch.profile, draft.preview_profile()).map_err(|error| error.to_string())?;
+        let prefs = Preferences { port: port.into(), ..Default::default() };
+        let stale = Duration::from_millis(draft.stale);
+        let mut live = if let Some((board, firmware)) = verified.as_ref().and_then(|source| source.verified.as_ref()) {
+            Live::start_verified_preview_checked(&scratch, &prefs, stale, ctx, board, firmware, admit)?
+        } else {
+            if !admit() { return Err("Tuning preview canceled before launch.".into()); }
+            Live::start(&scratch, &prefs, stale, "Legacy preview only", ctx)?
+        };
+        if let Err(error) = live.view(true) {
+            let wake = ctx.clone();
+            native::retire_then(move || drop((live, folder)), move || wake.request_repaint());
+            return Err(error);
+        }
+        Ok(Self { live: Some((live.into(), Some(folder), draft)), verified, wake: ctx.clone() })
+    }
+}
+
+impl Drop for PreparedPreview {
+    fn drop(&mut self) {
+        if let Some((live, folder, draft)) = self.live.take() {
+            let wake = self.wake.clone();
+            live.revoke_before_retiring(move |live| {
+                native::retire_then(move || drop((live, folder, draft)), move || wake.request_repaint());
+            });
+        }
+    }
 }
 
 impl Tuning {
     pub fn load(&mut self, paths: &Paths) -> Result<(), String> {
-        let original = native::read(&paths.profile, 8192)?;
+        self.load_from_bytes(native::read(&paths.profile, 8192)?)
+    }
+
+    fn load_from_bytes(&mut self, original: Option<Vec<u8>>) -> Result<(), String> {
         let source = original.as_deref().unwrap_or(native::DEFAULT_PROFILE.as_bytes());
         let source = std::str::from_utf8(source).map_err(|e| e.to_string())?;
         let draft = Draft::load(source);
@@ -90,7 +199,8 @@ impl Tuning {
         })
     }
 
-    pub fn start_learned_holdout(&mut self, paths: &Paths, source: crate::validation::Source) -> Result<(), String> {
+    fn freeze_for_holdout(&self, source: &crate::validation::Source) ->
+        Result<(Draft, crate::posture_holdout::FrozenPosture), String> {
         if !source.concrete() || source.verified.is_none() || self.validation.active() {
             return Err("A fresh learned verification requires a validated live bridge and an idle recorder.".into());
         }
@@ -101,7 +211,7 @@ impl Tuning {
         // reattach or expired sample may have arrived during this UI frame.
         let changed = "Radar changed or expired before verification started. Reconnect and collect a fresh capture set.";
         if !self.ready_to_freeze() { return Err(changed.into()); }
-        if !self.learned_capture_bound(&source) {
+        if !self.learned_capture_bound(source) {
             return Err("This preview did not verify the bridge board and firmware. Connect a verified preview and recapture.".into());
         }
         let draft = self.draft.as_ref().ok_or("Open tuning first.")?;
@@ -110,9 +220,28 @@ impl Tuning {
             .ok_or("Could not freeze this learned draft on the connected capture set.")?;
         let draft = draft.clone();
         if !self.ready_to_freeze() { return Err(changed.into()); }
+        Ok((draft, frozen))
+    }
+
+    pub fn start_learned_holdout(&mut self, paths: &Paths, source: crate::validation::Source) -> Result<(), String> {
+        let (draft, frozen) = self.freeze_for_holdout(&source)?;
         self.stop();
         self.validation.start_learned(&paths.agent, source, draft, frozen)
     }
+
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+    pub(crate) fn freeze_exact_holdout(&mut self, source: &crate::validation::Source) ->
+        Result<(Draft, crate::posture_holdout::FrozenPosture), String> {
+        if !self.live.as_ref().is_some_and(|(live, _, _)| matches!(&live._backend, PreviewBackend::Exact(_))) {
+            return Err("Connect the verified Setup bridge before starting an independent holdout.".into());
+        }
+        let frozen = self.freeze_for_holdout(source)?;
+        self.stop(); // Synchronously revoke; new worker must still observe positive retirement.
+        Ok(frozen)
+    }
+
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+    pub(crate) fn in_practice(&self) -> bool { self.practice_start.is_some() || self.fixture_view }
 
     pub fn practice_label(&self, now: Instant) -> String {
         let Some(start) = self.practice_start else { return "Starting synthetic practice".into(); };
@@ -380,8 +509,13 @@ impl Tuning {
     }
 
     pub fn stop(&mut self) {
-        if let Some(preview) = self.live.take() {
-            native::retire(move || drop(preview));
+        if let Some((live, folder, draft)) = self.live.take() {
+            let wake = self.preview_wake.take();
+            live.revoke_before_retiring(move |live| {
+                native::retire_then(move || drop((live, folder, draft)), move || {
+                    if let Some(ctx) = wake { ctx.request_repaint(); }
+                });
+            });
         }
         if self.validation.active() { self.validation.cancel(); }
         self.setup.cancel();
@@ -424,22 +558,73 @@ impl Tuning {
         if self.validation.learned_mode() { self.validation.cancel(); }
         self.stop();
         let draft = self.draft.as_ref().ok_or("Open tuning first.")?.clone();
-        let folder = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let scratch = Paths::new(paths.agent.clone(), folder.path().to_owned(), true);
-        std::fs::write(&scratch.profile, draft.preview_profile()).map_err(|e| e.to_string())?;
-        let prefs = Preferences { port: port.into(), ..Default::default() };
-        let stale = Duration::from_millis(draft.stale);
-        let mut live = if let Some((board, firmware)) = source.and_then(|source| source.verified.as_ref()) {
-            Live::start_verified_preview(&scratch, &prefs, stale, ctx, board, firmware)?
+        let staged = PreparedPreview::start(paths, port, ctx, source.cloned(), draft, || true)?;
+        self.adopt_preview(staged)
+    }
+
+    #[cfg(all(windows, any(debug_assertions, pressense_transient), test))]
+    pub(crate) fn scoped_preview_seed_fixture(saved: &str) -> bool {
+        let mut tuning = Self::default();
+        tuning.baseline.is_none() && tuning.draft.is_none()
+            && crate::view_tune_connection::Phase::idle(true, true, tuning.configured_preview_ready(Some(saved)))
+                == crate::view_tune_connection::Phase::Ready
+            && tuning.seed_scoped_preview(Some(saved))
+            && tuning.configured_preview_draft(Some(saved)).is_some()
+            && !tuning.has_live() && !tuning.configured_preview_ready(None)
+    }
+
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+    pub(crate) fn configured_preview_ready(&self, saved: Option<&str>) -> bool {
+        self.baseline.is_none() && self.draft.is_none()
+            || self.baseline.as_ref().is_some_and(|draft| self.based_on(saved) && self.draft.as_ref() == Some(draft))
+    }
+
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+    pub(crate) fn seed_scoped_preview(&mut self, saved: Option<&str>) -> bool {
+        if self.baseline.is_none() && self.draft.is_none() {
+            self.load_from_bytes(saved.map(|saved| saved.as_bytes().to_vec())).is_ok()
         } else {
-            Live::start(&scratch, &prefs, stale, "Legacy preview only", ctx)?
-        };
-        if let Err(error) = live.view(true) {
-            native::retire(move || drop((live, folder)));
-            return Err(error);
+            self.configured_preview_ready(saved)
         }
-        self.verified_preview = source.cloned();
-        self.live = Some((live, folder, draft));
+    }
+
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+    pub(crate) fn configured_preview_draft(&self, saved: Option<&str>) -> Option<Draft> {
+        self.baseline.as_ref().filter(|_| self.configured_preview_ready(saved)).cloned()
+    }
+
+    #[cfg(any(test, all(windows, any(debug_assertions, pressense_transient))))]
+    pub(crate) fn fit_verified_captures(&mut self) -> bool {
+        let Some(draft) = self.draft.as_ref() else { return false; };
+        let preview = &mut self.posture_preview;
+        let Some(epoch) = preview.epoch().filter(|&epoch| !preview.offline()
+            && self.setup.captures_match(epoch)) else { return false; };
+        preview.activate(self.setup.fit_calibrated(epoch), draft);
+        preview.active()
+    }
+
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+    pub(crate) fn scoped_capture_summary(&self, now: Instant) -> crate::view_tune_connection::Captures {
+        let epoch = self.posture_preview.epoch().filter(|_| !self.posture_preview.offline());
+        let complete = self.setup.model_windows().map(|rows| epoch.is_some_and(|epoch|
+            !rows.is_empty() && rows.iter().all(|row| row.epoch == epoch)));
+        let busy = self.setup.countdown(now).is_some();
+        crate::view_tune_connection::Captures {
+            complete, busy, comparison: self.posture_preview.active(),
+            accepting: !busy && self.ready_to_freeze(),
+        }
+    }
+
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+    pub(crate) fn verified_preview_tracking(&self, source: &crate::validation::Source) -> bool {
+        self.preview_link == Some(Link::Tracking) && self.learned_capture_bound(source)
+    }
+
+    pub(crate) fn adopt_preview(&mut self, mut staged: PreparedPreview) -> Result<(), String> {
+        if self.live.is_some() { return Err("A tuning preview is already connected.".into()); }
+        self.verified_preview = staged.verified.take();
+        self.live = staged.live.take();
+        self.preview_wake = Some(staged.wake.clone());
         self.preview_link = Some(Link::Waiting);
         Ok(())
     }
@@ -626,6 +811,19 @@ mod ordered_preview_capture {
             display_ok: false, motion, still }
     }
 
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+    #[test]
+    fn exact_tune_is_canceled_before_backend_is_enqueued_for_drop() {
+        let (transport, stop) = view_tune_pipe::paired::OwnerPreview::fixture_stop();
+        let live = PreviewLive { inbox: transport.inbox.clone(), finished: transport.finished.clone(),
+            stale: Duration::from_secs(1), route: Preferences::default(), _backend: PreviewBackend::Exact(transport) };
+        assert!(!stop.canceled());
+        live.revoke_before_retiring(|still_owned| {
+            assert!(stop.canceled(), "owner must signal while the live backend is still owned");
+            assert!(matches!(&still_owned._backend, PreviewBackend::Exact(_)));
+        });
+    }
+
     #[cfg(unix)]
     #[test]
     fn verified_eof_before_first_report_stops_and_offers_manual_retry() {
@@ -638,7 +836,7 @@ mod ordered_preview_capture {
         tune.load(&paths).unwrap();
         let live = Live::control_fixture(&Preferences::default(), "Preview only", &root.path().join("log"));
         live.finished.store(true, Ordering::Release);
-        tune.live = Some((live, tempfile::tempdir().unwrap(), tune.draft.clone().unwrap()));
+        tune.live = Some((live.into(), Some(tempfile::tempdir().unwrap()), tune.draft.clone().unwrap()));
         tune.verified_preview = Some(source.clone());
         let ctx = egui::Context::default();
         let error = tune.poll(&ctx, Instant::now(), &source).unwrap_err();
@@ -673,7 +871,7 @@ mod ordered_preview_capture {
             assert!(inbox.accept(epoch, now, Event::Attached));
             epoch
         };
-        tune.live = Some((live, tempfile::tempdir().unwrap(), draft.clone()));
+        tune.live = Some((live.into(), Some(tempfile::tempdir().unwrap()), draft.clone()));
         tune.verified_preview = Some(source.clone()); // controlled test-only launch seam
         let ctx = egui::Context::default();
         let relay = |tune: &mut Tuning, at| {
@@ -751,7 +949,7 @@ mod ordered_preview_capture {
             }
             tune.frame = Some(frame(0));
             tune.last_sample = Some(now);
-            tune.live = Some((live, folder, draft));
+            tune.live = Some((live.into(), Some(folder), draft));
             assert!(tune.ready_to_freeze(), "would be enabled when initially drawn");
             let source = Source { port: "verified-bridge".into(), verified: Some(("esp32s3".into(), "1".into())) };
             tune.verified_preview = Some(Source {

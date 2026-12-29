@@ -427,6 +427,7 @@ pub struct Inbox {
     pub sensor: Sensor,
     generation: u64,
     active: bool,
+    overview_scope: Option<(u64, u64)>,
     calibration_floor: Option<u64>,
     calibration_frame: Option<(u64, u64, Instant, bool)>,
 }
@@ -453,10 +454,19 @@ impl Inbox {
     }
 
     pub fn set_view(&mut self, active: bool) -> Option<u64> {
-        if self.active == active {
+        self.set_scoped_view(active, None)
+    }
+
+    /// The read-only remote Overview may refocus without the owner observing
+    /// the intervening blur. A different scope starts one fresh wire epoch,
+    /// but does not restart monitoring or reuse pre-refocus capture evidence.
+    pub fn set_scoped_view(&mut self, active: bool, focus_scope: Option<(u64, u64)>) -> Option<u64> {
+        let focus_scope = focus_scope.filter(|_| active);
+        if self.active == active && self.overview_scope == focus_scope {
             return None;
         }
         self.active = active;
+        self.overview_scope = focus_scope;
         self.trace.clear();
         self.sensor = Sensor { had_report: self.sensor.had_report, ..Sensor::default() };
         self.calibration_floor = None;
@@ -540,6 +550,28 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_focus_renews_subscription_without_reusing_presence_evidence() {
+        let now = Instant::now();
+        let mut inbox = Inbox::default();
+        let first = inbox.set_scoped_view(true, Some((5, 1))).unwrap();
+        inbox.accept(first, now, Event::Attached);
+        inbox.accept(first, now, sample());
+        assert_eq!(inbox.sensor.observation(now, Duration::from_secs(1)).frame.map(|f| f.presence), Some(Presence::Present));
+        assert_eq!(inbox.set_scoped_view(true, Some((5, 1))), None);
+        let new = inbox.set_scoped_view(true, Some((5, 3))).unwrap();
+        assert_ne!(new, first);
+        assert!(inbox.sensor.observation(now, Duration::from_secs(1)).frame.is_none());
+        assert!(!inbox.accept(first, now, sample()));
+        assert!(inbox.accept(new, now, Event::Attached));
+        let away = parse(b"PS2 1 100 frame away 2 1 0 4 90 0 0 0 0 0 0 0 0 70 0 0 0 0 0 0").unwrap().2;
+        assert!(inbox.accept(new, now, away));
+        assert_eq!(inbox.sensor.observation(now, Duration::from_secs(1)).frame.map(|f| f.presence), Some(Presence::Away));
+        assert_eq!(inbox.set_scoped_view(false, None), Some(0));
+        assert!(inbox.sensor.observation(now, Duration::from_secs(1)).frame.is_none());
+        assert!(!inbox.accept(new, now, sample()));
+    }
 
     #[test]
     fn freeze_tracks_draft_expiry_and_link_generation() {

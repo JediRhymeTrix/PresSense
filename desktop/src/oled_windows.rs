@@ -1,4 +1,9 @@
 use super::*;
+use super::settings_view::{Status, WorkerActivity};
+use crate::oled_playback_gate::Interval as PlaybackInterval;
+use crate::oled_playback_service::{Slot as PlaybackSlot, Status as PlaybackStatus, Proof as PlaybackProof, ArmOnce};
+#[cfg(test)]
+use super::settings_view::{screen_controls, screen_row};
 use crate::native::{self, Paths};
 use std::{
     ffi::CString,
@@ -65,9 +70,15 @@ extern "C" {
     ) -> bool;
     fn ps_oled_cover(route: *const Route, opacity: u8) -> usize;
     fn ps_oled_show(window: usize, route: *const Route) -> bool;
+    fn ps_oled_show_playback(window: usize, route: *const Route, context: *const std::ffi::c_void,
+        current: unsafe extern "C" fn(*const std::ffi::c_void) -> bool) -> bool;
     fn ps_oled_raise(window: usize) -> bool;
+    fn ps_oled_raise_guarded(window: usize, context: *const std::ffi::c_void,
+        current: unsafe extern "C" fn(*const std::ffi::c_void) -> bool) -> bool;
     fn ps_oled_close(window: usize);
     fn ps_oled_foreground(name: *mut u16) -> bool;
+    #[cfg(any(debug_assertions, pressense_transient))]
+    fn ps_oled_foreground_scoped(hwnd: usize, pid: u32, process: *mut std::ffi::c_void, name: *mut u16) -> bool;
     fn ps_oled_apps(
         data: *mut std::ffi::c_void,
         callback: unsafe extern "C" fn(*mut std::ffi::c_void, *const u16, usize),
@@ -144,14 +155,32 @@ fn cover(id: &str, r: &Route, opacity: u8, permit: &Permit) -> usize {
         return 0;
     }
     let window = unsafe { ps_oled_cover(r, opacity) };
-    if window != 0
-        && (route(id).as_ref() != Some(r) || !permit.fresh() || !unsafe { ps_oled_show(window, r) })
+    let show = || unsafe {
+        if permit.visibility_sensitive() {
+            ps_oled_show_playback(window, r, std::ptr::from_ref(permit).cast(), visibility_current)
+        } else {
+            ps_oled_show(window, r)
+        }
+    };
+    if window != 0 && (route(id).as_ref() != Some(r) || !permit.fresh() || !show())
     {
         unsafe { ps_oled_close(window) };
         return 0;
     }
     window
 }
+// Called synchronously from the owned visibility operation. The scoped app
+// branch resamples existing app identity only; it never calls WinRT, opens a
+// device or pumps the worker message queue.
+unsafe extern "C" fn visibility_current(context: *const std::ffi::c_void) -> bool {
+    (unsafe { context.cast::<Permit>().as_ref() }).is_some_and(|permit| {
+        !permit.stopped.load(std::sync::atomic::Ordering::Acquire)
+            && (!permit.app_playback_sensitive() || permit.current_app_policy())
+            && permit.playback.as_ref().is_none_or(PlaybackProof::current)
+            && !permit.stopped.load(std::sync::atomic::Ordering::Acquire)
+    })
+}
+
 fn read(claim: &Arc<Claim>, id: &str, r: &Route) -> Option<Level> {
     let id = CString::new(id).ok()?;
     let r = *r;
@@ -228,6 +257,21 @@ fn apps() -> Option<BTreeSet<String>> {
         .then_some(names)
 }
 
+#[cfg(any(debug_assertions, pressense_transient))]
+pub(crate) fn scoped_running_apps() -> Option<std::collections::BTreeSet<String>> {
+    apps()
+}
+
+#[cfg(any(debug_assertions, pressense_transient))]
+pub(crate) fn scoped_foreground_app(target: &crate::view_oled_rules::ForegroundTarget) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    let mut name = [0u16; 260];
+    if !active() || !unsafe { ps_oled_foreground_scoped(target.window, target.pid, target.process.as_raw_handle(), name.as_mut_ptr()) } { return None; }
+    let end = name.iter().position(|unit| *unit == 0)?;
+    app_name(&String::from_utf16(&name[..end]).ok()?)
+}
+
+
 struct Cover(usize);
 impl Drop for Cover {
     fn drop(&mut self) {
@@ -262,6 +306,24 @@ impl Recovery {
         };
         (held.len() <= 16).then_some(Self { path, held })
     }
+    #[cfg(any(debug_assertions, pressense_transient))]
+    fn pin_empty_scoped(root: &Path) -> Result<crate::pinned_settings_file::PinnedLocalFile, String> {
+        use crate::pinned_settings_file::{LeafMode, PinnedLocalFile};
+        let mut pinned = PinnedLocalFile::open(root, std::ffi::OsStr::new("oled-recovery.json"), LeafMode::ReadOnly)?;
+        pinned.pin_leaf()?;
+        pinned.verify_unchanged()?;
+        if let Some(raw) = pinned.read()? {
+            let held: Ledger = serde_json::from_slice(&raw).map_err(|_| "Check the brightness recovery file.")?;
+            if !held.is_empty() { return Err("Finish brightness restoration before turning on OLED protection.".into()); }
+        }
+        Ok(pinned)
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    fn open_empty_scoped(root: &Path) -> Result<Self, String> {
+        Ok(Self { path: Self::pin_empty_scoped(root)?.path().to_owned(), held: Ledger::new() })
+    }
+
     fn save(&self) -> bool {
         serde_json::to_vec(&self.held)
             .is_ok_and(|data| native::save_file(&self.path, &data).is_ok())
@@ -317,16 +379,7 @@ impl Recovery {
     }
 }
 
-#[derive(Default, Clone)]
-struct Status {
-    covered: usize,
-    fallback: usize,
-    unavailable: usize,
-    pending: usize,
-    pause_reason: Option<&'static str>,
-    paused_by: Option<usize>,
-    recent: Option<String>,
-}
+
 struct Applied {
     cover: Option<Cover>,
     next_raise: u64,
@@ -339,13 +392,15 @@ impl Applied {
     }
     // Windows can reorder visible covers. Follow OLED Sleeper's one-second cadence
     // only while the existing idle and session checks still want this cover.
-    fn maintain(&mut self, now: u64, raise: impl FnOnce(usize) -> bool) {
+    fn maintain(&mut self, now: u64, raise: impl FnOnce(usize) -> bool) -> bool {
         if let Some(cover) = &self.cover {
             if now >= self.next_raise {
                 self.next_raise = now + 1000;
                 self.failed = !raise(cover.0);
+                return !self.failed;
             }
         }
+        true
     }
 }
 
@@ -357,6 +412,8 @@ struct Permit {
     screen: Screen,
     route: Route,
     tick: u32,
+    playback: Option<PlaybackProof>,
+    playback_choice: Option<super::PlaybackChoice>,
 }
 impl Permit {
     fn valid(&self, current: Option<Sample>) -> bool {
@@ -367,21 +424,39 @@ impl Permit {
                 .activity(&v)
                 .matches(&self.screen, v.tick != self.tick)
         }) && !self.stopped.load(std::sync::atomic::Ordering::Acquire)
+            && self.playback.as_ref().is_none_or(PlaybackProof::current)
     }
     fn matches_policy(&self, front: Option<&str>, running: Option<&BTreeSet<String>>) -> bool {
         self.policy.as_ref().is_none_or(|p| {
-            p.matches(front, running).is_ok_and(|bits| bits == self.hits ||
-                p.effective(bits).screens.iter().any(|s| s == &self.screen))
+            p.matches(front, running).is_ok_and(|bits| {
+                if bits == self.hits { return true; }
+                if self.playback_choice.is_some_and(|expected| p.playback_choice(bits) != expected) {
+                    return false;
+                }
+                p.effective(bits).screens.iter().any(|s| s == &self.screen)
+            })
         })
     }
-    fn fresh(&self) -> bool {
-        if self.stopped.load(std::sync::atomic::Ordering::Acquire) { return false; }
-        if let Some(policy) = &self.policy {
+    fn app_playback_sensitive(&self) -> bool {
+        self.playback_choice.is_some() && self.policy.as_ref().is_some_and(|p|
+            p.apps.iter().any(|r| !r.playback.is_inherit()))
+    }
+
+    fn visibility_sensitive(&self) -> bool {
+        self.playback.is_some() || self.app_playback_sensitive()
+    }
+
+    fn current_app_policy(&self) -> bool {
+        self.policy.as_ref().is_none_or(|policy| {
             let running = policy.apps.iter().any(|r| !r.foreground).then(apps).flatten();
             let front = policy.apps.iter().any(|r| r.foreground).then(foreground).flatten();
-            if !self.matches_policy(front.as_deref(), running.as_ref()) { return false; }
-        }
-        self.valid(sample(self.screen.focus))
+            self.matches_policy(front.as_deref(), running.as_ref())
+        })
+    }
+
+    fn fresh(&self) -> bool {
+        !self.stopped.load(std::sync::atomic::Ordering::Acquire) && self.current_app_policy()
+            && self.valid(sample(self.screen.focus))
     }
 }
 
@@ -395,6 +470,11 @@ struct Engine {
     applied: BTreeMap<String, Applied>,
     recovery: Recovery,
     claim: Option<Arc<Claim>>,
+    playback: PlaybackSlot,
+    playback_scope: u64,
+    playback_armed: bool,
+    playback_admission: ArmOnce,
+    playback_epoch: PlaybackInterval,
 }
 impl Engine {
     fn invalidate(&mut self, id: &str) {
@@ -415,7 +495,16 @@ impl Engine {
             self.routes = routes;
         }
     }
+    fn stop_playback(&mut self) {
+        if self.playback_armed {
+            self.playback.disarm();
+            self.playback_armed = false;
+            self.playback_admission.reset();
+            self.playback_epoch.reset();
+        }
+    }
     fn clear(&mut self) {
+        self.stop_playback();
         self.idle = Idle::default();
         self.routes.clear();
         let ids = std::mem::take(&mut self.applied)
@@ -460,11 +549,13 @@ impl Engine {
             self.restore_pending()
         }
         if !settings.armed() {
+            self.stop_playback();
             return;
         }
         let follow = settings.mode == Mode::Follow;
         if !active() {
             self.clear();
+            state.activity = WorkerActivity::DesktopWait;
             state.pause_reason = Some("Paused. Waiting for the local desktop.");
             return;
         }
@@ -487,6 +578,7 @@ impl Engine {
             Ok(bits) => bits,
             Err(reason) => {
                 self.clear();
+                state.activity = if reason.rule.is_some() { WorkerActivity::AppPause } else { WorkerActivity::AppWait };
                 state.pause_reason = Some(reason.reason);
                 state.paused_by = reason.rule;
                 return;
@@ -495,8 +587,11 @@ impl Engine {
         let rules_changed = cache.as_ref().is_none_or(|(bits, _)| *bits != hits);
         if rules_changed {
             let next = settings.effective(hits);
-            if let Some((_, prev)) = cache.as_ref() {
+            if let Some((old_hits, prev)) = cache.as_ref() {
                 self.idle.reset_changed(prev, &next);
+                if settings.playback_choice(*old_hits) != settings.playback_choice(hits) {
+                    self.idle.reset_playback(&next);
+                }
             }
             *cache = Some((hits, next));
         }
@@ -505,6 +600,7 @@ impl Engine {
         let need = settings.screens.iter().any(|s| s.enabled && s.focus);
         let Some(input) = sample(need) else {
             self.clear();
+            state.activity = WorkerActivity::DesktopWait;
             state.pause_reason = Some("Paused. Waiting for the local desktop.");
             return;
         };
@@ -536,7 +632,38 @@ impl Engine {
             .iter()
             .map(|(id, r)| (id.clone(), r.rect.activity(&input)))
             .collect();
-        let desired = self.idle.step(settings, now, input.tick, &screens);
+        let media_armed = settings.playback_only && settings.screens.iter()
+            .any(|s| s.enabled && s.software_only() && self.routes.contains_key(&s.id));
+        if media_armed && !self.playback_armed {
+            if let Some(scope) = self.playback_scope.checked_add(1) {
+                self.playback_scope = scope;
+                self.playback_armed = true;
+            }
+        } else if !media_armed { self.stop_playback(); }
+        let proof = if media_armed && self.playback_armed {
+            // Pending means only a retained old worker lease, not permission
+            // to start another provider. Admission after confirmed retirement
+            // occurs on this same preexisting OLED cadence, not on a new poller.
+            self.playback_admission.step(|| self.playback.arm_native(self.playback_scope, Instant::now()));
+            let (version, status) = self.playback.observe(self.playback_scope, Instant::now());
+            state.playback_unavailable = status == PlaybackStatus::Unavailable;
+            if status != PlaybackStatus::Playing {
+                self.playback_epoch.reset();
+                None
+            } else {
+                self.playback_epoch.update(Some(version), now);
+                self.playback.proof(self.playback_scope, Instant::now(), version)
+            }
+        } else { None };
+        let mut desired = self.idle.step(settings, now, input.tick, &screens);
+        if settings.playback_only {
+            desired.retain(|&i| {
+                let s = &settings.screens[i];
+                if !s.software_only() { return true; }
+                proof.as_ref().is_some_and(PlaybackProof::current)
+                    && self.playback_epoch.eligible(now, u64::from(s.seconds) * 1000)
+            });
+        }
         let keep: Vec<_> = desired.iter().map(|&i| &settings.screens[i].id).collect();
         let remove: Vec<_> = self
             .applied
@@ -555,6 +682,7 @@ impl Engine {
         } else if self.claim.is_none() {
             self.claim = Claim::take(false).map(Arc::new);
             if self.claim.is_none() {
+                state.activity = WorkerActivity::DisplayWait;
                 state.pause_reason = Some("Paused while another display action is active.");
                 self.idle = Idle::default();
                 return;
@@ -583,12 +711,26 @@ impl Engine {
                 screen: s.clone(),
                 route: *r,
                 tick: input.tick,
+                playback_choice: s.software_only().then(|| baseline.playback_choice(hits)),
+                playback: if settings.playback_only && s.software_only() {
+                    let Some(positive) = proof.as_ref().filter(|p| p.current()).cloned() else {
+                        self.invalidate(&s.id);
+                        continue;
+                    };
+                    Some(positive)
+                } else { None },
             };
             let retry = if let Some(applied) = self.applied.get_mut(&s.id) {
                 if !retry {
-                    if permit.fresh() {
-                        applied.maintain(now, |window| unsafe { ps_oled_raise(window) });
-                    } else {
+                    let sensitive = permit.visibility_sensitive();
+                    let kept = permit.fresh() && (applied.maintain(now, |window| unsafe {
+                        if sensitive {
+                            ps_oled_raise_guarded(window, std::ptr::from_ref(&permit).cast(), visibility_current)
+                        } else {
+                            ps_oled_raise(window)
+                        }
+                    }) || !sensitive);
+                    if !kept {
                         self.applied.remove(&s.id);
                         self.idle.last.insert(s.id.clone(), now);
                         self.recovery.restore(self.claim.as_ref(), &s.id);
@@ -645,13 +787,15 @@ impl Engine {
                 },
             );
         }
+        state.activity = WorkerActivity::Idle;
         state.covered = self.applied.values().filter(|a| !a.failed).count();
         state.fallback = self
             .applied
             .values()
             .filter(|a| a.fallback && !a.failed)
             .count();
-        state.unavailable += self.applied.values().filter(|a| a.failed).count();
+        state.cover_failures = self.applied.values().filter(|a| a.failed).count();
+        state.unavailable += state.cover_failures;
     }
 }
 impl Drop for Engine {
@@ -674,20 +818,63 @@ impl Drop for Worker {
     }
 }
 
-fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Result<Worker, String> {
-    use std::os::windows::fs::OpenOptionsExt;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .share_mode(0)
-        .open(root.join(".oled-owner.lock"))
+fn recovery_status(held: usize) -> Status {
+    Status { pending: held, ..Status::default() }
+}
+
+struct WorkerAdmission {
+    lock: std::fs::File,
+    owner: Claim,
+    recovery: Recovery,
+    #[cfg(any(debug_assertions, pressense_transient))]
+    recovery_pin: Option<crate::pinned_settings_file::PinnedLocalFile>,
+}
+
+fn reserve_worker(root: &Path, strict_empty_ledger: bool) -> Result<WorkerAdmission, String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let mut lock_options = std::fs::OpenOptions::new();
+    lock_options.create(true).write(true).truncate(false).share_mode(0);
+    if strict_empty_ledger { lock_options.custom_flags(0x0020_0000); }
+    let lock = lock_options.open(root.join(".oled-owner.lock"))
         .map_err(|_| "Another window owns OLED protection or the profile is read-only.")?;
+    if strict_empty_ledger {
+        let metadata = lock.metadata().map_err(|_| "Could not verify the OLED owner lock.")?;
+        if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
+            return Err("OLED protection requires a local regular owner lock.".into());
+        }
+    }
     let owner = Claim::take(true)
         .ok_or("OLED protection is busy in another window. Use one PresSense profile at a time.")?;
-    let recovery = Recovery::open(&root).ok_or("Check the saved brightness recovery file.")?;
+    #[cfg(any(debug_assertions, pressense_transient))]
+    let recovery_pin = strict_empty_ledger.then(|| Recovery::pin_empty_scoped(root)).transpose()?;
+    #[cfg(any(debug_assertions, pressense_transient))]
+    let recovery = if let Some(pin) = &recovery_pin {
+        Recovery { path: pin.path().to_owned(), held: Ledger::new() }
+    } else { Recovery::open(root).ok_or("Check the saved brightness recovery file.")? };
+    #[cfg(not(any(debug_assertions, pressense_transient)))]
+    let recovery = Recovery::open(root).ok_or("Check the saved brightness recovery file.")?;
+    Ok(WorkerAdmission { lock, owner, recovery,
+        #[cfg(any(debug_assertions, pressense_transient))]
+        recovery_pin,
+    })
+}
+
+fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Result<Worker, String> {
+    launch_worker(reserve_worker(&root, false)?, settings, ctx, None)
+}
+
+fn launch_worker(admission: WorkerAdmission, settings: Settings, ctx: eframe::egui::Context,
+    activation: Option<mpsc::Receiver<()>>) -> Result<Worker, String>
+{
+    let WorkerAdmission { lock, owner, recovery,
+        #[cfg(any(debug_assertions, pressense_transient))]
+        recovery_pin,
+    } = admission;
+    #[cfg(any(debug_assertions, pressense_transient))]
+    drop(recovery_pin);
     let (stop, rx) = mpsc::channel();
-    let status = Arc::new(Mutex::new(Status::default()));
+    let initial = recovery_status(recovery.held.len());
+    let status = Arc::new(Mutex::new(initial.clone()));
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancel = stopped.clone();
     let shared = status.clone();
@@ -695,6 +882,10 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
         .name("OLED displays".into())
         .spawn(move || {
             let _lock = (lock, owner);
+            if activation.is_some_and(|gate| gate.recv().is_err()) {
+                ctx.request_repaint();
+                return;
+            }
             let mut engine = Engine {
                 stopped: cancel,
                 verified_at: 0,
@@ -705,11 +896,16 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
                 applied: Default::default(),
                 recovery,
                 claim: None,
+                playback: Default::default(),
+                playback_scope: 0,
+                playback_armed: false,
+                playback_admission: Default::default(),
+                playback_epoch: Default::default(),
             };
             let start = Instant::now();
             let mut cache = None;
             let mut next_route = 0;
-            let mut status = Status::default();
+            let mut status = initial;
             loop {
                 let now = start.elapsed().as_millis() as u64;
                 let refresh = now >= next_route;
@@ -728,16 +924,22 @@ fn start(root: PathBuf, settings: Settings, ctx: eframe::egui::Context) -> Resul
                     .filter(|id| !engine.applied.contains_key(*id))
                     .count();
                 let changed = (
+                    status.activity,
+                    status.playback_unavailable,
                     status.covered,
                     status.fallback,
                     status.unavailable,
+                    status.cover_failures,
                     status.pause_reason,
                     status.paused_by,
                     status.pending,
                 ) != (
+                    next.activity,
+                    next.playback_unavailable,
                     next.covered,
                     next.fallback,
                     next.unavailable,
+                    next.cover_failures,
                     next.pause_reason,
                     next.paused_by,
                     next.pending,
@@ -784,23 +986,248 @@ pub struct Controller {
     suspended: bool,
     pub settings: Settings,
     pub error: String,
+    scoped_start_deferred: bool,
     available: bool,
     worker: Option<Worker>,
+    worker_context: eframe::egui::Context,
     draining: Option<std::thread::JoinHandle<()>>,
     choices: Vec<String>,
     filter: String,
 }
+// Inert transfer object for a future owner-authorized disable command.
+// Hardware and recovery are deliberately not accessible on this worker.
+#[cfg(any(debug_assertions, pressense_transient))]
+pub(crate) struct StagedProtectionSettings {
+    // Field drop order: discard the temporary file before releasing the
+    // directory pins and the cooperating writer lock on a denied request.
+    replacement: Option<native::StagedFile>,
+    pinned: crate::pinned_settings_file::PinnedLocalFile,
+    next: Settings,
+    _writer: native::ProfileWriter,
+}
+
+#[cfg(any(debug_assertions, pressense_transient))]
+impl StagedProtectionSettings {
+    pub(crate) fn prepare(paths: &Paths, saved: &Settings) -> Result<Self, String> {
+        Self::stage(paths, saved, |current| {
+            let mut next = current.clone();
+            if current.armed() { next.toggle(false); }
+            Ok(next)
+        })
+    }
+
+    fn prepare_enable(paths: &Paths, saved: &Settings, allow_brightness: bool) -> Result<Self, String> {
+        Self::stage(paths, saved, |current| crate::view_oled_rules::enable_plan(current, allow_brightness).map(|plan| plan.next))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepare_rule(paths: &Paths, saved: &Settings, edit: crate::view_oled_rules::Edit)
+        -> Result<Self, String>
+    {
+        Self::prepare_rule_change(paths, saved, crate::view_oled_rules::RuleChange::Edit(edit))
+    }
+
+    pub(crate) fn prepare_rule_change(paths: &Paths, saved: &Settings, change: crate::view_oled_rules::RuleChange)
+        -> Result<Self, String>
+    {
+        Self::stage(paths, saved, |current| change.apply(current))
+    }
+
+    pub(crate) fn prepare_playback_only(paths: &Paths, saved: &Settings, enabled: bool)
+        -> Result<Self, String>
+    {
+        Self::stage(paths, saved, |current| {
+            if current.armed() { return Err("Turn protection off before changing playback gating.".into()); }
+            let mut next = current.clone();
+            next.playback_only = enabled;
+            Ok(next)
+        })
+    }
+
+    pub(crate) fn prepare_screen_change(paths: &Paths, saved: &Settings,
+        change: crate::view_oled_rules::ScreenChange) -> Result<Self, String>
+    {
+        Self::stage(paths, saved, |current| change.apply(current))
+    }
+
+    fn stage(paths: &Paths, saved: &Settings, edit: impl FnOnce(&Settings) -> Result<Settings, String>)
+        -> Result<Self, String>
+    {
+        let mut pinned = crate::pinned_settings_file::PinnedLocalFile::open(
+            &paths.root, std::ffi::OsStr::new("oled.json"), crate::pinned_settings_file::LeafMode::Replace)?;
+        let scoped = Paths::new(paths.agent.clone(), pinned.root().to_owned(), paths.portable);
+        let writer = native::profile_writer_existing_plain(&scoped)?;
+        pinned.pin_leaf()?;
+        let raw = pinned.read()?;
+        let current = raw.as_deref().map_or_else(|| Ok(Settings::default()), |raw| {
+            serde_json::from_slice(raw).map_err(|_| "Check oled.json before editing OLED protection.")
+        })?;
+        if &current != saved { return Err("OLED settings changed. Reopen PresSense and try again.".into()); }
+        if raw.as_ref().is_some_and(|raw| {
+            serde_json::from_slice::<serde_json::Value>(raw).ok().is_none_or(|document| {
+                !document.get("mode").is_some_and(serde_json::Value::is_string)
+                    || document.get("apps").and_then(serde_json::Value::as_array).is_some_and(|rules| {
+                        rules.iter().any(|rule| rule.get("pause").is_some()
+                            || !rule.get("action").is_some_and(serde_json::Value::is_string))
+                    })
+            })
+        }) {
+            return Err("Use standard Settings to preserve the legacy OLED configuration before changing it.".into());
+        }
+        let next = edit(&current)?;
+        let replacement = if next == current {
+            None
+        } else {
+            next.validate()?;
+            let bytes = serde_json::to_vec_pretty(&next).map_err(|_| "Cannot encode OLED settings.")?;
+            if bytes.len() > 65536 { return Err("Too many display or app rules.".into()); }
+            Some(native::stage_file(pinned.path(), &bytes)?)
+        };
+        Ok(Self { pinned, replacement, next, _writer: writer })
+    }
+
+    pub(crate) fn commit(mut self, allowed: impl FnOnce() -> bool) -> Result<Option<Settings>, String> {
+        self.commit_in_place(allowed).map(|changed| changed.then_some(self.next))
+    }
+
+    fn commit_in_place(&mut self, allowed: impl FnOnce() -> bool) -> Result<bool, String> {
+        self.pinned.verify_unchanged()?;
+        if !allowed() { return Err("OLED protection not changed. Try again from the focused Settings window.".into()); }
+        if let Some(file) = self.replacement.take() {
+            // Windows' ordinary atomic replace refuses to replace an open
+            // destination. Release only the checked leaf now: container
+            // handles and the cooperating owner lock still span the call.
+            self.pinned.release_replacement_leaf()?;
+            file.commit()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+/// Existence, not contents, prevents unattended activation. Write this
+/// before publishing an On policy; remove it only while the owner lock is
+/// held and the current foreground/route is still authorized.
+const ACTIVATION_PENDING: &str = "oled-activation.pending";
+
+fn activation_pending(root: &Path) -> bool {
+    match std::fs::symlink_metadata(root.join(ACTIVATION_PENDING)) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn retire_activation_marker(root: &Path, allowed: impl FnOnce() -> bool) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    let path = root.join(ACTIVATION_PENDING);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() && metadata.file_attributes() & 0x400 == 0 => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return if allowed() { Ok(()) } else { Err("OLED activation scope expired.".into()) };
+        }
+        _ => return Err("The OLED activation marker could not be verified.".into()),
+    }
+    if !allowed() { return Err("OLED activation scope expired.".into()); }
+    std::fs::remove_file(path).map_err(|_| "Could not clear the OLED activation marker.".into())
+}
+
+#[cfg(any(debug_assertions, pressense_transient))]
+struct PendingActivation {
+    marker: Option<native::StagedFile>,
+    pin: crate::pinned_settings_file::PinnedLocalFile,
+}
+
+#[cfg(any(debug_assertions, pressense_transient))]
+impl PendingActivation {
+    fn stage(root: &Path) -> Result<Self, String> {
+        use crate::pinned_settings_file::{LeafMode, PinnedLocalFile};
+        let mut pin = PinnedLocalFile::open(root, std::ffi::OsStr::new(ACTIVATION_PENDING), LeafMode::Replace)?;
+        pin.pin_leaf()?;
+        let marker = if pin.read()?.is_some() { None }
+            else { Some(native::stage_file(pin.path(), b"PresSense OLED activation pending v1\n")?) };
+        Ok(Self { marker, pin })
+    }
+
+    fn mark(&mut self, allowed: impl FnOnce() -> bool) -> Result<(), String> {
+        self.pin.verify_unchanged()?;
+        if !allowed() { return Err("OLED activation scope expired.".into()); }
+        if let Some(marker) = self.marker.take() {
+            self.pin.release_replacement_leaf()?;
+            marker.commit()?;
+            self.pin.pin_leaf()?;
+        }
+        Ok(())
+    }
+
+    fn retire(mut self, allowed: impl FnOnce() -> bool) -> Result<(), String> {
+        self.pin.verify_unchanged()?;
+        if self.pin.read()?.is_none() { return Err("The OLED activation marker is missing.".into()); }
+        self.pin.release_replacement_leaf()?;
+        retire_activation_marker(self.pin.root(), allowed)
+    }
+}
+
+#[cfg(any(debug_assertions, pressense_transient))]
+fn retire_after_parking<T>(pending: PendingActivation, park: impl FnOnce() -> Result<T, String>,
+    allowed: impl FnOnce() -> bool) -> Result<T, (String, Option<T>)>
+{
+    let parked = park().map_err(|error| (error, None))?;
+    match pending.retire(allowed) {
+        Ok(()) => Ok(parked),
+        Err(error) => Err((error, Some(parked))),
+    }
+}
+
+#[cfg(any(debug_assertions, pressense_transient))]
+pub(crate) struct PreparedProtection {
+    pending: PendingActivation,
+    file: StagedProtectionSettings,
+    admission: WorkerAdmission,
+}
+
+#[cfg(any(debug_assertions, pressense_transient))]
+pub(crate) struct EnabledProtection {
+    pending: PendingActivation,
+    file: StagedProtectionSettings,
+    admission: WorkerAdmission,
+}
+
+#[cfg(any(debug_assertions, pressense_transient))]
+impl PreparedProtection {
+    pub(crate) fn stage(paths: &Paths, saved: &Settings, allow_brightness: bool) -> Result<Self, String> {
+        let file = StagedProtectionSettings::prepare_enable(paths, saved, allow_brightness)?;
+        // The unique empty-ledger worker reservation does not start a thread or
+        // execute a hardware action. It spans CAS or is dropped on denial.
+        let pending = PendingActivation::stage(file.pinned.root())?;
+        let admission = reserve_worker(file.pinned.root(), true)?;
+        Ok(Self { pending, file, admission })
+    }
+
+    pub(crate) fn commit(mut self, mut allowed: impl FnMut() -> bool) -> Result<EnabledProtection, String> {
+        let recovery_valid = || self.admission.recovery_pin.as_ref()
+            .is_some_and(|pin| pin.verify_unchanged().is_ok());
+        self.pending.mark(|| recovery_valid() && allowed())?;
+        if !self.file.commit_in_place(|| recovery_valid() && allowed())? {
+            return Err("OLED protection changed. Refresh and try again.".into());
+        }
+        Ok(EnabledProtection { pending: self.pending, file: self.file, admission: self.admission })
+    }
+}
+
 impl Controller {
     pub fn open(paths: &Paths, ctx: &eframe::egui::Context, live: bool, paused: bool) -> Self {
         let mut this = Self {
             suspended: paused,
             available: live && !cfg!(test),
+            worker_context: ctx.clone(),
             ..Default::default()
         };
         if live {
             match Self::load(paths) {
                 Ok(s) => {
                     this.settings = s;
+                    this.scoped_start_deferred = activation_pending(&paths.root);
                     this.refresh(paths, ctx);
                 }
                 Err(e) => this.error = e,
@@ -856,8 +1283,17 @@ impl Controller {
             return;
         };
         self.pending = recovery.held.len();
+        if self.scoped_start_deferred && self.pending == 0 { return; }
         if (self.settings.armed() || self.pending > 0) && !self.suspended {
-            match start(paths.root.clone(), self.settings.clone(), ctx.clone()) {
+            let settings = self.settings.clone();
+            let settings = if self.scoped_start_deferred {
+                // A delayed/disconnected enable cannot later launch new
+                // effects via refresh. Still honor previously owned recovery.
+                let mut restore_only = settings;
+                restore_only.toggle(false);
+                restore_only
+            } else { settings };
+            match start(paths.root.clone(), settings, self.worker_context.clone()) {
                 Ok(w) => self.worker = Some(w),
                 Err(e) => self.error = e,
             }
@@ -883,10 +1319,17 @@ impl Controller {
         }
         Self::preserve_legacy(paths)?;
         native::save_file(&paths.root.join("oled.json"), &bytes)?;
+        let explicit_rearm = !self.settings.armed() && next.armed();
+        let cleanup = if explicit_rearm || !next.armed() {
+            retire_activation_marker(&paths.root, || true)
+        } else { Ok(()) };
+        self.scoped_start_deferred = activation_pending(&paths.root);
         drop(guard);
         self.settings = next;
-        self.error.clear();
+        self.error = cleanup.as_ref().err().cloned().unwrap_or_default();
         self.refresh(paths, ctx);
+        // The requested preferences are already saved. A failed marker
+        // retirement is an inactive status, not a rolled-back save.
         Ok(())
     }
     pub fn suspend(&mut self, paths: &Paths, ctx: &eframe::egui::Context, blocked: bool) {
@@ -923,6 +1366,87 @@ impl Controller {
             Ok(())
         }
     }
+    #[cfg(any(debug_assertions, pressense_transient))]
+    pub(crate) fn scoped_rules_available(&self) -> bool {
+        self.available && !self.settings.armed() && self.worker.is_none()
+            && !self.restoring() && self.pending == 0 && self.error.is_empty()
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    pub(crate) fn passive_recovery_clear(root: &Path) -> bool {
+        Recovery::open_empty_scoped(root).is_ok()
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    pub(crate) fn scoped_enable_available(&self) -> bool {
+        self.scoped_rules_available() && !self.suspended
+            && (crate::view_oled_rules::enable_plan(&self.settings, false).is_ok()
+                || crate::view_oled_rules::enable_plan(&self.settings, true).is_ok())
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    pub(crate) fn activate_verified_protection(&mut self, enabled: EnabledProtection, allowed: impl FnOnce() -> bool) -> bool {
+        debug_assert!(self.scoped_enable_available());
+        let EnabledProtection { pending, file, mut admission } = enabled;
+        self.settings = file.next.clone();
+        self.scoped_start_deferred = true;
+        let recovery_pin = admission.recovery_pin.take();
+        let parked = retire_after_parking(pending, || {
+            let (activate, activation) = mpsc::sync_channel(1);
+            let worker = launch_worker(admission, self.settings.clone(), self.worker_context.clone(), Some(activation))?;
+            Ok((worker, activate))
+        }, || recovery_pin.as_ref().is_some_and(|pin| pin.verify_unchanged().is_ok()) && allowed());
+        drop(recovery_pin);
+        drop(file);
+        match parked {
+            Ok((mut worker, activate)) => {
+                // No worker work occurs before this one-owner handoff. The
+                // authorized marker deletion is the durable linearization point.
+                self.scoped_start_deferred = false;
+                if activate.try_send(()).is_err() {
+                    self.draining = worker.thread.take();
+                    self.error = "OLED protection is authorized but the worker exited before activation.".into();
+                    return false;
+                }
+                self.worker = Some(worker);
+                self.error.clear();
+                true
+            }
+            Err((error, parked)) => {
+                if let Some((mut worker, activate)) = parked {
+                    self.draining = worker.thread.take();
+                    drop(activate);
+                }
+                self.error = format!("OLED protection saved but inactive. {error} Switch it off and turn it on again.");
+                false
+            }
+        }
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    pub(crate) fn apply_persisted_rule(&mut self, next: Settings) {
+        debug_assert!(self.scoped_rules_available() && !next.armed());
+        // This only caches the saved preferences for a subsequent explicit
+        // enable. No topology, driver or worker operation is performed.
+        self.settings = next;
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    pub(crate) fn scoped_off_available(&self) -> bool {
+        self.available && self.settings.armed() && !self.restoring()
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    pub(crate) fn apply_persisted_off(&mut self, next: Settings, paths: &Paths, ctx: &eframe::egui::Context) {
+        debug_assert!(!next.armed());
+        self.scoped_start_deferred = false;
+        self.settings = next;
+        self.error.clear();
+        // Reuse the existing owner worker/recovery ledger. An Off preference
+        // cannot authorize a new per-screen policy or brightness claim.
+        self.refresh(paths, ctx);
+    }
+
     pub fn set_enabled(
         &mut self,
         paths: &Paths,
@@ -942,18 +1466,409 @@ impl Controller {
                 ..Default::default()
             })
     }
+    #[cfg(any(debug_assertions, pressense_transient))]
+    pub(crate) fn view_totals(&self) -> (bool, bool, u8, u8, u8, bool) {
+        let screens = self.settings.screens.iter().filter(|screen| screen.enabled).count().min(MAX_SCREENS) as u8;
+        let rules = self.settings.apps.len().min(MAX_APPS) as u8;
+        let pending = self.worker.as_ref().and_then(|worker|
+            worker.status.try_lock().ok().map(|status| status.pending))
+            .unwrap_or(self.pending).min(MAX_SCREENS) as u8;
+        (self.settings.armed(), self.restoring(), screens, rules, pending, !self.error.is_empty())
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    pub(crate) fn view_activity(&self) -> crate::app::settings_view::ProtectionActivity {
+        let running = self.worker.as_ref().and_then(|worker| worker.thread.as_ref())
+            .is_some_and(|thread| !thread.is_finished());
+        let status = self.worker.as_ref().and_then(|worker| worker.status.try_lock().ok());
+        project_activity(self.suspended, running, status.as_deref())
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    pub(crate) fn playback_unavailable(&self) -> bool { self.status().playback_unavailable }
+
     pub fn summary(&self) -> serde_json::Value {
         let s = self.status();
         serde_json::json!({"enabled":self.settings.armed(),"default_enabled":self.settings.enabled,"mode":self.settings.mode,"restoring":self.restoring(),"monitoring":self.settings.armed() && self.worker.is_some(),"paused":s.pause_reason.is_some() || self.suspended,
         "screens":self.settings.screens.iter().filter(|x|x.enabled).count(),"rules":self.settings.apps.len(),
         "protected":s.covered,"fallback":s.fallback,"unavailable":s.unavailable,"restore_pending":s.pending,
-        "settings_error":!self.error.is_empty()})
+        "settings_error":!self.error.is_empty(),"playback_only":self.settings.playback_only,"playback_unavailable":s.playback_unavailable})
+    }
+}
+
+#[cfg(any(debug_assertions, pressense_transient))]
+fn project_activity(suspended: bool, running: bool, status: Option<&Status>)
+    -> crate::app::settings_view::ProtectionActivity
+{
+    use crate::app::settings_view::ProtectionActivity as Activity;
+    if suspended { return Activity::Paused; }
+    if !running { return Activity::NotRunning; }
+    let Some(status) = status else { return Activity::Checking; };
+    if status.cover_failures > 0 {
+        return if status.covered > 0 { Activity::PartlyCovered } else { Activity::CoverFailed };
+    }
+    if status.unavailable > 0 { return Activity::Unavailable; }
+    if status.fallback > 0 { return Activity::Fallback; }
+    match status.activity {
+        WorkerActivity::Checking => Activity::Checking,
+        WorkerActivity::DesktopWait => Activity::DesktopWait,
+        WorkerActivity::DisplayWait => Activity::DisplayWait,
+        WorkerActivity::AppWait => Activity::AppWait,
+        WorkerActivity::AppPause => Activity::AppPause,
+        WorkerActivity::Idle if status.covered > 0 => Activity::Covering,
+        WorkerActivity::Idle => Activity::Idle,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    #[test]
+    fn passive_input_check_leaves_active_oled_worker_ownership_and_ledger_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let recovery = dir.path().join("oled-recovery.json");
+        let ledger = Ledger::from([("fixture-display".into(), Held {
+            original: Level { low: 0, value: 85, high: 100 }, target: 20,
+        })]);
+        let bytes = serde_json::to_vec(&ledger).unwrap();
+        std::fs::write(&recovery, &bytes).unwrap();
+        let (stop, inbox) = mpsc::channel();
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let status = Arc::new(Mutex::new(Status::default()));
+        let mut active = Controller::default();
+        active.available = true;
+        active.settings.mode = crate::oled::Mode::ForceOn;
+        active.pending = 1;
+        active.worker = Some(Worker { stopped: stopped.clone(), stop, thread: None, status: status.clone() });
+        let opened = crate::view_input::run_passive_read(&active, false, eframe::egui::Context::default(),
+            || panic!("an active OLED owner must not start the reader"));
+        assert!(!opened);
+        assert!(!Controller::passive_recovery_clear(dir.path()));
+        assert!(!active.suspended && !active.restoring() && active.pending == 1);
+        assert!(active.worker.as_ref().is_some_and(|worker| Arc::ptr_eq(&worker.status, &status)));
+        assert!(!stopped.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(inbox.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(std::fs::read(recovery).unwrap(), bytes);
+        assert!(!dir.path().join(".oled-owner.lock").exists());
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    #[test]
+    fn software_worker_reports_pending_app_pause_unavailable_and_actual_coverage_separately() {
+        use crate::app::settings_view::ProtectionActivity as Activity;
+        let status = Status::default();
+        assert_eq!(project_activity(false, false, None), Activity::NotRunning);
+        assert_eq!(project_activity(false, true, Some(&status)), Activity::Checking);
+        let status = Status { activity: WorkerActivity::AppPause, ..Status::default() };
+        assert_eq!(project_activity(false, true, Some(&status)), Activity::AppPause);
+        let status = Status { activity: WorkerActivity::AppWait, ..Status::default() };
+        assert_eq!(project_activity(false, true, Some(&status)), Activity::AppWait);
+        let status = Status { activity: WorkerActivity::Idle, unavailable: 1, ..Status::default() };
+        assert_eq!(project_activity(false, true, Some(&status)), Activity::Unavailable);
+        let status = Status { activity: WorkerActivity::Idle, covered: 1, ..Status::default() };
+        assert_eq!(project_activity(false, true, Some(&status)), Activity::Covering);
+        let fallback = Status { fallback: 1, ..status.clone() };
+        assert_eq!(project_activity(false, true, Some(&fallback)), Activity::Fallback);
+        let failed = Status { activity: WorkerActivity::Idle, covered: 1, cover_failures: 1, unavailable: 1, ..Status::default() };
+        assert_eq!(project_activity(false, true, Some(&failed)), Activity::PartlyCovered);
+        let failed = Status { covered: 0, ..failed };
+        assert_eq!(project_activity(false, true, Some(&failed)), Activity::CoverFailed);
+
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    #[test]
+    fn software_enable_stages_no_live_worker_and_rejects_a_nonempty_ledger() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::new("inert".into(), root.path().into(), true);
+        let saved = Settings { screens: vec![crate::oled::Screen::new("synthetic-display".into())], ..Default::default() };
+        let original = serde_json::to_vec_pretty(&saved).unwrap();
+        let preferences = paths.root.join("oled.json");
+        std::fs::write(&preferences, &original).unwrap();
+        assert!(Recovery::open_empty_scoped(&paths.root).unwrap().held.is_empty());
+        let stage = StagedProtectionSettings::prepare_enable(&paths, &saved, false).unwrap();
+        assert!(!paths.root.join(".oled-owner.lock").exists(), "configuration staging never claims a worker");
+        assert!(stage.commit(|| false).is_err());
+        assert_eq!(std::fs::read(&preferences).unwrap(), original);
+        let clean = paths.root.join("oled-recovery.json");
+        let pending = Ledger::from([("synthetic-display".into(), Held {
+            original: Level { low: 0, value: 85, high: 100 }, target: 20,
+        })]);
+        let absent_recovery = Recovery::pin_empty_scoped(&paths.root).unwrap();
+        std::fs::write(&clean, b"{}").unwrap();
+        assert!(absent_recovery.verify_unchanged().is_err());
+        drop(absent_recovery);
+        std::fs::write(&clean, serde_json::to_vec(&pending).unwrap()).unwrap();
+        assert!(Recovery::open_empty_scoped(&paths.root).is_err());
+        std::fs::write(&clean, b"invalid storage").unwrap();
+        assert!(Recovery::open_empty_scoped(&paths.root).is_err());
+        assert_eq!(std::fs::read(&preferences).unwrap(), original);
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    #[test]
+    fn oled_park_failure_keeps_the_durable_marker_and_never_checks_activation() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::new("inert".into(), root.path().into(), true);
+        let mut marker = PendingActivation::stage(&paths.root).unwrap();
+        marker.mark(|| true).unwrap();
+        let error = retire_after_parking::<()> (marker, || Err("fixture thread spawn failed".into()), || {
+            panic!("launch failure must not retire the marker")
+        }).unwrap_err();
+        assert_eq!(error, ("fixture thread spawn failed".into(), None));
+        assert!(activation_pending(&paths.root));
+        let mut armed = Settings { screens: vec![crate::oled::Screen::new("scratch-display".into())], ..Default::default() };
+        armed.toggle(true);
+        std::fs::write(paths.root.join("oled.json"), serde_json::to_vec_pretty(&armed).unwrap()).unwrap();
+        let reopened = Controller::open(&paths, &eframe::egui::Context::default(), true, false);
+        assert!(reopened.settings.armed() && reopened.scoped_start_deferred && reopened.worker.is_none());
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    #[test]
+    fn oled_activation_pending_survives_denial_and_restart_until_legacy_off_on() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::new("inert".into(), root.path().into(), true);
+        let ctx = eframe::egui::Context::default();
+        let settings = Settings { screens: vec![crate::oled::Screen::new("scratch-display".into())], ..Default::default() };
+        let file = paths.root.join("oled.json");
+        std::fs::write(&file, serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
+
+        let mut marker = PendingActivation::stage(&paths.root).unwrap();
+        assert!(!activation_pending(&paths.root));
+        assert!(marker.mark(|| false).is_err());
+        assert!(!activation_pending(&paths.root));
+        marker.mark(|| true).unwrap();
+        assert!(activation_pending(&paths.root));
+        // Crash or failed eligibility after the armed policy reached disk.
+        let mut staged = StagedProtectionSettings::prepare_enable(&paths, &settings, false).unwrap();
+        assert!(staged.commit_in_place(|| true).unwrap());
+        drop(staged);
+        assert!(marker.retire(|| false).is_err());
+        let mut reopened = Controller::open(&paths, &ctx, true, false);
+        assert!(reopened.settings.armed() && reopened.scoped_start_deferred);
+        assert!(reopened.worker.is_none());
+
+        // A failed recovery cleanup must never make a fresh open active.
+        let marker_file = paths.root.join(ACTIVATION_PENDING);
+        std::fs::remove_file(&marker_file).unwrap();
+        std::fs::create_dir(&marker_file).unwrap();
+        assert!(retire_activation_marker(&paths.root, || true).is_err());
+        assert!(Controller::open(&paths, &ctx, true, false).scoped_start_deferred);
+        std::fs::remove_dir(marker_file).unwrap();
+        PendingActivation::stage(&paths.root).unwrap().mark(|| true).unwrap();
+
+        // Real legacy storage mutation, in a build where device workers
+        // are unavailable by construction. Merely reopening didn't rearm.
+        reopened.set_enabled(&paths, &ctx, false).unwrap();
+        assert!(!reopened.settings.armed() && !activation_pending(&paths.root));
+        reopened.set_enabled(&paths, &ctx, true).unwrap();
+        assert!(reopened.settings.armed() && !activation_pending(&paths.root));
+        assert!(!Controller::open(&paths, &ctx, true, false).scoped_start_deferred);
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    #[test]
+    fn foreground_app_rule_cannot_commit_after_the_original_deadline() {
+        use crate::view_oled_rules::{CaptureScope, Catalog, RuleChange, SelectApp};
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::new("inert".into(), root.path().into(), true);
+        let saved = Settings { mode: Mode::ForceOff, ..Default::default() };
+        let original = serde_json::to_vec_pretty(&saved).unwrap();
+        std::fs::write(paths.root.join("oled.json"), &original).unwrap();
+        let now = Instant::now();
+        let mut scope = CaptureScope::begin(1, 2, 3, now).unwrap();
+        assert!(scope.capture(1, 4, true, now + Duration::from_secs(1)));
+        let expires = scope.deadline();
+        assert!(scope.bind_after_refocus(1, 4, 5, expires - Duration::from_millis(1)));
+        let catalog = Catalog::new(6, [String::from("fixture.exe")], &saved).unwrap();
+        let app = catalog.resolve(SelectApp { listing: 6, slot: 0 }).unwrap();
+        let pending = StagedProtectionSettings::prepare_rule_change(&paths, &saved, RuleChange::Add(app)).unwrap();
+        let stage_completed = expires + Duration::from_millis(1);
+        assert!(pending.commit(|| stage_completed < expires).is_err());
+        assert_eq!(std::fs::read(paths.root.join("oled.json")).unwrap(), original);
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    #[test]
+    fn inactive_screen_edits_persist_only_after_final_scope_and_never_start_worker() {
+        use crate::view_oled_rules::{ScreenChange, ScreenEdit};
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::new("inert".into(), root.path().into(), true);
+        let mut owner = Controller::default();
+        owner.available = true;
+        owner.settings.screens.push(crate::oled::Screen::new("fixture-screen".into()));
+        let path = paths.root.join("oled.json");
+        let original = serde_json::to_vec_pretty(&owner.settings).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let screen = &owner.settings.screens[0];
+        let edit = ScreenEdit { row: 0, enabled: screen.enabled, seconds: 123, sources: screen.sources(), method: crate::oled::Method::Dim(32) };
+        let stage = StagedProtectionSettings::prepare_screen_change(&paths, &owner.settings, ScreenChange::Edit(edit)).unwrap();
+        assert!(stage.commit(|| false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let persisted = StagedProtectionSettings::prepare_screen_change(&paths, &owner.settings, ScreenChange::Edit(edit))
+            .unwrap().commit(|| true).unwrap().unwrap();
+        owner.apply_persisted_rule(persisted);
+        assert_eq!(owner.settings.screens[0].seconds, 123);
+        assert_eq!(owner.settings.screens[0].method(), crate::oled::Method::Dim(32));
+        assert!(crate::view_oled_rules::software_enable(&owner.settings).is_err());
+        let invalid = ScreenEdit { method: crate::oled::Method::Dim(0), ..edit };
+        assert!(StagedProtectionSettings::prepare_screen_change(&paths, &owner.settings, ScreenChange::Edit(invalid)).is_err());
+        assert_eq!(owner.settings.screens[0].id, "fixture-screen");
+        assert!(!owner.settings.armed() && owner.worker.is_none());
+        assert!(!paths.root.join("presence.conf").exists());
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    #[test]
+    fn oled_app_override_updates_only_the_selected_off_rule_file() {
+        use crate::oled::{Method, Overrides, Rule};
+        use crate::view_oled_rules::{RuleChange, ScreenOverride};
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::new("inert".into(), root.path().into(), true);
+        let mut saved = Settings {
+            screens: vec![crate::oled::Screen::new("selected-screen".into()), crate::oled::Screen::new("other-screen".into())],
+            ..Default::default()
+        };
+        saved.apps.push(Rule { exe: "player.exe".into(), foreground: true, action: Action::Inherit, playback: Default::default(),
+            overrides: [("other-screen".into(), Overrides { seconds: Some(80), ..Default::default() })].into() });
+        let file = paths.root.join("oled.json");
+        let original = serde_json::to_vec_pretty(&saved).unwrap();
+        std::fs::write(&file, &original).unwrap();
+        let value = ScreenOverride { selection: 3, listing: 4, app: 0, screen: 0, values: Overrides { method: Some(Method::Dim(26)), ..Default::default() } };
+        let stage = || StagedProtectionSettings::prepare_rule_change(&paths, &saved, RuleChange::Override(value)).unwrap();
+        assert!(stage().commit(|| false).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        let edited = stage().commit(|| true).unwrap().unwrap();
+        assert!(!edited.armed());
+        assert_eq!(edited.screens, saved.screens);
+        assert_eq!(edited.apps[0].overrides.get("other-screen"), saved.apps[0].overrides.get("other-screen"));
+        assert_eq!(edited.apps[0].overrides.get("selected-screen"), Some(&value.values));
+        assert!(!paths.root.join(".oled-owner.lock").exists());
+        assert!(!paths.root.join("oled-recovery.json").exists());
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    #[test]
+    fn scoped_rule_updates_saved_off_behavior_without_starting_oled() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::new("inert".into(), root.path().into(), true);
+        let mut owner = Controller::default();
+        owner.available = true; // Simulated availability. Never invoke refresh/start.
+        owner.settings = serde_json::from_str(
+            r#"{"mode":"force_off","enabled":true,"apps":[{"exe":"player.exe","foreground":true,"action":"inherit"}]}"#
+        ).unwrap();
+        owner.settings.screens.push(crate::oled::Screen::new("fixture-screen".into()));
+        let path = paths.root.join("oled.json");
+        let original = serde_json::to_vec_pretty(&owner.settings).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let edit = crate::view_oled_rules::Edit { index: 0, foreground: false, action: Action::Off, playback: None };
+        let stage = StagedProtectionSettings::prepare_rule(&paths, &owner.settings, edit).unwrap();
+        assert!(stage.commit(|| false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let configured = StagedProtectionSettings::prepare_rule(&paths, &owner.settings, edit).unwrap()
+            .commit(|| true).unwrap().unwrap();
+        owner.apply_persisted_rule(configured.clone());
+        assert!(owner.scoped_rules_available() && !owner.settings.armed() && owner.worker.is_none());
+        assert_eq!(configured.apps[0].exe, "player.exe");
+        assert!(configured.enabled);
+        assert!(StagedProtectionSettings::prepare_rule(&paths, &configured, edit).unwrap().commit(|| true).unwrap().is_none());
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    #[test]
+    fn scoped_protection_off_stages_only_the_current_modern_file_and_preserves_rules() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::new("inert".into(), root.path().into(), true);
+        let path = root.path().join("oled.json");
+        let mut base = Settings::default();
+        base.enabled = true;
+        base.screens.push(Screen::new("TEST-DISPLAY".into()));
+        let original = serde_json::to_vec_pretty(&base).unwrap();
+        native::save_file(&path, &original).unwrap();
+        assert!(StagedProtectionSettings::prepare(&paths, &base).unwrap().commit(|| false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let changed = StagedProtectionSettings::prepare(&paths, &base).unwrap().commit(|| true).unwrap().unwrap();
+        assert!(!changed.armed());
+        assert_eq!(changed.screens, base.screens);
+        assert_eq!(changed.apps, base.apps);
+        assert!(StagedProtectionSettings::prepare(&paths, &base).is_err());
+        assert!(StagedProtectionSettings::prepare(&paths, &changed).unwrap().commit(|| true).unwrap().is_none());
+
+        let mut legacy = serde_json::to_value(&base).unwrap();
+        legacy.as_object_mut().unwrap().remove("mode");
+        let legacy = serde_json::to_vec_pretty(&legacy).unwrap();
+        native::save_file(&path, &legacy).unwrap();
+        assert!(StagedProtectionSettings::prepare(&paths, &base).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), legacy);
+        assert!(!root.path().join("oled.before-alpha17.json").exists());
+        assert!(!paths.profile.exists() && !paths.prefs.exists());
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    #[test]
+    fn pinned_oled_file_rejects_external_replacement_even_for_noop() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::new("inert".into(), root.path().into(), true);
+        let path = root.path().join("oled.json");
+        let settings = Settings::default();
+        let original = serde_json::to_vec(&settings).unwrap();
+        native::save_file(&path, &original).unwrap();
+        let mut stage = StagedProtectionSettings::prepare(&paths, &settings).unwrap();
+        // Windows refuses ordinary replacement while the verified leaf
+        // handle is open (even with delete-sharing). Simulate an identity
+        // replacement independently by giving the guard a stale file ID.
+        assert!(native::save_file(&path, &original).is_err());
+        stage.pinned.mismatch_identity_for_test();
+        assert!(stage.commit(|| true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(StagedProtectionSettings::prepare(&paths, &settings).is_err());
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    #[test]
+    fn staged_oled_disable_refuses_mixed_legacy_and_preserves_force_off_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::new("inert".into(), root.path().into(), true);
+        let path = root.path().join("oled.json");
+        let off = b"{\"mode\":\"force_off\",\"enabled\":true,\"screens\":[],\"apps\":[]}\n";
+        let saved: Settings = serde_json::from_slice(off).unwrap();
+        native::save_file(&path, off).unwrap();
+        assert!(StagedProtectionSettings::prepare(&paths, &saved).unwrap().commit(|| true).unwrap().is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), off);
+
+        for legacy in [
+            br#"{"mode":"follow","apps":[{"exe":"editor.exe","foreground":true,"pause":true}]}"#.as_slice(),
+            br#"{"mode":"follow","apps":[{"exe":"editor.exe","foreground":true,"action":true}]}"#.as_slice(),
+        ] {
+            let saved: Settings = serde_json::from_slice(legacy).unwrap();
+            native::save_file(&path, legacy).unwrap();
+            assert!(StagedProtectionSettings::prepare(&paths, &saved).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), legacy);
+        }
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
+    #[test]
+    fn oled_stage_pins_ancestor_against_actual_rename_and_uses_same_writer_lease() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("before");
+        let paths = Paths::new("inert".into(), parent.join("profile"), true);
+        std::fs::create_dir_all(&paths.root).unwrap();
+        let saved = Settings::default();
+        let stage = StagedProtectionSettings::prepare(&paths, &saved).unwrap();
+        assert!(std::fs::rename(&parent, root.path().join("after")).is_err());
+        assert!(native::profile_writer(&paths).is_err());
+        assert!(stage.commit(|| true).unwrap().is_none());
+        assert!(native::profile_writer(&paths).is_ok());
+        std::fs::rename(&parent, root.path().join("after")).unwrap();
+    }
+
     #[test]
     fn timeout_accepts_both_accessible_value_patterns_only_while_enabled() {
         use eframe::egui::{self, accesskit::{Action, ActionData, ActionRequest}};
@@ -1120,6 +2035,11 @@ mod tests {
     fn changing_a_at_refresh_keeps_b_covered() {
         let temp = tempfile::tempdir().unwrap();
         let mut engine = Engine {
+            playback: Default::default(),
+            playback_scope: 0,
+            playback_armed: false,
+                playback_admission: Default::default(),
+            playback_epoch: Default::default(),
             stopped: Default::default(),
             verified_at: 0,
             running: None,
@@ -1155,6 +2075,8 @@ mod tests {
     #[test]
     fn pending_cover_rechecks_cancellation_and_selected_activity() {
         let mut p = Permit {
+            playback: None,
+            playback_choice: None,
             policy: None,
             hits: 0,
             stopped: Default::default(),
@@ -1183,6 +2105,13 @@ mod tests {
         assert!(p.matches_policy(Some("music.exe"), None));
         assert!(!p.matches_policy(Some("video.exe"), None));
         assert!(!p.matches_policy(None, None));
+        let policy: Settings = serde_json::from_str(r#"{"enabled":true,"screens":[{"id":"A","enabled":true,"seconds":30,"pointer":true,"focus":false,"input":false,"blackout":true,"brightness":null}],"apps":[{"exe":"a.exe","foreground":true,"action":"inherit","playback":"require"},{"exe":"b.exe","foreground":true,"action":"inherit","playback":"ignore"},{"exe":"c.exe","foreground":true,"action":"inherit","playback":"require"}]}"#).unwrap();
+        p.hits = 1;
+        p.playback_choice = Some(policy.playback_choice(1));
+        p.policy = Some(Arc::new(policy));
+        assert!(p.matches_policy(Some("a.exe"), None));
+        assert!(!p.matches_policy(Some("b.exe"), None)); // Same screen, different gate.
+        assert!(!p.matches_policy(Some("c.exe"), None)); // Same gate, different explicit rule.
         assert!(!p.valid(None));
         assert!(!p.valid(Some(Sample::default())));
         p.screen.input = true;
@@ -1234,40 +2163,6 @@ mod tests {
     }
 }
 
-struct ScreenRow {
-    label: String,
-    advanced: bool,
-    hint: Option<&'static str>,
-}
-
-fn screen_row(
-    id: &str,
-    number: usize,
-    displays: &[(String, String)],
-    names: &std::collections::HashMap<String, String>,
-    checked: bool,
-) -> ScreenRow {
-    if let Some((label, _)) = displays.iter().find(|(_, path)| path == id).filter(|_| checked) {
-        let advanced = label.ends_with(ADVANCED_BLACKOUT);
-        let supported = advanced || label.ends_with("  SDR") || label.ends_with(" · simulated");
-        return ScreenRow {
-            label: label.clone(),
-            advanced,
-            hint: (!supported).then_some("Screen detected. Check the extended layout and color mode, then refresh screens."),
-        };
-    }
-    let label = names.get(&id.to_ascii_lowercase())
-        .map(|name| name.split("  ").next().unwrap_or(name).to_owned())
-        .unwrap_or_else(|| format!("Saved screen {number}"));
-    let hint = if checked {
-        "Disconnected or inactive at the last check. Reconnect this screen and refresh. Your choices are saved."
-    } else if !names.is_empty() {
-        "Screen list out of date. Refresh to check this screen."
-    } else {
-        "Screen list not checked yet. Choose Find screens to see this screen’s settings."
-    };
-    ScreenRow { label, advanced: false, hint: Some(hint) }
-}
 
 impl Controller {
     pub fn panel(
@@ -1278,265 +2173,49 @@ impl Controller {
         names: &std::collections::HashMap<String, String>,
         checked: bool,
     ) -> bool {
-        use eframe::egui;
-        let status = self.status();
-        let mut next = self.settings.clone();
-        let mut list = false;
-        if std::mem::take(&mut self.focus) {
-            ui.scroll_to_cursor(Some(egui::Align::TOP));
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("OLED protection");
-            ui.selectable_value(&mut next.mode, Mode::Follow, "Follow app rules");
-            ui.selectable_value(&mut next.mode, Mode::ForceOn, "Force on");
-            ui.selectable_value(&mut next.mode, Mode::ForceOff, "Force off");
-        });
-        if next.mode == Mode::Follow {
-            ui.checkbox(&mut next.enabled, "Protect by default");
-        } else {
-            ui.label("App rules are ignored. Force on uses the screens selected below.");
-        }
-        ui.label("Each screen returns on its selected activity. Move the pointer before clicking. Use the tray or shortcut to turn protection off.");
-        if !self.error.is_empty() {
-            ui.colored_label(ui.visuals().warn_fg_color, &self.error);
-        }
-        if self.restoring() {
-            ui.label("Waiting for the previous display operation to finish…");
-        }
-        if status.pending > 0 {
-            ui.label("Brightness restore pending. Check the screen connection, SDR mode and DDC/CI brightness support.");
-        }
-        if next.armed() {
-            if self.suspended {
-                ui.label(
-                    "Protection paused. Check monitoring or wait for the current task to finish.",
-                );
-            } else if let Some(reason) = status.pause_reason {
-                if let Some(rule) = status.paused_by.and_then(|i| self.settings.apps.get(i)) {
-                    let when = if rule.foreground { "in front" } else { "running" };
-                    ui.label(format!("Paused by {} ({when}). See App rules.", rule.exe));
-                } else {
-                    ui.label(reason);
-                }
-            } else if self.worker.is_some() {
-                ui.label(format!(
-                    "{} protected now · {} using software fallback · {} unavailable",
-                    status.covered, status.fallback, status.unavailable
-                ));
-            }
-        }
-        let mut remove = None;
-        for (i, s) in next.screens.iter_mut().enumerate() {
-            let ScreenRow { label, advanced, hint } = screen_row(&s.id, i + 1, displays, names, checked);
-            ui.push_id(("oled",i),|ui|{
-                ui.separator();
-                ui.horizontal_wrapped(|ui|{
-                    ui.checkbox(&mut s.enabled,label);
-                    if ui.small_button("Remove").clicked(){remove=Some(i)}
-                });
-                if let Some(hint) = hint {
-                    ui.label(hint);
-                    return;
-                }
-                ui.add_enabled_ui(s.enabled,|ui|screen_controls(ui,s,advanced));
-            });
-        }
-        if let Some(i) = remove {
-            next.remove_screen(i);
-        }
-        next.turn_off_if_empty(self.settings.enabled);
-        ui.horizontal_wrapped(|ui| {
-            list = ui
-                .button(if displays.is_empty() && names.is_empty() {
-                    "Find screens"
-                } else {
-                    "Refresh screens"
-                })
-                .clicked();
-            if !checked { return; }
-            for (label, id) in displays {
-                if !next.screens.iter().any(|s| &s.id == id)
-                    && ui.button(format!("Add {label}")).clicked()
-                {
-                    next.screens.push(Screen::new(id.clone()));
-                }
-            }
-        });
-        ui.label("Advanced color supports Blackout only on identified extended screens. Dim and monitor brightness require SDR. Unknown or mirrored screens stay untouched.");
-        ui.collapsing("App rules",|ui|{
-            ui.label("Off wins. Only for limits the default to matching apps. On can start protection even when the default is off.");
-            ui.label("For the same screen, In front wins, then the first matching Running rule. Rules use app names, never window titles.");
-            let mut remove=None;
-            for (i,r) in next.apps.iter_mut().enumerate(){
-                ui.push_id(i,|ui|{
-                    ui.horizontal_wrapped(|ui|{
-                        ui.strong(&r.exe);
-                        ui.selectable_value(&mut r.foreground,true,"In front");
-                        ui.selectable_value(&mut r.foreground,false,"Running");
-                        if ui.small_button("Remove rule").clicked(){remove=Some(i)}
-                    });
-                    ui.horizontal_wrapped(|ui|{
-                        ui.label("Protection");
-                        ui.selectable_value(&mut r.action,Action::Inherit,"Use default");
-                        ui.selectable_value(&mut r.action,Action::On,"On");
-                        ui.selectable_value(&mut r.action,Action::Off,"Off");
-                        ui.selectable_value(&mut r.action,Action::Only,"Only for");
-                    });
-                    if r.action!=Action::Off {
-                        eframe::egui::CollapsingHeader::new(format!("Customize screens ({})",r.overrides.len())).id_salt("custom").show(ui,|ui|{
-                            if next.screens.is_empty(){ui.label("Add a screen above first.");}
-                            for (j,base) in next.screens.iter().enumerate(){
-                                let row = screen_row(&base.id, j + 1, displays, names, checked);
-                                ui.push_id(&base.id,|ui|customize(ui,r,base,&row));
-                            }
-                        });
+        use super::settings_view::{Intent, View};
+        let intents = View {
+            status: self.status(),
+            settings: &self.settings,
+            error: &self.error,
+            restoring: self.restoring(),
+            suspended: self.suspended,
+            running: self.worker.is_some(),
+            focus: std::mem::take(&mut self.focus),
+            choices: &mut self.choices,
+            filter: &mut self.filter,
+            displays,
+            names,
+            checked,
+        }.render(ui);
+        let mut refresh = false;
+        for intent in intents {
+            match intent {
+                Intent::RefreshScreens => refresh = true,
+                Intent::ListApps => {
+                    self.choices = if self.available {
+                        apps().unwrap_or_default().into_iter().collect()
+                    } else { vec!["editor.exe".into(), "movie.exe".into()] };
+                    if self.choices.is_empty() {
+                        self.error = "No apps available. Retry from the local desktop.".into();
                     }
-                });
-            }
-            if let Some(i)=remove{next.apps.remove(i);}
-            let mut add=None;
-            if let Some(name)=status.recent.filter(|name|!next.apps.iter().any(|r|r.exe==*name)){
-                if ui.button(format!("Add recent app · {name}")).clicked(){add=Some(name)}
-            }
-            ui.horizontal_wrapped(|ui|{
-                if ui.button("Choose running app").clicked(){
-                    self.choices=if self.available{apps().unwrap_or_default().into_iter().collect()}else{vec!["editor.exe".into(),"movie.exe".into()]};
-                    if self.choices.is_empty(){self.error="No apps available. Retry from the local desktop.".into();}
+                    ui.ctx().request_repaint();
                 }
-                if !self.choices.is_empty() && ui.button("Close list").clicked(){self.choices.clear();self.filter.clear();}
-            });
-            if !self.choices.is_empty(){
-                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter by app name"));
-                let query=self.filter.to_lowercase();
-                egui::ScrollArea::vertical().max_height(140.).id_salt("oled-picker").show(ui,|ui|{
-                    for name in self.choices.iter().filter(|n|n.contains(&query) && !next.apps.iter().any(|r|r.exe==**n)){
-                        if ui.selectable_label(false,name).clicked(){add=Some(name.clone())}
-                    }
-                });
-            }
-            if let Some(exe)=add{next.apps.push(Rule{exe,foreground:true,action:Action::Inherit,overrides:Default::default()});self.choices.clear();self.filter.clear();}
-        });
-        if next != self.settings {
-            if let Err(reason) = self.update(paths, ui.ctx(), next) {
-                self.error = reason
+                Intent::Apply(next) => {
+                    if let Err(reason) = self.update(paths, ui.ctx(), next) { self.error = reason; }
+                }
             }
         }
-        list
+        refresh
     }
 }
 
-fn screen_controls(ui: &mut eframe::egui::Ui, s: &mut Screen, advanced: bool) {
-    use eframe::egui;
-    ui.horizontal_wrapped(|ui| {
-        let label = ui.label("After");
-        let mut seconds = s.seconds;
-        let delay = ui.add(egui::DragValue::new(&mut seconds).range(1..=86400).suffix(" s"))
-            .labelled_by(label.id);
-        if delay.enabled() {
-            // egui 0.31 handles UI Automation RangeValue. Value sends text instead.
-            use egui::accesskit::{Action, ActionData};
-            let text = ui.input(|input| {
-                input.accesskit_action_requests(delay.id, Action::SetValue)
-                    .filter_map(|request| match &request.data {
-                        Some(ActionData::Value(text)) => text.trim().trim_end_matches('s').trim().parse::<u32>().ok(),
-                        _ => None,
-                    }).last()
-            });
-            s.seconds = text.unwrap_or(seconds).clamp(1, 86400);
-        }
-        if ui.selectable_label(s.blackout, "Blackout").clicked() && (!s.blackout || advanced) {
-            s.blackout = true;
-            s.brightness = None;
-        }
-        if !advanced && ui.selectable_label(!s.blackout, "Dim").clicked() && s.blackout {
-            s.blackout = false;
-            s.brightness = Some(15);
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Keep active while");
-        ui.checkbox(&mut s.pointer, "Pointer is here");
-        ui.checkbox(&mut s.focus, "Focused window overlaps");
-        ui.checkbox(&mut s.input, "Using any screen");
-    });
-    if advanced {
-        if !s.software_only() {
-            ui.label("Brightness control is paused. Choose Blackout to use this screen without changing its brightness.");
-        }
-    } else if s.blackout {
-        let mut lower = s.brightness.is_some();
-        if ui
-            .checkbox(
-                &mut lower,
-                "Also lower monitor brightness to minimum (DDC/CI)",
-            )
-            .changed()
-        {
-            s.brightness = lower.then_some(0);
-        }
-    } else if let Some(value) = &mut s.brightness {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Brightness");
-            ui.add(egui::DragValue::new(value).range(1..=99).suffix("%"));
-        });
-    }
-    if !advanced && s.brightness.is_some() {
-        ui.label("Changes the monitor’s brightness. If DDC/CI is unavailable, PresSense uses a software overlay. Check brightness manually after an interruption.");
-    }
-}
 
-fn customize(ui: &mut eframe::egui::Ui, r: &mut Rule, base: &Screen, row: &ScreenRow) {
-    let mut o = r.overrides.get(&base.id).copied().unwrap_or_default();
-    ui.horizontal_wrapped(|ui| {
-        ui.strong(&row.label);
-        ui.selectable_value(
-            &mut o.enabled,
-            None,
-            if base.enabled {
-                "Default (on)"
-            } else {
-                "Default (off)"
-            },
-        );
-        ui.selectable_value(&mut o.enabled, Some(true), "On");
-        ui.selectable_value(&mut o.enabled, Some(false), "Off");
-        if o != Overrides::default() && ui.small_button("Reset screen").clicked() {
-            o = Overrides::default();
-        }
-    });
-    let before = base.customized(o);
-    let advanced = row.advanced;
-    if before.enabled && row.hint.is_none()
-    {
-        let mut edited = before.clone();
-        screen_controls(ui, &mut edited, advanced);
-        if edited.seconds != before.seconds {
-            o.seconds = Some(edited.seconds)
-        }
-        if edited.sources() != before.sources() {
-            o.activity = Some(edited.sources())
-        }
-        if edited.method() != before.method() {
-            o.method = Some(edited.method())
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.weak("Unchanged settings follow the defaults.");
-            if o.seconds.is_some() && ui.small_button("Reset delay").clicked() {
-                o.seconds = None
-            }
-            if o.activity.is_some() && ui.small_button("Reset activity").clicked() {
-                o.activity = None
-            }
-            if o.method.is_some() && ui.small_button("Reset method").clicked() {
-                o.method = None
-            }
-        });
-    } else if let Some(hint) = row.hint {
-        ui.label(hint);
-    }
-    if o == Overrides::default() {
-        r.overrides.remove(&base.id);
-    } else {
-        r.overrides.insert(base.id.clone(), o);
-    }
+#[cfg(test)]
+#[test]
+fn oled_session_reports_held_recovery_before_worker_gets_its_first_turn() {
+    let initial = recovery_status(2);
+    assert_eq!(initial.pending, 2);
+    assert_eq!(initial.covered, 0);
+    assert_eq!(recovery_status(0).pending, 0);
 }

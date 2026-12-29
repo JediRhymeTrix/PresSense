@@ -2,7 +2,9 @@
 """PresSense USB maintenance. Runs only when the owner explicitly launches it."""
 import argparse
 import contextlib
+from dataclasses import dataclass
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -196,6 +198,196 @@ def selected_port(inventory, port):
     if len(candidates) > 1 and not (only.serial_number or only.location):
         raise Refused("The selected USB interface cannot be distinguished. Disconnect the other boards and refresh.")
     return only.device, only.serial_number, only.location
+
+
+# Stricter owner-side identity check for ordinary Setup health/select. The
+# provider must attest *present* COM interfaces, exact interface devnodes,
+# their physical USB parent, and genuine serial-backed uniqueness on that
+# parent. A pyserial- or COM-derived serial guess is not that attestation.
+# This pure function does not enumerate, open, reset or configure anything.
+SETUP_CATALOG_LIMIT = 64
+_SETUP_USB_ID = r"USB\\VID_303A&PID_1001"
+_SETUP_SERIAL = re.compile(r"[A-Z0-9][A-Z0-9:_-]{3,95}", re.ASCII)
+_SETUP_COM = re.compile(r"COM[1-9][0-9]{0,3}", re.ASCII)
+_SETUP_PARENT = re.compile(_SETUP_USB_ID + r"\\([A-Z0-9:_-]{4,96})", re.ASCII)
+_SETUP_INTERFACE = re.compile(_SETUP_USB_ID + r"(?:&MI_[0-9A-F]{2})?\\[A-Z0-9&:_.-]{1,128}", re.ASCII)
+_SETUP_DIGEST_BYTES = 32
+
+
+@dataclass(frozen=True, repr=False)
+class SetupUsbRow:
+    port: str
+    vendor: int
+    product: int
+    serial: str | None
+    parent_instance: str
+    interface_instance: str
+    interface_path: str
+    present: bool
+    serial_backed: bool
+
+
+def _bounded_setup_fields(row):
+    return (type(row.present) is bool and type(row.serial_backed) is bool
+            and type(row.vendor) is int and type(row.product) is int
+            and 0 <= row.vendor <= 65535 and 0 <= row.product <= 65535
+            and all(type(value) is str and len(value) <= limit and value.isascii()
+                for value, limit in ((row.port, 16), (row.parent_instance, 200),
+                                     (row.interface_instance, 200), (row.interface_path, 512)))
+            and (row.serial is None or type(row.serial) is str
+                 and len(row.serial) <= 96 and row.serial.isascii()))
+
+def _potentially_setup_esp(row):
+    for raw in (row.interface_instance, row.parent_instance):
+        prefix = r"USB\VID_303A&PID_1001"
+        upper = raw.upper()
+        if upper.startswith(prefix) and (len(upper) == len(prefix)
+                                         or upper[len(prefix)] in r"\&"):
+            return True
+    return (row.vendor, row.product) == USB
+
+
+def _setup_serialized_route(row):
+    if (row.vendor, row.product) != USB or not row.serial_backed or row.serial is None:
+        return None
+    if (not row.interface_path
+            or any(ord(char) < 33 or ord(char) == 127 for char in row.interface_path)):
+        return None
+    serial, parent = row.serial.upper(), row.parent_instance.upper()
+    interface, path = row.interface_instance.upper(), row.interface_path.upper()
+    parent_match = _SETUP_PARENT.fullmatch(parent)
+    if (not _SETUP_SERIAL.fullmatch(serial) or not parent_match or parent_match[1] != serial
+            or not _SETUP_INTERFACE.fullmatch(interface)):
+        return None
+    return serial, parent, interface, path
+
+
+def setup_usb_identity(inventory, port, owner_key, *, expected=None):
+    """Check a complete bounded owner-local catalog; return an opaque private witness.
+
+    The same provider, owner key and expected witness must be used before
+    launching health, around the opened route, at completion and before saving.
+    Catalog or foreground epoch invalidation remains the owner’s responsibility.
+    This verifier is not wired to the existing CLI, health or firmware path.
+    """
+    reason = "The selected USB interface could not be verified uniquely."
+    changed = "The selected USB interface changed. Refresh and select it again."
+    if (not isinstance(inventory, (tuple, list)) or len(inventory) > SETUP_CATALOG_LIMIT
+            or not all(type(row) is SetupUsbRow and _bounded_setup_fields(row) for row in inventory)
+            or not isinstance(port, str) or len(port) > 16 or not port.isascii()
+            or not _SETUP_COM.fullmatch(port.upper())
+            or not isinstance(owner_key, bytes) or len(owner_key) != _SETUP_DIGEST_BYTES
+            or not any(owner_key)
+            or expected is not None and (not isinstance(expected, bytes)
+                                          or len(expected) != _SETUP_DIGEST_BYTES)):
+        raise Refused(reason)
+    port = port.upper()
+    present = [row for row in inventory if row.present]
+    matches = [row for row in present if isinstance(row.port, str) and row.port.upper() == port]
+    if len(matches) != 1:
+        raise Refused(reason)
+    row = matches[0]
+    route = _setup_serialized_route(row)
+    if route is None:
+        raise Refused(reason)
+    serial, parent, interface, path = route
+    for other in present:
+        if other is row:
+            continue
+        if other.interface_instance.upper() == interface or other.interface_path.upper() == path:
+            raise Refused(reason)
+        if _potentially_setup_esp(other):
+            other_route = _setup_serialized_route(other)
+            if other_route is None or other_route[0] == serial:
+                raise Refused(reason)
+    payload = json.dumps([port, serial, parent, interface, path], ensure_ascii=True, separators=(",", ":"))
+    identity = hmac.digest(owner_key, b"pressense/setup-usb/v1\0" + payload.encode("ascii"), "sha256")
+    if expected is not None and not hmac.compare_digest(expected, identity):
+        raise Refused(changed)
+    return identity
+
+# Private direct-child transport. There is intentionally no native CLI route:
+# this first entry point is a fixture and all its device callbacks are inert.
+_SETUP_PIPE_LIMIT = 1048576
+_SETUP_HEX = re.compile(r"[0-9a-f]{64}", re.ASCII)
+
+
+def _setup_read_frame(pipe, keys):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise Refused("Invalid setup witness frame.")
+        return result
+
+    try:
+        raw = pipe.read(4)
+        if len(raw) != 4:
+            raise Refused("Invalid setup witness frame.")
+        size = struct.unpack("<I", raw)[0]
+        if not 0 < size <= _SETUP_PIPE_LIMIT:
+            raise Refused("Invalid setup witness frame.")
+        data = pipe.read(size)
+        if len(data) != size:
+            raise Refused("Invalid setup witness frame.")
+        frame = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+        if type(frame) is not dict or set(frame) != set(keys):
+            raise Refused("Invalid setup witness frame.")
+        return frame
+    except (UnicodeError, ValueError, RecursionError):
+        raise Refused("Invalid setup witness frame.") from None
+
+
+def _setup_write_frame(pipe, frame):
+    content = json.dumps(frame, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    if not 0 < len(content) <= _SETUP_PIPE_LIMIT:
+        raise Refused("Invalid setup witness frame.")
+    pipe.write(struct.pack("<I", len(content)) + content)
+    pipe.flush()
+
+
+def scoped_setup_health(input_pipe, output_pipe, open_route, read_health, *, completion):
+    """Verify owner witness around the exact held route; callbacks are owner-only."""
+    init = _setup_read_frame(input_pipe, ("scope", "port", "owner_key", "expected"))
+    scope, port, key, expected = (init[field] for field in ("scope", "port", "owner_key", "expected"))
+    if not all(type(value) is str and _SETUP_HEX.fullmatch(value) for value in (scope, key, expected)):
+        raise Refused("Invalid setup witness frame.")
+    key, expected = bytes.fromhex(key), bytes.fromhex(expected)
+
+    def check(phase):
+        _setup_write_frame(output_pipe, {"scope": scope, "phase": phase})
+        response = _setup_read_frame(input_pipe, ("scope", "phase", "rows"))
+        rows = response["rows"]
+        if (response["scope"] != scope or response["phase"] != phase or type(rows) is not list
+                or len(rows) > SETUP_CATALOG_LIMIT or not all(type(row) is dict for row in rows)):
+            raise Refused("Invalid setup witness frame.")
+        try:
+            snapshot = [SetupUsbRow(**row) for row in rows]
+        except TypeError:
+            raise Refused("Invalid setup witness frame.") from None
+        setup_usb_identity(snapshot, port, key, expected=expected)
+
+    check("before")
+    with open_route(port) as route:
+        check("opened")
+        healthy = read_health(route)
+        check("after")
+    if healthy is not True:
+        raise Refused("The setup check did not return fresh radar reports.")
+    _setup_write_frame(output_pipe, {"scope": scope, "phase": completion})
+
+
+def _scoped_setup_pipe_fixture():
+    @contextlib.contextmanager
+    def open_fixture(_port):
+        yield object()
+
+    try:
+        scoped_setup_health(sys.stdin.buffer, sys.stdout.buffer, open_fixture,
+                            lambda _route: True, completion="fixture_done")
+        return 0
+    except (Refused, OSError):
+        # No private, raw input or exception text leaves the fixture.
+        return 4
 
 
 def chip(esp):
@@ -587,4 +779,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--_setup-proof-fixture"]:
+        sys.exit(_scoped_setup_pipe_fixture())
     sys.exit(main())

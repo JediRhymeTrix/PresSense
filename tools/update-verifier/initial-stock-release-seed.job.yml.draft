@@ -1,0 +1,35 @@
+# Inert original release.yml job addition. Not an independent workflow.
+  produce-initial-stock-commissioning-seed:
+    if: ${{ false && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.stock_first && !inputs.publish }}
+    needs: [publish-stock-first, managed-alpha-provenance]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.managed-alpha-provenance.outputs.asset-artifact-id }}
+          path: ${{ runner.temp }}/stock-reviewed-input
+      - name: Verify exact immutable stock prerelease and produce its two reviewed seed leaves
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STOCK_SEED_POLICY_SHA256: ${{ vars.PS_INITIAL_STOCK_REVIEW_POLICY_SHA256 }}
+          STOCK_SEED_STAGE_SHA256: ${{ vars.PS_INITIAL_STOCK_STAGE_SHA256 }}
+          STOCK_SEED_VERIFIER_SHA256: ${{ vars.PS_INITIAL_STOCK_LOCAL_VERIFIER_SHA256 }}
+          STOCK_SEED_CORE_MANIFEST_SHA256: ${{ vars.PS_INITIAL_STOCK_CORE_MANIFEST_SHA256 }}
+        run: |
+          python3 -B tools/update-verifier/produce_initial_stock_release_seed.py \
+            "$RUNNER_TEMP/approved-stock-release-seed-inputs" "$RUNNER_TEMP/stock-commissioning-seed" "$RUNNER_TEMP/stock-reviewed-input"
+      - name: Retain the exact seed in the same original release run
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: presense-stock-compiler-and-release-review
+          path: ${{ runner.temp }}/stock-commissioning-seed
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 3

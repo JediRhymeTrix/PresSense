@@ -10,8 +10,15 @@ pub struct Rule { toast:bool, screen:bool, native:bool, lead:u16 }
 impl Default for Rule {
  fn default()->Self {Self{toast:false,screen:false,native:false,lead:5}}
 }
-#[derive(Clone,Copy,Default,PartialEq,Eq,Serialize,Deserialize)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
 pub struct Settings([Rule;9]);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleContext {
+    pub os_idle: bool,
+    pub camera: bool,
+    pub lock: bool,
+}
 const DISPLAY: &[usize] = &[5, 7, 8];
 const PRESENCE: &[usize] = &[0, 1, 2, 3];
 
@@ -22,6 +29,10 @@ impl Settings {
             serde_json::json!({"event": LABELS[i], "rule": self.0[i]})).collect())
     }
 
+    #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+    pub(crate) fn valid_for_view(self) -> bool {
+        self.0.iter().all(|rule| (1..=3600).contains(&rule.lead))
+    }
     pub fn is_default(&self) -> bool { *self == Self::default() }
     fn groups() -> [(&'static str, &'static [usize]); 4] {
         let display = if cfg!(windows) { DISPLAY } else { &DISPLAY[..1] };
@@ -121,7 +132,7 @@ impl Settings {
         for &i in rows { self.0[i].lead = lead.clamp(1, 3600); }
     }
 
-    pub fn settings(&mut self, ui: &mut egui::Ui, policy: &str, camera: bool, lock: bool) {
+    pub fn settings(&mut self, ui: &mut egui::Ui, context: RuleContext) {
         ui.strong("Notifications");
         let groups = Self::groups();
         let active_rows = |s: &Self| Self::supported_rows()
@@ -156,9 +167,9 @@ impl Settings {
                     });
                 }
                 if active.iter().any(|&i| i < 4) { ui.weak("Presence alerts appear right away."); }
-                if active.contains(&6) && !camera { ui.weak("Camera checks are off."); }
-                if active.contains(&4) && !lock { ui.weak("Auto-lock is off."); }
-                if policy == "os_idle" && DISPLAY.iter().any(|i| active.contains(i)) {
+                if active.contains(&6) && !context.camera { ui.weak("Camera checks are off."); }
+                if active.contains(&4) && !context.lock { ui.weak("Auto-lock is off."); }
+                if context.os_idle && DISPLAY.iter().any(|i| active.contains(i)) {
                     ui.weak("Your system controls the display timer. PresSense can’t warn you in advance.");
                 }
                 if active.iter().any(|&i| self.0[i].native) {
@@ -213,7 +224,7 @@ impl Sample {
 #[derive(Default)]
 struct Engine {state:usize, sent:[u64;5], delivered:[u8;5], brief:[Option<(Instant,String)>;9]}
 #[derive(Default,Clone,PartialEq)]
-struct View { toast:Vec<String>,screen:Vec<String>,error:bool, waiting_for_helper:bool }
+struct View { toast:Vec<String>, toast_until: Option<Instant>, preview_drawn: bool, screen:Vec<String>,error:bool, waiting_for_helper:bool }
 
 fn helper_unconfirmed(pending: usize, elapsed: Duration) -> bool {
     pending != 0 && elapsed >= Duration::from_secs(2)
@@ -257,6 +268,7 @@ impl Engine {
  let mut camera_text = None;
  let mut active=false;
  let mut send_banner=false;
+ let mut toast_cutoff = None;
  let fire=if i<4 {
  if i+1 != state {
      // Transitions drained in the same batch never got a frame of their own.
@@ -281,6 +293,7 @@ impl Engine {
  }
  let left=Duration::from_millis(due.saturating_sub(s.stamp)).saturating_sub(age);
  if left.is_zero(){self.brief[i]=None;continue}
+ toast_cutoff = Some(now + left);
  active=left<=Duration::from_secs(rule.lead.clamp(1,3600) as u64);
  let seconds = left.as_millis().div_ceil(1000);
  let time = if seconds == 1 { "1 second".to_owned() } else { format!("{seconds} seconds") };
@@ -325,7 +338,12 @@ impl Engine {
  let brief=self.brief[i].as_ref().is_some_and(|(until,_)|now<*until);
  let toast = message(settings.0[6].toast);
  let screen = message(settings.0[6].screen);
- if rule.toast && brief && !view.toast.contains(toast) { view.toast.push(toast.clone()); }
+ if rule.toast && brief && !view.toast.contains(toast) {
+     let Some((until, _)) = self.brief[i].as_ref() else { continue; };
+     let until = toast_cutoff.map_or(*until, |cutoff| cutoff.min(*until));
+     view.toast_until = Some(view.toast_until.map_or(until, |prior| prior.min(until)));
+     view.toast.push(toast.clone());
+ }
  if rule.screen && (active || (i < 4 && brief)) && !view.screen.contains(screen) { view.screen.push(screen.clone()); }
  }
  (view,native)
@@ -345,6 +363,10 @@ struct Preview {
 
 impl Preview {
     fn new(settings: Settings, now: Instant) -> Self {
+        Self::until(settings, now + Duration::from_secs(5))
+    }
+
+    fn until(settings: Settings, end: Instant) -> Self {
         let mut channels = Rule::default();
         for i in Settings::supported_rows() {
             let rule = settings.0[i];
@@ -353,7 +375,7 @@ impl Preview {
             channels.native |= rule.native;
         }
         if !settings.enabled() { channels.screen = true; }
-        Self { end: now + Duration::from_secs(5), channels, sent: false }
+        Self { end, channels, sent: false }
     }
 
     fn render(&mut self, now: Instant, view: &mut View, messages: &mut Vec<String>) -> bool {
@@ -364,7 +386,7 @@ impl Preview {
         let unit = if seconds == 1 { "second" } else { "seconds" };
         let text = format!("Preview · {seconds} {unit} remaining");
         if self.channels.screen { view.screen.push(text.clone()); }
-        if self.channels.toast { view.toast.push(text.clone()); }
+        if self.channels.toast { view.toast.push(text.clone()); view.toast_until = Some(self.end); }
         if !self.sent && self.channels.native { messages.push("Preview · This is a test notification".into()); }
         self.sent = true;
         true
@@ -386,6 +408,14 @@ impl Banner {
     pub fn current(ctx: &egui::Context) -> Self {
         ctx.data(|d| d.get_temp(egui::Id::new("banner-theme"))).unwrap_or_default()
     }
+    #[cfg(windows)]
+    pub fn set_system_palette(ctx: &egui::Context, colors: Option<(Banner, Banner)>) {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("banner-system-palette"), colors));
+    }
+    #[cfg(windows)]
+    fn system_palette(ctx: &egui::Context) -> Option<(Banner, Banner)> {
+        ctx.data(|d| d.get_temp(egui::Id::new("banner-system-palette"))).flatten()
+    }
     fn draw(self, ui: &mut egui::Ui, messages: &[String]) {
         ui.vertical_centered(|ui| {
             for message in messages {
@@ -397,6 +427,44 @@ impl Banner {
             }
         });
     }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct SystemBanner {
+    colors: Option<(Banner, Banner)>,
+    selected: Option<Banner>,
+}
+#[cfg(windows)]
+impl SystemBanner {
+    fn for_dispatch(
+        &mut self,
+        fixed: Banner,
+        palette: Option<(Banner, Banner)>,
+        content_changed: bool,
+        theme: impl FnOnce() -> egui::Theme,
+    ) -> Banner {
+        if self.colors != palette || content_changed {
+            self.colors = palette;
+            self.selected = palette.map(|(light, dark)| match theme() {
+                egui::Theme::Light => light,
+                egui::Theme::Dark => dark,
+            });
+        }
+        self.selected.unwrap_or(fixed)
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn system_banner_queries_theme_for_dispatch_changes_only() {
+    let fixed = Banner::default();
+    let colors = Some((Banner { bg: egui::Color32::WHITE, ..fixed }, fixed));
+    let mut policy = SystemBanner::default();
+    assert!(policy.for_dispatch(fixed, colors, true, || egui::Theme::Light).bg == egui::Color32::WHITE);
+    assert!(policy.for_dispatch(fixed, colors, false, || panic!("no change")).bg == egui::Color32::WHITE);
+    assert!(policy.for_dispatch(fixed, colors, true, || egui::Theme::Dark) == fixed);
+    assert!(policy.for_dispatch(fixed, None, true, || panic!("fixed style")) == fixed);
 }
 
 fn parts(message: &str) -> (&str, Option<&str>) {
@@ -412,9 +480,16 @@ fn parts(message: &str) -> (&str, Option<&str>) {
     (message, None)
 }
 
-struct Controls { style: Banner, settings: Settings, preview: Option<Preview> }
+pub(crate) type PreviewGuard = Arc<dyn Fn() -> bool + Send + Sync>;
 
-pub struct Worker { controls:Arc<Mutex<Controls>>, view:Arc<Mutex<View>>, stop:mpsc::Sender<()>, join:Option<thread::JoinHandle<()>> }
+struct Controls {
+    style: Banner,
+    settings: Settings,
+    preview: Option<Preview>,
+    preview_guard: Option<PreviewGuard>,
+}
+
+pub struct Worker { controls:Arc<Mutex<Controls>>, view:Arc<Mutex<View>>, stopping:Arc<std::sync::atomic::AtomicBool>, stop:mpsc::Sender<()>, join:Option<thread::JoinHandle<()>> }
 impl Worker {
  pub fn start(settings:Settings,live:&crate::native::Live,ctx:egui::Context)->Result<Self,String>{
  Self::spawn(settings, Some(live), ctx)
@@ -431,16 +506,33 @@ impl Worker {
  pub fn preview(&self, settings: Option<Settings>) {
      if let Ok(mut controls) = self.controls.lock() {
          controls.preview = settings.map(|s| Preview::new(s, Instant::now()));
+         controls.preview_guard = None;
      }
  }
+ #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+ pub(crate) fn scoped_preview_active(&self) -> Option<bool> {
+     self.controls.try_lock().ok().map(|control| control.preview.is_some())
+ }
+ #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+ pub(crate) fn preview_scoped(&self, settings: Settings, deadline: Instant, guard: PreviewGuard) -> bool {
+     let Ok(mut controls) = self.controls.try_lock() else { return false; };
+     if self.stopping.load(Ordering::Acquire) || controls.preview.is_some() || !guard() || Instant::now() >= deadline { return false; }
+     controls.preview = Some(Preview::until(settings, deadline));
+     controls.preview_guard = Some(guard);
+     true
+ }
  fn spawn(settings:Settings,live:Option<&crate::native::Live>,ctx:egui::Context)->Result<Self,String>{
- let controls=Arc::new(Mutex::new(Controls{style:Banner::current(&ctx),settings,preview:None}));
+ #[cfg(all(windows, any(debug_assertions, pressense_transient), not(test)))]
+ if crate::native::alerts_retiring() { return Err("The previous alert worker is still stopping.".into()); }
+ let controls=Arc::new(Mutex::new(Controls{style:Banner::current(&ctx),settings,preview:None,preview_guard:None}));
  let actions=controls.clone();
  let inbox=live.map(|l|l.inbox.clone()).unwrap_or_default();
  let done=live.map(|l|l.finished.clone()).unwrap_or_default();
  let stale=live.map(|l|l.stale).unwrap_or(Duration::from_secs(1));
  let view=Arc::new(Mutex::new(View::default()));let shared=view.clone();
  let(stop,rx)=mpsc::channel();
+ let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+ let cancelled = stopping.clone();
  let join=thread::Builder::new().name("presence-alerts".into()).spawn(move||{
  let mut engine=Engine::default();
  let mut output=Output::default();
@@ -448,6 +540,8 @@ impl Worker {
  let started = Instant::now();
  #[cfg(windows)]
  let mut errors = DeliveryErrors::default();
+ #[cfg(windows)]
+ let mut system_banner = SystemBanner::default();
  #[cfg(not(windows))]
  let mut error=false;
  let mut last_sample=None;
@@ -477,16 +571,35 @@ impl Worker {
  let (mut next, latest) = engine.step(settings,current,now,stale);
  messages.extend(latest);
  let mut expired = false;
+ let preview_guard = control.preview_guard.clone();
+ let mut preview_drawn = false;
  if let Some(preview) = &mut control.preview {
-     if !preview.render(now, &mut next, &mut messages) {
+     preview_drawn = preview_guard.as_ref().is_none_or(|guard| guard())
+         && preview.render(now, &mut next, &mut messages);
+     if !preview_drawn {
          control.preview = None;
+         control.preview_guard = None;
          expired = true;
      }
  }
+ next.preview_drawn = preview_drawn;
  let style = control.style;
  drop(control);
  if expired { ctx.request_repaint(); }
  next.waiting_for_helper = helper_unconfirmed(pending, started.elapsed());
+ #[cfg(windows)]
+ let style = if next.screen.is_empty() {
+     style
+ } else {
+     system_banner.for_dispatch(style, Banner::system_palette(&ctx), next.screen != last.screen,
+         crate::app::resident::system_theme)
+ };
+ if cancelled.load(Ordering::Acquire) { break; }
+ #[cfg(windows)]
+ let delivered = output.update(&next.screen,&messages,style,&|| {
+     !cancelled.load(Ordering::Acquire) && (!preview_drawn || preview_guard.as_ref().is_none_or(|guard| guard()))
+ });
+ #[cfg(not(windows))]
  let delivered = output.update(&next.screen,&messages,style);
  #[cfg(windows)]
  { next.error = errors.record(delivered); }
@@ -499,8 +612,26 @@ impl Worker {
  }
  }
  }).map_err(|e|e.to_string())?;
- Ok(Self{controls,view,stop,join:Some(join)})
+ Ok(Self{controls,view,stopping,stop,join:Some(join)})
  }
+ pub fn request_stop(&self) {
+     self.stopping.store(true, Ordering::Release);
+     let _ = self.stop.send(());
+ }
+ #[cfg(all(test, windows, any(debug_assertions, pressense_transient)))]
+ pub(crate) fn style_fixture() -> Self {
+     let (stop, _) = mpsc::channel();
+     Self {
+         controls: Arc::new(Mutex::new(Controls { style: Banner::default(), settings: Settings::default(),
+             preview: None, preview_guard: None })),
+         view: Arc::default(), stopping: Arc::default(), stop, join: None,
+     }
+ }
+ #[cfg(all(test, windows, any(debug_assertions, pressense_transient)))]
+ pub(crate) fn has_style(&self, style: Banner) -> bool {
+     self.controls.lock().is_ok_and(|control| control.style == style)
+ }
+
  pub fn failed(&self) -> bool { self.view.lock().is_ok_and(|view| view.error) }
  pub fn status(&self,ui:&mut egui::Ui){
  if self.view.lock().is_ok_and(|v|v.waiting_for_helper){
@@ -508,16 +639,31 @@ impl Worker {
  }
  if self.view.lock().is_ok_and(|v|v.error){ui.colored_label(ui.visuals().warn_fg_color,"A notification could not be delivered. Check OS permissions and notification support.");}
  }
- pub fn render(&self,ctx:&egui::Context,visible:bool){
+ pub fn sync_style(&self, ctx: &egui::Context) -> Banner {
  let style = Banner::current(ctx);
  if let Ok(mut c) = self.controls.lock() { c.style = style; }
- let Ok(view)=self.view.lock().map(|v|v.clone())else{return};
- if visible&&!view.toast.is_empty(){
- egui::Area::new("presence-toast".into()).order(egui::Order::Foreground).anchor(egui::Align2::RIGHT_BOTTOM,[-16.,-40.]).interactable(false).show(ctx,|ui|{
- ui.set_width((ctx.screen_rect().width()-56.).clamp(140.,420.));
- egui::Frame::popup(ui.style()).fill(style.bg).inner_margin(16).show(ui,|ui|style.draw(ui,&view.toast));
- });
+ style
  }
+ #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+ pub(super) fn scoped_toasts(&self, ctx: &egui::Context) -> Option<ScopedToasts> {
+     let view = self.view.try_lock().ok()?;
+     if view.preview_drawn && !self.controls.try_lock().ok()?.preview_guard.as_ref().is_some_and(|guard| guard()) {
+         return None;
+     }
+     let expires = crate::view_process::monotonic_micros(view.toast_until?)?;
+     let now = crate::view_process::ticks();
+     if view.toast.is_empty() || now == 0 || expires <= now { return None; }
+     let banner = Banner::current(ctx);
+     Some(ScopedToasts {
+         expires,
+         color: [banner.bg.to_array(), banner.text.to_array(), banner.accent.to_array()],
+         messages: view.toast.iter().take(4).map(|text| text.chars().take(96).collect()).collect(),
+     })
+ }
+ pub fn render(&self,ctx:&egui::Context,visible:bool){
+ let style = self.sync_style(ctx);
+ let Ok(view)=self.view.lock().map(|v|v.clone())else{return};
+ if visible { render_toasts(ctx, style, &view.toast); }
  #[cfg(not(windows))]
  if !view.screen.is_empty(){
  let builder=egui::ViewportBuilder::default().with_title("PresSense").with_active(false).with_decorations(false).with_always_on_top().with_mouse_passthrough(true).with_inner_size([440.,32.+108.*view.screen.len() as f32]);
@@ -527,7 +673,56 @@ impl Worker {
  }
  }
 }
-impl Drop for Worker{fn drop(&mut self){let _=self.stop.send(());if let Some(join)=self.join.take(){let _=join.join();}}}
+fn render_toasts(ctx: &egui::Context, style: Banner, messages: &[String]) {
+    if messages.is_empty() { return; }
+    egui::Area::new("presence-toast".into()).order(egui::Order::Foreground)
+        .anchor(egui::Align2::RIGHT_BOTTOM, [-16., -40.]).interactable(false).show(ctx, |ui| {
+            ui.set_width((ctx.screen_rect().width()-56.).clamp(140.,420.));
+            egui::Frame::popup(ui.style()).fill(style.bg).inner_margin(16).show(ui, |ui| style.draw(ui, messages));
+        });
+}
+
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ScopedToasts {
+    expires: u64,
+    color: [[u8; 4]; 3],
+    messages: Vec<String>,
+}
+
+#[cfg(all(test, windows, any(debug_assertions, pressense_transient)))]
+#[test]
+fn projected_toasts_expire_without_waiting_for_the_owner_and_are_bounded() {
+    let mut sample = ScopedToasts { expires: 2_000_000, color: [[0; 4]; 3], messages: vec!["Present".into()] };
+    assert_eq!(sample.remaining_at(1_000_000), Some(Duration::from_secs(1)));
+    assert_eq!(sample.remaining_at(2_000_000), None);
+    assert_eq!(sample.remaining_at(2_000_001), None);
+    assert_eq!(sample.remaining_at(0), None);
+    sample.expires = 6_000_000;
+    assert_eq!(sample.remaining_at(1_000_000), Some(Duration::from_secs(5)));
+    sample.messages.resize(5, "example".into());
+    assert_eq!(sample.remaining_at(1_000_000), None);
+}
+
+#[cfg(all(windows, any(debug_assertions, pressense_transient)))]
+impl ScopedToasts {
+    fn remaining_at(&self, now: u64) -> Option<Duration> {
+        let remaining = self.expires.checked_sub(now)?;
+        if now == 0 || remaining == 0 || remaining > 5_100_000 || self.messages.is_empty() || self.messages.len() > 4
+            || self.messages.iter().any(|text| text.len() > 96 * 4) { return None; }
+        Some(Duration::from_micros(remaining))
+    }
+
+    pub fn render(&self, ctx: &egui::Context) {
+        let Some(remaining) = self.remaining_at(crate::view_process::ticks()) else { return; };
+        let unpack = |[r, g, b, a]: [u8; 4]| egui::Color32::from_rgba_premultiplied(r, g, b, a);
+        render_toasts(ctx, Banner { bg: unpack(self.color[0]), text: unpack(self.color[1]), accent: unpack(self.color[2]) }, &self.messages);
+        ctx.request_repaint_after(remaining);
+    }
+}
+
+impl Drop for Worker{fn drop(&mut self){self.request_stop();if let Some(join)=self.join.take(){let _=join.join();}}}
 
 #[cfg(not(windows))]
 #[derive(Default)]
@@ -618,13 +813,27 @@ impl PaintCache {
 }
 
 #[cfg(windows)]
+fn send_windows_banner(
+    allowed: &impl Fn() -> bool, registered: &mut bool,
+    add: impl FnOnce() -> bool, notify: impl FnOnce() -> bool,
+) -> Option<bool> {
+    if !*registered {
+        if !allowed() { return None; }
+        *registered = add();
+        if !*registered { return Some(false); }
+    }
+    if !allowed() { return None; }
+    Some(notify())
+}
+
+#[cfg(windows)]
 #[derive(Default)]
 struct Output{
  window:windows_sys::Win32::Foundation::HWND, icon:bool, cache:PaintCache
 }
 #[cfg(windows)]
 impl Output{
- fn update(&mut self,screen:&[String],messages:&[String],style:Banner)->(Option<bool>, Option<bool>){
+ fn update(&mut self,screen:&[String],messages:&[String],style:Banner, allowed:&impl Fn()->bool)->(Option<bool>, Option<bool>){
  use windows_sys::Win32::UI::{Shell::*,WindowsAndMessaging::*};
  use std::ptr::null_mut;
  // Only this thread creates, pumps and destroys the passive popup. No input handlers.
@@ -636,6 +845,7 @@ impl Output{
  }
  let slot = &mut self.window;
  if !self.cache.ensure_window(Instant::now(), || {
+ if !allowed() { return false; }
  let class:Vec<u16>="STATIC\0".encode_utf16().collect();
  *slot=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TRANSPARENT|WS_EX_LAYERED|WS_EX_TOPMOST,
  class.as_ptr(),std::ptr::null(),WS_POPUP|0x000e|0x0200,0,0,0,0,null_mut(),null_mut(),null_mut(),std::ptr::null());
@@ -656,30 +866,29 @@ impl Output{
  let window = self.window;
  if text.is_empty() && self.cache.shown.is_some() { ShowWindow(window, SW_HIDE); }
  let painted = self.cache.update(Instant::now(), text, style, size, || {
-     let painted = Self::paint(window, screen, style, size);
+     let painted = Self::paint(window, screen, style, size, allowed);
      if !painted { ShowWindow(window, SW_HIDE); }
      painted
  });
  let banner = (!screen.is_empty()).then_some(painted);
  if !messages.is_empty(){
- let mut data=self.icon_data();
- if !self.icon{
- data.uFlags=NIF_ICON|NIF_TIP;
- data.hIcon=LoadIconW(null_mut(),IDI_INFORMATION);
- for(p,c)in data.szTip.iter_mut().zip("PresSense".encode_utf16()){*p=c;}
- self.icon=Shell_NotifyIconW(NIM_ADD,&data)!=0;
- if !self.icon{return (banner, Some(false))}
- }
- data.uFlags=NIF_INFO|NIF_REALTIME;
- data.dwInfoFlags=NIIF_INFO|NIIF_NOSOUND;
- for(p,c)in data.szInfoTitle.iter_mut().zip("PresSense".encode_utf16()){*p=c;}
- for(p,c)in data.szInfo.iter_mut().take(255).zip(messages.join(" · ").encode_utf16()){*p=c;}
- return (banner, Some(Shell_NotifyIconW(NIM_MODIFY,&data)!=0));
+ let mut add_data=self.icon_data();
+ add_data.uFlags=NIF_ICON|NIF_TIP;
+ add_data.hIcon=LoadIconW(null_mut(),IDI_INFORMATION);
+ for(p,c)in add_data.szTip.iter_mut().zip("PresSense".encode_utf16()){*p=c;}
+ let mut info=self.icon_data();
+ info.uFlags=NIF_INFO|NIF_REALTIME;
+ info.dwInfoFlags=NIIF_INFO|NIIF_NOSOUND;
+ for(p,c)in info.szInfoTitle.iter_mut().zip("PresSense".encode_utf16()){*p=c;}
+ for(p,c)in info.szInfo.iter_mut().take(255).zip(messages.join(" · ").encode_utf16()){*p=c;}
+ return (banner, send_windows_banner(allowed, &mut self.icon,
+     || Shell_NotifyIconW(NIM_ADD,&add_data)!=0,
+     || Shell_NotifyIconW(NIM_MODIFY,&info)!=0));
  }
  (banner, None)
  }
  }
- fn paint(window:windows_sys::Win32::Foundation::HWND, messages:&[String], style:Banner, (sw,sh,dpi):(i32,i32,u32))->bool {
+ fn paint(window:windows_sys::Win32::Foundation::HWND, messages:&[String], style:Banner, (sw,sh,dpi):(i32,i32,u32), allowed:&impl Fn()->bool)->bool {
      use windows_sys::Win32::{Foundation::RECT,Graphics::Gdi::*,UI::WindowsAndMessaging::*};
      use std::ptr::null_mut;
      let rows = banner_rows(messages);
@@ -723,12 +932,12 @@ impl Output{
          }
          SelectObject(dc,old);
          DeleteDC(dc);
-         if !ok { DeleteObject(bitmap); return false; }
+         if !ok || !allowed() { DeleteObject(bitmap); return false; }
          let replaced = SendMessageW(window,STM_SETIMAGE,IMAGE_BITMAP as usize,bitmap as isize);
          if replaced!=0 { DeleteObject(replaced as _); }
          let attached = SendMessageW(window,STM_GETIMAGE,IMAGE_BITMAP as usize,0);
          if attached != bitmap as isize { DeleteObject(bitmap); }
-         attached!=0 && SetWindowPos(window,HWND_TOPMOST,(sw-w)/2,
+         attached!=0 && allowed() && SetWindowPos(window,HWND_TOPMOST,(sw-w)/2,
              (24.*scale) as i32,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW)!=0
      }
  }
@@ -737,6 +946,42 @@ impl Output{
  NOTIFYICONDATAW{cbSize:std::mem::size_of::<NOTIFYICONDATAW>() as u32,hWnd:self.window,uID:1,..Default::default()}
  }
 }
+#[cfg(all(test, windows, any(debug_assertions, pressense_transient)))]
+#[test]
+fn scoped_preview_rejects_revoked_worker_guard_and_cannot_duplicate() {
+    let worker = Worker::style_fixture();
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let check = flag.clone();
+    let guard: PreviewGuard = Arc::new(move || check.load(Ordering::Acquire));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    assert!(!worker.preview_scoped(Settings::default(), deadline, guard.clone()));
+    assert!(!worker.previewing());
+    flag.store(true, Ordering::Release);
+    assert!(!worker.preview_scoped(Settings::default(), Instant::now(), guard.clone()));
+    assert!(worker.preview_scoped(Settings::default(), deadline, guard.clone()));
+    assert_eq!(worker.controls.lock().unwrap().preview.unwrap().end, deadline);
+    assert!(!worker.preview_scoped(Settings::default(), deadline, guard.clone()));
+    flag.store(false, Ordering::Release);
+    assert!(!guard());
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn revoked_after_win32_banner_registration_skips_modify_but_keeps_cleanup_ownership() {
+    use std::sync::atomic::AtomicBool;
+    let stop = AtomicBool::new(false);
+    let mut registered = false;
+    let actual = send_windows_banner(&|| !stop.load(Ordering::Acquire), &mut registered, || {
+        // Simulates Off arriving while NIM_ADD is in flight.
+        stop.store(true, Ordering::Release);
+        true
+    }, || panic!("revoked before NIM_MODIFY"));
+    assert_eq!(actual, None);
+    assert!(registered, "cleanup still owns the registered icon");
+    assert_eq!(send_windows_banner(&|| !stop.load(Ordering::Acquire), &mut registered, || false,
+        || panic!("revoked before updating an existing icon")), None);
+}
+
 #[cfg(windows)]
 impl Drop for Output{fn drop(&mut self){
  use windows_sys::Win32::UI::{Shell::*,WindowsAndMessaging::*};
@@ -956,7 +1201,7 @@ mod tests {
                 ..Default::default()
             };
             let out = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| draft.settings(ui, "sleep", true, true));
+                egui::CentralPanel::default().show(ctx, |ui| draft.settings(ui, RuleContext { os_idle: false, camera: true, lock: true }));
             });
             let visible = |label: &str| out.shapes.iter().any(|item| matches!(&item.shape,
                 egui::Shape::Text(t) if t.galley.text() == label));
@@ -1011,7 +1256,7 @@ mod tests {
             };
             let out = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    settings.settings(ui, "sleep", true, true);
+                    settings.settings(ui, RuleContext { os_idle: false, camera: true, lock: true });
                 });
             });
             let labels: Vec<_> = out.shapes.iter().filter_map(|item| {
