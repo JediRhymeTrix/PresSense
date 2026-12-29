@@ -139,7 +139,7 @@ type userSlot struct {
 func (s userSlot) path(root string) string { return filepath.Join(root, "versions", s.Name) }
 func (s userSlot) hold(root string) ([]*os.File, error) {
 	v := s.Version
-	if (v.Tag != alphaPilotLower && v.Tag != alphaPilotUpper) || !hash40.MatchString(v.Commit) ||
+	if userChannel(v.Tag) == "" || !hash40.MatchString(v.Commit) ||
 		!hash64.MatchString(v.ManagedSHA) || !hash64.MatchString(v.IndexSHA) ||
 		s.Name != v.Tag+"-"+v.ManagedSHA || v.Index == v.Managed || v.Release == 0 || v.Run == 0 ||
 		v.Index == 0 || v.Managed == 0 || len(v.Images) != len(userLeaves) {
@@ -173,7 +173,7 @@ func userDrop(held []*os.File) {
 func userStage(root string, p userPackage) (userSlot, error) {
 	var none userSlot
 	v := p.Version
-	if userDigest(p.Zip) != v.ManagedSHA || len(p.Zip) > 128<<20 || (v.Tag != alphaPilotLower && v.Tag != alphaPilotUpper) {
+	if userDigest(p.Zip) != v.ManagedSHA || len(p.Zip) > 128<<20 || userChannel(v.Tag) == "" {
 		return none, denied
 	}
 	z, err := zip.NewReader(bytes.NewReader(p.Zip), int64(len(p.Zip)))
@@ -285,7 +285,8 @@ type userPending struct {
 func userRecover(root string, current userSlot, p userPending) error {
 	if len(p.Consent) != 48 || strings.Trim(p.Consent, "0123456789abcdef") != "" ||
 		p.Snapshot != "profile-backup-"+p.Consent || !hash64.MatchString(p.ProfileSHA) ||
-		p.Prior.Version.Tag != alphaPilotLower || p.Next.Version.Tag != alphaPilotUpper {
+		p.Prior.Version.Tag != userSeedTag || p.Next.Version.Tag != userTargetTag ||
+		p.Prior.Version.Images["pressense-launcher.exe"] != p.Next.Version.Images["pressense-launcher.exe"] {
 		return denied
 	}
 	profile := filepath.Join(root, "profile")

@@ -76,18 +76,18 @@ func userLock(root string) (windows.Handle, error) {
 		windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 }
 func (e *userEngine) check(current userSlot) (*userOffer, error) {
-	if current.Version.Tag != alphaPilotLower {
+	if current.Version.Tag != userSeedTag {
 		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
-	p, err := e.fetch(ctx, alphaPilotUpper)
+	p, err := e.fetch(ctx, userTargetTag)
 	if err != nil {
 		return nil, err
 	}
 	v := p.Version
 	old := current.Version
-	if v.Tag != alphaPilotUpper || v.Commit == old.Commit || v.Run == old.Run || v.Release == old.Release ||
+	if v.Tag != userTargetTag || v.Commit == old.Commit || v.Run == old.Run || v.Release == old.Release ||
 		v.Index == old.Index || v.Managed == old.Managed || v.ManagedSHA == old.ManagedSHA || v.IndexSHA == old.IndexSHA {
 		return nil, denied
 	}
@@ -95,6 +95,17 @@ func (e *userEngine) check(current userSlot) (*userOffer, error) {
 	if err != nil {
 		return nil, err
 	}
+	const launcher = "pressense-launcher.exe"
+	// The versioned candidate and prior share the exact stable launcher
+	// which authored the current session; never launch with divergent bytes.
+	if !hash64.MatchString(old.Images[launcher]) || staged.Version.Images[launcher] != old.Images[launcher] {
+		return nil, denied
+	}
+	pin, err := userHold(filepath.Join(e.root, launcher), old.Images[launcher])
+	if err != nil {
+		return nil, denied
+	}
+	pin.Close()
 	offer := &userOffer{userID(), old, staged}
 	if err = userSave(e.root, "last-check.json", offer); err != nil {
 		return nil, err

@@ -30,7 +30,7 @@ func userMain() error {
 	if err != nil {
 		return err
 	}
-	root := filepath.Join(home, "PresSense-Alpha-Pilot")
+	root := filepath.Join(home, "PresSense-Managed")
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -78,7 +78,7 @@ func userMain() error {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		p, err := userFetch(ctx, alphaPilotLower)
+		p, err := userFetch(ctx, userSeedTag)
 		if err != nil {
 			return err
 		}
@@ -88,7 +88,7 @@ func userMain() error {
 		}
 		file, err := userHold(start, first.Version.Images["pressense-launcher.exe"])
 		if err != nil {
-			return fmt.Errorf("launcher does not match signed lower package")
+			return fmt.Errorf("launcher does not match the signed installation package")
 		}
 		file.Close()
 		if err = engine.receipt("verified-installation", first.Version, ""); err != nil {

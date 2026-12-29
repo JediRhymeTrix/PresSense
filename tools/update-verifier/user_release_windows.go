@@ -123,10 +123,33 @@ func userRun(ctx context.Context, commit string, n uint64) error {
 	}
 	return nil
 }
+
+// This maintained, per-user route is distinct from the retired Alpha.18
+// qualification pair and from the separately privileged stock verifier.
+const (
+	userSeedTag   = "v0.2.0-alpha.19"
+	userTargetTag = "v0.2.0-beta.1"
+)
+
+func userChannel(tag string) string {
+	switch tag {
+	case userSeedTag:
+		return "alpha"
+	case userTargetTag:
+		return "beta"
+	default:
+		return ""
+	}
+}
+
 func userIndex(v userVersion, raw []byte, n int) error {
+	channel := userChannel(v.Tag)
+	if channel == "" {
+		return denied
+	}
 	// Canonical schema emitted by release_subjects.py and candidate_payload.py.
 	expected, err := json.Marshal(map[string]any{
-		"schema": 1, "repository": userRepo, "tag": v.Tag, "channel": "alpha", "source_commit": v.Commit,
+		"schema": 1, "repository": userRepo, "tag": v.Tag, "channel": channel, "source_commit": v.Commit,
 		"artifacts": []any{map[string]any{"target": userTarget, "version": v.Tag[1:], "size": n,
 			"asset": "PresSense-" + v.Tag + "-windows-x64-managed.zip", "sha256": v.ManagedSHA}},
 	})
@@ -138,7 +161,7 @@ func userIndex(v userVersion, raw []byte, n int) error {
 
 func userFetch(ctx context.Context, tag string) (userPackage, error) {
 	var none userPackage
-	if tag != alphaPilotLower && tag != alphaPilotUpper {
+	if userChannel(tag) == "" {
 		return none, denied
 	}
 	var r userRelease
@@ -146,7 +169,7 @@ func userFetch(ctx context.Context, tag string) (userPackage, error) {
 	if err := userMeta(ctx, "/releases/tags/"+tag, &r); err != nil {
 		return none, err
 	}
-	if r.Tag != tag || r.ID == 0 || r.Draft || !r.Prerelease || !r.Immutable || !hash40.MatchString(r.Commit) ||
+	if r.Tag != tag || r.ID == 0 || r.Draft || (tag == userSeedTag && !r.Prerelease) || !r.Immutable || !hash40.MatchString(r.Commit) ||
 		userMeta(ctx, "/commits/"+tag+"?per_page=1", &commit) != nil || commit.SHA != r.Commit {
 		return none, denied
 	}
@@ -211,12 +234,6 @@ func userFetch(ctx context.Context, tag string) (userPackage, error) {
 		userDigest(manifest), userDigest(data), nil}
 	if userIndex(v, manifest, len(data)) != nil {
 		return none, fmt.Errorf("signed index mismatch")
-	}
-	if tag == alphaPilotLower {
-		_, err := verifySubject("PresSense-"+tag+"-windows-x64-first-enrollment.zip", "first", 128<<20)
-		if err != nil {
-			return none, err
-		}
 	}
 	return userPackage{v, data}, nil
 }
