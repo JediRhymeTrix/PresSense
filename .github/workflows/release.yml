@@ -65,8 +65,11 @@ jobs:
               raise SystemExit("The prerelease tag must match the app version and a changelog entry")
           PY
   build:
-    needs: eligibility
+    needs: [eligibility, managed-release-firmware]
+    if: ${{ !cancelled() && needs.eligibility.result == 'success' && (needs.managed-release-firmware.result == 'success' || (!(inputs.managed_candidate && (inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-beta.1')) && needs.managed-release-firmware.result == 'skipped')) }}
     uses: ./.github/workflows/ci.yml
+    with:
+      release_firmware_ready: ${{ inputs.managed_candidate && (inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-beta.1') }}
   dry-run:
     needs: build
     if: ${{ !inputs.publish }}
@@ -323,8 +326,26 @@ jobs:
           CANDIDATE_PUBLISH: ${{ inputs.publish }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: python3 -I -B .github/scripts/managed_review.py confirm
-  compile-managed-candidate:
+  managed-release-firmware:
     needs: confirm-managed-source
+    if: ${{ inputs.managed_candidate && (inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-beta.1') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [esp32s3, esp32c3]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container: espressif/idf:v5.4.4@sha256:9ce51d4ace496845678065dc86f8e55fb9c25fc9f01f45597042afa7ed546926
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/release-firmware
+        with:
+          target: ${{ matrix.target }}
+  compile-managed-candidate:
+    needs: [confirm-managed-source, managed-release-firmware]
+    if: ${{ !cancelled() && needs.confirm-managed-source.result == 'success' && (needs.managed-release-firmware.result == 'success' || (!(inputs.managed_candidate && (inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-beta.1')) && needs.managed-release-firmware.result == 'skipped')) }}
     runs-on: windows-2022
     timeout-minutes: 45
     permissions:
@@ -368,6 +389,21 @@ jobs:
           }
           "GOROOT=$goHome" >> $env:GITHUB_ENV
           (Join-Path $goHome 'bin') >> $env:GITHUB_PATH
+      - name: Read exact same-run default firmware
+        if: ${{ inputs.managed_candidate && (inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-beta.1') }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          path: ${{ runner.temp }}/managed-firmware-input
+          pattern: PresSense-firmware-*
+          merge-multiple: false
+      - name: Prepare the exact version-bound setup and pinned uv
+        if: ${{ inputs.managed_candidate && (inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-beta.1') }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -I -B .github/scripts/inventory.py "$env:RUNNER_TEMP/managed-firmware-input" "$env:RUNNER_TEMP/managed-firmware" --firmware-only
+          python -I -B .github/scripts/stage-setup.py "$env:RUNNER_TEMP/managed-firmware" "$env:RUNNER_TEMP/managed-setup"
       - name: Compile from the protected source and verify final application bytes offline
         id: build
         run: python -I -S -B .github/scripts/managed_candidate.py compile

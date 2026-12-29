@@ -8,6 +8,7 @@ from zipfile import ZipFile
 
 import package_windows as core
 from stock_enrollment_payload import _stored
+from managed_full_archive import TAGS as FULL_TAGS, inspect_full, package_full
 
 LOWER = "v0.1.999-alpha.1"
 UPPER = "v0.2.0-alpha.18"
@@ -38,6 +39,8 @@ def core_manifest(source, tag, entries):
 def inspect_archive(stream, tag, source):
     """Remeasure even if a caller already supplied the outer ZIP digest."""
     name = asset(tag)
+    if tag in FULL_TAGS:
+        return inspect_full(stream, tag, source, name)
     info = os.fstat(stream.fileno())
     core.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= core.MAX_PACKAGE,
                  "invalid managed archive file")
@@ -94,9 +97,14 @@ def candidate_index(record):
                           source_commit=record["commit"], artifacts=[row]))
 
 
-def stage_candidate(images, tag, source, output):
+def stage_candidate(images, tag, source, output, *, full_stage=None, setup_expect=None):
     output.mkdir()
-    record, manifest = package_holds(images, tag, source, output)
+    if tag in FULL_TAGS:
+        core.require(full_stage is not None, "full managed candidate requires camera and setup")
+        record, manifest = package_full(full_stage, tag, source, output / asset(tag), setup_expect)
+    else:
+        core.require(full_stage is None and setup_expect is None, "legacy managed shape unchanged")
+        record, manifest = package_holds(images, tag, source, output)
     with (output / INDEX).open("xb") as handle:
         handle.write(candidate_index(record))
     return record, manifest

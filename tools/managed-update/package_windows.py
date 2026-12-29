@@ -207,7 +207,7 @@ def posix_stage(root):
         yield names, image
 
 
-def validate_pe(file):
+def validate_pe(file, *, dll=False):
     head = file.read(64)
     require(len(head) == 64 and head[:2] == b"MZ", "expected Windows PE image")
     offset, = struct.unpack_from("<I", head, 60)
@@ -217,7 +217,7 @@ def validate_pe(file):
     require(len(hdr) == 26 and hdr[:4] == b"PE\x00\x00", "invalid PE header")
     machine, n_sections, _, _, _, optional, characteristics, magic = struct.unpack("<HHIIIHHH", hdr[4:])
     require(machine == 0x8664 and 0 < n_sections <= 96 and optional >= 112 and magic == 0x20b
-            and (characteristics & 0x0002) and not characteristics & 0x2000, "expected x64 PE32+ EXE")
+            and (characteristics & 0x0002) and bool(characteristics & 0x2000) is dll, "expected exact x64 PE32+ image kind")
     file.seek(0)
 
 

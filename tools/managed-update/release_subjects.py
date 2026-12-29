@@ -9,7 +9,7 @@ import stat
 
 import package_windows as core
 import package_windows_first_enrollment as enrollment
-from candidate_payload import (INDEX, LOWER, MANAGED_TAGS, REPO, asset, canonical, checked_candidate,
+from candidate_payload import (INDEX, LOWER, MANAGED_TAGS, FULL_TAGS, REPO, asset, canonical, checked_candidate,
                                core_manifest, inspect_archive, stage_candidate)
 from reviewed_product_build_inputs import hold_compiled_outputs
 from stock_enrollment_payload import verify_stock_enrollment_payload
@@ -57,12 +57,17 @@ def _stage_first(source, stage, tools, output, images, helpers):
                 manifest=manifest, companions=pins)
 
 
-def stage_release(tag, source, stage, tools, output, embedded_pins):
+def stage_release(tag, source, stage, tools, output, embedded_pins, *, setup_expect=None):
     """Hold the exact seven compiler outputs until all final subjects are reread."""
-    core.require(tag in MANAGED_TAGS and set(stage.iterdir()) == {stage / n for n in core.FILES}
+    full = tag in FULL_TAGS
+    leaves = set(core.FILES) | ({"camera", "setup"} if full else set())
+    core.require(full == (setup_expect is not None) and tag in MANAGED_TAGS
+                 and set(stage.iterdir()) == {stage / n for n in leaves}
                  and set(tools.iterdir()) == {tools / n for n in enrollment.TOOLS},
                  "exact application and companion images required")
-    with (hold_compiled_outputs({n:stage/n for n in core.FILES}) as images,
+    from contextlib import nullcontext
+    core_hold = nullcontext({}) if full else hold_compiled_outputs({n:stage/n for n in core.FILES})
+    with (core_hold as images,
           hold_compiled_outputs({n:tools/n for n in enrollment.TOOLS}) as helpers):
         core.require({n:row[2] for n,row in helpers.items()} == embedded_pins
                      and len({row[2] for row in (*images.values(), *helpers.values())}) == 7,
@@ -70,7 +75,8 @@ def stage_release(tag, source, stage, tools, output, embedded_pins):
         if tag == LOWER:
             pins = _stage_first(source, stage, tools, output, images, helpers)
         else:
-            record, raw = stage_candidate(images, tag, source, output)
+            record, raw = stage_candidate(images, tag, source, output,
+                                          full_stage=stage if full else None, setup_expect=setup_expect)
             pins = dict(managed=record["sha256"], index=core.digest((output / INDEX).read_bytes()),
                         manifest=core.digest(raw))
         check_release(output, tag, source, pins)

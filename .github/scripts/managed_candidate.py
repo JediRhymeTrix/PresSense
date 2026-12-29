@@ -13,7 +13,7 @@ import tomllib
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from managed_review import (BOT_ID, RELEASE, ROOT, artifact_sha, check_context, corroborate,
                             api_path, encode, hex_id, number, owner_review, require, retained, review_text, root_dir, release_phase)
-from candidate_payload import LOWER, MANAGED_TAGS
+from candidate_payload import FULL_TAGS, LOWER, MANAGED_TAGS
 from release_subjects import subjects as subject_names, keys, check_release
 from compile_managed_release import compile_subjects, policy_sha
 from managed_alpha_solo_observer import unique
@@ -44,7 +44,8 @@ def compile_candidate(env):
             ("GH_TOKEN","GITHUB_TOKEN","ACTIONS_ID_TOKEN_REQUEST_TOKEN","ACTIONS_ID_TOKEN_REQUEST_URL")))
     root = root_dir(env)
     pins = compile_subjects(source, env["RELEASE_TAG"], root/ARCHIVE, root/"managed-camera",
-                            root/"managed-work", root/"managed-cargo")
+                            root/"managed-work", root/"managed-cargo",
+                            setup=(root/"managed-setup") if env["RELEASE_TAG"] in FULL_TAGS else None)
     with open(env["GITHUB_OUTPUT"], "a", encoding="ascii") as stream:
         for key, value in pins.items():
             print(f"{key}={value}", file=stream)
