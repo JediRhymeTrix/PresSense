@@ -15,7 +15,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 import time
 
-from stock_role4_link_review import canonical, observe_link, pin, require, unique
+from stock_role4_link_review import ReviewedLink, canonical, observe_link, pin, require, unique
 from stock_same_run_native_provider import exact_original_job_handles
 
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent/"managed-update"))
@@ -219,14 +219,21 @@ def _checked_windows_file(path):
             yield image,rename_to
     return acquire()
 
-def _run_exact_role4(compiled, src, go, modules, scratch, original, current, remaining):
+def _run_exact_role4(compiled, src, go, modules, scratch, original, current, remaining, native_child=None):
     env=_safe_env(go,modules,scratch)
 
     def invoke(args,bound):
+        sampled=time.monotonic_ns()
         seconds=min(bound,remaining())
         require(seconds>0,"original Role 4 build expired")
-        data=subprocess.run([str(go/"bin/go.exe"),*args],cwd=src,env=env,check=True,
-                            timeout=seconds,stdout=subprocess.PIPE,stderr=subprocess.PIPE).stdout
+        argv=[str(go/"bin/go.exe"),*args]
+        if native_child is None:
+            data=subprocess.run(argv,cwd=src,env=env,check=True,timeout=seconds,
+                                stdout=subprocess.PIPE,stderr=subprocess.PIPE).stdout
+        else:
+            # Callback/Win32 setup time cannot be added back to the original budget.
+            data=native_child(argv,cwd=src,env=env,scratch=scratch,
+                              deadline_ns=sampled+int(seconds*10**9))
         remaining()
         return data
 
@@ -270,7 +277,7 @@ def projected_role4_inputs(projected,product_map,original):
 
 
 def build_projected_once(read,*,run,kickoff,source,tree,root,work,policy_files,
-                         projection_sha256,original_job_current,remaining):
+                         projection_sha256,original_job_current,remaining,native_child=None):
     """Consume the exact Role 4 original using the real held product projection.
 
     The trusted original retains its already protected policy files, dedicated
@@ -279,7 +286,8 @@ def build_projected_once(read,*,run,kickoff,source,tree,root,work,policy_files,
     environment or caller-supplied response bytes.
     """
     first_wall,first_mono=time.time_ns(),time.monotonic_ns()
-    require(os.name=="nt" and original_job_current(),"approved isolated Role 4 original required")
+    require(os.name=="nt" and callable(native_child) and original_job_current(),
+            "approved isolated Role 4 original required")
     original=observe_link(read,run=run,kickoff=kickoff,source=source,clock=time.time)
     require((original.source,original.tree,original.verifier_source)==(source,tree,source),
             "projected Role 4 source must be independently approved as the exact original C")
@@ -313,7 +321,7 @@ def build_projected_once(read,*,run,kickoff,source,tree,root,work,policy_files,
                 work_root=Path(tmp)
                 binary=work_root/"stock.exe"
                 _run_exact_role4(binary,root/"source/tools/update-verifier",root/"go",root/"go-mod-cache",
-                                 work_root,original,current,limited)
+                                 work_root,original,current,limited,native_child)
                 with (core.windows_stage(work_root),_checked_windows_file(binary) as (image,rename)):
                     core.validate_pe(image)
                     length,digest,_=core.sample(image,128*1024**2)
@@ -345,7 +353,8 @@ class HeldRole4CandidateJob:
 
 
 @contextmanager
-def hold_candidate_measurement(read,*,run,kickoff,source,root,work,held_runner_sid,original_job,current_original):
+def hold_candidate_measurement(read,*,run,kickoff,source,root,work,held_runner_sid,original_job,current_original,
+                               native_child=None,read_review=None):
     """First link only: no expected output digest, no export, no role admission.
 
     The existing detached review is the independently approved compiler intent.
@@ -355,7 +364,8 @@ def hold_candidate_measurement(read,*,run,kickoff,source,root,work,held_runner_s
     only while the caller retains that original, plus bounded candidate metadata.
     A normal shell, candidate receipt or uncommissioned caller cannot authorize it.
     """
-    require(os.name=="nt" and type(original_job) is HeldRole4CandidateJob and callable(current_original),
+    require(os.name=="nt" and type(original_job) is HeldRole4CandidateJob and callable(current_original)
+            and callable(native_child),
             "approved original native candidate Job required")
     original_job.remaining()
     require(work.is_absolute() and work.resolve(strict=True)==work and root.is_absolute()
@@ -363,7 +373,8 @@ def hold_candidate_measurement(read,*,run,kickoff,source,root,work,held_runner_s
             "prepare a fresh separate native candidate work root")
     with _link_original(read,run=run,kickoff=kickoff,source=source,root=root,output=work/ROLE4,
                         held_runner_sid=held_runner_sid,outer_remaining=original_job.remaining,
-                        bind_original=lambda observed:current_original(observed,original_job)) as (image,report):
+                        bind_original=lambda observed:current_original(observed,original_job),native_child=native_child,
+                        read_review=read_review) as (image,report):
         require(image is not None,"exact linked candidate image was not retained")
         measurement=canonical(dict(schema="presense-detached-stock-role4-candidate-v1",
             repo_id=1480203745,review_run=run,source=report["commissioner_source"],
@@ -377,7 +388,8 @@ def hold_candidate_measurement(read,*,run,kickoff,source,root,work,held_runner_s
 
 
 @contextmanager
-def _link_original(read,*,run,kickoff,source,root,output,held_runner_sid,outer_remaining,bind_original=None):
+def _link_original(read,*,run,kickoff,source,root,output,held_runner_sid,outer_remaining,bind_original=None,
+                   native_child=None,read_review=None):
     """Link only after the exact historical owner approval and local physical input custody.
 
     The reviewed protected caller owns this fresh NTFS namespace and private runner/job;
@@ -388,7 +400,16 @@ def _link_original(read,*,run,kickoff,source,root,output,held_runner_sid,outer_r
     clock=time.time
     if outer_remaining is not None:
         outer_remaining()
-    original=observe_link(read,run=run,kickoff=kickoff,source=source,clock=clock)
+    require(read_review is None or read is None and outer_remaining is not None and callable(read_review),
+            "isolated Role4 review reader is only available to the retained original")
+    def observed():
+        return (read_review() if read_review is not None
+                else observe_link(read,run=run,kickoff=kickoff,source=source,clock=clock))
+    original=observed()
+    if read_review is not None:
+        require(type(original) is ReviewedLink and (original.run,original.source)==(run,source)
+                and type(original.expires) is int and first_wall//10**9<original.expires<=first_wall//10**9+3600,
+                "isolated Role4 review reply differs from the original")
     require(outer_remaining is None or callable(bind_original) and bind_original(original) is True,
             "native candidate Job belongs to a different detached approval")
     expires=original.expires
@@ -407,8 +428,7 @@ def _link_original(read,*,run,kickoff,source,root,output,held_runner_sid,outer_r
         own=min(expires*10**9-now,expires*10**9-first_wall-(mono-first_mono))/10**9
         return own if outer_remaining is None else min(own,outer_remaining())
     def current():
-        require(observe_link(read,run=run,kickoff=kickoff,source=source,clock=clock)==original
-                and (outer_remaining is None or bind_original(original) is True),
+        require(observed()==original and (outer_remaining is None or bind_original(original) is True),
                 "original detached Role 4 approval or native candidate custody changed")
         remain()
     with ExitStack() as h:
@@ -450,7 +470,7 @@ def _link_original(read,*,run,kickoff,source,root,output,held_runner_sid,outer_r
         with TemporaryDirectory(prefix=".role4-",dir=output.parent) as tmp:
             scratch=Path(tmp)
             built=scratch/"stock.exe"
-            _run_exact_role4(built,src,go,modules,scratch,original,current,remain)
+            _run_exact_role4(built,src,go,modules,scratch,original,current,remain,native_child)
             def measured(image):
                 core.validate_pe(image)
                 length,digest,_=core.sample(image,128*1024**2)

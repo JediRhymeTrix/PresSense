@@ -1,0 +1,68 @@
+name: Original stock Role4 native candidate kickoff
+on:
+  workflow_dispatch:
+    inputs:
+      proposal:
+        description: Canonical reviewed candidate and public compiler-data selection (metadata only)
+        type: string
+        required: true
+      proposal_sha256:
+        description: SHA-256 of the exact owner-reviewed proposal
+        type: string
+        required: true
+permissions: {}
+concurrency:
+  group: stock-role4-native-origin-${{ github.run_id }}-${{ github.run_attempt }}
+  cancel-in-progress: false
+jobs:
+  kickoff:
+    if: ${{ github.repository == 'JediRhymeTrix/PresSense' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '26216205' && vars.PS_STOCK_ROLE4_REVIEW_SOURCE == github.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      actions: write
+    env:
+      PS_STOCK_ROLE4_REVIEW_SOURCE: ${{ vars.PS_STOCK_ROLE4_REVIEW_SOURCE }}
+      ROLE4_PROPOSAL: ${{ inputs.proposal }}
+      ROLE4_PROPOSAL_SHA256: ${{ inputs.proposal_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify this original and the completed independent link review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/update-verifier/stock_role4_native_kickoff.py prepare
+      - name: Reserve this original native Role4 candidate once
+        id: spent
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: presense-stock-role4-native-candidate-spent-v1
+          path: ${{ runner.temp }}/presense-stock-role4-native-candidate-spent-v1.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 1
+      - name: Dispatch only the exact returned native Role4 candidate
+        id: child
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROLE4_CLAIM_ID: ${{ steps.spent.outputs.artifact-id }}
+          ROLE4_CLAIM_SHA: ${{ steps.spent.outputs.artifact-digest }}
+        run: python3 -B tools/update-verifier/stock_role4_native_kickoff.py dispatch
+      - name: Retain only immutable actual returned child metadata
+        id: witness
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: presense-stock-role4-native-candidate-witness-v1-${{ steps.child.outputs.child_id }}
+          path: ${{ runner.temp }}/presense-stock-role4-native-candidate-witness-v1.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 1
+      - name: Render the exact candidate owner approval comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROLE4_CHILD: ${{ steps.child.outputs.child_id }}
+          ROLE4_WITNESS_ID: ${{ steps.witness.outputs.artifact-id }}
+          ROLE4_WITNESS_SHA: ${{ steps.witness.outputs.artifact-digest }}
+        run: python3 -B tools/update-verifier/stock_role4_native_kickoff.py summary

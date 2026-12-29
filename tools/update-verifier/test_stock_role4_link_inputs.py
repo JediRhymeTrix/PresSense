@@ -165,5 +165,19 @@ class Inputs(TestCase):
             with self.assertRaisesRegex(ValueError,"unsafe Role 4 input path"):
                 link._leaf(name,modules=modules)
 
+    def test_native_child_receives_fixed_absolute_budget_not_a_duration(self):
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            original=SimpleNamespace(source="a"*40,go_version="go1.27.3 windows/amd64")
+            native=Mock(side_effect=[b"go version go1.27.3 windows/amd64\n",b"",b""])
+            with (patch.object(link,"_safe_env",return_value={"GOENV":"off"}),
+                  patch.object(link.time,"monotonic_ns",side_effect=[100*10**9,105*10**9,110*10**9]),
+                  patch.object(link.subprocess,"run") as fallback):
+                link._run_exact_role4(root/"role4.exe",root,root,root,root,original,lambda:None,lambda:8,native)
+                fallback.assert_not_called()
+            self.assertEqual([c.kwargs["deadline_ns"] for c in native.call_args_list],
+                             [108*10**9,113*10**9,118*10**9])
+
+
 if __name__=="__main__":
     main()
