@@ -310,7 +310,7 @@ def measure_public_role4_go_inputs(*,review,read_raw,output,open_approved_public
                 require(_h1((("go.mod",facts[1]),))==module.mod_sum,
                         "official Go module metadata differs from secure C lock")
             elif ext=="zip":
-                tree=_measure_projected_zip(module,dest,module_cache,current=current,charge=charge)
+                tree=_measure_projected_zip(archive=dest,module=module,root=module_cache,current=current,charge=charge)
                 require(not tree.keys()&modules.keys(),"expanded Go source overlaps measured cache")
                 modules.update(tree)
                 marker=module.zip_sum.encode("ascii")
