@@ -2,6 +2,8 @@
 
 ## v0.2.0-alpha.18
 
+- Allow a separately approved Windows pilot to check the managed Alpha.18 package on an enrolled installation. Downloading the package alone grants no installation authority.
+
 - On Windows, close Settings without stopping monitoring when you keep PresSense in the tray. Reopen Settings from the tray.
 - Keep restart and display checks moving while the settings window is closed. A quit request that cannot finish restoring displays tells you what is still running instead of abandoning the restoration.
 - Keep console and MCP proposals tied to the open review window. Closing during a check cancels it, so reopening does not carry over an approval.
