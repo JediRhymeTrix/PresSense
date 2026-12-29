@@ -35,5 +35,29 @@ class HostedIntakeRefusals(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,"administrator owner and protected DACL"):
                     opened("ordinary")
 
+    def test_windows_acl_factory_and_protected_entry_use_actual_native_callable_contract(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+        if os.name != "nt":
+            self.skipTest("real Windows API binding required")
+        original=m["windows_acl_apis"]()
+        self.assertIs(m["windows_acl_apis"](),original)
+        self.assertEqual(len(original),12)
+        self.assertTrue(all(callable(f) for f in original))
+        with tempfile.TemporaryDirectory(dir=BASE.parent.parent) as directory:
+            root=Path(directory).resolve()
+            path=root/"ordinary-scratch"
+            path.write_bytes(b"native factory and bounded negative test")
+            calls=[]
+            def refuse_exact(path_arg,*args):
+                calls.append(path_arg)
+                return None
+            binding=lambda: (refuse_exact,*original[1:])
+            with patch.dict(m["protected_entry"].__globals__,windows_acl_apis=binding):
+                with self.assertRaisesRegex(ValueError,"cannot open original fixed-volume ACL handle"):
+                    m["protected_entry"](path,root)
+            self.assertEqual(calls,[str(path)])
+
 if __name__=="__main__":
     unittest.main()

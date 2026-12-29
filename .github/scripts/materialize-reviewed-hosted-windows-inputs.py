@@ -83,55 +83,6 @@ def windows_acl_apis():
                 c.POINTER(w.LPVOID),c.POINTER(w.BOOL))
     set_sec=bind(adv,"SetSecurityInfo",w.DWORD,w.HANDLE,c.c_int,w.DWORD,w.LPVOID,w.LPVOID,w.LPVOID,w.LPVOID)
 
-    class Standard(c.Structure):
-        _fields_=[("alloc",c.c_longlong),("end",c.c_longlong),("links",w.DWORD),
-                  ("delete_pending",c.c_ubyte),("directory",c.c_ubyte)]
-    mapping=c.create_unicode_buffer(1024)
-    require(drive(path.anchor)==3 and dos(path.drive,mapping,len(mapping))
-            and re.fullmatch(r"\\Device\\HarddiskVolume[0-9]+",mapping.value),"expected actual fixed Windows volume")
-    want=0x80|0x20000|0x40000|0x80000  # READ_ATTRIBUTES/CONTROL, WRITE_DAC and WRITE_OWNER
-    flags=0x00200000|(0x02000000 if directory else 0)
-    handle=create(str(path),want,1,None,3,flags,None)
-    require(handle is not None and handle!=c.c_void_p(-1).value,"cannot open original fixed-volume ACL handle")
-    desc=w.LPVOID()
-    try:
-        fixed=c.create_unicode_buffer(32768)
-        fs=c.create_unicode_buffer(32)
-        data=Standard()
-        attributes=(w.DWORD*2)()
-        n=path_ref(handle,fixed,len(fixed),0)
-        require(0<n<len(fixed) and fixed.value.casefold()==("\\\\?\\"+str(path)).casefold()
-                and volume(handle,None,0,None,None,None,fs,len(fs)) and fs.value=="NTFS"
-                and attr(handle,9,c.byref(attributes),c.sizeof(attributes)) and not attributes[0]&0x400
-                and attr(handle,1,c.byref(data),c.sizeof(data)) and not data.delete_pending
-                and bool(data.directory)==directory and (directory or data.links==1),
-                "path is not an original nonaliased NTFS object")
-        rights="FA" if writable else "0x1200A9"
-        require(convert("O:BAD:P(A;;FA;;;SY)(A;;"+rights+";;;BA)",1,c.byref(desc),None),
-                "cannot construct fixed build ACL")
-        owner,dacl=w.LPVOID(),w.LPVOID()
-        present,default=w.BOOL(),w.BOOL()
-        require(owner_of(desc,c.byref(owner),c.byref(default)) and owner
-                and dacl_of(desc,c.byref(present),c.byref(dacl),c.byref(default)) and present.value and dacl,
-                "incomplete fixed build ACL")
-        require(set_sec(handle,1,0x80000005,owner,None,dacl,None)==0,"cannot seal fixed build ACL")
-        admin_owned_handle(handle)
-    finally:
-        if desc: local_free(desc)
-        close(handle)
-
-
-def run():
-    e=os.environ
-    require(os.name=="nt" and e.get("RUNNER_ENVIRONMENT")=="github-hosted" and e.get("RUNNER_OS")=="Windows"
-            and e.get("RUNNER_ARCH")=="X64" and e.get("GITHUB_REPOSITORY_ID")=="1480203745"
-            and e.get("GITHUB_REF")=="refs/heads/main" and e.get("GITHUB_REF_PROTECTED")=="true"
-            and e.get("GITHUB_RUN_ATTEMPT")=="1" and e.get("GITHUB_EVENT_NAME")=="workflow_dispatch"
-            and e.get("GITHUB_ACTOR_ID")=="41898282","only approved ephemeral hosted intake")
-    run_id=e.get("GITHUB_RUN_ID","")
-    artifact=e.get("PS_HOSTED_INPUT_ARTIFACT_ID","")
-    source_run=e.get("PS_HOSTED_INPUT_ORIGINAL_RUN_ID","")
-    expected
     return create,close,local_free,path_ref,volume,attr,drive,dos,convert,owner_of,dacl_of,set_sec
 
 
