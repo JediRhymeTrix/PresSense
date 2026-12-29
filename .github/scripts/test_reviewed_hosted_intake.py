@@ -17,5 +17,23 @@ class HostedIntakeRefusals(unittest.TestCase):
                 m["entry_paths"](known+[ZipInfo(x)])
 
 
+
+    def test_real_ordinary_file_is_not_admin_held(self):
+        import os
+        import tempfile
+        if os.name != "nt":
+            self.skipTest("native Windows file hold required")
+        import ctypes as c
+        if c.WinDLL("shell32").IsUserAnAdmin():
+            self.skipTest("ordinary standard-user negative only")
+        import package_windows as files
+        from package_reviewed_windows_pair import admin_owned_handle
+        with tempfile.TemporaryDirectory(dir=BASE.parent.parent) as folder:
+            root=Path(folder).resolve()
+            (root/"ordinary").write_bytes(b"ordinary test file")
+            with files.windows_stage(root,file_check=admin_owned_handle) as (_,opened):
+                with self.assertRaisesRegex(ValueError,"administrator owner and protected DACL"):
+                    opened("ordinary")
+
 if __name__=="__main__":
     unittest.main()

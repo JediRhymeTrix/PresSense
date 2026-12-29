@@ -119,7 +119,8 @@ def hold_projection(root, policy_files, expected, commit, tree):
         source_leaf = {}
         for directory,expected_leaves in direct.items():
             physical = root.joinpath(*PurePosixPath(directory).parts)
-            listing,files = stack.enter_context(core.windows_stage(physical, directory_check=authority.admin_owned_handle, borrow_files=True))
+            listing,files = stack.enter_context(core.windows_stage(physical, directory_check=authority.admin_owned_handle,
+                                                                 file_check=authority.admin_owned_handle, borrow_files=True))
             core.require(set(listing()) == set(expected_leaves), "materialized compiler projection differs")
             observed.append((listing,expected_leaves))
             for leaf,row in expected_leaves.items():

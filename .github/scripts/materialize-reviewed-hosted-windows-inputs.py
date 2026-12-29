@@ -1,4 +1,5 @@
 """Ephemeral hosted input bootstrap; authenticate original GitHub archive before extraction."""
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import sys
 import tempfile
 from zipfile import ZipFile
 
+sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"tools/managed-update"))
 REPO="JediRhymeTrix/PresSense"
 LIMIT=1800*1024*1024
 ROWS=55000
@@ -55,15 +57,132 @@ def sha(path):
         return hashlib.file_digest(f,"sha256").hexdigest()
 
 
-def protected_dir(p, writable=False):
-    require(p.resolve(strict=True)==p and p.is_dir() and not p.is_symlink(),"unsafe custody directory")
-    icacls = Path(os.environ["SystemRoot"])/"System32"/"icacls.exe"
-    def acl(*args):
-        subprocess.run((icacls,str(p),*args),check=True,timeout=20,
-                       stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-    acl("/setowner","*S-1-5-32-544")
-    acl("/inheritance:r","/grant:r","*S-1-5-18:(F)",
-        "*S-1-5-32-544:(F)" if writable else "*S-1-5-32-544:(RX)")
+
+@lru_cache(maxsize=1)
+def windows_acl_apis():
+    import ctypes as c
+    from ctypes import wintypes as w
+    kernel=c.WinDLL("kernel32",use_last_error=True)
+    adv=c.WinDLL("advapi32",use_last_error=True)
+    def bind(lib, name, result, *params):
+        api=getattr(lib,name); api.restype=result; api.argtypes=params
+        return api
+    create=bind(kernel,"CreateFileW",w.HANDLE,w.LPCWSTR,w.DWORD,w.DWORD,w.LPVOID,w.DWORD,w.DWORD,w.HANDLE)
+    close=bind(kernel,"CloseHandle",w.BOOL,w.HANDLE)
+    local_free=bind(kernel,"LocalFree",w.HLOCAL,w.HLOCAL)
+    path_ref=bind(kernel,"GetFinalPathNameByHandleW",w.DWORD,w.HANDLE,w.LPWSTR,w.DWORD,w.DWORD)
+    volume=bind(kernel,"GetVolumeInformationByHandleW",w.BOOL,w.HANDLE,w.LPWSTR,w.DWORD,w.LPVOID,w.LPVOID,
+                w.LPVOID,w.LPWSTR,w.DWORD)
+    attr=bind(kernel,"GetFileInformationByHandleEx",w.BOOL,w.HANDLE,c.c_int,w.LPVOID,w.DWORD)
+    drive=bind(kernel,"GetDriveTypeW",w.UINT,w.LPCWSTR)
+    dos=bind(kernel,"QueryDosDeviceW",w.DWORD,w.LPCWSTR,w.LPWSTR,w.DWORD)
+    convert=bind(adv,"ConvertStringSecurityDescriptorToSecurityDescriptorW",w.BOOL,
+                 w.LPCWSTR,w.DWORD,c.POINTER(w.LPVOID),c.POINTER(w.DWORD))
+    owner_of=bind(adv,"GetSecurityDescriptorOwner",w.BOOL,w.LPVOID,c.POINTER(w.LPVOID),c.POINTER(w.BOOL))
+    dacl_of=bind(adv,"GetSecurityDescriptorDacl",w.BOOL,w.LPVOID,c.POINTER(w.BOOL),
+                c.POINTER(w.LPVOID),c.POINTER(w.BOOL))
+    set_sec=bind(adv,"SetSecurityInfo",w.DWORD,w.HANDLE,c.c_int,w.DWORD,w.LPVOID,w.LPVOID,w.LPVOID,w.LPVOID)
+
+    class Standard(c.Structure):
+        _fields_=[("alloc",c.c_longlong),("end",c.c_longlong),("links",w.DWORD),
+                  ("delete_pending",c.c_ubyte),("directory",c.c_ubyte)]
+    mapping=c.create_unicode_buffer(1024)
+    require(drive(path.anchor)==3 and dos(path.drive,mapping,len(mapping))
+            and re.fullmatch(r"\\Device\\HarddiskVolume[0-9]+",mapping.value),"expected actual fixed Windows volume")
+    want=0x80|0x20000|0x40000|0x80000  # READ_ATTRIBUTES/CONTROL, WRITE_DAC and WRITE_OWNER
+    flags=0x00200000|(0x02000000 if directory else 0)
+    handle=create(str(path),want,1,None,3,flags,None)
+    require(handle is not None and handle!=c.c_void_p(-1).value,"cannot open original fixed-volume ACL handle")
+    desc=w.LPVOID()
+    try:
+        fixed=c.create_unicode_buffer(32768)
+        fs=c.create_unicode_buffer(32)
+        data=Standard()
+        attributes=(w.DWORD*2)()
+        n=path_ref(handle,fixed,len(fixed),0)
+        require(0<n<len(fixed) and fixed.value.casefold()==("\\\\?\\"+str(path)).casefold()
+                and volume(handle,None,0,None,None,None,fs,len(fs)) and fs.value=="NTFS"
+                and attr(handle,9,c.byref(attributes),c.sizeof(attributes)) and not attributes[0]&0x400
+                and attr(handle,1,c.byref(data),c.sizeof(data)) and not data.delete_pending
+                and bool(data.directory)==directory and (directory or data.links==1),
+                "path is not an original nonaliased NTFS object")
+        rights="FA" if writable else "0x1200A9"
+        require(convert("O:BAD:P(A;;FA;;;SY)(A;;"+rights+";;;BA)",1,c.byref(desc),None),
+                "cannot construct fixed build ACL")
+        owner,dacl=w.LPVOID(),w.LPVOID()
+        present,default=w.BOOL(),w.BOOL()
+        require(owner_of(desc,c.byref(owner),c.byref(default)) and owner
+                and dacl_of(desc,c.byref(present),c.byref(dacl),c.byref(default)) and present.value and dacl,
+                "incomplete fixed build ACL")
+        require(set_sec(handle,1,0x80000005,owner,None,dacl,None)==0,"cannot seal fixed build ACL")
+        admin_owned_handle(handle)
+    finally:
+        if desc: local_free(desc)
+        close(handle)
+
+
+def run():
+    e=os.environ
+    require(os.name=="nt" and e.get("RUNNER_ENVIRONMENT")=="github-hosted" and e.get("RUNNER_OS")=="Windows"
+            and e.get("RUNNER_ARCH")=="X64" and e.get("GITHUB_REPOSITORY_ID")=="1480203745"
+            and e.get("GITHUB_REF")=="refs/heads/main" and e.get("GITHUB_REF_PROTECTED")=="true"
+            and e.get("GITHUB_RUN_ATTEMPT")=="1" and e.get("GITHUB_EVENT_NAME")=="workflow_dispatch"
+            and e.get("GITHUB_ACTOR_ID")=="41898282","only approved ephemeral hosted intake")
+    run_id=e.get("GITHUB_RUN_ID","")
+    artifact=e.get("PS_HOSTED_INPUT_ARTIFACT_ID","")
+    source_run=e.get("PS_HOSTED_INPUT_ORIGINAL_RUN_ID","")
+    expected
+    return create,close,local_free,path_ref,volume,attr,drive,dos,convert,owner_of,dacl_of,set_sec
+
+
+def protected_entry(path, custody_root, *, directory=False, writable=False):
+    """Set and read back only fixed build-run-owned NTFS handles, never arbitrary paths."""
+    import ctypes as c
+    from ctypes import wintypes as w
+    from package_reviewed_windows_pair import admin_owned_handle
+
+    require(path.is_absolute() and path.resolve(strict=True)==path
+            and (path==custody_root or path.is_relative_to(custody_root))
+            and custody_root.drive.lower()=="c:" and path.anchor.lower()=="c:\\",
+            "unsafe custody path")
+    create,close,local_free,path_ref,volume,attr,drive,dos,convert,owner_of,dacl_of,set_sec = windows_acl_apis()
+
+    class Standard(c.Structure):
+        _fields_=[("alloc",c.c_longlong),("end",c.c_longlong),("links",w.DWORD),
+                  ("delete_pending",c.c_ubyte),("directory",c.c_ubyte)]
+    mapping=c.create_unicode_buffer(1024)
+    require(drive(path.anchor)==3 and dos(path.drive,mapping,len(mapping))
+            and re.fullmatch(r"\\Device\\HarddiskVolume[0-9]+",mapping.value),"expected actual fixed Windows volume")
+    want=0x80|0x20000|0x40000|0x80000  # READ_ATTRIBUTES/CONTROL, WRITE_DAC and WRITE_OWNER
+    flags=0x00200000|(0x02000000 if directory else 0)
+    handle=create(str(path),want,1,None,3,flags,None)
+    require(handle is not None and handle!=c.c_void_p(-1).value,"cannot open original fixed-volume ACL handle")
+    desc=w.LPVOID()
+    try:
+        fixed=c.create_unicode_buffer(32768)
+        fs=c.create_unicode_buffer(32)
+        data=Standard()
+        attributes=(w.DWORD*2)()
+        n=path_ref(handle,fixed,len(fixed),0)
+        require(0<n<len(fixed) and fixed.value.casefold()==("\\\\?\\"+str(path)).casefold()
+                and volume(handle,None,0,None,None,None,fs,len(fs)) and fs.value=="NTFS"
+                and attr(handle,9,c.byref(attributes),c.sizeof(attributes)) and not attributes[0]&0x400
+                and attr(handle,1,c.byref(data),c.sizeof(data)) and not data.delete_pending
+                and bool(data.directory)==directory and (directory or data.links==1),
+                "path is not an original nonaliased NTFS object")
+        rights="FA" if writable else "0x1200A9"
+        require(convert("O:BAD:P(A;;FA;;;SY)(A;;"+rights+";;;BA)",1,c.byref(desc),None),
+                "cannot construct fixed build ACL")
+        owner,dacl=w.LPVOID(),w.LPVOID()
+        present,default=w.BOOL(),w.BOOL()
+        require(owner_of(desc,c.byref(owner),c.byref(default)) and owner
+                and dacl_of(desc,c.byref(present),c.byref(dacl),c.byref(default)) and present.value and dacl,
+                "incomplete fixed build ACL")
+        require(set_sec(handle,1,0x80000005,owner,None,dacl,None)==0,"cannot seal fixed build ACL")
+        admin_owned_handle(handle)
+    finally:
+        if desc: local_free(desc)
+        close(handle)
 
 
 def run():
@@ -94,10 +213,10 @@ def run():
             and run.get("head_sha")==head,"wrong original input archive identity")
     root=Path(ROOT)
     root.mkdir(exist_ok=False)
-    protected_dir(root,True)
+    protected_entry(root,root,directory=True,writable=True)
     job=root/run_id
     job.mkdir()
-    protected_dir(job,True)
+    protected_entry(job,root,directory=True,writable=True)
     with tempfile.TemporaryDirectory(prefix=".intake-",dir=job) as tmp:
         archive=Path(tmp)/"original.zip"
         with subprocess.Popen(("gh","api",endpoint+"/zip"),stdout=subprocess.PIPE) as child, archive.open("xb") as out:
@@ -128,10 +247,12 @@ def run():
                 "independently approved compiler plan is not in the original archive")
         (job/"scratch").mkdir()
         extracted.rename(job/"inputs")
-        for d,dirs,_ in os.walk(job/"inputs",topdown=False):
+        for d,dirs,leaves in os.walk(job/"inputs",topdown=False):
+            for n in leaves:
+                protected_entry(Path(d)/n,root)
             for n in dirs:
-                protected_dir(Path(d)/n)
-        protected_dir(job/"inputs")
+                protected_entry(Path(d)/n,root,directory=True)
+        protected_entry(job/"inputs",root,directory=True)
 
 
 if __name__=="__main__":

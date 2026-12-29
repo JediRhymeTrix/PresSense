@@ -62,14 +62,14 @@ def compile_hosted_only(incoming, scratch, archive, independently_expected):
         pending=Path(tmp)/archive.name
         with ExitStack() as stack:
             _, files=stack.enter_context(core.windows_stage(incoming/"approval",
-                                                           directory_check=authority.admin_owned_handle))
+                                                           directory_check=authority.admin_owned_handle, file_check=authority.admin_owned_handle))
             raw=authority.plain_read(files,PLAN,8192)
             p=reviewed_plan(raw,independently_expected,int(time.time()),source,run)
             commit,tree=p["product_commit"],p["product_tree"]
             projection=incoming/"projection"
             stack.enter_context(hold_projection(projection,files,p["compiler_projection_sha256"],commit,tree))
             role=incoming/"role-kit"
-            names, opened=stack.enter_context(core.windows_stage(role,directory_check=authority.admin_owned_handle))
+            names, opened=stack.enter_context(core.windows_stage(role,directory_check=authority.admin_owned_handle, file_check=authority.admin_owned_handle))
             core.require(set(names())=={kit.LEAF,*kit.ROLES.values()},"exact four separately reviewed native roles required")
             digest=p["native_link_manifest_sha256"]
             pins=kit.reviewed(authority.plain_read(opened,kit.LEAF,4096),digest,commit,tree)
@@ -80,7 +80,7 @@ def compile_hosted_only(incoming, scratch, archive, independently_expected):
                 core.validate_pe(image)
                 core.require(core.sample(image,st.st_size)[:2]==(st.st_size,pins[name]),"role image drift")
             companions=build.reviewed_companions(p["normal_check_companions"],tuple(pins.values()))
-            build.hold_companions(stack,incoming/"companions",companions)
+            build.hold_companions(stack,incoming/"companions",companions,require_acl=True)
             inputs=build.Inputs(("-DPRESSENSE_BUILD_MANAGED_LAUNCHER=ON","-DPRESSENSE_REQUIRE_NATIVE_PIN_MANIFEST=ON",
                             "-DPRESSENSE_NATIVE_PIN_MANIFEST="+(role/kit.LEAF).as_posix(),
                             "-DPRESSENSE_NATIVE_PIN_MANIFEST_SHA256="+digest,

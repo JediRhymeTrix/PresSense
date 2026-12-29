@@ -80,7 +80,7 @@ def inventory(raw, expected):
 
 
 @contextlib.contextmanager
-def windows_stage(root, *, directory_check=None, borrow_files=False):
+def windows_stage(root, *, directory_check=None, file_check=None, borrow_files=False):
     """Hold each NTFS directory with share-accounted listing and each image read-only."""
     import ctypes as c
     from ctypes import wintypes as w
@@ -154,6 +154,8 @@ def windows_stage(root, *, directory_check=None, borrow_files=False):
             raw = open_handle(path, False)
             try:
                 validate(raw, path, False, win_root.value)
+                if file_check is not None:
+                    file_check(raw)
             except BaseException:
                 close(raw)
                 raise

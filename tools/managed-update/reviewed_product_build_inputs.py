@@ -30,8 +30,9 @@ def reviewed_companions(obj, role_pins):
     return obj
 
 
-def hold_companions(stack, root, expected):
-    names, held = stack.enter_context(core.windows_stage(root))
+def hold_companions(stack, root, expected, *, require_acl=False):
+    names, held = stack.enter_context(core.windows_stage(root,
+        file_check=authority.admin_owned_handle if require_acl else None))
     core.require(sorted(names()) == sorted(COMPANIONS), "exact three Check images required")
     for name, want in expected.items():
         image = held(name)
