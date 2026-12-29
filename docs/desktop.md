@@ -36,9 +36,15 @@ Host sensing continues while its dashboard is hidden. The bridge still uses rada
 
 In **Monitors**, Windows and macOS can save labeled input targets with optional shortcuts. The tray/menu-bar submenu acts on the same saved targets. See [monitor input setup and AW3926QW Dolby Vision controls](monitor-inputs.md).
 
+## HDR format on Windows
+
+On supported Windows displays, PresSense can prefer HDR10 or Dolby Vision without changing the main Windows HDR switch. Ordered per-app rules apply while a process is running, even if its window is not focused. On a configured display, you can also switch manually from Controls, the tray, or the assigned shortcut.
+
+Playback matching is experimental and off by default. Enable it only for selected players and displays. Manual choices and matching app rules take precedence. Matching is best effort: a selected display may briefly switch before playback routing is known, and it may stay in Dolby Vision until the player exits or you override it if PresSense cannot tell playback ended.
+
 ## Check for an app release
 
-Open **Settings** (or **General** in Transient Settings on Windows), then **App updates**. Choose **Stable**, **Beta** (which also includes release candidates), or **Alpha (Experimental)** and select **Check now**. The check lists newer releases from the official GitHub repository; switching channels never downgrades the app. A result is release information, not a verified or installable package.
+Open **Settings** (or **General** in Transient Settings on Windows), then **App updates**. Choose **Stable**, **Beta** (which also includes release candidates), or **Alpha (Experimental)** and select **Check now**. The check lists newer releases from the official GitHub repository; switching channels never downgrades the app. A release result alone is not proof that the package can be installed. On eligible Windows portable builds, **App updates** can offer a verified in-app install. Review the offered version before approving it. If the replacement fails to start correctly, the updater restores and reopens the previous build with its profile intact. If installation is not offered, use the official release link and follow the manual instructions below.
 
 The **Contributors** row in About credits the people who built PresSense. The repo owner is highlighted, and you can select a name or avatar to open their GitHub profile. The row works offline and never fetches avatars while the app is running.
 

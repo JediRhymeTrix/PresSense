@@ -2,7 +2,7 @@
 
 For terminal use, see [Command line and local MCP](cli.md).
 
-Extract the entire archive. Open `pressense-desktop.exe` on Windows or `PresSense.app` in Finder on macOS. On Linux, run `./pressense-desktop` from the unpacked folder.
+For an ordinary portable download, extract the entire archive. Open `pressense-desktop.exe` on Windows or `PresSense.app` in Finder on macOS. On Linux, run `./pressense-desktop` from the unpacked folder.
 
 ## Protect displays without a sensor
 

@@ -74,6 +74,8 @@ The pipe ACL is local to the current user. The transport checks the peer path, s
 
 ## Documentation and delivery
 
+Keep platform and evidence boundaries visible in the README, site, help, and release notes. For updates, distinguish public release discovery, signed Windows installation on an eligible build, Linux checksum-verified download and extraction on supported portable builds, and manual browser downloads. An integration test of the signed rollback and retry pair qualifies that pair, not every release or platform. Publish resource figures only from the actual quiet background-monitoring measurement for the candidate; record the build, platform, enabled features, sampling interval, and metric definitions with the result.
+
 ```sh
 python -m pip install --require-hashes -r site/requirements.txt
 python tests/delivery.py
