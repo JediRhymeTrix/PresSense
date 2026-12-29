@@ -464,6 +464,7 @@ pub(crate) fn monitoring_action(
         acted
     } else {
         let response = ui.add_enabled(enabled, button);
+        super::presentation::outline_action(ui, &response);
         match shortcut {
             Some(key) => response.on_hover_text(format!("Shortcut: {key}")).clicked(),
             None => response.clicked(),

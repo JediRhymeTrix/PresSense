@@ -26,33 +26,9 @@ pub(crate) mod camera_settings_view;
 #[path = "background_settings_view.rs"]
 pub(crate) mod background_settings_view;
 
-struct Palette {
-    back: Color32,
-    panel: Color32,
-    border: Color32,
-    text: Color32,
-    muted: Color32,
-    mint: Color32,
-    amber: Color32,
-    hero: Color32,
-}
-
-fn palette(dark: bool) -> Palette {
-    let rgb = Color32::from_rgb;
-    if dark {
-        Palette {
-            back: rgb(15, 22, 23), panel: rgb(23, 33, 34), border: rgb(49, 68, 68),
-            text: rgb(244, 249, 244), muted: rgb(165, 187, 182), mint: rgb(139, 228, 183),
-            amber: rgb(255, 200, 116), hero: rgb(25, 57, 51),
-        }
-    } else {
-        Palette {
-            back: rgb(238, 244, 239), panel: rgb(251, 253, 249), border: rgb(188, 205, 194),
-            text: rgb(23, 43, 35), muted: rgb(73, 97, 86), mint: rgb(19, 94, 64),
-            amber: rgb(113, 64, 8), hero: rgb(215, 240, 225),
-        }
-    }
-}
+#[path = "presentation.rs"]
+mod presentation;
+use presentation::{action_button, card, colors, theme, visual_palette};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Appearance { System, Light, Dark, Oled }
@@ -114,32 +90,6 @@ impl Appearance {
             _ => self,
         }
     }
-
-    fn palette(self) -> Palette {
-        let mut colors = palette(self != Self::Light);
-        if self == Self::Oled {
-            colors.back = Color32::BLACK;
-            colors.panel = Color32::from_rgb(13, 17, 17);
-            colors.border = Color32::from_gray(71);
-            colors.hero = Color32::from_rgb(16, 43, 34);
-            colors.text = Color32::from_rgb(243, 250, 247);
-            colors.muted = Color32::from_rgb(177, 198, 190);
-            colors.mint = Color32::from_rgb(125, 245, 189);
-            colors.amber = Color32::from_rgb(255, 200, 113);
-        }
-        colors
-    }
-}
-
-fn visual_palette(visuals: &egui::Visuals) -> Palette {
-    let mode = if !visuals.dark_mode { Appearance::Light }
-        else if visuals.extreme_bg_color == Color32::BLACK { Appearance::Oled }
-        else { Appearance::Dark };
-    mode.palette()
-}
-
-fn colors(ui: &egui::Ui) -> Palette {
-    visual_palette(ui.visuals())
 }
 
 pub fn build_label() -> String {
@@ -655,17 +605,20 @@ fn appearance_picker(ui: &mut egui::Ui, ctx: &egui::Context, current: Appearance
         let mut selected = current;
         ui.add_enabled_ui(!busy, |ui| egui::ComboBox::from_id_salt("appearance-picker")
             .selected_text(format!("Theme · {}", selected.label()))
-            .width(122.)
+            .width(136.)
             .show_ui(ui, |ui| {
                 for option in Appearance::ALL {
                     let response = ui.add(egui::Button::new(format!("     {}", option.label()))
-                        .selected(selected == option).min_size(Vec2::new(104., 25.)));
+                        .selected(selected == option).corner_radius(7).min_size(Vec2::new(118., 30.)));
                     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected == option, option.label()));
                     let swatches = option.resolve(ctx.system_theme()).palette();
-                    let center = response.rect.left_center() + Vec2::new(12., 0.);
-                    ui.painter().circle_filled(center, 6., swatches.back);
-                    ui.painter().circle_stroke(center, 6., Stroke::new(1_f32, swatches.border));
-                    ui.painter().circle_filled(center + Vec2::new(2., -1.), 2., swatches.mint);
+                    let center = response.rect.left_center() + Vec2::new(14., 0.);
+                    let tile = egui::Rect::from_center_size(center, Vec2::new(18., 16.));
+                    ui.painter().rect(tile, 4., swatches.back, Stroke::new(1., swatches.outline), egui::StrokeKind::Inside);
+                    ui.painter().rect_filled(tile.shrink(4.), 2., swatches.mint);
+                    if response.has_focus() {
+                        ui.painter().rect_stroke(response.rect, 7., Stroke::new(2., colors(ui).mint), egui::StrokeKind::Outside);
+                    }
                     if response.clicked() {
                         selected = option;
                         ui.close_menu();
@@ -684,52 +637,6 @@ pub(crate) fn view_appearance_picker(
         Appearance::System => Theme::System, Appearance::Light => Theme::Light,
         Appearance::Dark => Theme::Dark, Appearance::Oled => Theme::Oled,
     }
-}
-
-fn theme(ctx: &egui::Context, appearance: Appearance) {
-    let light = appearance == Appearance::Light;
-    let colors = appearance.palette();
-    ctx.set_theme(if light { egui::Theme::Light } else { egui::Theme::Dark });
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(10., 9.);
-    style.spacing.button_padding = Vec2::new(12., 8.);
-    style.spacing.interact_size.y = 30.;
-    for role in [egui::TextStyle::Body, egui::TextStyle::Button] {
-        style.text_styles.insert(role, egui::FontId::proportional(14.));
-    }
-    style.visuals = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
-    style.visuals.panel_fill = colors.back;
-    style.visuals.window_fill = colors.panel;
-    style.visuals.extreme_bg_color = colors.back;
-    style.visuals.override_text_color = Some(colors.text);
-    style.visuals.selection.bg_fill = colors.hero;
-    if appearance == Appearance::Oled {
-        let widgets = &mut style.visuals.widgets;
-        widgets.inactive.weak_bg_fill = colors.panel;
-        widgets.inactive.bg_stroke = Stroke::new(1_f32, colors.border);
-        widgets.hovered.weak_bg_fill = colors.hero;
-        widgets.hovered.bg_fill = colors.hero;
-        widgets.hovered.bg_stroke = Stroke::new(1_f32, colors.mint);
-        widgets.active.weak_bg_fill = colors.hero;
-        widgets.active.bg_fill = colors.hero;
-        widgets.active.bg_stroke = Stroke::new(2_f32, colors.mint);
-        style.visuals.selection.stroke = Stroke::new(1_f32, colors.mint);
-        style.visuals.hyperlink_color = colors.mint;
-        style.visuals.warn_fg_color = colors.amber;
-    }
-    ctx.set_style(style);
-}
-
-fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
-    Frame::new()
-        .fill(colors(ui).panel)
-        .corner_radius(12)
-        .stroke(Stroke::new(1_f32, colors(ui).border))
-        .inner_margin(16)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            content(ui);
-        });
 }
 
 #[cfg(windows)]
@@ -869,14 +776,10 @@ fn quick_icon(ui: &mut egui::Ui, icon: QuickIcon, label: &str) -> egui::Response
     response.on_hover_text(label)
 }
 
-fn action_button<'a>(ui: &egui::Ui, text: &'a str) -> egui::Button<'a> {
-    egui::Button::new(RichText::new(text).color(colors(ui).back).strong())
-        .fill(colors(ui).mint)
-        .stroke(Stroke::NONE)
-}
-
 pub(crate) fn action(ui: &mut egui::Ui, text: &str) -> bool {
-    ui.add(action_button(ui, text)).clicked()
+    let response = ui.add(action_button(ui, text));
+    presentation::outline_action(ui, &response);
+    response.clicked()
 }
 
 fn show_native_calibration(view: bool, demo: bool, live: bool, paused: bool) -> bool {
@@ -945,9 +848,9 @@ fn saver_configured(status: &str) -> bool {
 }
 
 fn header(ui: &mut egui::Ui, page: Page, subtitle: &str) {
-    ui.label(RichText::new(page.label()).size(32.).strong());
+    presentation::page_title(ui, page);
     muted(ui, subtitle);
-    ui.add_space(10.);
+    ui.add_space(5.);
 }
 
 struct ProfileEdit<'a> {
@@ -3267,7 +3170,7 @@ impl Desktop {
             None
         };
         self.quick_access_anchor(ui, quick_access::Destination::Overview);
-        ui.heading(RichText::new("Presence overview").size(30.));
+        presentation::page_title(ui, Page::Live);
         let demo = self.replay.is_some();
         let detail = detail.filter(|_| view && (demo || !self.prefs.paused));
         let calibration = calibration.filter(|_| show_native_calibration(view, demo, self.live.is_some(), self.prefs.paused));
@@ -5366,62 +5269,53 @@ impl Desktop {
     }
 
     fn navigation(&mut self, ctx: &egui::Context, compact: bool) {
+        let animate = self.applied_appearance != Appearance::Oled && ctx.style().animation_time > 0.
+            && self.profile.value("reduced_motion") != "true";
         if compact {
             egui::TopBottomPanel::top("compact-navigation")
                 // Reserve both tab rows and the status link on the first frame.
-                .default_height(144.)
+                .default_height(118.)
                 .frame(Frame::new().fill(visual_palette(&ctx.style().visuals).panel).inner_margin(10))
                 .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6., 5.);
                     for row in Page::ALL.chunks(3) {
                         ui.columns(3, |columns| {
                             for (column, &page) in columns.iter_mut().zip(row) {
-                                self.navigation_button(column, page, true);
+                                self.navigation_button(column, page, true, animate);
                             }
                         });
                     }
-                    self.overview_monitor_link(ui);
                     ui.horizontal_wrapped(|ui| {
+                        self.overview_monitor_link(ui);
                         self.navigation_actions(ui, ctx);
-                        muted(ui, &build_label());
+                        presentation::build_stamp(ui);
                     });
                 });
         } else {
             egui::SidePanel::left("navigation")
                 .resizable(false)
-                .exact_width(180.)
-                .frame(Frame::new().fill(visual_palette(&ctx.style().visuals).panel).inner_margin(16))
+                .exact_width(184.)
+                .frame(Frame::new().fill(visual_palette(&ctx.style().visuals).panel).inner_margin(13))
                 .show(ctx, |ui| {
-                    ui.label(RichText::new("PresSense").size(27.).strong());
-                    muted(ui, "Presence workspace");
-                    ui.add_space(18.);
-                    for page in Page::ALL { self.navigation_button(ui, page, false); }
-                    ui.add_space(5.);
+                    let short = ui.available_height() < 525.;
+                    ui.spacing_mut().item_spacing.y = if short { 4. } else { 7. };
+                    presentation::wordmark(ui);
+                    ui.add_space(if short { 2. } else { 12. });
+                    for page in Page::ALL { self.navigation_button(ui, page, false, animate); }
+                    ui.separator();
                     self.overview_monitor_link(ui);
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                        muted(ui, &build_label());
+                        presentation::build_stamp(ui);
                         self.navigation_actions(ui, ctx);
                     });
                 });
         }
     }
 
-    fn navigation_button(&mut self, ui: &mut egui::Ui, page: Page, compact: bool) {
-        let selected = self.page == page;
-        let label = page.navigation_label();
-        let response = ui.add(egui::Button::new("").selected(selected)
-            .min_size(Vec2::new(ui.available_width(), if compact { 43. } else { 32. })));
-        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, page.label()));
-        let color = if selected { colors(ui).mint } else { colors(ui).text };
-        let origin = if compact { response.rect.center_top() + Vec2::new(0., 12.) }
-            else { response.rect.left_center() + Vec2::new(15., 0.) };
-        page.paint_glyph(ui, origin, color);
-        let (point, align) = if compact {
-            (response.rect.center_bottom() - Vec2::new(0., 5.), egui::Align2::CENTER_BOTTOM)
-        } else {
-            (response.rect.left_center() + Vec2::new(31., 0.), egui::Align2::LEFT_CENTER)
-        };
-        ui.painter().text(point, align, label, egui::FontId::proportional(13.), color);
-        if response.on_hover_text(page.label()).clicked() { self.navigate(page); }
+    fn navigation_button(&mut self, ui: &mut egui::Ui, page: Page, compact: bool, animate: bool) {
+        if presentation::tab(ui, page, self.page == page, compact, animate).clicked() {
+            self.navigate(page);
+        }
     }
 
     #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
