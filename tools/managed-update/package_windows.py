@@ -173,6 +173,9 @@ def windows_stage(root, *, directory_check=None, file_check=None, borrow_files=F
                         close(read)
                         raise
                     with os.fdopen(fd,"rb") as file:
+                        # DuplicateHandle shares the original file object's cursor.
+                        # An earlier measurement may have consumed the entire file.
+                        file.seek(0)
                         yield file
 
                 return reader

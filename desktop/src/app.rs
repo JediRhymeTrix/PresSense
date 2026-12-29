@@ -570,6 +570,8 @@ pub struct Desktop {
     managed_review: Option<crate::app_update_launcher_adapter::ManagedReviewPane>,
     #[cfg(all(windows, feature = "verified-app-updates"))]
     managed_checks: crate::app_update_launcher_adapter::ManagedChecks,
+    #[cfg(all(windows, feature = "verified-app-updates"))]
+    user_update: Option<crate::user_update::Session>,
     #[cfg(windows)]
     display_quit_until: Option<Instant>,
     #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
@@ -1352,6 +1354,8 @@ impl Desktop {
             managed_review: None,
             #[cfg(all(windows, feature = "verified-app-updates"))]
             managed_checks: Default::default(),
+            #[cfg(all(windows, feature = "verified-app-updates"))]
+            user_update: crate::user_update::Session::take(),
             #[cfg(windows)]
             display_quit_until: None,
             #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
@@ -5743,6 +5747,10 @@ impl Desktop {
 
     #[cfg(all(windows, feature = "verified-app-updates"))]
     fn render_managed_updates(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if let Some(session)=self.user_update.as_mut(){
+            session.render(&mut self.update_information,ui,ctx);
+            return;
+        }
         use crate::app_update_view::InfoEdit;
         let managed = self.managed_launcher.available() && self.managed_checks.available()
             && !self.input_demo && !self.hidden && !self.closing;
@@ -6132,6 +6140,20 @@ impl eframe::App for Desktop {
 impl Desktop {
     fn update_window(&mut self, ctx: &egui::Context, frame: Option<&mut eframe::Frame>) {
         let rendered = frame.is_some();
+        #[cfg(all(windows, feature = "verified-app-updates"))]
+        if rendered && self.user_update.is_some() {
+            let visible=self.page==Page::Settings && !self.closing && !self.hidden && !self.input_demo
+                && ctx.input(|i|i.focused && !i.viewport().close_requested());
+            let request=self.user_update.as_mut().and_then(|session|session.poll(visible));
+            if let Some(id)=request {
+                if !self.tray_quit_blocked() && self.pending_appearance.is_none() && self.appearance_close.is_none()
+                    && self.display_save.is_none() && !self.update_information.writing_preferences()
+                    && self.camera_task.is_none() && !self.settings_changed() && self.input_targets==self.input_draft
+                    && self.can_close_after_edits(ctx) && self.begin_orderly_quit(ctx,false) {
+                    if let Some(session)=self.user_update.as_ref(){ session.accepted_quit(&id); }
+                }
+            }
+        }
         #[cfg(all(any(target_os="linux",all(target_os="macos",target_arch="aarch64")),feature="manual-app-download",feature="informational-update-check"))]
         if self.page != Page::Settings || self.closing
             || (rendered && !ctx.input(|i|i.focused&&!i.viewport().close_requested())) {

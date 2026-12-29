@@ -167,6 +167,9 @@ func authenticateUsingForRun(ctx context.Context, session *firstRoleTrust, req r
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == candidateBuildReadbackArgument {
+		os.Exit(buildReadbackCLI(os.Stdin, os.Stdout, true))
+	}
 	if len(os.Args) == 2 && os.Args[1] == stockBuildReadbackArgument {
 		os.Exit(stockBuildReadbackCLI(os.Stdin, os.Stdout))
 	}
@@ -183,6 +186,16 @@ func main() {
 	}
 	if handled, code := dispatchRole6V2(os.Args[1:]); handled {
 		os.Exit(code)
+	}
+	if len(os.Args) == 2 && os.Args[1] == alphaPilotArgument {
+		ctx, stop := context.WithTimeout(context.Background(), 12*time.Second)
+		deadline, _ := ctx.Deadline()
+		err := serveAlphaPilot(ctx, os.Stdin, os.Stdout, deadline)
+		stop()
+		if err != nil {
+			os.Exit(1)
+		}
+		return
 	}
 	if len(os.Args) == 2 && os.Args[1] == protectedDistributionArgument {
 		ctx, stop := context.WithTimeout(context.Background(), 12*time.Second)

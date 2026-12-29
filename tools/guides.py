@@ -29,7 +29,8 @@ def guides():
     for name in GUIDES:
         text = (DOCS / (name + ".md")).read_text(encoding="utf8")
         text = text.replace("../README.md#quick-start", "START-HERE.md")
-        for link in ("getting-started.md#firmware", "../CHANGELOG.md", "../tools/bench/README.md", "qa/ui-combined-acceptance.md"):
+        for link in ("getting-started.md#firmware", "../CHANGELOG.md", "../tools/bench/README.md",
+                     "../tools/managed-update/REHEARSAL.md", "qa/ui-combined-acceptance.md"):
             path, sep, anchor = link.partition("#")
             source = (DOCS / path).resolve()
             if not source.is_file():

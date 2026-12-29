@@ -63,7 +63,7 @@ type verifiedInitialAlpha struct {
 }
 
 func isStandaloneRole(signer string) bool {
-	return signer == distributionSigner || signer == initialAlphaSigner || signer == alphaCommissionSigner || signer == disposableCapsuleSigner || signer == predecessorPermitSigner || signer == runnerSetupSigner
+	return signer == alphaPilotSigner || signer == distributionSigner || signer == initialAlphaSigner || signer == alphaCommissionSigner || signer == disposableCapsuleSigner || signer == predecessorPermitSigner || signer == runnerSetupSigner
 }
 
 func exactInitialInventory(build initialAlphaBuild) bool {

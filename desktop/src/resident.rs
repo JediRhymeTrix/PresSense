@@ -247,6 +247,10 @@ impl eframe::App for View {
         let mut app = self.0.model.borrow_mut();
         if self.0.topology_dirty.replace(false) { app.invalidate_display_view(); }
         app.update_window(ctx, Some(frame));
+        #[cfg(feature = "verified-app-updates")]
+        if !app.closing && !app.hidden {
+            if let Some(session)=app.user_update.as_mut(){session.first_frame();}
+        }
         if app.hidden { self.0.closing_view.set(true); }
         if let Some(due) = self.0.schedule.next() {
             ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));

@@ -38,7 +38,14 @@ func exactStockBuildRun(result *verify.VerificationResult, run, subject string) 
 		cert.BuildConfigDigest == cert.SourceRepositoryDigest && cert.BuildSignerDigest == cert.SourceRepositoryDigest
 }
 
+const candidateBuildReadbackArgument = "--managed-candidate-build-readback-v1"
+
 func parseStockBuildReadback(in io.Reader) (stockBuildReadback, error) {
+	return parseBuildReadback(in, false)
+}
+
+// Candidate provenance must never satisfy the three-subject FIRST readback.
+func parseBuildReadback(in io.Reader, candidate bool) (stockBuildReadback, error) {
 	var req stockBuildReadback
 	const limit = 3*maxRequest + 4096
 	raw, err := io.ReadAll(io.LimitReader(in, limit+1))
@@ -49,7 +56,7 @@ func parseStockBuildReadback(in io.Reader) (stockBuildReadback, error) {
 	dec.DisallowUnknownFields()
 	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || !alphaTag.MatchString(req.Tag) || !hash40.MatchString(req.Commit) ||
 		req.Commit == "0000000000000000000000000000000000000000" || req.Run == 0 ||
-		req.Run >= 10_000_000_000_000_000 || len(req.Subjects) != 3 {
+		req.Run >= 10_000_000_000_000_000 {
 		return req, denied
 	}
 	canonical, err := json.Marshal(req)
@@ -58,6 +65,15 @@ func parseStockBuildReadback(in io.Reader) (stockBuildReadback, error) {
 	}
 	names := []string{"PresSense-" + req.Tag + "-windows-x64-managed.zip", "update-index.json",
 		"PresSense-" + req.Tag + "-windows-x64-first-enrollment.zip"}
+	if candidate {
+		if req.Tag != "v0.2.0-alpha.18" {
+			return req, denied
+		}
+		names = names[:2]
+	}
+	if len(req.Subjects) != len(names) {
+		return req, denied
+	}
 	seen := map[string]bool{}
 	for i, s := range req.Subjects {
 		if s.Name != names[i] || !hash64.MatchString(s.Digest) || seen[s.Digest] ||
@@ -71,7 +87,11 @@ func parseStockBuildReadback(in io.Reader) (stockBuildReadback, error) {
 }
 
 func stockBuildReadbackCLI(in io.Reader, out io.Writer) int {
-	req, err := parseStockBuildReadback(in)
+	return buildReadbackCLI(in, out, false)
+}
+
+func buildReadbackCLI(in io.Reader, out io.Writer, candidate bool) int {
+	req, err := parseBuildReadback(in, candidate)
 	if err != nil {
 		return 1
 	}
@@ -85,7 +105,11 @@ func stockBuildReadbackCLI(in io.Reader, out io.Writer) int {
 			return 1
 		}
 	}
-	if _, err := fmt.Fprintln(out, "stock-first-build-verified-v1"); err != nil {
+	mark := "stock-first-build-verified-v1"
+	if candidate {
+		mark = "managed-candidate-build-verified-v1"
+	}
+	if _, err := fmt.Fprintln(out, mark); err != nil {
 		return 1
 	}
 	return 0

@@ -51,3 +51,32 @@ func TestStockBuildReadbackShape(t *testing.T) {
 		t.Fatal("reused subject digest accepted")
 	}
 }
+
+func TestCandidateAndEnrollmentSubjectsAreDisjoint(t *testing.T) {
+	const tag = "v0.2.0-alpha.18"
+	req := stockBuildReadback{Tag: tag, Commit: strings.Repeat("a", 40), Run: 123}
+	for i, leaf := range []string{"PresSense-" + tag + "-windows-x64-managed.zip", "update-index.json"} {
+		req.Subjects = append(req.Subjects, stockBuildSubject{leaf, strings.Repeat(string(rune('b'+i)), 64), json.RawMessage("{}")})
+	}
+	raw, _ := json.Marshal(req)
+	if _, err := parseBuildReadback(bytes.NewReader(raw), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseStockBuildReadback(bytes.NewReader(raw)); err == nil {
+		t.Fatal("candidate passed FIRST readback")
+	}
+	var out bytes.Buffer
+	if buildReadbackCLI(bytes.NewReader(raw), &out, true) != 1 || out.Len() != 0 {
+		t.Fatal("unsigned candidate accepted")
+	}
+	for _, bad := range []string{"v0.1.999-alpha.1", "v0.2.0-beta.1", "v0.2.0-alpha.19"} {
+		if _, err := parseBuildReadback(strings.NewReader(strings.ReplaceAll(string(raw), tag, bad)), true); err == nil {
+			t.Fatal("other tag admitted", bad)
+		}
+	}
+	req.Subjects = append(req.Subjects, stockBuildSubject{"PresSense-" + tag + "-windows-x64-first-enrollment.zip", strings.Repeat("d", 64), json.RawMessage("{}")})
+	raw, _ = json.Marshal(req)
+	if _, err := parseBuildReadback(bytes.NewReader(raw), true); err == nil {
+		t.Fatal("FIRST subjects passed candidate readback")
+	}
+}
