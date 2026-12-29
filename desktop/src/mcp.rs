@@ -22,6 +22,7 @@ fn field(cmd: Command) -> Option<(&'static str, Value)> {
             json!({"type":"integer","minimum":1,"maximum":3600}),
         )),
         OledEdit => Some(("change",OledChange::schema())),
+        HdrEdit => Some(("change",HdrChange::schema())),
         InputPlan => Some(("slot", json!({"type":"integer","minimum":1,"maximum":6}))),
         Decision => Some((
             "request",
@@ -76,6 +77,7 @@ fn request(cmd: Command, args: Option<&Value>) -> Option<Request> {
         let value = values.get(key)?;
         req.edit = Some(match key {
             "lead_seconds" => Edit::LeadSeconds(value.as_u64()?.try_into().ok()?),
+            "change" if cmd == Command::HdrEdit => Edit::Hdr(serde_json::from_value(value.clone()).ok()?),
             "change" => Edit::Oled(serde_json::from_value(value.clone()).ok()?),
             "slot" => Edit::Slot(value.as_u64()?.try_into().ok()?),
             "request" => Edit::ReviewId(value.as_str()?.to_owned()),
@@ -214,7 +216,7 @@ mod tests {
                     | Command::DeveloperEvents | Command::DeveloperStream);
             let original_review = available(cmd)
                 && matches!(cmd, Command::ConfigApply | Command::AlertApply | Command::OledOn
-                    | Command::OledOff | Command::OledSetup | Command::OledEdit | Command::Displays);
+                    | Command::OledOff | Command::OledSetup | Command::OledEdit | Command::Displays | Command::HdrEdit | Command::HdrSetup);
             assert_eq!(allowed(cmd), original_read, "legacy MCP read visibility: {}", cmd.name());
             assert_eq!(requestable(cmd), original_review, "legacy MCP review visibility: {}", cmd.name());
             assert!(!(allowed(cmd) && requestable(cmd)));
@@ -272,7 +274,7 @@ mod tests {
     fn review_policy_uses_an_explicit_allowlist() {
         for &cmd in Command::ALL {
             if exposed(cmd, true) && !exposed(cmd, false) {
-                assert!(matches!(cmd, Command::ConfigApply | Command::AlertApply | Command::OledOn | Command::OledOff | Command::OledSetup | Command::OledEdit | Command::Displays));
+                assert!(matches!(cmd, Command::ConfigApply | Command::AlertApply | Command::OledOn | Command::OledOff | Command::OledSetup | Command::OledEdit | Command::Displays | Command::HdrEdit | Command::HdrSetup));
             }
         }
         for args in [
@@ -311,4 +313,16 @@ fn developer_mcp_tool_has_only_an_optional_opaque_cursor() {
             assert_eq!(tool["annotations"]["readOnlyHint"], true);
         }
     }
+}
+
+#[test]
+fn hdr_mcp_keeps_mutations_behind_owner_review() {
+    assert_eq!(allowed(Command::HdrStatus), cfg!(windows));
+    assert_eq!(allowed(Command::HdrOptions), cfg!(windows));
+    assert!(!allowed(Command::HdrEdit) && !allowed(Command::HdrSetup));
+    assert_eq!(requestable(Command::HdrEdit), cfg!(windows));
+    assert_eq!(requestable(Command::HdrSetup), cfg!(windows));
+    let id = "44444444444444444444444444444444";
+    assert!(request(Command::HdrEdit, Some(&json!({"change":{"op":"set_managed","revision":id,"id":id,"enabled":true}}))).is_some());
+    assert!(request(Command::HdrEdit, Some(&json!({"change":{"op":"check_display","id":id,"path":"C:/bad.exe"}}))).is_none());
 }

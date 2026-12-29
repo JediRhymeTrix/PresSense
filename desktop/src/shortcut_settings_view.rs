@@ -8,6 +8,8 @@ pub(super) fn render(
     ui: &mut egui::Ui,
     recorder: &mut shortcuts::Recorder,
     draft: &mut BTreeMap<String, String>,
+    hdr_visible: bool,
+    hdr_registered: bool,
 ) -> bool {
     ui.strong("Keyboard Shortcuts");
     if !platform::SUPPORTED {
@@ -17,10 +19,14 @@ pub(super) fn render(
     let monitors = ui.link("Configure monitor input shortcuts").clicked();
     muted(ui, "Leave an entry empty to disable it. Use combinations such as Ctrl+Alt+F9. Valid shortcuts register automatically.");
     for (index, (key, label)) in shortcuts::FEATURES.iter().enumerate() {
-        if shortcuts::supported(index) {
+        if shortcuts::supported(index) && (index != shortcuts::HDR || hdr_visible) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(*label);
-                recorder.capture(ui, key, draft.entry((*key).into()).or_default());
+                let value = draft.entry((*key).into()).or_default();
+                recorder.capture(ui, key, value);
+                if index == shortcuts::HDR && !hdr_registered && !value.trim().is_empty() {
+                    ui.weak("Saved, not active");
+                }
             });
         }
     }
@@ -35,20 +41,21 @@ pub(super) fn render(
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Action {
     Monitoring, Camera, CameraAway, CameraReturn, KeepDisplayAwake, KeepSystemAwake,
-    LockOnAbsence, DisplaySleep, Oled, MediaPause,
+    LockOnAbsence, DisplaySleep, Oled, MediaPause, HdrToggle,
 }
 
 #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
 impl Action {
-    const ALL: [Self; 10] = [Self::Monitoring, Self::Camera, Self::CameraAway, Self::CameraReturn,
+    const ALL: [Self; 11] = [Self::Monitoring, Self::Camera, Self::CameraAway, Self::CameraReturn,
         Self::KeepDisplayAwake, Self::KeepSystemAwake, Self::LockOnAbsence, Self::DisplaySleep,
-        Self::Oled, Self::MediaPause];
+        Self::Oled, Self::MediaPause, Self::HdrToggle];
 
     pub(super) fn index(self) -> usize {
         match self {
             Self::Monitoring => 0, Self::Camera => 1, Self::CameraAway => 2, Self::CameraReturn => 3,
             Self::KeepDisplayAwake => 4, Self::KeepSystemAwake => 5, Self::LockOnAbsence => 6,
             Self::DisplaySleep => 7, Self::Oled => shortcuts::OLED, Self::MediaPause => shortcuts::MEDIA,
+            Self::HdrToggle => shortcuts::HDR,
         }
     }
 }
@@ -132,9 +139,13 @@ pub(crate) struct ViewState {
 #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
 impl ViewState {
     pub(crate) fn from_saved(bindings: &BTreeMap<String, String>, registered: u16) -> Self {
+        Self::with_hdr(bindings, registered, false)
+    }
+
+    pub(crate) fn with_hdr(bindings: &BTreeMap<String, String>, registered: u16, hdr_visible: bool) -> Self {
         let mut available = 0;
         let assigned = std::array::from_fn(|index| {
-            if shortcuts::supported(index) { available |= 1 << index; }
+            if shortcuts::supported(index) && (index != shortcuts::HDR || hdr_visible) { available |= 1 << index; }
             bindings.get(shortcuts::FEATURES[index].0).and_then(|key| Binding::parse(key).ok())
         });
         Self { assigned, available, registered }

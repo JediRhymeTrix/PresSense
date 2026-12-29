@@ -274,10 +274,10 @@ fn projected_labels_are_bounded_without_corrupting_utf8() {
     let fullest_hint = || Some("\\".repeat(32));
     status.quick_hints = Some(crate::app::quick_access::Hints {
         summary: crate::app::quick_access::Summary { monitoring: crate::app::quick_access::MonitorState::Running, camera_on: true },
-        monitor: fullest_hint(), camera: fullest_hint(), media: fullest_hint(), oled: fullest_hint(),
+        monitor: fullest_hint(), camera: fullest_hint(), media: fullest_hint(), oled: fullest_hint(), hdr: None, hdr_chord: None,
         inputs: std::array::from_fn(|_| fullest_hint()),
         lifecycle: Some(crate::app::quick_access::Lifecycle { revision: [255; 32],
-            monitoring: Some(crate::app::quick_access::MonitorState::Paused), quit: true }),
+            monitoring: Some(crate::app::quick_access::MonitorState::Paused), quit: true, hdr: None }),
         reply: Some(crate::app::quick_access::LifecycleReply { request: u64::MAX, epoch: u64::MAX, admitted: true }),
     });
     status.display = Some(crate::app::settings_view::DisplaySummary {
@@ -427,7 +427,7 @@ fn quick_sidebar_uses_current_split_projection_only_and_keeps_blur_status() {
         snapshot.quick_hints = Some(Hints {
             summary: Summary { monitoring: monitor, camera_on },
             monitor: None, lifecycle: None, reply: None, camera: None, media: None,
-            oled: None, inputs: std::array::from_fn(|_| None),
+            oled: None, hdr: None, hdr_chord: None, inputs: std::array::from_fn(|_| None),
         });
         (epoch, snapshot)
     };
@@ -1842,7 +1842,7 @@ impl View {
             Destination::Overview => Section::All,
             Destination::Camera => Section::Camera,
             Destination::Monitoring | Destination::Media => Section::General,
-            Destination::Oled | Destination::Inputs => Section::Monitors,
+            Destination::Oled | Destination::Inputs | Destination::Hdr => Section::Monitors,
         };
         self.quick_jump = Some(destination);
         self.reset_quick_navigation();
@@ -1951,6 +1951,16 @@ impl View {
                         }
                         if quick_access::settings_link(ui, Destination::Oled) { destination = Some(Destination::Oled); }
                     });
+                }
+                if let Some(hdr) = &hints.hdr {
+                    let can_act = idle && hints.lifecycle.is_some_and(|lifecycle| lifecycle.hdr.is_some());
+                    let (toggle, follow, link) = quick_access::hdr_row(ui, hdr, can_act, hints.hdr_chord.as_deref());
+                    if toggle || follow {
+                        if let Some(life) = hints.lifecycle {
+                            edit = Some((life.revision, Edit::QuickAccess(quick_access::Intent::Hdr { generation: hdr.generation, follow })));
+                        }
+                    }
+                    if link { destination = Some(Destination::Hdr); ui.close_menu(); }
                 }
                 ui.horizontal(|ui| {
                     ui.menu_button("Monitor input", |ui| {
@@ -3215,6 +3225,28 @@ impl eframe::App for View {
                         ui.weak("Use at least two active displays with monitoring stopped. Import advanced groups in standard Settings.");
                     }
                     hardware.render(ui);
+                    let mut input_hdr = None;
+                    self.quick_anchor(ui, crate::app::quick_access::Destination::Hdr);
+                    if let Some((hints, hdr)) = self.snapshot.quick_hints.as_ref().and_then(|hints| Some((hints, hints.hdr.as_ref()?))) {
+                        ui.strong("HDR format");
+                        ui.weak("Open the full PresSense window to choose a quick control display or edit app rules.");
+                        let ready = self.pending_settings.is_none() && hints.lifecycle.is_some_and(|life| life.hdr.is_some());
+                        if ui.add_enabled(ready && hdr.ready, egui::Button::new("Toggle Dolby Vision"))
+                            .on_hover_text(if hdr.ready { hints.hdr_chord.as_deref().unwrap_or(hdr.label.as_str()) } else { hdr.reason.as_str() })
+                            .clicked() {
+                            if let Some(life) = hints.lifecycle {
+                                input_hdr = Some((life.revision, crate::app::quick_access::Intent::Hdr { generation: hdr.generation, follow: false }));
+                            }
+                        }
+                        if ready && hdr.follow && ui.button("Follow automation").clicked() {
+                            if let Some(life) = hints.lifecycle {
+                                input_hdr = Some((life.revision, crate::app::quick_access::Intent::Hdr { generation: hdr.generation, follow: true }));
+                            }
+                        }
+                    }
+                    if let Some((revision, intent)) = input_hdr {
+                        self.request_settings(revision, settings_wire::Edit::QuickAccess(intent));
+                    }
                     self.quick_anchor(ui, crate::app::quick_access::Destination::Inputs);
                     let mut input = None;
                     if let Some(saved) = &self.snapshot.monitor_inputs {

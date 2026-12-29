@@ -24,6 +24,10 @@ pub enum Action {
     CameraSettings,
     InputSettings,
     Shortcut(usize),
+    #[cfg(windows)]
+    HdrQuick { generation: u64, follow: bool },
+    #[cfg(windows)]
+    HdrHotkey { epoch: u64, registration: Option<(u64, i32)> },
     #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
     RegisteredShortcut { index: usize, actor: u64, token: i32 },
     Input(u64, usize),
@@ -40,6 +44,8 @@ impl Action {
             Self::CameraSettings => "camera settings",
             Self::InputSettings => "input settings",
             Self::Shortcut(_) => "shortcut",
+            #[cfg(windows)]
+            Self::HdrQuick { .. } | Self::HdrHotkey { .. } => "HDR quick action",
             #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
             Self::RegisteredShortcut { .. } => "shortcut",
             Self::Input(_, _) => "input switch",
@@ -192,7 +198,7 @@ impl WindowRoute {
                 }
                 #[cfg(any(debug_assertions, pressense_transient))]
                 Action::RegisteredShortcut { .. } | Action::RendererQuitWithoutTray => return self.post_tray_wake(action.trace_label()),
-                Action::Quit | Action::Restore | Action::Shortcut(_) | Action::Input(_, _) => {
+                Action::Quit | Action::Restore | Action::Shortcut(_) | Action::Input(_, _) | Action::HdrQuick { .. } | Action::HdrHotkey { .. } => {
                     return self.post_tray_wake(action.trace_label());
                 }
             }
@@ -261,14 +267,56 @@ pub struct Tray {
     media: tray_icon::menu::CheckMenuItem,
     #[cfg(windows)]
     oled: tray_icon::menu::CheckMenuItem,
+    #[cfg(windows)]
+    hdr: (tray_icon::menu::Menu, std::cell::RefCell<Option<HdrTrayItems>>),
     inputs: tray_icon::menu::Submenu,
     feedback: std::cell::Cell<bool>,
     configured_rate: std::cell::RefCell<String>,
+}
+#[cfg(windows)]
+struct HdrTrayItems {
+    generation: u64,
+    toggle: tray_icon::menu::MenuItem,
+    follow: tray_icon::menu::MenuItem,
+    showing_follow: bool,
 }
 #[cfg(not(any(windows, target_os = "macos")))]
 pub struct Tray;
 
 impl Tray {
+    #[cfg(windows)]
+    pub(crate) fn hdr(&self, state: Option<crate::hdr_manager::QuickMenu>, keys: &std::collections::BTreeMap<String, String>) {
+        use tray_icon::menu::MenuItem;
+        let (menu, items) = &self.hdr;
+        let mut items = items.borrow_mut();
+        if items.as_ref().is_some_and(|old| Some(old.generation) != state.as_ref().map(|hdr| hdr.generation)) {
+            if let Some(old) = items.take() {
+                old.toggle.set_enabled(false);
+                old.follow.set_enabled(false);
+                if old.showing_follow { let _ = menu.remove(&old.follow); }
+                let _ = menu.remove(&old.toggle);
+            }
+        }
+        let Some(state) = state else { return; };
+        if items.is_none() {
+            let toggle = MenuItem::with_id(format!("pressense.hdr.toggle.{}", state.generation), "Toggle Dolby Vision", false, None);
+            let follow = MenuItem::with_id(format!("pressense.hdr.follow.{}", state.generation), "Follow HDR automation", false, None);
+            if menu.insert(&toggle, 5).is_err() { return; }
+            *items = Some(HdrTrayItems { generation: state.generation, toggle, follow, showing_follow:false });
+        }
+        let Some(active) = items.as_mut() else { return; };
+        if state.follow && !active.showing_follow {
+            active.showing_follow = menu.insert(&active.follow, 6).is_ok();
+        } else if !state.follow && active.showing_follow {
+            active.showing_follow = menu.remove(&active.follow).is_err();
+        }
+        let label = if state.label.is_empty() { "Toggle Dolby Vision".to_owned() }
+            else { format!("Toggle Dolby Vision ({})", state.label) };
+        let label = if !state.ready && !state.reason.is_empty() { format!("{label}: {}", state.reason) } else { label };
+        active.toggle.set_text(crate::shortcuts::action_label(&label, keys, crate::shortcuts::HDR_KEY));
+        active.toggle.set_enabled(state.ready);
+        active.follow.set_enabled(state.follow);
+    }
     #[cfg(windows)]
     pub fn media(&self, enabled: bool, toggle: bool, keys: &std::collections::BTreeMap<String, String>) {
         let label = crate::app::quick_access::away_media_label(toggle);
@@ -305,6 +353,13 @@ impl Tray {
                     "pressense.quit" => Action::Quit,
                     #[cfg(windows)]
                     "pressense.oled" => Action::Shortcut(crate::shortcuts::OLED),
+                    #[cfg(windows)]
+                    id if id.starts_with("pressense.hdr.") => {
+                        let Some((action, generation)) = id.strip_prefix("pressense.hdr.").and_then(|part| part.split_once('.')) else { return; };
+                        let Ok(generation) = generation.parse::<u64>() else { return; };
+                        let follow = match action { "toggle" => false, "follow" => true, _ => return };
+                        Action::HdrQuick { generation, follow }
+                    }
                     id => match crate::inputs::menu_action(id) {
                         Some((epoch, slot)) => Action::Input(epoch, slot),
                         None => return,
@@ -354,6 +409,8 @@ impl Tray {
         let media = CheckMenuItem::with_id("pressense.media", "Pause media when away", true, false, None);
         #[cfg(windows)]
         menu.insert(&media, 4).map_err(|error| error.to_string())?;
+        #[cfg(windows)]
+        let hdr = (menu.clone(), std::cell::RefCell::new(None));
         let status = TrayStatus::default();
         let icon = Self::icon(status)?;
         TrayIconBuilder::new()
@@ -371,6 +428,8 @@ impl Tray {
                 media,
                 #[cfg(windows)]
                 oled,
+                #[cfg(windows)]
+                hdr,
                 pause,
                 camera,
                 inputs,

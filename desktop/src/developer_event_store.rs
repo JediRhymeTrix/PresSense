@@ -36,6 +36,7 @@ struct Enabled {
     gate: InboxGate,
     readers: ReaderAccess,
     last_sequence: u64,
+    last_native_sequence: u64,
     native_dropped: u64,
     wire_missing: u64,
     history_evicted: u64,
@@ -51,7 +52,7 @@ impl OwnerEvents {
         let mut gate = InboxGate::default();
         gate.expect(Some(epoch.get()));
         self.enabled = Some(Box::new(Enabled { epoch, gate, readers,
-            last_sequence: 0, native_dropped: 0, wire_missing: 0, history_evicted: 0,
+            last_sequence: 0, last_native_sequence: 0, native_dropped: 0, wire_missing: 0, history_evicted: 0,
             history: if readers.any() { VecDeque::with_capacity(HISTORY_LIMIT) } else { VecDeque::new() },
         }));
         true
@@ -67,17 +68,23 @@ impl OwnerEvents {
     }
     pub fn ingest(&mut self, line: &str) -> Option<Event> {
         let active = self.enabled.as_deref_mut()?;
-        let event = active.gate.accept(line)?;
+        let mut event = active.gate.accept(line)?;
+        let advance = event.sequence.checked_sub(active.last_native_sequence)?;
         active.native_dropped = event.dropped;
-        active.wire_missing = active.wire_missing.saturating_add(event.sequence - active.last_sequence - 1);
-        active.last_sequence = event.sequence;
-        if active.readers.any() {
-            if active.history.len() == HISTORY_LIMIT {
-                active.history.pop_front();
-                active.history_evicted = active.history_evicted.saturating_add(1);
-            }
-            active.history.push_back(event);
-        }
+        active.wire_missing = active.wire_missing.saturating_add(advance - 1);
+        active.last_native_sequence = event.sequence;
+        event.sequence = active.last_sequence.checked_add(advance)?;
+        retain(active, event);
+        Some(event)
+    }
+
+    pub(crate) fn local_hdr(&mut self, epoch: NonZeroU64, monotonic_ms: u64, payload: EventPayload) -> Option<Event> {
+        if !matches!(payload, EventPayload::HdrPreference { .. }) { return None; }
+        let active = self.enabled.as_deref_mut()?;
+        if active.epoch != epoch { return None; }
+        let sequence = active.last_sequence.checked_add(1)?;
+        let event = Event { stream_epoch: epoch.get(), sequence, monotonic_ms, dropped: active.native_dropped, payload };
+        retain(active, event);
         Some(event)
     }
 
@@ -118,11 +125,24 @@ impl OwnerEvents {
     }
 }
 
+fn retain(active: &mut Enabled, event: Event) {
+    active.last_sequence = event.sequence;
+    if active.readers.any() {
+        if active.history.len() == HISTORY_LIMIT {
+            active.history.pop_front();
+            active.history_evicted = active.history_evicted.saturating_add(1);
+        }
+        active.history.push_back(event);
+    }
+}
+
 pub(crate) fn event_name(event: Event) -> EventName {
     match event.payload {
         EventPayload::Away => EventName::PresenceAway,
         EventPayload::Return => EventName::PresenceReturn,
         EventPayload::Display { .. } => EventName::DisplayWillRun,
+        EventPayload::HdrPreference { verified: false, .. } => EventName::HdrPreferenceWillChange,
+        EventPayload::HdrPreference { verified: true, .. } => EventName::HdrPreferenceChanged,
     }
 }
 
@@ -140,6 +160,10 @@ pub fn payload(event: Event) -> Value {
     let mut data = json!({"schema":1,"event":event_name(event).wire(),"stream_epoch":event.stream_epoch.to_string(),
         "sequence":event.sequence.to_string(),"monotonic_ms":event.monotonic_ms.to_string()});
     if !action.is_null() { data["display_action"] = action; }
+    if let EventPayload::HdrPreference { previous, preference, trigger, .. } = event.payload {
+        data["hdr_preference"] = json!({"previous": previous, "preference": preference, "trigger": trigger,
+            "scope":"output"});
+    }
     data
 }
 
@@ -199,4 +223,32 @@ mod tests {
         assert_eq!(payload(event), json!({"schema":1,"event":"display.action.will_run","stream_epoch":"4",
             "sequence":"1","monotonic_ms":"5","display_action":{"operation":"sleep","trigger":"away","scope":"session"}}));
     }
+}
+
+#[test]
+fn hdr_owner_rows_are_ordered_without_masking_native_gaps_or_admitting_forged_wire() {
+    use crate::developer_event_wire::{HdrFormat,HdrTrigger};
+    let mut events = OwnerEvents::default();
+    let epoch=NonZeroU64::new(4).unwrap();
+    let payload=EventPayload::HdrPreference{verified:true,previous:HdrFormat::Hdr10,preference:HdrFormat::DolbyVision,trigger:HdrTrigger::Manual};
+    assert!(events.local_hdr(epoch,2,payload).is_none());
+    assert!(events.enable(epoch, ReaderAccess {cli:true,..ReaderAccess::default()}));
+    let cursor=events.open_cursor(EventSurface::CliRead).unwrap();
+    assert_eq!(EventName::ALL.len(), 5);
+    for kind in [EventName::HdrPreferenceWillChange, EventName::HdrPreferenceChanged] {
+        assert_eq!(EventName::from_wire(kind.wire()), Some(kind));
+        assert!(events.ingest(&format!("PSE1 4 1 0 0 {}", kind.wire())).is_none());
+    }
+    assert_eq!(events.ingest("PSE1 4 1 0 0 presence.return.confirmed").unwrap().sequence,1);
+    assert_eq!(events.local_hdr(epoch,2,payload).unwrap().sequence,2);
+    assert_eq!(events.ingest("PSE1 4 3 3 1 presence.away.confirmed").unwrap().sequence,4);
+    let page=events.read(EventSurface::CliRead,cursor,8).unwrap();
+    assert_eq!(page["events"][1]["event"],"display.hdr.preference.changed");
+    assert_eq!(page["events"][1]["hdr_preference"]["trigger"],"manual");
+    assert_eq!(page["events"][1]["hdr_preference"]["scope"],"output");
+    assert_eq!(page["observed_loss"]["wire_missing"],"1");
+    assert_eq!(page["observed_loss"]["native_dropped"],"1");
+    assert_eq!(events.open_cursor(EventSurface::McpRead),Err(Denial::LocalReadNotEnabled));
+    events.disable();
+    assert!(events.local_hdr(epoch,4,payload).is_none());
 }

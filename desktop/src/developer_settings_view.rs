@@ -145,6 +145,8 @@ fn label(event: EventName) -> &'static str {
         EventName::PresenceAway => "Confirmed Away",
         EventName::PresenceReturn => "Confirmed Return",
         EventName::DisplayWillRun => "Before a display action",
+        EventName::HdrPreferenceWillChange => "Before an HDR preference change",
+        EventName::HdrPreferenceChanged => "After a verified HDR preference change",
     }
 }
 

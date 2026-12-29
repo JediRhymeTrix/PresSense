@@ -1,6 +1,9 @@
 #[path = "oled_change.rs"]
 pub mod oled_change;
 pub use oled_change::OledChange;
+#[path = "hdr_change.rs"]
+pub mod hdr_change;
+pub use hdr_change::HdrChange;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 pub const BUILD: &str = match option_env!("PRESSENSE_BUILD_ID") {
@@ -59,6 +62,10 @@ commands! {
  Saver,"saver status",Read,ReadOnly,"Read saved absence action.";
  Display,"display status",Read,ReadOnly,"Read saved display scope without polling monitors.";
  Group,"display group list",Read,ReadOnly,"Read display group configuration and cached count.";
+ HdrStatus,"hdr status",Read,ReadOnly,"Read cached Windows HDR preferences without probing or exposing display or app paths.";
+ HdrOptions,"hdr options",Read,ReadOnly,"Read opaque HDR display/rule options and the current revision without paths.";
+ HdrEdit,"hdr edit",Proposal,OwnerReview,"Request exactly one HDR configuration or override change for local review.";
+ HdrSetup,"hdr setup",Handoff,OwnerReview,"Request opening Monitors to manage the Windows HDR format preference.";
  Input,"input list",Read,ReadOnly,"Count configured input targets without a DDC probe.";
  Radar,"radar health",Read,ReadOnly,"Check monitor ownership without opening a sensor.";
  DeveloperEvents,"developer events",Read,Hidden,"Open or read an explicitly enabled local Developer Events cursor.";
@@ -141,6 +148,7 @@ pub enum Edit {
     DeveloperCursor(String),
     Revision(u64),
     Oled(OledChange),
+    Hdr(HdrChange),
 }
 impl Request {
     pub fn new(command: Command) -> Self {
@@ -165,6 +173,7 @@ impl Request {
             | (InputPlan | Scan | Switch | Cycle, Some(Edit::Slot(1..=6))) => {}
             (ConfigRollback, Some(Edit::Revision(1..))) => {}
             (OledEdit,Some(Edit::Oled(change))) if change.valid_shape()=>{}
+            (HdrEdit,Some(Edit::Hdr(change))) if change.valid_shape()=>{}
             (command, Some(Edit::DeveloperCursor(token))) if command.developer()
                 && token.len() == 32 && token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) => {}
 
@@ -172,7 +181,7 @@ impl Request {
                 if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) => {}
             (
                 ConfigPlan | ConfigDiff | ConfigApply | AlertPlan | AlertApply | InputPlan | Scan
-                | Switch | Cycle | Decision | ConfigRollback | OledEdit,
+                | Switch | Cycle | Decision | ConfigRollback | OledEdit | HdrEdit,
                 _,
             ) => return Err(Fault::Invalid),
             (_, None) => {}

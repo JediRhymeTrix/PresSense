@@ -104,3 +104,7 @@ The Rust policy in `desktop/src/oled.rs` consumes monotonic samples. Its Windows
 ### Developer Events
 
 See [Developer Events](developer-events.md) for the Windows event schema, the paired read-only CLI and MCP cursor contract, and destination and delivery limits. These events do not replace the local telemetry or device APIs.
+
+## Windows HDR format qualification
+
+See [HDR format qualification](hdr-format-qualification.md) and the [user guide](hdr-format.md). Experimental playback matching requires local opt-in and a qualified Windows source. Process-level trace events cannot independently identify concurrent renderer lifecycles, so unknown or ambiguous endings never trigger guessed HDR10. No trace opens by default. Console and MCP proposals cannot bypass existing local owner review.

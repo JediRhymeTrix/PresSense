@@ -138,3 +138,15 @@ Ask the client to call `pressense_capabilities` with an empty object. Entries ma
 ### Developer Events
 
 A supported Windows package can expose [explicitly enabled live event cursors](developer-events.md#read-locally) using the paired local desktop connection. The event CLI and MCP tool do not change settings or control displays, and starting an event cursor does not return older events.
+
+## Windows HDR format
+
+Run `pressensectl hdr status` for cached preference and capability results. The read-only MCP tool exposes the same status without executable paths, monitor identifiers, or native probes. Run `pressensectl hdr setup` to request opening Monitors for attended changes; it does not apply a preference.
+
+- `pressensectl hdr options --json` returns short-lived opaque display, app, and rule IDs and the current revision. Select executables locally in Monitors before using an app ID. Check the Monitors page if the cache is empty or stale.
+- `pressensectl hdr edit --change JSON` requests one change for local confirmation. The request does not apply hardware or settings. The MCP tool uses the same typed payload and is exposed only in request-review mode.
+- Supported operation names: `check_display`, `set_managed`, `set_override`, `toggle_override`, `set_quick_display`, `set_playback_display`, `set_playback_player`, `add_rule`, `update_rule`, `move_rule`, `remove_rule`. Playback enrollment operations return unavailable unless the build supports the feature. Rules accept `hdr10` or `dolby_vision`. Overrides also accept `follow_automation`. For example, using current IDs from the options command:
+
+```json
+{"op":"set_override","revision":"0123456789abcdef0123456789abcdef","id":"fedcba9876543210fedcba9876543210","mode":"hdr10"}
+```

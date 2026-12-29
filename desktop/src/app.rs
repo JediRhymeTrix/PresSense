@@ -498,6 +498,9 @@ pub struct Desktop {
     input_draft: Targets,
     input_epoch: u64,
     shortcut_epoch: u64,
+    #[cfg(windows)]
+    hdr_hotkey_scope: HdrHotkeyScope,
+    hdr_registered_epoch: Option<u64>,
     #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
     input_routes_quarantined: bool,
     #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
@@ -507,6 +510,8 @@ pub struct Desktop {
     input_last_request: Option<Instant>,
     recorder: shortcuts::Recorder,
     input_demo: bool,
+    #[cfg(windows)]
+    hdr_format: crate::hdr_manager::Manager,
     recording: Option<Vec<(u64, Event)>>,
     simulated_input: usize,
     sim_preview: Option<Instant>,
@@ -1194,6 +1199,11 @@ impl Desktop {
         Self::new_inner(ctx, paths, executable, demo, background, false)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn authorize_committed_hdr_entry(&mut self) {
+        self.hdr_format.authorize_committed_entry();
+    }
+
     pub(crate) fn new_inner(
         ctx: &egui::Context, paths: Paths, executable: PathBuf,
         demo: bool, background: bool, scratch: bool,
@@ -1278,6 +1288,9 @@ impl Desktop {
             input_targets,
             input_epoch: 1,
             shortcut_epoch: 1,
+            #[cfg(windows)]
+            hdr_hotkey_scope: HdrHotkeyScope::default(),
+            hdr_registered_epoch: None,
             #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
             input_routes_quarantined: false,
             #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
@@ -1287,6 +1300,8 @@ impl Desktop {
             input_last_request: None,
             recorder: Default::default(),
             input_demo: demo,
+            #[cfg(windows)]
+            hdr_format: crate::hdr_manager::Manager::default(),
             recording: None,
             simulated_input: 0,
             sim_preview: None,
@@ -1502,6 +1517,42 @@ impl Desktop {
         })
     }
 
+    fn hdr_hotkey_epoch(&self) -> Option<u64> {
+        #[cfg(windows)] { self.hdr_hotkey_scope.epoch() }
+        #[cfg(not(windows))] { None }
+    }
+
+    #[cfg(windows)]
+    fn sync_hdr_hotkey(&mut self, ctx: &egui::Context) -> bool {
+        let target = (!self.closing && !self.input_demo && self.replay.is_none())
+            .then(|| self.hdr_format.quick_hotkey_target()).flatten();
+        if !self.hdr_hotkey_scope.sync(target) { return false; }
+        // A topology change cannot activate unsaved shortcut edits.
+        let keys = inputs::bindings(&self.saved_prefs.shortcuts, &self.input_targets);
+        self.replace_shortcuts(keys, self.input_epoch, ctx);
+        self.refresh_tray_inputs();
+        self.refresh_tray();
+        true
+    }
+
+    fn validate_shortcut_draft(&self, keys: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+        let mut keys = inputs::bindings(keys, &self.input_targets);
+        shortcuts::without_dormant_hdr(&mut keys, self.hdr_hotkey_epoch().is_some());
+        shortcuts::validate(&keys)
+    }
+
+    fn hdr_shortcut_visible(&self) -> bool {
+        #[cfg(windows)] { self.hdr_format.quick_menu().is_some() }
+        #[cfg(not(windows))] { false }
+    }
+
+    #[cfg(windows)]
+    fn hdr_quick(&mut self, ctx: &egui::Context, follow: bool, guard: Option<crate::alerts::PreviewGuard>) -> bool {
+        if self.closing || self.input_demo || self.replay.is_some() { return false; }
+        let owner = self.worker_context(ctx);
+        self.hdr_format.quick_action(&owner, &self.paths, follow, guard)
+    }
+
     fn apply_shortcuts(&mut self, ctx: &egui::Context) -> bool {
         let keys = inputs::bindings(&self.prefs.shortcuts, &self.input_targets);
         let applied = self.replace_shortcuts(keys, self.input_epoch, ctx);
@@ -1512,11 +1563,22 @@ impl Desktop {
 
     fn replace_shortcuts(
         &mut self,
-        keys: std::collections::BTreeMap<String, String>,
+        mut keys: std::collections::BTreeMap<String, String>,
         epoch: u64,
         ctx: &egui::Context,
     ) -> bool {
+        let hdr_epoch = self.hdr_hotkey_epoch();
+        shortcuts::without_dormant_hdr(&mut keys, hdr_epoch.is_some());
+        if hdr_epoch != self.hdr_registered_epoch {
+            self.active_keys.remove(shortcuts::HDR_KEY);
+            // A dormant chord may now belong to another saved action.
+            // Restore that unrelated set if the newly eligible key conflicts.
+            if shortcuts::validate(&keys).is_err() {
+                keys.remove(shortcuts::HDR_KEY);
+            }
+        }
         if keys == self.active_keys && epoch == self.shortcut_epoch &&
+            hdr_epoch == self.hdr_registered_epoch &&
             (keys.is_empty() || self.registered_keys.is_some()) {
             return true;
         }
@@ -1527,8 +1589,9 @@ impl Desktop {
         self.registered_keys = None;
         let repaint = self.worker_context(ctx);
         let register = |values, generation| {
-            Shortcuts::register(values, &repaint, self.action_tx.clone(), self.window_route.clone(), generation)
+            Shortcuts::register(values, &repaint, self.action_tx.clone(), self.window_route.clone(), generation, hdr_epoch)
         };
+        self.hdr_registered_epoch = hdr_epoch;
         match register(&keys, epoch) {
             Ok(registered) => {
                 self.active_keys = keys;
@@ -1865,6 +1928,8 @@ impl Desktop {
             #[cfg(windows)]
             tray.oled(self.oled.settings.armed());
             #[cfg(windows)]
+            tray.hdr(self.hdr_format.quick_menu(), self.displayed_shortcuts());
+            #[cfg(windows)]
             tray.media(
                 profile.value(crate::profile_fields::MEDIA_ENABLED) == "true",
                 profile.value(crate::profile_fields::MEDIA_TOGGLE) == "true",
@@ -1942,6 +2007,7 @@ impl Desktop {
         if !shortcuts::supported(index) {
             return;
         }
+        if index == shortcuts::HDR { return; } // Only a target-bound HdrHotkey may toggle.
         #[cfg(windows)]
         if index == shortcuts::OLED {
             if !self.input_demo {
@@ -2666,6 +2732,12 @@ impl Desktop {
     }
 
     #[cfg(windows)]
+    fn note_display_topology_changed(&mut self) {
+        self.invalidate_display_view();
+        self.hdr_format.hotkey_topology_changed();
+    }
+
+    #[cfg(windows)]
     fn display_refresh_due(&mut self, focused: bool) -> bool {
         if !focused {
             if self.display_view.is_some() { self.invalidate_display_view(); }
@@ -2808,7 +2880,7 @@ impl Desktop {
             |restore| {
                 if !restore { check_preferences_revision(&paths.prefs, &self.saved_prefs)?; }
                 if !keys_changed { return Ok(()); }
-                if demo { return shortcuts::validate(&proposed); }
+                if demo { return self.validate_shortcut_draft(&self.shortcut_draft); }
                 let keys = if restore { &previous } else { &proposed };
                 if self.replace_shortcuts(keys.clone(), self.input_epoch, ctx) {
                     Ok(())
@@ -5130,11 +5202,13 @@ impl Desktop {
         });
         card(ui, |ui| {
             let before = (!self.notice.is_empty()).then(|| self.shortcut_draft.clone());
-            let monitors = shortcut_settings_view::render(ui, &mut self.recorder, &mut self.shortcut_draft);
+            let hdr_visible = self.hdr_shortcut_visible();
+            let hdr_registered = self.displayed_shortcuts().get(shortcuts::HDR_KEY).is_some_and(|chord| !chord.trim().is_empty());
+            let monitors = shortcut_settings_view::render(ui, &mut self.recorder, &mut self.shortcut_draft, hdr_visible, hdr_registered);
             if monitors { self.navigate(Page::Monitors); }
             if let Some(previous) = before.filter(|keys| keys != &self.shortcut_draft) {
                 // Only update an error from this draft; owner registration/save failures stay visible.
-                let validate = |keys| shortcuts::validate(&inputs::bindings(keys, &self.input_targets));
+                let validate = |keys| self.validate_shortcut_draft(keys);
                 if validate(&previous).err().as_deref() == Some(self.notice.as_str()) {
                     self.notice = validate(&self.shortcut_draft).err().unwrap_or_default();
                     ui.ctx().request_repaint();
@@ -5186,10 +5260,20 @@ impl Desktop {
                 }
                 muted(ui, "Selection changes this preview only. No display commands are sent.");
             });
+            #[cfg(windows)]
+            card(ui, |ui| self.hdr_format.preview(ui, ctx, &self.paths));
             return;
         }
         self.quick_access_anchor(ui, quick_access::Destination::Inputs);
         card(ui, |ui| self.input_settings(ui, ctx));
+        self.quick_access_anchor(ui, quick_access::Destination::Hdr);
+        #[cfg(windows)]
+        {
+            let owner = self.worker_context(ctx);
+            card(ui, |ui| self.hdr_format.view(ui, &owner, &self.paths, || pick_file(&mut String::new())));
+        }
+        #[cfg(not(windows))]
+        card(ui, |ui| { ui.strong("HDR format"); muted(ui, "Managing the system HDR format preference is available on supported Windows displays."); });
         ui.collapsing("Display timing", |ui| {
             muted(ui, "This is the refresh rate set by your system. The panel’s live rate may differ.");
             if cfg!(windows) {
@@ -5211,7 +5295,7 @@ impl Desktop {
     fn display_feedback(&mut self, result: Result<(), String>) {
         if let Err(error) = result {
             self.notice = error;
-        } else if shortcuts::validate(&inputs::bindings(&self.shortcut_draft, &self.input_targets))
+        } else if self.validate_shortcut_draft(&self.shortcut_draft)
             .err().as_deref() != Some(self.notice.as_str()) {
             self.notice.clear();
         }
@@ -5884,6 +5968,26 @@ impl Desktop {
                 }
                 Action::Restore => self.toggle_presence(ctx),
                 Action::Shortcut(index) => self.toggle_feature(index, ctx),
+                #[cfg(windows)]
+                Action::HdrHotkey { epoch, registration } => {
+                    self.sync_hdr_hotkey(ctx);
+                    #[cfg(any(debug_assertions, pressense_transient))]
+                    let admitted = registration.is_some_and(|(actor, token)| self.registered_keys.as_ref()
+                        .is_some_and(|keys| keys.accepts_registered(shortcuts::HDR, actor, token)));
+                    #[cfg(not(any(debug_assertions, pressense_transient)))]
+                    let admitted = registration.is_none() && self.registered_keys.is_some();
+                    if admitted && self.hdr_hotkey_scope.accepts(epoch)
+                        && self.hdr_registered_epoch == Some(epoch)
+                        && self.active_keys.get(shortcuts::HDR_KEY).is_some_and(|key| !key.trim().is_empty()) {
+                        self.hdr_quick(ctx, false, None);
+                    }
+                }
+                #[cfg(windows)]
+                Action::HdrQuick { generation, follow } => {
+                    if self.hdr_format.quick_menu().is_some_and(|menu| menu.generation == generation) {
+                        self.hdr_quick(ctx, follow, None);
+                    }
+                }
                 #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
                 Action::RegisteredShortcut { index, actor, token } => {
                     if self.registered_keys.as_ref().is_some_and(|keys| keys.accepts_registered(index, actor, token)) {
@@ -6005,7 +6109,7 @@ pub(crate) fn run_window(
                         if let Some(state) = hook_slot.try_borrow().ok().and_then(|slot| slot.upgrade()) {
                             if state.route.owns_window(message.hwnd) {
                                 state.run(|app| {
-                                    app.invalidate_display_view();
+                                    app.note_display_topology_changed();
                                     state.ctx.request_repaint_of(egui::ViewportId::ROOT);
                                 });
                             }
@@ -6127,6 +6231,8 @@ fn app_update_managed_default_regular_settings_never_advertises_install() {
 
 impl Drop for Desktop {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        self.hdr_format.finish(&self.paths);
         self.window_route.clear_root();
     }
 }
@@ -6152,6 +6258,19 @@ impl Desktop {
                     && self.can_close_after_edits(ctx) && self.begin_orderly_quit(ctx,false) {
                     if let Some(session)=self.user_update.as_ref(){ session.accepted_quit(&id); }
                 }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let owner = self.worker_context(ctx);
+            #[cfg(feature = "developer-webhooks-transport")]
+            self.hdr_format.set_events(&self.developer_events);
+            let before = self.hdr_format.quick_menu();
+            self.hdr_format.tick(&owner, &self.paths, !self.closing && !self.input_demo);
+            let after = self.hdr_format.quick_menu();
+            let rebound = self.sync_hdr_hotkey(&owner);
+            if !rebound && before != after {
+                if let Some(tray) = &self.tray { tray.hdr(after, self.displayed_shortcuts()); }
             }
         }
         #[cfg(all(any(target_os="linux",all(target_os="macos",target_arch="aarch64")),feature="manual-app-download",feature="informational-update-check"))]
@@ -10243,4 +10362,52 @@ pub(crate) fn fixture_managed_check_dispatch_quit(root: &std::path::Path,
     app.advance_dormant_quit(&ctx, Instant::now());
     assert!(app.resident_exit_ready && acknowledged.load(Ordering::Acquire) == 1);
     println!("PASS exact supervised Check and real Review controls through held-stage dispatch to canonical Desktop Quit; fixture ACK, no restart");
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct HdrHotkeyScope {
+    target: Option<String>,
+    epoch: Option<u64>,
+    serial: u64,
+}
+
+#[cfg(windows)]
+impl HdrHotkeyScope {
+    fn sync(&mut self, target: Option<&str>) -> bool {
+        if target == self.target.as_deref() { return false; }
+        self.target = target.map(str::to_owned);
+        self.epoch = target.and_then(|_| self.serial.checked_add(1));
+        if let Some(epoch) = self.epoch { self.serial = epoch; }
+        true
+    }
+
+    fn epoch(&self) -> Option<u64> { self.epoch }
+    fn accepts(&self, epoch: u64) -> bool { self.epoch == Some(epoch) }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn hdr_hotkey_epoch_does_not_replay_a_queued_press_after_target_turnover() {
+    let mut scope = HdrHotkeyScope::default();
+    assert!(scope.epoch().is_none());
+    assert!(scope.sync(Some("A")));
+    let old = scope.epoch().unwrap();
+    assert!(!scope.sync(Some("A")), "same eligible target, even during a worker request");
+    assert!(scope.accepts(old));
+    let canonical = shortcuts::hdr_activation(shortcuts::HDR, Some(old), Some((123, 456))).unwrap();
+    let ordinary = shortcuts::hdr_activation(shortcuts::HDR, Some(old), None).unwrap();
+    assert!(shortcuts::hdr_activation(shortcuts::HDR, None, Some((123, 456))).is_none());
+    assert!(shortcuts::hdr_activation(0, Some(old), None).is_none());
+    assert!(scope.sync(Some("B")));
+    for (event, actor) in [(canonical, Some((123, 456))), (ordinary, None)] {
+        let Action::HdrHotkey { epoch, registration } = event else { panic!("unscoped shortcut"); };
+        assert_eq!(registration, actor);
+        assert!(!scope.accepts(epoch));
+    }
+    let next = scope.epoch().unwrap();
+    assert!(scope.sync(None));
+    assert!(!scope.accepts(next));
+    assert!(scope.sync(Some("A")));
+    assert!(!scope.accepts(old));
 }

@@ -60,3 +60,11 @@ The event store is bounded. Each response includes loss counters for native drop
 - The destination is the exact URL you saved for that event. PresSense accepts HTTPS with a publicly routable destination. To target a service running on this same PC, explicitly enable the per-destination exception for numeric `http://127.0.0.1` or `http://[::1]`. Other private-network destinations, user-info credentials and redirects are not supported. Public address validation is not a claim about how a VPN routes that address.
 - PresSense sends a versioned JSON POST. A webhook receives the same scalar event shape, not local reader cursor or status information. The endpoint is protected for your Windows account at rest and is not part of the ordinary profile, diagnostic exports, or renderer projections. Only add endpoints you control or trust.
 - Delivery has a short deadline. The display and media actions never wait for delivery, and one failure does not trigger retries or substitute another URL. Full queues can drop new messages, and events older than their original limit are not sent. Turning off the feature cancels work that has not already been submitted; it cannot recall a request a receiver already got.
+
+### HDR format events
+
+On supported Windows builds, the desktop owner can emit `display.hdr.preference.will_change` just before requesting an HDR preference change, and `display.hdr.preference.changed` only after Windows confirms the new value. Verified restores are included; previews and no-ops do not emit either event. A failed write or readback does not emit `changed`.
+
+The event's `hdr_preference` object contains `scope` (`output`), `previous` and `preference` (`hdr10` or `dolby_vision`), and a trigger such as `manual`, `app_rule` or `restore`. These values are preferences reported by Windows, not proof of the active display signal. No monitor IDs, player details, executable names, paths, media titles or trace strings are published.
+
+These events follow the same existing opt-in readers, cursor and webhook rules. Webhooks are optional per event; network delivery never delays a preference change. Native helper ingress still validates its own loss counters separately.

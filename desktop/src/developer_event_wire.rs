@@ -25,7 +25,19 @@ impl Trigger {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum Scope { Session, SelectedOutputs, Output }
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum EventPayload { Away, Return, Display { action: DisplayAction, trigger: Trigger, scope: Scope } }
+pub enum EventPayload {
+    Away, Return,
+    Display { action: DisplayAction, trigger: Trigger, scope: Scope },
+    HdrPreference { verified: bool, previous: HdrFormat, preference: HdrFormat, trigger: HdrTrigger },
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HdrFormat { Hdr10, DolbyVision }
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HdrTrigger { Manual, AppRule, PlaybackMatch, PlaybackPending, Restore }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct Event {
@@ -81,6 +93,7 @@ pub fn parse(line: &str) -> Option<Event> {
     let payload = match name {
         EventName::PresenceAway => EventPayload::Away,
         EventName::PresenceReturn => EventPayload::Return,
+        EventName::HdrPreferenceWillChange | EventName::HdrPreferenceChanged => return None,
         EventName::DisplayWillRun => EventPayload::Display {
             action: DisplayAction::from_wire(fields.next()?)?,
             trigger: Trigger::from_wire(fields.next()?)?,
@@ -127,7 +140,7 @@ mod tests {
 
     #[test]
     fn declared_types_are_closed_and_versioned() {
-        assert_eq!(EventName::ALL.len(), 3);
+        assert_eq!(EventName::ALL.len(), 5);
         for name in EventName::ALL {
             assert_eq!(EventName::from_wire(name.wire()), Some(*name));
             for surface in [EventSurface::Settings, EventSurface::CliRead, EventSurface::McpRead, EventSurface::Developer, EventSurface::Webhook] {

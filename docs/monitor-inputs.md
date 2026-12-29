@@ -66,6 +66,8 @@ PresSense uses Apple's local `shortcuts list` and `shortcuts run` commands. It c
 
 For the monitor itself, use **joystick → Display → Dolby Vision**. Dell documents this option as enabled by default. On Windows, Dell also documents **Alienware Command Center → Dolby → Launch** to open Dolby Settings. On a certified Windows display the OS separately offers **Settings → System → Display → HDR → Use Dolby Vision mode**, when available. Use the joystick if you want to change the monitor directly.
 
-Dell documents those user-facing controls. We did not find a public programmable toggle for the AW3926QW or a supported OS API for that specific setting. PresSense exposes no Dolby Vision menu action or shortcut. Windows **Use HDR**, BetterDisplay **Toggle HDR Mode**, AlienVision and Smart HDR presets are separate controls.
+Dell documents those user-facing controls. We did not find a public programmable toggle for the AW3926QW or a supported OS API for that specific setting. PresSense can toggle the supported **Windows HDR format preference** through Monitors, optional shortcut, Controls, or the Windows tray. It does not change the monitor's own Dolby Vision setting, Windows **Use HDR**, BetterDisplay **Toggle HDR Mode**, AlienVision, or Smart HDR presets.
 
 [AW3926QW user guide, p. 55](https://assets.tlecdn.net/SAFETY_WARNING_NOTES/5/1950895/1950895_manual.pdf#page=55) · [Dell Dolby Settings instructions, p. 79](https://assets.tlecdn.net/SAFETY_WARNING_NOTES/5/1950895/1950895_manual.pdf#page=79) · [Microsoft Dolby Vision settings](https://support.microsoft.com/en-us/windows/hardware/display-graphics/hdr-settings-in-windows)
+
+To change the Windows HDR format preference rather than the input source, see [HDR format](hdr-format.md).

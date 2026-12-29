@@ -32,11 +32,12 @@ pub(super) trait Candidate {
 impl Prepared {
     pub(super) fn new(
         paths: &native::Paths, saved: &Preferences, profile: Option<&str>,
-        inputs: &crate::inputs::Targets, input_epoch: u64, edit: Edit,
+        inputs: &crate::inputs::Targets, input_epoch: u64, edit: Edit, hdr_epoch: Option<u64>,
     ) -> Result<Self, String> {
         let mut next = saved.clone();
         next.shortcuts = edit.apply(&saved.shortcuts)?;
-        let bindings = crate::inputs::bindings(&next.shortcuts, inputs);
+        let mut bindings = crate::inputs::bindings(&next.shortcuts, inputs);
+        crate::shortcuts::without_dormant_hdr(&mut bindings, hdr_epoch.is_some());
         crate::shortcuts::validate(&bindings)?;
         let target = Target { input_epoch, bindings };
         let file = if next == *saved { None } else {
@@ -113,6 +114,8 @@ pub(super) struct Admission {
     profile: Option<String>,
     inputs: crate::inputs::Targets,
     input_epoch: u64,
+    hdr_epoch: Option<u64>,
+    hdr_registered: bool,
     previous: Option<u64>,
     registrar: Option<crate::shortcuts::Registrar>,
     context: eframe::egui::Context,
@@ -123,6 +126,7 @@ pub(super) struct Admission {
 pub(super) struct Staged {
     file: Prepared,
     expected_actor: Option<u64>,
+    hdr_epoch: Option<u64>,
     action: usize,
     candidate: Option<LiveCandidate>,
     started: Started,
@@ -133,6 +137,8 @@ impl Admission {
         Self {
             paths: owner.paths.clone(), prefs: owner.saved_prefs.clone(), profile: owner.profile_source.clone(),
             inputs: owner.input_targets.clone(), input_epoch: owner.input_epoch,
+            hdr_epoch: owner.hdr_hotkey_epoch(),
+            hdr_registered: owner.scoped_shortcut_mask() & (1 << crate::shortcuts::HDR) != 0,
             previous: owner.registered_keys.as_ref().map(crate::shortcuts::Shortcuts::registrar_id),
             registrar: owner.registered_keys.as_ref().map(crate::shortcuts::Shortcuts::registrar_handle),
             context: owner.worker_context(ctx), output: owner.action_tx.clone(), route: owner.window_route.clone(),
@@ -142,7 +148,8 @@ impl Admission {
     pub(super) fn stage(self, edit: Edit, until: std::time::Instant, stop: &std::sync::atomic::AtomicBool) -> Result<Staged, String> {
         use std::sync::atomic::Ordering;
         let allow_work = || !stop.load(Ordering::Acquire) && std::time::Instant::now() < until;
-        let file = Prepared::new(&self.paths, &self.prefs, self.profile.as_deref(), &self.inputs, self.input_epoch, edit)?;
+        let effective = self.hdr_epoch.filter(|_| self.hdr_registered || edit.index() == crate::shortcuts::HDR);
+        let file = Prepared::new(&self.paths, &self.prefs, self.profile.as_deref(), &self.inputs, self.input_epoch, edit, effective)?;
         let mut started = Started(None);
         let candidate = if file.needs_reservation() {
             if !allow_work() { return Err("Shortcut check expired.".into()); }
@@ -151,11 +158,12 @@ impl Admission {
                 None => {
                     // If logical shortcuts already existed but registration
                     // failed, don't silently replace or omit unrelated keys.
-                    let previous = crate::inputs::bindings(&self.prefs.shortcuts, &self.inputs);
+                    let mut previous = crate::inputs::bindings(&self.prefs.shortcuts, &self.inputs);
+                    crate::shortcuts::without_dormant_hdr(&mut previous, self.hdr_registered);
                     if previous.values().any(|entry| !entry.trim().is_empty()) {
                         return Err("Existing shortcuts need to be restored in standard PresSense Settings.".into());
                     }
-                    let registrar = crate::shortcuts::Shortcuts::start_empty(&self.context, self.output, self.route, until)?;
+                    let registrar = crate::shortcuts::Shortcuts::start_empty(&self.context, self.output, self.route, until, self.hdr_epoch)?;
                     let handle = registrar.registrar_handle();
                     started.0 = Some(registrar);
                     handle
@@ -167,7 +175,7 @@ impl Admission {
             if !allow_work() { return Err("Shortcut check expired.".into()); }
             Some(LiveCandidate { reservation, target: file.target.clone() })
         } else { None };
-        Ok(Staged { file, expected_actor: self.previous, action: edit.index(), candidate, started })
+        Ok(Staged { file, expected_actor: self.previous, hdr_epoch: self.hdr_epoch, action: edit.index(), candidate, started })
     }
 }
 
@@ -175,7 +183,8 @@ impl Staged {
     pub(super) fn commit(
         mut self, owner: &mut super::Desktop, allowed: impl FnOnce() -> bool,
     ) -> Result<bool, String> {
-        if owner.registered_keys.as_ref().map(crate::shortcuts::Shortcuts::registrar_id) != self.expected_actor {
+        if owner.registered_keys.as_ref().map(crate::shortcuts::Shortcuts::registrar_id) != self.expected_actor
+            || owner.hdr_hotkey_epoch() != self.hdr_epoch {
             return Err("Shortcuts changed. Try again.".into());
         }
         let bindings = self.file.target.bindings.clone();
@@ -186,6 +195,7 @@ impl Staged {
                 if let Some(started) = self.started.0.take() { owner.registered_keys = Some(started); }
                 owner.active_keys = bindings;
                 owner.shortcut_epoch = owner.input_epoch;
+                owner.hdr_registered_epoch = self.hdr_epoch;
             }
             owner.shortcut_draft.clone_from(&next.shortcuts);
             owner.prefs.shortcuts.clone_from(&next.shortcuts);
@@ -251,9 +261,9 @@ mod tests {
         assert_eq!(wire["assigned"][0], "Ctrl+Alt+K");
         assert_eq!(wire["registered"], 0);
         let edit = serde_json::from_str(r#"{"action":"monitoring","binding":"Ctrl+Alt+K"}"#).unwrap();
-        let file = Prepared::new(&paths, &owner.saved_prefs, None, &owner.input_targets, owner.input_epoch, edit).unwrap();
+        let file = Prepared::new(&paths, &owner.saved_prefs, None, &owner.input_targets, owner.input_epoch, edit, None).unwrap();
         assert!(!file.needs_reservation());
-        let stage = Staged { file, expected_actor: None, action: 0, candidate: None, started: Started(None) };
+        let stage = Staged { file, expected_actor: None, hdr_epoch: None, action: 0, candidate: None, started: Started(None) };
         assert!(!stage.commit(&mut owner, || true).unwrap());
         assert_eq!(std::fs::read(&paths.prefs).unwrap(), before);
     }
@@ -268,7 +278,7 @@ mod tests {
         let activated = Cell::new(false);
         let edit = || serde_json::from_str(r#"{"action":"monitoring","binding":"Ctrl+Alt+K"}"#).unwrap();
         let inputs = Default::default();
-        let stage = || Prepared::new(&paths, &saved, None, &inputs, 8, edit()).unwrap();
+        let stage = || Prepared::new(&paths, &saved, None, &inputs, 8, edit(), None).unwrap();
         let candidate = |stage: &Prepared| Fixture { active: &activated, target: stage.target.clone() };
         assert!(stage().commit::<Fixture<'_>>(8, None, || true).is_err());
         let off_focus = stage();
@@ -296,7 +306,7 @@ mod tests {
         assert_eq!(next.shortcuts["pause"], "Ctrl+Alt+K");
         assert!(!paths.profile.exists());
         let after_save = std::fs::read(&paths.prefs).unwrap();
-        let same = || Prepared::new(&paths, &next, None, &inputs, 8, edit()).unwrap();
+        let same = || Prepared::new(&paths, &next, None, &inputs, 8, edit(), None).unwrap();
         assert!(same().commit::<Fixture<'_>>(8, None, || true).is_ok());
         assert_eq!(std::fs::read(&paths.prefs).unwrap(), after_save);
         let no_op = same();
