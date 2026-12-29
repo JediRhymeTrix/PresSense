@@ -1,5 +1,6 @@
 """GitHub-owned data-only job. No PresSense role executable, signing or release output."""
 from contextlib import contextmanager, ExitStack
+from enum import Enum
 import hashlib
 import json
 import os
@@ -30,6 +31,28 @@ NATIVE_DATA=ROOT_FENCE/"stock-public-data"
 MAX_PUBLIC_PYTHON=22*1024*1024
 PUBLIC_PYTHON_VERSION="3.12.10 windows/amd64"
 PUBLIC_PYTHON_SPDX=PUBLIC_PYTHON_EMBED_URL+".spdx.json"
+
+
+class _Phase(Enum):
+    SETUP="runner-setup"
+    ORIGINAL="original-readback"
+    SOURCE="source-readback"
+    NAMESPACE="sealed-namespace"
+    PYTHON_DOWNLOAD="public-python-download"
+    PYTHON_PROJECT="public-python-projection"
+    GO_TOOLCHAIN="public-go-toolchain"
+    GO_MODULES="public-go-modules"
+    RETAIN="protected-material"
+    PACK="public-pack"
+    FINAL_ORIGINAL="final-original-readback"
+    OUTPUT="job-output"
+
+
+def _refusal(phase):
+    # Only fixed, developer-authored labels. Never emit exception, path,
+    # effective endpoint, reviewer/custody data, or a traceback.
+    safe=phase if type(phase) is _Phase else _Phase.SETUP
+    return f"Protected public compiler-input preparation refused (stage={safe.value})."
 
 
 def _public_url(kind,url,*,redirect=False):
@@ -120,9 +143,14 @@ def measurement_selection(env,inventory_sha):
     return expected
 
 
-def run(read,env,*,seal,clock=time.time,wall_ns=time.time_ns,tick_ns=time.monotonic_ns):
+def run(read,env,*,seal,clock=time.time,wall_ns=time.time_ns,tick_ns=time.monotonic_ns,
+        progress=None):
+    def phase(value):
+        if progress is not None:
+            progress[0]=value
     require(os.name=="nt",
             "not the original public Windows compiler-data stage")
+    phase(_Phase.ORIGINAL)
     state=observe_public_data(read,env,clock)
     wall,tick=wall_ns(),tick_ns()
     def current():
@@ -132,12 +160,16 @@ def run(read,env,*,seal,clock=time.time,wall_ns=time.time_ns,tick_ns=time.monoto
     def reobserve():
         require(current() is True and observe_public_data(read,env,clock)==state and current() is True,
                 "public compiler-data original changed")
+    phase(_Phase.SOURCE)
     official=read.json(api_path(f"/git/trees/{state.review.tree}?recursive=1"))
     read_raw=_checkout_raw(ROOT,official,state.review)
     reobserve()
+    phase(_Phase.NAMESPACE)
     root=protected_root(state.run,current,seal)
     source=root/PUBLIC_PYTHON_EMBED_ASSET
+    phase(_Phase.PYTHON_DOWNLOAD)
     fetch_public_embed(source,current)
+    phase(_Phase.PYTHON_PROJECT)
     _sid_protected(seal,source,root)
     with core.windows_stage(root,directory_check=custody.admin_owned_handle,
                             file_check=custody.admin_owned_handle) as (_,files):
@@ -145,17 +177,21 @@ def run(read,env,*,seal,clock=time.time,wall_ns=time.time_ns,tick_ns=time.monoto
         python=measure_public_python_embed(held_python,PUBLIC_PYTHON_EMBED_SHA256,current=current)
         inventory_sha=core.digest(python)
         measurement_selection(env,inventory_sha)
+        phase(_Phase.ORIGINAL)
         reobserve()
+        phase(_Phase.GO_TOOLCHAIN)
         from stock_role4_public_input_producer import assemble_public_role4_input_carrier
-        from stock_role4_public_go_population import measure_public_role4_go_inputs
+        from stock_role4_public_go_population import GO_DISTRIBUTION_PATH, measure_public_role4_go_inputs
         def open_go(host,path):
             require(host=="proxy.golang.org" and path.startswith("/") and not path.startswith("//")
                     and not any(x in path for x in ("?", "#", chr(92), "..")),
                     "not a fixed canonical Go dependency URL")
+            phase(_Phase.GO_TOOLCHAIN if path==GO_DISTRIBUTION_PATH else _Phase.GO_MODULES)
             return public_read("go","https://"+host+path,current)
         role_inputs=root/"role4-inputs"
         measure_public_role4_go_inputs(review=state.review,read_raw=read_raw,output=role_inputs,
                                            open_approved_public=open_go,current=current)
+        phase(_Phase.RETAIN)
         for parent,dirs,paths in os.walk(role_inputs,topdown=False,followlinks=False):
             p=Path(parent)
             for name in sorted(paths):
@@ -164,27 +200,31 @@ def run(read,env,*,seal,clock=time.time,wall_ns=time.time_ns,tick_ns=time.monoto
             for name in sorted(dirs):
                 _sid_protected(seal,p/name,root,directory=True)
         _sid_protected(seal,role_inputs,root,directory=True)
+        phase(_Phase.PACK)
         result=assemble_public_role4_input_carrier(review=state.review,read_raw=read_raw,role4_inputs=role_inputs,
               held_python_zip=held_python,python_distribution_sha256=PUBLIC_PYTHON_EMBED_SHA256,python_inventory=python,
               output=root/"presense-role4-native-candidate-public-inputs",current=current)
+        phase(_Phase.FINAL_ORIGINAL)
         reobserve()
         print(canonical(dict(assets_sha256=result.assets_sha256,admission=False)).decode("ascii"))
         return result.directory
 
 
-def main():
+def main(progress):
     if os.name!="nt" or len(sys.argv)!=1 or os.environ.get("GITHUB_JOB")!=JOB:
         return 1
     sealer=runpy.run_path(str(Path(__file__).with_name("materialize-reviewed-hosted-windows-inputs.py")))["protected_entry"]
-    directory=run(ScopeRead(os.environ),os.environ,seal=sealer)
+    directory=run(ScopeRead(os.environ),os.environ,seal=sealer,progress=progress)
+    progress[0]=_Phase.OUTPUT
     workflow_output(os.environ,directory)
     return 0
 
 
 if __name__=="__main__":
+    progress=[_Phase.SETUP]
     try:
-        status=main()
+        status=main(progress)
     except Exception:
-        print("Protected public compiler-input preparation refused.",file=sys.stderr)
+        print(_refusal(progress[0]),file=sys.stderr)
         status=1
     raise SystemExit(status)

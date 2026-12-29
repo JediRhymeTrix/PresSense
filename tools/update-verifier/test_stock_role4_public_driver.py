@@ -17,6 +17,28 @@ DRIVER=runpy.run_path(str(SCRIPT))
 
 
 class DataDriver(TestCase):
+    def test_refusal_diagnostics_allow_only_fixed_phase_labels(self):
+        redact=DRIVER["_refusal"]
+        stage=DRIVER["_Phase"]
+        self.assertEqual(redact(stage.GO_MODULES),
+            "Protected public compiler-input preparation refused (stage=public-go-modules).")
+        self.assertEqual(redact("do-not-render-from-any-runtime-input"),
+            "Protected public compiler-input preparation refused (stage=runner-setup).")
+
+    def test_initial_original_refusal_labels_gate_before_any_write(self):
+        from os import name
+        if name!="nt":
+            self.skipTest("actual Windows runtime gate")
+        stage=DRIVER["_Phase"]
+        progress=[stage.SETUP]
+        reader=Mock()
+        seal=Mock()
+        with self.assertRaisesRegex(ValueError,"not the original owner"):
+            DRIVER["run"](reader,{},seal=seal,progress=progress)
+        self.assertIs(progress[0],stage.ORIGINAL)
+        self.assertEqual([],reader.mock_calls)
+        self.assertEqual([],seal.mock_calls)
+
     def test_wrong_job_never_contacts_github_or_uses_ambient_python(self):
         reader=Mock()
         with self.assertRaisesRegex(ValueError,"not the original owner"):
