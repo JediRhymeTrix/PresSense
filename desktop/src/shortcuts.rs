@@ -2225,10 +2225,19 @@ fn hdr_dormant_shortcut_does_not_reserve_a_chord_for_unrelated_settings() {
     let mut active = saved.clone();
     without_dormant_hdr(&mut active, false);
     assert!(validate(&active).is_ok());
+    assert!(!active.contains_key(HDR_KEY));
     assert_eq!(active.get("pause").map(String::as_str), Some(key));
     assert_eq!(saved.get(HDR_KEY).map(String::as_str), Some(key));
-    without_dormant_hdr(&mut active, true);
-    assert!(validate(&saved).is_err());
+
+    let mut eligible = saved.clone();
+    without_dormant_hdr(&mut eligible, true);
+    assert_eq!(eligible, saved);
+    if cfg!(windows) {
+        assert!(validate(&eligible).unwrap_err().contains("conflicts"));
+    } else {
+        // Unsupported HDR may be saved, but must never claim a native chord.
+        assert_eq!(validate_impl(&eligible, true).unwrap(), validate_impl(&active, true).unwrap());
+    }
 }
 
 #[cfg(windows)]
