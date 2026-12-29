@@ -7,6 +7,14 @@ on:
         description: 'New experimental version (for example, v0.2.0-alpha.1)'
         required: true
         type: string
+      managed_candidate:
+        description: Reserved for the protected managed Windows release child
+        type: boolean
+        default: false
+      managed_kickoff:
+        description: Original owner kickoff ID for the managed candidate
+        type: string
+        default: ''
       stock_first:
         description: Request the separately approved exact lower stock FIRST prerelease
         required: false
@@ -31,7 +39,7 @@ concurrency:
 
 jobs:
   eligibility:
-    if: github.repository == 'JediRhymeTrix/PresSense' && github.ref == 'refs/heads/main' && !inputs.stock_first_preflight && (!inputs.publish || inputs.tag != 'v0.1.999-alpha.1') && (!inputs.stock_first || (github.actor_id == '26216205' && github.run_attempt == 1 && github.ref_protected && inputs.tag == 'v0.1.999-alpha.1' && vars.PS_INITIAL_STOCK_APPROVED_SOURCE == github.sha && !inputs.publish))
+    if: github.repository == 'JediRhymeTrix/PresSense' && github.ref == 'refs/heads/main' && !inputs.stock_first_preflight && (!inputs.publish || inputs.tag != 'v0.1.999-alpha.1' || inputs.managed_candidate) && (!inputs.stock_first || (github.actor_id == '26216205' && github.run_attempt == 1 && github.ref_protected && inputs.tag == 'v0.1.999-alpha.1' && vars.PS_INITIAL_STOCK_APPROVED_SOURCE == github.sha && !inputs.publish)) && (!inputs.managed_candidate || (github.repository == 'JediRhymeTrix/PresSense' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '41898282' && vars.PS_MANAGED_CANDIDATE_APPROVED_SOURCE == github.sha && (inputs.tag == 'v0.1.999-alpha.1' || inputs.tag == 'v0.2.0-alpha.18') && inputs.managed_candidate && inputs.managed_kickoff != '' && !inputs.stock_first && !inputs.stock_first_preflight)) && (!inputs.publish || inputs.tag != 'v0.2.0-alpha.18' || inputs.managed_candidate)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -80,7 +88,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
   publish:
-    if: inputs.publish && !inputs.stock_first && !inputs.stock_first_preflight && inputs.tag != 'v0.1.999-alpha.1'
+    if: inputs.publish && !inputs.stock_first && !inputs.stock_first_preflight && inputs.tag != 'v0.1.999-alpha.1' && inputs.tag != 'v0.2.0-alpha.18' && !inputs.managed_candidate
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -103,7 +111,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: bash .github/scripts/publish-prerelease.sh
   stock-first-preflight:
-    if: ${{ github.actor_id == '26216205' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.stock_first_preflight && !inputs.stock_first && !inputs.publish && inputs.tag == 'v0.1.999-alpha.1' && vars.PS_INITIAL_STOCK_APPROVED_SOURCE == github.sha }}
+    if: ${{ github.actor_id == '26216205' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.stock_first_preflight && !inputs.managed_candidate && !inputs.stock_first && !inputs.publish && inputs.tag == 'v0.1.999-alpha.1' && vars.PS_INITIAL_STOCK_APPROVED_SOURCE == github.sha }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -135,7 +143,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B .github/scripts/stage-protected-stock-first.py --verify-held-preflight "$RUNNER_TEMP/stock-preflight-portables"
   managed-alpha-provenance:
-    if: ${{ github.actor_id == '26216205' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.stock_first && !inputs.publish && inputs.tag == 'v0.1.999-alpha.1' && vars.PS_INITIAL_STOCK_APPROVED_SOURCE == github.sha }}
+    if: ${{ github.actor_id == '26216205' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.stock_first && !inputs.managed_candidate && !inputs.publish && inputs.tag == 'v0.1.999-alpha.1' && vars.PS_INITIAL_STOCK_APPROVED_SOURCE == github.sha }}
     needs: [eligibility]
     outputs:
       asset-artifact-id: ${{ steps.reviewed-stock-receipt.outputs.artifact-id }}
@@ -229,7 +237,7 @@ jobs:
           if-no-files-found: error
           overwrite: false
   publish-stock-first:
-    if: ${{ github.actor_id == '26216205' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.stock_first && !inputs.publish && inputs.tag == 'v0.1.999-alpha.1' && vars.PS_INITIAL_STOCK_APPROVED_SOURCE == github.sha }}
+    if: ${{ github.actor_id == '26216205' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.stock_first && !inputs.managed_candidate && !inputs.publish && inputs.tag == 'v0.1.999-alpha.1' && vars.PS_INITIAL_STOCK_APPROVED_SOURCE == github.sha }}
     needs: [build, managed-alpha-provenance]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -258,7 +266,7 @@ jobs:
             "$RUNNER_TEMP/stock-reviewed-input" "$RUNNER_TEMP/stock-first-verified-payload" \
             "$RUNNER_TEMP/approved-stock-release-seed-inputs/stock-build-readback" "$STOCK_VERIFIER_SHA256"
   produce-initial-stock-commissioning-seed:
-    if: ${{ github.actor_id == '26216205' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.stock_first && !inputs.publish && inputs.tag == 'v0.1.999-alpha.1' && vars.PS_INITIAL_STOCK_APPROVED_SOURCE == github.sha }}
+    if: ${{ github.actor_id == '26216205' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.stock_first && !inputs.managed_candidate && !inputs.publish && inputs.tag == 'v0.1.999-alpha.1' && vars.PS_INITIAL_STOCK_APPROVED_SOURCE == github.sha }}
     needs: [publish-stock-first, managed-alpha-provenance]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -295,3 +303,269 @@ jobs:
           if-no-files-found: error
           overwrite: false
           retention-days: 3
+  confirm-managed-source:
+    if: ${{ github.repository == 'JediRhymeTrix/PresSense' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '41898282' && vars.PS_MANAGED_CANDIDATE_APPROVED_SOURCE == github.sha && (inputs.tag == 'v0.1.999-alpha.1' || inputs.tag == 'v0.2.0-alpha.18') && inputs.managed_candidate && inputs.managed_kickoff != '' && !inputs.stock_first && !inputs.stock_first_preflight }}
+    needs: eligibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Authenticate the exact owner kickoff before touching native inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PS_CANDIDATE_SOURCE: ${{ vars.PS_MANAGED_CANDIDATE_APPROVED_SOURCE }}
+          MANAGED_KICKOFF: ${{ inputs.managed_kickoff }}
+          CANDIDATE_PUBLISH: ${{ inputs.publish }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: python3 -I -B .github/scripts/managed_review.py confirm
+  compile-managed-candidate:
+    needs: confirm-managed-source
+    runs-on: windows-2022
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      managed: ${{ steps.build.outputs.managed }}
+      index: ${{ steps.build.outputs.index }}
+      manifest: ${{ steps.build.outputs.manifest }}
+      first: ${{ steps.build.outputs.first }}
+      companions: ${{ steps.build.outputs.companions }}
+      subject_id: ${{ steps.subjects.outputs.artifact-id }}
+      subject_digest: ${{ steps.subjects.outputs.artifact-digest }}
+    env:
+      PS_CANDIDATE_SOURCE: ${{ vars.PS_MANAGED_CANDIDATE_APPROVED_SOURCE }}
+      BUILD_POLICY_SHA256: ${{ vars.PS_MANAGED_CANDIDATE_BUILD_SHA256 }}
+      MANAGED_KICKOFF: ${{ inputs.managed_kickoff }}
+      CANDIDATE_OPT_IN: ${{ inputs.managed_candidate }}
+      CANDIDATE_PUBLISH: ${{ inputs.publish }}
+      ORDINARY_STOCK: ${{ inputs.stock_first }}
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prepare the pinned compiler and dependency inputs before the offline build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./.github/scripts/stage-windows-camera.ps1 (Join-Path $env:RUNNER_TEMP 'managed-camera')
+          rustup toolchain install 1.88.0 --profile minimal --no-self-update
+          cargo +1.88.0 fetch --locked --manifest-path desktop/Cargo.toml --target x86_64-pc-windows-msvc
+          $env:GOTOOLCHAIN = 'go1.27.3'
+          $env:GOWORK = 'off'
+          $env:GOTELEMETRY = 'off'
+          $goHome = (go env GOROOT).Trim()
+          if ((go version) -cne 'go version go1.27.3 windows/amd64') { throw 'Wrong Go compiler' }
+          foreach ($module in 'update-verifier','update-metadata','update-artifact') {
+            Push-Location (Join-Path 'tools' $module)
+            try { go mod download; go mod verify } finally { Pop-Location }
+          }
+          "GOROOT=$goHome" >> $env:GITHUB_ENV
+          (Join-Path $goHome 'bin') >> $env:GITHUB_PATH
+      - name: Compile from the protected source and verify final application bytes offline
+        id: build
+        run: python -I -S -B .github/scripts/managed_candidate.py compile
+      - name: Retain only the verified final Windows subjects
+        id: subjects
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: managed-candidate-subjects
+          path: ${{ runner.temp }}/managed-candidate-subjects
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 1
+  inspect-managed-candidate:
+    needs: [build, compile-managed-candidate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      actions: read
+    env:
+      PS_CANDIDATE_SOURCE: ${{ vars.PS_MANAGED_CANDIDATE_APPROVED_SOURCE }}
+      BUILD_POLICY_SHA256: ${{ vars.PS_MANAGED_CANDIDATE_BUILD_SHA256 }}
+      MANAGED_KICKOFF: ${{ inputs.managed_kickoff }}
+      CANDIDATE_OPT_IN: ${{ inputs.managed_candidate }}
+      CANDIDATE_PUBLISH: ${{ inputs.publish }}
+      ORDINARY_STOCK: ${{ inputs.stock_first }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      PIN_MANAGED: ${{ needs.compile-managed-candidate.outputs.managed }}
+      PIN_INDEX: ${{ needs.compile-managed-candidate.outputs.index }}
+      PIN_MANIFEST: ${{ needs.compile-managed-candidate.outputs.manifest }}
+      PIN_FIRST: ${{ needs.compile-managed-candidate.outputs.first }}
+      PIN_COMPANIONS: ${{ needs.compile-managed-candidate.outputs.companions }}
+      SUBJECT_ID: ${{ needs.compile-managed-candidate.outputs.subject_id }}
+      SUBJECT_DIGEST: ${{ needs.compile-managed-candidate.outputs.subject_digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Read exact original final subjects
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.compile-managed-candidate.outputs.subject_id }}
+          path: ${{ runner.temp }}/managed-candidate-subjects
+          merge-multiple: true
+      - name: Reconstruct the exact four-role manifest from the received archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B .github/scripts/managed_candidate.py inspect
+  review-managed-candidate:
+    if: ${{ inputs.publish && inputs.managed_candidate }}
+    needs: [inspect-managed-candidate, compile-managed-candidate]
+    environment: managed-windows-offline-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      actions: read
+    env:
+      PS_CANDIDATE_SOURCE: ${{ vars.PS_MANAGED_CANDIDATE_APPROVED_SOURCE }}
+      BUILD_POLICY_SHA256: ${{ vars.PS_MANAGED_CANDIDATE_BUILD_SHA256 }}
+      MANAGED_KICKOFF: ${{ inputs.managed_kickoff }}
+      CANDIDATE_OPT_IN: ${{ inputs.managed_candidate }}
+      CANDIDATE_PUBLISH: ${{ inputs.publish }}
+      ORDINARY_STOCK: ${{ inputs.stock_first }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      PIN_MANAGED: ${{ needs.compile-managed-candidate.outputs.managed }}
+      PIN_INDEX: ${{ needs.compile-managed-candidate.outputs.index }}
+      PIN_MANIFEST: ${{ needs.compile-managed-candidate.outputs.manifest }}
+      PIN_FIRST: ${{ needs.compile-managed-candidate.outputs.first }}
+      PIN_COMPANIONS: ${{ needs.compile-managed-candidate.outputs.companions }}
+      SUBJECT_ID: ${{ needs.compile-managed-candidate.outputs.subject_id }}
+      SUBJECT_DIGEST: ${{ needs.compile-managed-candidate.outputs.subject_digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Read exact original final subjects
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.compile-managed-candidate.outputs.subject_id }}
+          path: ${{ runner.temp }}/managed-candidate-subjects
+          merge-multiple: true
+      - name: Recheck owner review on the exact source, artifact ID, manifest and all subject SHA-256 values
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B .github/scripts/managed_candidate.py review
+  attest-managed-candidate:
+    needs: [compile-managed-candidate, review-managed-candidate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      proof_id: ${{ steps.bundles.outputs.artifact-id }}
+      proof_digest: ${{ steps.bundles.outputs.artifact-digest }}
+    steps:
+      - id: managed
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-name: PresSense-${{ inputs.tag }}-windows-x64-managed.zip
+          subject-digest: sha256:${{ needs.compile-managed-candidate.outputs.managed }}
+      - id: index
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-name: update-index.json
+          subject-digest: sha256:${{ needs.compile-managed-candidate.outputs.index }}
+      - id: first
+        if: inputs.tag == 'v0.1.999-alpha.1'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-name: PresSense-v0.1.999-alpha.1-windows-x64-first-enrollment.zip
+          subject-digest: sha256:${{ needs.compile-managed-candidate.outputs.first }}
+      - name: Collect the exact public provenance bundles
+        env:
+          ARCHIVE_BUNDLE: ${{ steps.managed.outputs.bundle-path }}
+          FIRST_BUNDLE: ${{ steps.first.outputs.bundle-path }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          INDEX_BUNDLE: ${{ steps.index.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/managed-candidate-provenance"
+          cp -- "$ARCHIVE_BUNDLE" "$RUNNER_TEMP/managed-candidate-provenance/managed.sigstore.json"
+          cp -- "$INDEX_BUNDLE" "$RUNNER_TEMP/managed-candidate-provenance/index.sigstore.json"
+          if [[ "$RELEASE_TAG" == v0.1.999-alpha.1 ]]; then
+            cp -- "$FIRST_BUNDLE" "$RUNNER_TEMP/managed-candidate-provenance/first.sigstore.json"
+          fi
+      - id: bundles
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: managed-candidate-provenance
+          path: ${{ runner.temp }}/managed-candidate-provenance
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 1
+  publish-managed-candidate:
+    needs: [build, compile-managed-candidate, attest-managed-candidate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    permissions:
+      contents: write
+      actions: read
+    env:
+      PS_CANDIDATE_SOURCE: ${{ vars.PS_MANAGED_CANDIDATE_APPROVED_SOURCE }}
+      BUILD_POLICY_SHA256: ${{ vars.PS_MANAGED_CANDIDATE_BUILD_SHA256 }}
+      MANAGED_KICKOFF: ${{ inputs.managed_kickoff }}
+      CANDIDATE_OPT_IN: ${{ inputs.managed_candidate }}
+      CANDIDATE_PUBLISH: ${{ inputs.publish }}
+      ORDINARY_STOCK: ${{ inputs.stock_first }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      PIN_MANAGED: ${{ needs.compile-managed-candidate.outputs.managed }}
+      PIN_INDEX: ${{ needs.compile-managed-candidate.outputs.index }}
+      PIN_MANIFEST: ${{ needs.compile-managed-candidate.outputs.manifest }}
+      PIN_FIRST: ${{ needs.compile-managed-candidate.outputs.first }}
+      PIN_COMPANIONS: ${{ needs.compile-managed-candidate.outputs.companions }}
+      SUBJECT_ID: ${{ needs.compile-managed-candidate.outputs.subject_id }}
+      SUBJECT_DIGEST: ${{ needs.compile-managed-candidate.outputs.subject_digest }}
+      PROOF_ID: ${{ needs.attest-managed-candidate.outputs.proof_id }}
+      PROOF_DIGEST: ${{ needs.attest-managed-candidate.outputs.proof_digest }}
+      VERIFIER_SHA256: ${{ vars.PS_MANAGED_READBACK_VERIFIER_SHA256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Read exact original final subjects
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.compile-managed-candidate.outputs.subject_id }}
+          path: ${{ runner.temp }}/managed-candidate-subjects
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.attest-managed-candidate.outputs.proof_id }}
+          path: ${{ runner.temp }}/managed-candidate-provenance
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          path: release-artifacts
+          pattern: PresSense-*
+          merge-multiple: false
+      - run: python3 -B .github/scripts/inventory.py release-artifacts release-input
+      - name: Build and check the reviewed Linux Sigstore reader
+        working-directory: tools/update-verifier
+        shell: bash
+        env:
+          GOTOOLCHAIN: go1.27.3
+          CGO_ENABLED: '0'
+          GOWORK: 'off'
+          GOAMD64: v1
+          GOTELEMETRY: 'off'
+        run: |
+          set -euo pipefail
+          [[ "$(go version)" == 'go version go1.27.3 linux/amd64' ]]
+          go build -mod=readonly -buildvcs=false -trimpath -ldflags='-buildid=' -o "$RUNNER_TEMP/release-readback" .
+          [[ "$VERIFIER_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          echo "$VERIFIER_SHA256  $RUNNER_TEMP/release-readback" | sha256sum -c -
+      - name: Verify the same-run provenance and reviewed bytes before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/publish-prerelease.sh --managed-candidate

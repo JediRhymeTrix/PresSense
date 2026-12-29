@@ -1,0 +1,171 @@
+//! Separate per-user pilot. No channel into an installed privileged owner.
+use crate::app_update_policy::Channel;
+use crate::app_update_view::{Information, InfoEdit};
+use eframe::egui;
+use sha2::{Digest, Sha256};
+use std::{ffi::c_void, fs, io::{self, BufRead, Write}, os::windows::io::AsRawHandle,
+    path::{Path, PathBuf}, sync::{mpsc, Mutex}, time::{Duration, Instant}};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetNamedPipeServerProcessId(pipe: *mut c_void, pid: *mut u32) -> i32;
+    fn OpenProcess(access:u32, inherit:i32, pid:u32) -> *mut c_void;
+    fn QueryFullProcessImageNameW(process:*mut c_void, flags:u32, path:*mut u16, size:*mut u32) -> i32;
+    fn CloseHandle(handle:*mut c_void) -> i32;
+}
+#[link(name = "shell32")]
+extern "system" {fn IsUserAnAdmin() -> i32;}
+
+static START: Mutex<Option<String>>=Mutex::new(None);
+pub(crate) fn entering()->bool { START.lock().is_ok_and(|s|s.is_some()) }
+fn message(text:&str)->Option<()> {
+    let mut out=io::stdout().lock();
+    writeln!(out,"{text}").ok()?;
+    out.flush().ok()
+}
+fn receive()->Option<String>{
+    use std::io::Read;
+    let mut line=String::new();
+    io::stdin().lock().take(4096).read_line(&mut line).ok()?;
+    line.strip_suffix('\n').map(String::from)
+}
+fn image_hash(path:&Path)->Option<[u8;32]>{
+    let mut f=fs::File::open(path).ok()?;
+    if !(1024..=96*1024*1024).contains(&f.metadata().ok()?.len()){return None}
+    let mut sha=Sha256::new();
+    io::copy(&mut f,&mut sha).ok()?;
+    Some(sha.finalize().into())
+}
+fn hex(value:&str,n:usize)->bool{
+    value.len()==n && value.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
+}
+
+// The launcher starts only the measured desktop in its own job. Its private
+// pipe must belong to the exact launcher paired with this slot. No arbitrary
+// profile, image or download location is taken from the message or command line.
+pub(crate) fn enter()->Option<PathBuf>{
+    let mut pid=0;
+    if unsafe{IsUserAnAdmin()}!=0 || unsafe{GetNamedPipeServerProcessId(io::stdin().as_raw_handle(), &mut pid)}==0 || pid==0{return None}
+    let mut path=vec![0u16;32768];
+    let mut n=path.len() as u32;
+    let p=unsafe{OpenProcess(0x1000,0,pid)};
+    if p.is_null(){return None}
+    let found=unsafe{QueryFullProcessImageNameW(p,0,path.as_mut_ptr(),&mut n)};
+    unsafe{CloseHandle(p)};
+    if found==0{return None}
+    let parent=PathBuf::from(String::from_utf16(&path[..n as usize]).ok()?);
+    let app=std::env::current_exe().ok()?;
+    let slot=app.parent()?;
+    let versions=slot.parent()?;
+    let root=versions.parent()?;
+    let tag=concat!("v",env!("CARGO_PKG_VERSION"));
+    let folder=slot.file_name()?.to_str()?;
+    if versions.file_name()? !="versions" || app.file_name()? !="pressense-desktop.exe"
+        || !hex(folder.strip_prefix(tag)?.strip_prefix('-')?,64)
+        || parent.canonicalize().ok()?!=root.join("pressense-launcher.exe").canonicalize().ok()?
+        || image_hash(&parent)?!=image_hash(&slot.join("pressense-launcher.exe"))? {return None}
+    let start=receive()?;
+    let fields:Vec<_>=start.split_ascii_whitespace().collect();
+    if fields.len()!=4 || fields[0]!="START" || !hex(fields[1],48) || fields[2]!=tag || fields[3]!=pid.to_string(){return None}
+    let token=fields[1].to_owned();
+    message(&format!("STARTED {token}"))?;
+    if receive()?!=format!("OPEN {token}"){return None}
+    *START.lock().ok()?=Some(token);
+    Some(root.join("profile"))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all="PascalCase",deny_unknown_fields)]
+struct Reply {
+    result:String,
+    #[serde(rename="ID")] id:String,
+    tag:String,release:u64,index:u64,managed:u64,digest:String,commit:String,
+}
+pub(crate) struct Session{
+    token:String, ready:bool, busy:Option<mpsc::Receiver<Option<Reply>>>, offer:Option<Reply>,
+    requested:Option<(String,Instant)>, epoch:u64, pending_epoch:u64, status:String,
+}
+impl Session{
+    pub(crate) fn take()->Option<Self>{
+        Some(Self{token:START.lock().ok()?.take()?,ready:false,busy:None,offer:None,
+            requested:None,epoch:0,pending_epoch:0,status:String::new()})
+    }
+    pub(crate) fn first_frame(&mut self){
+        if self.ready{return}
+        if message(&format!("READY {}",self.token)).is_none() ||
+            receive().as_deref()!=Some(&format!("ACTIVE {}",self.token)){std::process::exit(41)}
+        self.ready=true;
+    }
+    fn action(&mut self,ctx:&egui::Context,command:String){
+        if self.busy.is_some(){return}
+        self.pending_epoch=self.epoch;
+        let (tx,rx)=mpsc::sync_channel(1);
+        self.busy=Some(rx);
+        let wake=ctx.clone();
+        std::thread::spawn(move || {
+            let reply=message(&command).and_then(|_|receive()).and_then(|s|serde_json::from_str::<Reply>(&s).ok());
+            let _=tx.send(reply);
+            wake.request_repaint();
+        });
+    }
+    pub(crate) fn cancel(&mut self){
+        self.offer=None; self.requested=None; self.epoch=self.epoch.wrapping_add(1);
+    }
+    pub(crate) fn render(&mut self,info:&mut Information,ui:&mut egui::Ui,ctx:&egui::Context){
+        let alpha=|track| track==Channel::Alpha;
+        let edit=info.render_for_owner(ui,ctx,alpha(info.committed_track()),self.busy.is_some());
+        match edit{
+            Some(InfoEdit::Preferences(_))=>{self.cancel();self.status.clear();}
+            Some(InfoEdit::Check) if alpha(info.committed_track()) && self.ready=>{
+                self.cancel();
+                self.status="Verifying the GitHub release and package...".into();
+                self.action(ctx,format!("CHECK {}",self.token));
+            }
+            _=>{}
+        }
+        if !alpha(info.committed_track()){return}
+        if !self.status.is_empty(){ui.label(&self.status);}
+        let Some(ref o)=self.offer else{return};
+        ui.strong(format!("Verified update {}",o.tag));
+        ui.label(format!("GitHub release {} / Index {} / Package {}",o.release,o.index,o.managed));
+        ui.weak(format!("SHA-256 {}",o.digest));
+        let focused=ctx.input(|i|i.focused&&!i.viewport().close_requested());
+        if ui.add_enabled(focused && self.busy.is_none() && !info.writing_preferences(),
+            egui::Button::new("Install and restart")).clicked(){
+            let id=o.id.clone();
+            self.offer=None;
+            self.requested=Some((id.clone(),Instant::now()));
+            self.status="Checking the staged files before restarting...".into();
+            self.action(ctx,format!("INSTALL {} {id}",self.token));
+        }
+    }
+    pub(crate) fn poll(&mut self,visible:bool)->Option<String>{
+        if !visible && (self.offer.is_some()||self.requested.is_some()){self.cancel();self.status.clear();}
+        let received=match self.busy.as_ref()?.try_recv(){
+            Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return None,Err(_)=>None
+        };
+        self.busy=None;
+        if !visible||self.epoch!=self.pending_epoch {self.status.clear();return None}
+        self.status="Could not verify this update. Check again.".into();
+        let reply=received?;
+        match reply.result.as_str(){
+            "Offer" if reply.tag=="v0.2.0-alpha.18" && reply.release>0 && reply.index>0 && reply.managed>0 &&
+                reply.index!=reply.managed && hex(&reply.digest,64) && hex(&reply.commit,40) && hex(&reply.id,48)=>{
+                    self.status.clear();self.offer=Some(reply);
+                }
+            "Current"=>self.status="This installation is up to date.".into(),
+            "Staged"=>{
+                let (id,when)=self.requested.take()?;
+                if reply.id==id && when.elapsed()<Duration::from_secs(30){
+                    self.status="Finish pending changes, then check again.".into();
+                    return Some(id);
+                }
+            }
+            _=>{}
+        }
+        None
+    }
+    pub(crate) fn accepted_quit(&self,id:&str){
+        let _=message(&format!("QUIT {} {id}",self.token));
+    }
+}

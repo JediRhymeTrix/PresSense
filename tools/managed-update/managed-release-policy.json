@@ -1,0 +1,50 @@
+{
+  "schema": "presense-protected-managed-release-v2",
+  "repository": "JediRhymeTrix/PresSense",
+  "repository_id": 1480203745,
+  "branch": "refs/heads/main",
+  "workflow": ".github/workflows/release.yml",
+  "workflow_id": 438364100,
+  "environment": "managed-windows-offline-build",
+  "environment_id": 32358568125,
+  "reviewer": 26216205,
+  "child_actor": 41898282,
+  "run_attempt": 1,
+  "compiler": {
+    "runner": "windows-2022",
+    "visual_studio": "17 2022",
+    "target": "x86_64-pc-windows-msvc",
+    "go": "1.27.3",
+    "rust": "1.88.0",
+    "features": [
+      "developer-webhooks-transport",
+      "verified-app-updates",
+      "windows-transient-settings"
+    ],
+    "offline": true,
+    "signing": false
+  },
+  "subjects": {
+    "v0.1.999-alpha.1": [
+      "managed",
+      "index",
+      "first"
+    ],
+    "v0.2.0-alpha.18": [
+      "managed",
+      "index"
+    ]
+  },
+  "signing": {
+    "runner": "ubuntu-24.04",
+    "owner_review": "exact-source-run-artifact-and-sha256",
+    "issuer": "https://token.actions.githubusercontent.com",
+    "same_run": true
+  },
+  "publication": {
+    "prerelease": true,
+    "immutable": true,
+    "verify_before_write": true
+  },
+  "beta_promotion": false
+}

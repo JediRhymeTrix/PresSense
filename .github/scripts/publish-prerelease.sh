@@ -4,8 +4,14 @@ set -euo pipefail
 repo="$GITHUB_REPOSITORY"
 tag="$RELEASE_TAG"
 source_sha="$GITHUB_SHA"
-if [[ "$tag" == v0.1.999-alpha.1 && "${1:-}" != --dry-run ]]; then
-  echo "The exact lower stock FIRST tag is reserved for the protected stock publisher" >&2
+mode="${1:-}"
+if [[ "$mode" == --managed-candidate && "$tag" != v0.2.0-alpha.18 && "$tag" != v0.1.999-alpha.1 ]] ||
+   [[ "$tag" == v0.2.0-alpha.18 && "$mode" != --managed-candidate && "$mode" != --dry-run ]]; then
+  echo "The managed Alpha.18 tag requires the reviewed candidate publisher" >&2
+  exit 1
+fi
+if [[ "$tag" == v0.1.999-alpha.1 && "$mode" != --managed-candidate && "$mode" != --dry-run ]]; then
+  echo "The lower FIRST tag requires the reviewed managed publisher" >&2
   exit 1
 fi
 if [[ "$repo" != "JediRhymeTrix/PresSense" || "$GITHUB_REF" != "refs/heads/main" ]] ||
@@ -27,10 +33,16 @@ Build and smoke tests: $GITHUB_SERVER_URL/$repo/actions/runs/$GITHUB_RUN_ID
 Build attempt: $GITHUB_RUN_ATTEMPT
 Desktop targets: Windows x64, macOS arm64, Linux x64
 Firmware targets: ESP32-S3 Super Mini (recommended) and ESP32-C3 Super Mini (legacy), default USB bridge
-Signing: ad hoc on macOS (no Developer ID or notarization), unsigned elsewhere
+Platform code signing: ad hoc on macOS (no Developer ID or notarization), unsigned elsewhere
 Physical hardware validation: pending
 INFO
-(cd release-output && sha256sum BUILDINFO.txt PresSense-* > SHA256SUMS)
+if [[ "$mode" == --managed-candidate ]]; then
+  python3 -I -B .github/scripts/managed_candidate.py publish-input
+  echo "GitHub Actions verified the managed Windows package subjects and update index." >> release-output/BUILDINFO.txt
+  (cd release-output && sha256sum BUILDINFO.txt PresSense-* update-index.json *.sigstore.json > SHA256SUMS)
+else
+  (cd release-output && sha256sum BUILDINFO.txt PresSense-* > SHA256SUMS)
+fi
 
 title="PresSense $tag · Experimental preview"
 release_api="repos/$repo/releases"
@@ -63,6 +75,9 @@ tag_commit() {
 
 verify_assets() {
   python3 .github/scripts/verify-assets.py <<<"$1"
+  if [[ "$mode" == --managed-candidate && "$(jq -r .draft <<<"$1")" == false ]]; then
+    jq -e --arg source "$source_sha" '.immutable == true and .target_commitish == $source' <<<"$1" >/dev/null
+  fi
 }
 
 if object=$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object 2>&1); then
@@ -85,6 +100,10 @@ if [[ "$(jq -r .draft <<<"$release")" == false ]]; then
   jq -e --arg tag "$tag" '.prerelease and .tag_name == $tag' <<<"$release" >/dev/null
   test "$(tag_commit "$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object)")" = "$source_sha"
   verify_assets "$release"
+  if [[ "$mode" == --managed-candidate ]]; then
+    export EXPECTED_RELEASE_ID="$id" EXPECTED_RELEASE_TITLE="$title"
+    python3 -I -B .github/scripts/managed_candidate.py read-published <<<"$release"
+  fi
   jq -r .html_url <<<"$release" >> "$GITHUB_STEP_SUMMARY"
   exit 0
 fi
@@ -126,9 +145,19 @@ done
 
 release=$(gh api "$endpoint")
 verify_assets "$release"
+if [[ "$mode" == --managed-candidate ]]; then
+  export EXPECTED_RELEASE_ID="$id" EXPECTED_RELEASE_TITLE="$title"
+  draft_identity=$(python3 -I -B .github/scripts/managed_candidate.py read-draft <<<"$release")
+  [[ "$draft_identity" =~ ^[a-f0-9]{64}$ ]]
+fi
 release=$(gh api --method PATCH "$endpoint" -f "tag_name=$tag" -f "target_commitish=$source_sha" \
   -F draft=false -F prerelease=true -f make_latest=false)
 jq -e --arg tag "$tag" '.prerelease and (.draft | not) and .tag_name == $tag' <<<"$release" >/dev/null
 test "$(tag_commit "$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object)")" = "$source_sha"
 verify_assets "$release"
+if [[ "$mode" == --managed-candidate ]]; then
+  public_identity=$(python3 -I -B .github/scripts/managed_candidate.py read-published <<<"$release")
+  [[ "$public_identity" == "$draft_identity" ]]
+  echo "Verified immutable release $id and asset inventory $public_identity" >> "$GITHUB_STEP_SUMMARY"
+fi
 jq -r .html_url <<<"$release" >> "$GITHUB_STEP_SUMMARY"

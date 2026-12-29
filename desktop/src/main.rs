@@ -112,6 +112,8 @@ mod app_update_artifact_stage;
 #[cfg(all(windows, feature = "verified-app-updates"))]
 mod app_update_launcher_adapter;
 #[cfg(all(windows, feature = "verified-app-updates"))]
+mod user_update;
+#[cfg(all(windows, feature = "verified-app-updates"))]
 mod app_update_distribution_ledger;
 mod updates;
 mod firmware;
@@ -594,7 +596,7 @@ fn run(args: Args,
         ..Default::default()
     };
     #[cfg(all(windows, feature = "verified-app-updates"))]
-    let regular_only = managed.is_some();
+    let regular_only = managed.is_some() || user_update::entering();
     #[cfg(all(windows, not(feature = "verified-app-updates")))]
     let regular_only = false;
     let initialize = move |ctx: &egui::Context| {
@@ -687,6 +689,14 @@ fn main() {
         _ => std::process::exit(41),
     }
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(all(windows, feature = "verified-app-updates"))]
+    if arguments.len()==1 && arguments[0]=="--per-user-update" {
+        let Some(root)=user_update::enter() else {std::process::exit(41)};
+        let result=std::thread::Builder::new().name("pressense-user-desktop".into())
+            .spawn(move || run(Args { portable:Some(root), ..Args::default() },None))
+            .ok().and_then(|t| t.join().ok());
+        std::process::exit(if matches!(result,Some(Ok(()))){0}else{41});
+    }
     #[cfg(windows)]
     if arguments.iter().any(|arg| arg == "--managed-owner") {
         // A marker requests the managed-only route but is not authority.

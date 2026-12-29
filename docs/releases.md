@@ -30,16 +30,22 @@ On macOS or Linux, substitute the file you downloaded or verify all files if you
 grep ' PresSense-vX.Y.Z-alpha.N-macos-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c -
 ```
 
+## Signed Windows updater qualification
+
+The two reserved prereleases use one protected Release run per version. That run builds from the reviewed merge, waits for independent approval of the measured files, signs them, verifies the public bundles and publishes the verified draft. The owner kickoff only dispatches and records the original run so that GitHub can enforce prevention of self-review. It has no signing or release permissions.
+
+Use [the Windows release procedure](../tools/managed-update/REHEARSAL.md) for **v0.1.999-alpha.1** first and **v0.2.0-alpha.18** second. Both are immutable qualification builds. Their publication supplies the genuine inputs to the Settings rollback and retry test. Record a successful rollback before trying a fresh install on that same profile. Neither release represents acceptance of the post-test product or approval for Beta. Later product changes use Alpha.19 or a newer version.
+
 ## Cut an experimental release
 
-1. Update the desktop version and lockfile, plus the embedded firmware version in `firmware/CMakeLists.txt`. Add a matching `## vX.Y.Z-alpha.N` entry to [CHANGELOG.md](../CHANGELOG.md). A beta-shaped tag stages a prerelease; it does not promote it.
+1. Update the desktop version and lockfile. Firmware reads the desktop manifest at configure time. Add a matching `## vX.Y.Z-alpha.N` entry to [CHANGELOG.md](../CHANGELOG.md). A beta-shaped tag stages a prerelease; it does not promote it.
 2. For a read-only tooling rehearsal, check that `main` contains the intended source in the canonical repository. In [Actions -> Release](https://github.com/JediRhymeTrix/PresSense/actions/workflows/release.yml), choose `main` and leave **publish** off. That workflow rebuilds fresh archives; a rehearsal or ordinary CI run does not authorize publishing those bytes.
 3. Stage only the frozen, independently verified artifacts that passed the signed and combined acceptance gates below, including the required managed Windows assets. Attach the exact inventory to a draft. Authenticate the server readback and compare the release ID, tag target, asset IDs, sizes and SHA-256 hashes with the approved inventory before publishing; stop on any difference. If the available release workflow rebuilds the package or cannot stage the full verified managed inventory, do not use it to publish. Wait for a reviewed publication path that can use the exact approved bytes.
 4. Check the tag, build record, GitHub run, channel label and every uploaded asset in the exact approved release inventory, including the build record and checksums. Retries require identical hashes for every existing asset, including build metadata. A new run or attempt changes the build record. On mismatch, stop and inspect the draft. Use a new version for different bytes. A later commit with the same version can recover an empty draft created by the workflow. After assets are attached, use a new version for a changed commit. A complete published prerelease is retained. If a differing tag or release exists, resolve it deliberately without moving a published build.
 
 The workflow uses GitHub's job token. GitHub Releases and temporary Actions artifacts are the only distribution channels. Public repository access does not grant a license to redistribute PresSense.
 
-**Before Alpha publication.** Pass separate protected disposable Windows trials on the frozen candidate: a signed in-app install and a failure before Ready that leaves durable rollback evidence and reopens the verified prior app with its original profile. Complete combined simulated and real-hardware S.UAT on that candidate. Ordinary CI, fixtures, and portable installation do not satisfy these gates.
+**Before general Alpha publication.** Verify the signed Settings sequence on a clean per-user Windows installation. First force a failure before Ready, confirm the original app and profile are restored, then review and install the exact same update with fresh consent. Complete combined simulated and real-hardware S.UAT on that candidate. Ordinary CI, fixtures, and portable installation do not satisfy these gates.
 
 ## Productization and beta promotion
 

@@ -1,0 +1,39 @@
+name: Managed Windows pilot kickoff
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: Rehearse or publish one reviewed Windows version from protected main
+        type: choice
+        required: true
+        options: [rehearse, first, candidate]
+permissions: {}
+concurrency:
+  group: managed-pilot-kickoff-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  kickoff:
+    if: ${{ github.repository == 'JediRhymeTrix/PresSense' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '26216205' && vars.PS_MANAGED_CANDIDATE_APPROVED_SOURCE == github.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Corroborate the protected source and dispatch one purpose only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PS_CANDIDATE_SOURCE: ${{ vars.PS_MANAGED_CANDIDATE_APPROVED_SOURCE }}
+          PHASE: ${{ inputs.phase }}
+        run: python3 -I -B .github/scripts/managed_review.py kickoff
+      - name: Record only the original child identity
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: managed-update-kickoff
+          path: ${{ runner.temp }}/managed-update-kickoff.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 1
