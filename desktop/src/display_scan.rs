@@ -2189,14 +2189,16 @@ fn scoped_oled_off_binds_typed_request_to_staged_file_with_no_new_device_claims(
         "inert owner cannot admit native OLED changes");
 
     let mut finish = |age, allowed| {
-        let route = crate::view_topology::Proof::test_at(Instant::now() - Duration::from_millis(age));
+        // Control proof age at the commit decision; real NTFS stage/readback
+        // duration under CI load must not change which branch this case tests.
+        let route = crate::view_topology::Proof::fixture_age(Duration::from_millis(age));
         let file = crate::oled::StagedProtectionSettings::prepare(&paths, &owner.oled.settings).unwrap();
         owner.commit_scoped_settings(ScopedStage::ProtectionOff { file, route }, &ctx, || allowed)
     };
     assert!(finish(0, false).is_err());
-    assert!(finish(1000, true).is_err());
+    assert!(finish(101, true).is_err());
     assert_eq!(std::fs::read(&target).unwrap(), original);
-    let success = finish(0, true).unwrap();
+    let success = finish(100, true).unwrap();
     assert_ne!(success.revision, request.expected_revision);
     assert_eq!(success.monitor, MonitorUpdate::Unchanged);
     assert!(!owner.oled.settings.armed());

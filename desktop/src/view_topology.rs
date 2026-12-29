@@ -168,20 +168,34 @@ pub(crate) fn bounded_blackout_capture(until: Instant) -> Option<DisplayPaths> {
 
 pub(crate) struct Proof {
     observed: Instant,
+    #[cfg(test)]
+    fixture_now: Option<Instant>,
 }
 
 impl Proof {
     #[cfg(test)]
-    pub(crate) fn test_at(observed: Instant) -> Self { Self { observed } }
+    pub(crate) fn test_at(observed: Instant) -> Self { Self { observed, fixture_now: None } }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_age(age: Duration) -> Self {
+        let now = Instant::now();
+        Self { observed: now - age, fixture_now: Some(now) }
+    }
 
     pub fn match_reads(before: DisplayPaths, after: DisplayPaths, observed: Instant) -> Option<Self> {
-        (before == after).then_some(Self { observed })
+        (before == after).then_some(Self {
+            observed,
+            #[cfg(test)]
+            fixture_now: None,
+        })
     }
 
     #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
     pub(crate) fn deadline(&self) -> Instant { self.observed + Duration::from_millis(100) }
 
     pub fn recent(&self, now: Instant) -> bool {
+        #[cfg(test)]
+        let now = self.fixture_now.unwrap_or(now);
         now.checked_duration_since(self.observed).is_some_and(|elapsed| elapsed <= Duration::from_millis(100))
     }
 }
