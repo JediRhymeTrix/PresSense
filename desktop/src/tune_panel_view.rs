@@ -29,7 +29,19 @@ pub(super) fn capture_intro(
     Frame::new().fill(colors(ui).hero).corner_radius(11).inner_margin(14).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         if stage < names.len() {
-            ui.label(format!("Step {} of {}", stage + 1, names.len()));
+            let label = ui.label(RichText::new(format!("Step {} of {}", stage + 1, names.len()))
+                .color(colors(ui).mint));
+            let right = ui.max_rect().right();
+            if right - label.rect.right() >= 132. {
+                let c = colors(ui);
+                for i in 0..names.len() {
+                    let center = egui::pos2(right - 102. + i as f32 * 30., label.rect.center().y);
+                    let segment = egui::Rect::from_center_size(center, egui::vec2(24., 5.));
+                    let fill = if i < stage { c.mint } else { c.border };
+                    let stroke = if i == stage { egui::Stroke::new(1.5, c.mint) } else { egui::Stroke::NONE };
+                    ui.painter().rect(segment, 3., fill, stroke, egui::StrokeKind::Inside);
+                }
+            }
         }
         ui.heading(names.get(stage).copied().unwrap_or("Review your captures"));
         if let Some((capturing, remaining)) = countdown {
@@ -50,10 +62,15 @@ pub(super) fn capture_row(
     ui: &mut egui::Ui, label: &str, count: usize, retained: Option<usize>, previous_session: bool,
 ) {
     let session = if previous_session { " · previous session" } else { "" };
-    if let Some(retained) = retained {
-        ui.label(format!("{label} · {retained} reports kept until retry succeeds{session}"));
+    let text = if let Some(retained) = retained {
+        format!("{label} · {retained} reports kept until retry succeeds{session}")
     } else {
-        ui.label(format!("{label} · {count} reports{session}"));
+        format!("{label} · {count} reports{session}")
+    };
+    let column = (ui.available_width() - 80.).min(244.);
+    let row = ui.label(text);
+    if ui.layout().is_horizontal() && row.rect.width() < column {
+        ui.add_space(column - row.rect.width());
     }
 }
 

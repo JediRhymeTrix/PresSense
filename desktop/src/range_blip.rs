@@ -119,19 +119,36 @@ pub(crate) fn display(projection: Option<Projection>, tick: u64, predicted_dt: f
 pub(crate) fn paint(ui: &egui::Ui, area: egui::Rect, depth: Option<Depth>) {
     let (center, radius) = reticle_geometry(area);
     let colors = super::colors(ui);
-    let painter = ui.painter();
-    let stroke = egui::Stroke::new(1., colors.border);
+    let painter = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+    if radius < 3. || !ui.is_rect_visible(area) { return; }
+    // Keep the scale stationary. Decoration never produces a target, even
+    // when live reports stop or the camera is the sole source of evidence.
+    let oled = colors.back == egui::Color32::BLACK;
+    let ring = colors.mint.gamma_multiply(if oled { 0.24 } else { 0.32 });
+    let guide = egui::Stroke::new(1., ring);
+    if !oled {
+        painter.circle_filled(center, radius, colors.blue.gamma_multiply(0.055));
+    }
     for ratio in [18. / 68., 36. / 68., 54. / 68., 1.] {
-        painter.circle_stroke(center, radius * ratio, stroke);
+        painter.circle_stroke(center, radius * ratio, guide);
     }
-    for axis in [egui::vec2(radius + 1., 0.), egui::vec2(0., radius + 1.)] {
-        painter.line_segment([center - axis, center + axis], stroke);
+    for axis in [egui::vec2(radius, 0.), egui::vec2(0., radius)] {
+        painter.line_segment([center - axis, center + axis], guide);
     }
-    painter.circle_filled(center, 3_f32.min(radius * 0.1), colors.muted);
+    if radius >= 48. {
+        for tick in 0..32 {
+            let dir = egui::Vec2::angled(std::f32::consts::TAU * tick as f32 / 32.);
+            let length = if tick % 4 == 0 { 7. } else { 3. };
+            painter.line_segment([center + dir * (radius - length), center + dir * radius],
+                egui::Stroke::new(1., colors.mint.gamma_multiply(0.55)));
+        }
+    }
+    painter.circle_filled(center, 2.5_f32.min(radius * 0.1), colors.muted);
     let ray = egui::vec2(0.58, -0.81).normalized();
     if let Some(depth) = depth {
         let at = center + ray * radius * radial_fraction(depth);
         let core = (radius * 0.13).clamp(2.6, 5.);
+        painter.line_segment([center, at], egui::Stroke::new(1.5, colors.mint.gamma_multiply(0.66)));
         if between_gates(depth) {
             let extent = (core + 2.).min(radius * 0.06);
             painter.line_segment([at - ray * extent, at + ray * extent],

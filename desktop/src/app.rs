@@ -3175,16 +3175,20 @@ impl Desktop {
         let detail = detail.filter(|_| view && (demo || !self.prefs.paused));
         let calibration = calibration.filter(|_| show_native_calibration(view, demo, self.live.is_some(), self.prefs.paused));
         let color = colors(ui);
-        Frame::new().fill(color.hero).corner_radius(18).inner_margin(22)
+        let padding = if ui.available_width() < 580. { 14 } else { 22 };
+        Frame::new().fill(color.hero).corner_radius(18).inner_margin(padding)
+            .stroke(Stroke::new(1., color.mint.gamma_multiply(0.24)))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 let compact = ui.available_width() < 535.;
+                if compact { ui.spacing_mut().item_spacing.y = 5.; }
                 let header_bounds = ui.available_rect_before_wrap();
                 let mut eyebrow = None;
                 let mut status_text = None;
                 let mut body = |ui: &mut egui::Ui| {
-                    eyebrow = Some(ui.label(RichText::new(if demo { "SIMULATED RADAR" } else { "PRESENCE STATE" }).size(11.).strong().color(color.mint)).rect);
-                    let title = ui.label(RichText::new(title).size(if compact { 31. } else { 40. }).strong()).rect;
+                    eyebrow = Some(ui.label(RichText::new(if demo { "SIMULATED RADAR" } else { "PRESENCE STATE" })
+                        .size(12.).extra_letter_spacing(1.25).line_height(Some(22.)).color(color.mint)).rect);
+                    let title = ui.label(RichText::new(title).size(if compact { 30. } else { 39. }).color(color.text)).rect;
                     let reason = ui.label(RichText::new(reason.as_str()).color(color.muted)).rect;
                     let next = ui.label(RichText::new(next).strong()).rect;
                     status_text = Some(title.union(reason).union(next));
@@ -3247,10 +3251,8 @@ impl Desktop {
                 };
                 if compact {
                     body(ui);
-                    if let Some((depth, area)) = depth.zip(status_text.and_then(|text|
-                        range_blip::free_gutter(header_bounds.right(), text)))
-                    {
-                        range_blip::paint(ui, area, Some(depth));
+                    if let Some(area) = status_text.and_then(|text| range_blip::free_gutter(header_bounds.right(), text)) {
+                        range_blip::paint(ui, area, depth);
                     }
                 } else {
                     ui.columns(2, |columns| {
@@ -3265,7 +3267,7 @@ impl Desktop {
                     let header = egui::Rect::from_min_max(rect.min, egui::pos2(header_bounds.right(), rect.bottom()));
                     self.overview_quick_menu(ui, ctx, header, view);
                 }
-                ui.add_space(8.);
+                if !compact { ui.add_space(8.); }
                 ui.horizontal_wrapped(|ui| {
                     if demo {
                         if ui.button("Stop demo").clicked() { self.restore(); }
@@ -3300,10 +3302,9 @@ impl Desktop {
                         }
                     }
                     if self.live.is_none() && !demo && ui.button("Try safe demo").clicked() { self.demo(); }
-                    if action(ui, "Tune presence") { self.navigate(Page::Tune); }
+                    if ui.button("Tune presence").clicked() { self.navigate(Page::Tune); }
                 });
             });
-        ui.add_space(12.);
         let ownership = match link {
             Link::Tracking if self.recording.is_some() => "Local replay",
             Link::Tracking if demo => "Synthetic replay",
@@ -3327,7 +3328,6 @@ impl Desktop {
         if view {
             if let Some(reading) = reading {
                 card(ui, |ui| {
-                    ui.strong("Motion and still energy by gate");
                     graph(ui, Some(reading));
                 });
             }
@@ -5285,8 +5285,12 @@ impl Desktop {
                             }
                         });
                     }
+                    ui.spacing_mut().interact_size.y = 18.;
                     ui.horizontal_wrapped(|ui| {
-                        self.overview_monitor_link(ui);
+                        // Keep the status dot with its label in a wrapping toolbar.
+                        ui.allocate_ui_with_layout(Vec2::new(146., 30.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            self.overview_monitor_link(ui);
+                        });
                         self.navigation_actions(ui, ctx);
                         presentation::build_stamp(ui);
                     });
@@ -7096,8 +7100,9 @@ impl Desktop {
                     });
                 });
         }
+        let margin = if ctx.screen_rect().width() < 760. { 12 } else { 22 };
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(visual_palette(&ctx.style().visuals).back).inner_margin(22))
+            .frame(Frame::new().fill(visual_palette(&ctx.style().visuals).back).inner_margin(margin))
             .show(ctx, |ui| {
                 if self.page == Page::Tune && self.tuning.validation.active() {
                     // A retry can collapse a long review. Keep recording independent of the editor's scroll offset.
@@ -7108,8 +7113,10 @@ impl Desktop {
                 }
                 if self.page == Page::Tune {
                     let height = (ui.available_height() * 0.40).min(218.);
+                    // Reserve space for incoming evidence during capture so the controls stay put.
+                    let preview = self.sim_preview.is_some() || self.tuning.has_live() || self.tuning.frame.is_some();
                     egui::ScrollArea::vertical().id_salt(("tuning-readout", self.tuning.validation.learned_review.is_some(), self.tuning.posture_preview.active())).max_height(height)
-                        .auto_shrink([false, false]).show(ui, |ui| self.tuning_readout(ui, now));
+                        .auto_shrink([false, !preview]).show(ui, |ui| self.tuning_readout(ui, now));
                 }
                 egui::ScrollArea::vertical()
                     .id_salt(self.page.label())
@@ -7166,71 +7173,99 @@ fn presence_title(value: Presence) -> &'static str {
 fn overview_metrics(ui: &mut egui::Ui, ownership: &str, gate: &str, policy: Option<&str>,
                     demo: bool, display_fault: bool) {
     let display = policy.unwrap_or(if demo { "Simulation" } else { "Inactive" });
-    let metrics = [("Sensor owner", ownership), ("Qualified gate", gate), ("Display policy", display)];
-    if ui.available_width() >= 550. {
-        ui.columns(3, |cols| {
-            for (col, (label, value)) in cols.iter_mut().zip(metrics) { metric(col, label, value); }
+    let metrics = [
+        ("Sensor owner", ownership, Page::Devices),
+        ("Qualified gate", gate, Page::Tune),
+        ("Display policy", display, Page::Monitors),
+    ];
+    if ui.available_width() >= 375. {
+        let c = colors(ui);
+        let roomy = ui.available_width() >= 575.;
+        card(ui, |ui| {
+            ui.columns(3, |cols| {
+                for (i, (col, (label, value, icon))) in cols.iter_mut().zip(metrics).enumerate() {
+                    col.spacing_mut().item_spacing.y = 4.;
+                    col.spacing_mut().interact_size.y = 16.;
+                    if i > 0 {
+                        let start = col.next_widget_position() - Vec2::new(5., 0.);
+                        col.painter().vline(start.x, start.y..=start.y + 35., Stroke::new(1., c.border));
+                    }
+                    col.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.;
+                        if roomy {
+                            let (rect, _) = ui.allocate_exact_size(Vec2::new(19., 16.), Sense::hover());
+                            icon.paint_glyph(ui, rect.center(), c.blue);
+                        }
+                        ui.label(RichText::new(label).size(13.).color(c.muted));
+                    });
+                    col.label(RichText::new(value).size(if roomy { 17. } else { 14. }).color(c.text));
+                }
+            });
         });
     } else {
-        ui.horizontal_wrapped(|ui| {
-            for (label, value) in metrics { ui.label(format!("{label} · {value}")); }
-        });
+        for (label, value, _) in metrics { ui.label(format!("{label} · {value}")); }
     }
     if policy.is_some() && display_fault {
         muted(ui, "Display action unavailable · check output selection and session access.");
     }
 }
 
-fn metric(ui: &mut egui::Ui, label: &str, value: &str) {
-    card(ui, |ui| {
-        muted(ui, label);
-        ui.label(RichText::new(value).size(16.).strong());
-    });
-}
-
 fn graph(ui: &mut egui::Ui, reading: Option<Reading>) {
-    graph_height(ui, reading, 157.);
+    let c = colors(ui);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().interact_size.y = 18.;
+        ui.label(RichText::new("Motion and still energy by gate").size(15.).color(c.text));
+        for (label, color) in [("Motion (left)", c.mint), ("Still (right)", c.amber)] {
+            ui.add(egui::Label::new(RichText::new(label).size(13.).color(color)).extend());
+        }
+    });
+    graph_height(ui, reading, if ui.available_width() < 520. { 126. } else { 157. });
 }
 
 fn graph_height(ui: &mut egui::Ui, reading: Option<Reading>, height: f32) {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    if !ui.is_rect_visible(rect) { return; }
     let bottom = rect.bottom() - 22.;
     let top = rect.top() + 8.;
-    let width = rect.width() / 9.;
+    let c = colors(ui);
+    let axis = height > 90. && rect.width() > 300.;
+    let left = rect.left() + if axis { 32. } else { 0. };
+    let width = (rect.right() - left) / 9.;
     let painter = ui.painter();
-    for fraction in [0., 0.25, 0.5, 0.75, 1.] {
-        let y = egui::lerp(bottom..=top, fraction);
-        painter.line_segment(
-            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-            Stroke::new(1_f32, colors(ui).border),
-        );
+    for percent in [0, 25, 50, 75, 100] {
+        let y = egui::lerp(bottom..=top, percent as f32 / 100.);
+        painter.hline(left..=rect.right(), y, Stroke::new(1., c.border));
+        if axis {
+            painter.text(egui::pos2(left - 8., y), egui::Align2::RIGHT_CENTER,
+                percent, egui::FontId::monospace(11.), c.muted);
+        }
     }
     for gate in 0..9 {
-        let center = rect.left() + (gate as f32 + 0.5) * width;
+        let center = left + (gate as f32 + 0.5) * width;
         let highlighted = reading.and_then(|reading| reading.gate) == Some(gate as u8);
         if highlighted {
             let column = egui::Rect::from_min_max(
-                egui::pos2(center - width * 0.39, top),
-                egui::pos2(center + width * 0.39, bottom),
+                egui::pos2(center - width * 0.39, top - 3.),
+                egui::pos2(center + width * 0.39, bottom + 2.),
             );
-            painter.rect_filled(column, 4., Color32::from_rgb(30, 47, 53));
+            painter.rect(column, 5., c.hero, Stroke::new(1., c.mint.gamma_multiply(0.55)),
+                egui::StrokeKind::Inside);
         }
         if let Some(reading) = reading {
-            for (offset, energy, color) in [
-                (-0.11, reading.motion[gate], colors(ui).mint),
-                (0.11, reading.still[gate], colors(ui).amber),
+            let bar = (width * 0.16).min(16.);
+            for (side, energy, color) in [
+                (-1., reading.motion[gate], c.mint),
+                (1., reading.still[gate], c.amber),
             ] {
-                let x = center + offset * width;
+                if energy == 0 { continue; }
+                let x = center + side * bar * 0.68;
                 let y = bottom - (bottom - top) * f32::from(energy) / 100.;
-                painter.rect_filled(
-                    egui::Rect::from_min_max(
-                        egui::pos2(x - width * 0.08, y),
-                        egui::pos2(x + width * 0.08, bottom),
-                    ),
-                    2.,
-                    color,
+                let bounds = egui::Rect::from_min_max(
+                    egui::pos2(x - bar * 0.5, y),
+                    egui::pos2(x + bar * 0.5, bottom),
                 );
+                painter.rect_filled(bounds, 2., color);
             }
         }
         painter.text(
@@ -7238,7 +7273,7 @@ fn graph_height(ui: &mut egui::Ui, reading: Option<Reading>, height: f32) {
             egui::Align2::CENTER_CENTER,
             gate,
             egui::FontId::monospace(12.),
-            if highlighted { colors(ui).mint } else { colors(ui).muted },
+            if highlighted { c.mint } else { c.muted },
         );
     }
     if let Some(reading) = reading {

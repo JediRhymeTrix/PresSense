@@ -106,7 +106,8 @@ pub(super) fn theme(ctx: &egui::Context, appearance: Appearance) {
     v.window_corner_radius = 12.into();
     v.extreme_bg_color = c.back;
     v.faint_bg_color = c.control;
-    v.override_text_color = Some(c.text);
+    // Let links retain their own ink instead of inheriting the body color.
+    v.override_text_color = None;
     v.selection.bg_fill = c.hero;
     v.selection.stroke = Stroke::new(1.5, c.mint);
     v.hyperlink_color = c.mint;
@@ -114,9 +115,11 @@ pub(super) fn theme(ctx: &egui::Context, appearance: Appearance) {
     v.error_fg_color = if light { Color32::from_rgb(164, 37, 54) } else { Color32::from_rgb(241, 141, 146) };
     v.text_cursor.stroke.color = c.mint;
     v.slider_trailing_fill = true;
+    v.handle_shape = egui::style::HandleShape::Rect { aspect_ratio: 0.55 };
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = c.panel;
-    w.noninteractive.weak_bg_fill = c.panel;
+    // egui blends weak labels halfway towards this color.
+    w.noninteractive.weak_bg_fill = if light { Color32::from_rgb(158, 178, 191) } else { c.outline };
     w.noninteractive.bg_stroke = Stroke::new(1., c.border);
     w.noninteractive.fg_stroke = Stroke::new(1., c.text);
     for (state, fill, stroke) in [
@@ -132,6 +135,8 @@ pub(super) fn theme(ctx: &egui::Context, appearance: Appearance) {
         state.fg_stroke = Stroke::new(1.6, c.text);
         state.expansion = 0.;
     }
+    w.inactive.bg_fill = c.border;
+    w.active.fg_stroke.color = c.blue;
     ctx.set_style(style);
 }
 
@@ -173,7 +178,7 @@ pub(super) fn page_title(ui: &mut egui::Ui, page: Page) {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(size + 6.), egui::Sense::hover());
         ui.painter().rect_filled(rect, 10., c.hero);
         page.paint_glyph(ui, rect.center(), c.mint);
-        ui.heading(RichText::new(page.label()).size(size).strong());
+        ui.heading(RichText::new(page.label()).size(size).color(c.text));
     });
 }
 
@@ -193,8 +198,11 @@ pub(super) fn tab(ui: &mut egui::Ui, page: Page, selected: bool, compact: bool, 
     } else if selected { 1. } else { 0. };
     let rect = response.rect;
     let painter = ui.painter();
-    if response.hovered() {
-        painter.rect_filled(rect, 9., c.control);
+    let hover = if animate {
+        ui.ctx().animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.09)
+    } else if response.hovered() { 1. } else { 0. };
+    if hover > 0. {
+        painter.rect_filled(rect, 9., c.control.gamma_multiply(hover));
     }
     if emphasis > 0. {
         painter.rect_filled(rect, 9., c.hero.gamma_multiply(emphasis));
@@ -214,7 +222,8 @@ pub(super) fn tab(ui: &mut egui::Ui, page: Page, selected: bool, compact: bool, 
 }
 
 pub(super) fn build_stamp(ui: &mut egui::Ui) {
-    ui.label(RichText::new(super::build_label()).size(12.).color(colors(ui).muted));
+    let stamp = egui::Label::new(RichText::new(super::build_label()).size(12.).color(colors(ui).muted));
+    ui.add(if ui.layout().main_wrap() { stamp.extend() } else { stamp.wrap() });
 }
 
 // Use the same broken ring as the native window icon. The texture is shared
@@ -231,7 +240,7 @@ pub(super) fn wordmark(ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.;
         ui.add(egui::Image::new((ring.id(), Vec2::splat(32.))).tint(colors(ui).mint));
-        ui.label(RichText::new("PresSense").size(22.).strong());
+        ui.label(RichText::new("PresSense").size(22.).color(colors(ui).text));
     });
 }
 
@@ -253,6 +262,50 @@ mod tests {
                     assert!((x.max(y) + 0.05) / (x.min(y) + 0.05) >= 4.5, "{mode:?} {ink:?} on {surface:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn workspace_navigation_and_actions_fit_the_smallest_window_and_high_dpi() {
+        use super::super::{Desktop, Observation, Paths};
+        for (width, height, scale, mode) in [
+            (480., 450., 1., Appearance::Light),
+            (480., 600., 1.5, Appearance::Oled),
+            (760., 450., 1., Appearance::Dark),
+            (1060., 760., 2., Appearance::System),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = Paths::new(dir.path().join("no-agent"), dir.path().join("empty"), true);
+            let ctx = egui::Context::default();
+            let mut app = Desktop::new_inner(&ctx, paths, Default::default(), false, false, true);
+            app.appearance = mode;
+            app.applied_appearance = mode.resolve(Some(egui::Theme::Light));
+            theme(&ctx, app.applied_appearance);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, height));
+            // Let egui finish the initial scroll bar fade before checking for idle work.
+            for frame in 0..24 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(screen), time: Some(frame as f64 / 60.), ..Default::default()
+                };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                let out = ctx.run(input, |ctx| {
+                    app.draw_workspace(ctx, std::time::Instant::now(), true, Observation::default());
+                });
+                if frame < 23 { continue; }
+                assert_eq!(out.pixels_per_point, scale);
+                for label in Page::ALL.map(Page::navigation_label).into_iter().chain([
+                    "Monitoring stopped", "Controls", "Set up radar", "Try safe demo", "Tune presence",
+                ]) {
+                    assert!(out.shapes.iter().any(|item| {
+                        let egui::Shape::Text(text) = &item.shape else { return false; };
+                        text.galley.text() == label && item.clip_rect.intersect(screen)
+                            .contains_rect(text.visual_bounding_rect())
+                    }), "{label} clipped at {width}x{height}, {scale}x");
+                }
+                assert_eq!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                    std::time::Duration::MAX, "{width}x{height} {:?}", ctx.repaint_causes());
+            }
+            assert!(app.live.is_none() && app.camera_task.is_none() && app.input_task.is_none());
         }
     }
 

@@ -547,7 +547,7 @@ pub(crate) fn hero_controls(ui: &mut egui::Ui, header: egui::Rect, menu: impl Fn
     // Ghost affordance matches the eyebrow; focus and hover still use normal
     // egui controls and the popup retains its original menu styling.
     anchor.visuals_mut().button_frame = false;
-    let size = egui::vec2(if narrow { 24. } else { 68. }, header.height());
+    let size = egui::vec2(if narrow { 24. } else { 76. }, header.height());
     let widget = egui::Button::new("").min_size(size).frame(false);
     let button = egui::menu::menu_custom_button(&mut anchor, widget, |ui| {
         ui.spacing_mut().interact_size.y = original_height;
@@ -555,12 +555,13 @@ pub(crate) fn hero_controls(ui: &mut egui::Ui, header: egui::Rect, menu: impl Fn
         ui.visuals_mut().button_frame = original_frame;
         menu(ui);
     }).response;
+    anchor.painter().rect_filled(button.rect, 6., accent.gamma_multiply(0.09));
     if button.hovered() || button.has_focus() {
-        anchor.painter().rect_stroke(button.rect, 3., egui::Stroke::new(1., accent), egui::StrokeKind::Inside);
+        anchor.painter().rect_stroke(button.rect, 6., egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside);
     }
     if !narrow {
         anchor.painter().text(button.rect.left_center() + egui::vec2(5., 0.),
-            egui::Align2::LEFT_CENTER, "Controls", egui::FontId::proportional(11.), accent);
+            egui::Align2::LEFT_CENTER, "Controls", egui::FontId::proportional(12.), accent);
     }
     anchor.painter().extend(controls_glyph(button.rect, narrow, accent));
     button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Quick settings"));
