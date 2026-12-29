@@ -11,7 +11,7 @@ WORKER="tools/update-verifier/stock_hosted_role4_worker.py"
 VERIFIER=("alpha_solo_commission","build_detached_stock_role4","hosted_owner_original",
           "initial_alpha_commission_subject","initial_alpha_original_transport","managed_alpha_solo_observer",
           "stock_candidate_pipe_transport","stock_candidate_win_child","stock_hosted_role4_protocol",
-          "stock_hosted_role4_worker","stock_native_role4_candidate","stock_role4_link_review",
+          "stock_hosted_role4_worker","stock_native_role4_candidate","stock_role4_link_review","stock_role4_operational_budget",
           "stock_same_run_native_provider")
 MANAGED=("check_commissioned_role_kit","held_product_projection","launcher_custody",
          "package_reviewed_windows_pair","package_windows","package_windows_first_enrollment",

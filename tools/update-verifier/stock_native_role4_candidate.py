@@ -17,7 +17,7 @@ import package_reviewed_windows_pair as custody
 import package_windows as core
 from hosted_owner_original import REPO_ID,pin
 from stock_role4_link_review import ReviewedLink
-from stock_candidate_win_child import _run_private_descendant
+from stock_candidate_win_child import _run_hosted_role4_descendant,_run_private_descendant
 
 
 BASE=Path("C:/PresSense-Qualification-Scratch/stock-original")
@@ -164,9 +164,11 @@ def hold_original_role4_candidate(read, *, mount, record_sha256, original_job, s
 
         def native_child(argv,*,cwd,env,scratch,deadline_ns):
             current_kernel()
-            return _run_private_descendant(argv,cwd=cwd,env=env,scratch=scratch,
-                deadline_ns=min(deadline_ns,effect_cap_ns),
-                outer_job=original_job.job,cancel=original_job.cancel,supervisor=supervisor.supervisor)
+            arguments=dict(cwd=cwd,env=env,scratch=scratch,deadline_ns=min(deadline_ns,effect_cap_ns),
+                          outer_job=original_job.job,cancel=original_job.cancel,supervisor=supervisor.supervisor)
+            if read_review is not None:
+                return _run_hosted_role4_descendant(argv,**arguments,original_cutoff_ns=effect_cap_ns)
+            return _run_private_descendant(argv,**arguments)
 
         current_kernel()
         with linker.hold_candidate_measurement(read,run=p["review_run"],kickoff=p["kickoff"],source=p["source"],

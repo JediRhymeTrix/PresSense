@@ -219,12 +219,15 @@ def _checked_windows_file(path):
             yield image,rename_to
     return acquire()
 
-def _run_exact_role4(compiled, src, go, modules, scratch, original, current, remaining, native_child=None):
+def _run_exact_role4(compiled, src, go, modules, scratch, original, current, remaining, native_child=None,
+                     *,hosted_original=False):
     env=_safe_env(go,modules,scratch)
 
     def invoke(args,bound):
         sampled=time.monotonic_ns()
-        seconds=min(bound,remaining())
+        seconds=remaining()
+        if bound is not None:
+            seconds=min(bound,seconds)
         require(seconds>0,"original Role 4 build expired")
         argv=[str(go/"bin/go.exe"),*args]
         if native_child is None:
@@ -244,7 +247,9 @@ def _run_exact_role4(compiled, src, go, modules, scratch, original, current, rem
     current()
     require(not compiled.exists(),"fresh exact Role 4 output is required")
     flags="-s -w -X main.protectedAlphaCommissionCommit="+original.source
-    invoke(("build","-mod=readonly","-trimpath","-buildvcs=false","-ldflags",flags,"-o",str(compiled),"."),180)
+    require(not hosted_original or native_child is not None,"hosted build needs its exact native containment")
+    invoke(("build","-mod=readonly","-trimpath","-buildvcs=false","-ldflags",flags,"-o",str(compiled),"."),
+           None if hosted_original else 180)
     current()
 
 
@@ -470,7 +475,8 @@ def _link_original(read,*,run,kickoff,source,root,output,held_runner_sid,outer_r
         with TemporaryDirectory(prefix=".role4-",dir=output.parent) as tmp:
             scratch=Path(tmp)
             built=scratch/"stock.exe"
-            _run_exact_role4(built,src,go,modules,scratch,original,current,remain,native_child)
+            _run_exact_role4(built,src,go,modules,scratch,original,current,remain,native_child,
+                             hosted_original=read_review is not None)
             def measured(image):
                 core.validate_pe(image)
                 length,digest,_=core.sample(image,128*1024**2)

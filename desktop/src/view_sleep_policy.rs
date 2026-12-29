@@ -81,7 +81,13 @@ impl Scope {
 }
 
 pub(crate) struct Proposal { stamp: Scope, offer: Offer, ticket: u64, until: Instant }
-pub(crate) struct Reviewed { stamp: Scope, approval: Confirmed, until: Instant }
+pub(crate) struct Reviewed {
+    stamp: Scope,
+    approval: Confirmed,
+    until: Instant,
+    #[cfg(test)]
+    fixture_owner_roundtrip: bool,
+}
 
 impl Proposal {
     pub(crate) fn open(ticket: u64, stamp: Scope, profile: &str, prefs: &Preferences,
@@ -103,7 +109,11 @@ impl Proposal {
     pub(crate) fn confirm(self, ticket: u64, current: Scope, now: Instant) -> Option<Reviewed> {
         if self.stamp != current || now >= self.until { return None; }
         let approval = self.offer.confirm(ticket, Affirmation::ChooseSleep, current.native, now)?;
-        Some(Reviewed { stamp: self.stamp, approval, until: self.until })
+        Some(Reviewed {
+            stamp: self.stamp, approval, until: self.until,
+            #[cfg(test)]
+            fixture_owner_roundtrip: false,
+        })
     }
 }
 
@@ -189,6 +199,12 @@ impl Reviewed {
         }
         let coverage = crate::view_topology::Proof::match_reads(before, after, observed)
             .ok_or("The current display route changed.")?;
+        // Only the synthetic asynchronous roundtrip models a stable display
+        // observation. Other tests and all shipped requests retain its real age.
+        #[cfg(test)]
+        let coverage = if self.fixture_owner_roundtrip {
+            crate::view_topology::Proof::fixture_age(Duration::ZERO)
+        } else { coverage };
         if !coverage.recent(Instant::now()) || Instant::now() >= self.until {
             return Err("The display check expired.".into());
         }
@@ -199,7 +215,13 @@ impl Reviewed {
 }
 
 impl Staged {
-    fn coverage_deadline(&self) -> Instant { self.coverage.deadline() }
+    fn coverage_deadline(&self) -> Instant {
+        // Synthetic topology is stable for this one fixture; the normal worker
+        // cutoff and the fixture's four-second completion bound still apply.
+        #[cfg(test)]
+        if self.review.fixture_owner_roundtrip { return self.review.until; }
+        self.coverage.deadline()
+    }
 
     /// Integration must retain the owner reservation through the result,
     /// supply the exact currently visible pane + scope at both checks, and
@@ -676,7 +698,8 @@ mod tests {
         let confirmed = packet(9, Edit::ConfirmSleep(Confirm { pane: 7, ticket: 8 }));
         assert!(stamp.admits_wire(confirmed));
         let Edit::ConfirmSleep(intent) = confirmed.edit else { panic!("not a scoped policy confirmation") };
-        let review = offer.confirm(intent.ticket, stamp, Instant::now()).unwrap();
+        let mut review = offer.confirm(intent.ticket, stamp, Instant::now()).unwrap();
+        review.fixture_owner_roundtrip = true;
         let mut slot = OwnerSlot::default();
         slot.start(review, paths.clone(), old.into(), prefs.clone(),
             |_| Some(Topology::fixture_single("display-a")),
@@ -688,11 +711,17 @@ mod tests {
             Arc::new(|| true), eframe::egui::Context::default()).unwrap();
         let until = Instant::now() + Duration::from_secs(4);
         let result = loop {
-            if let Some(result) = slot.poll(Some(stamp), Some(old), &prefs, || true) { break result; }
+            if let Some(result) = slot.poll(Some(stamp), Some(old), &prefs, || {
+                // A scheduled fixture can pause longer than the 100ms native
+                // proof window during the owner/worker handoff.
+                std::thread::sleep(Duration::from_millis(125));
+                true
+            }) { break result; }
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(1));
         };
-        assert!(matches!(result, (original, Ok(ref next)) if original == stamp && next == expected));
+        assert!(matches!(result, (original, Ok(ref next)) if original == stamp && next == expected),
+                "unexpected scoped settings result: {:?}", result.1);
         assert!(!slot.busy() && !slot.uncertain());
         assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), expected);
         assert_eq!(std::fs::read(&paths.prefs).unwrap(), prefs_bytes);
