@@ -10,11 +10,29 @@ import package_windows as core
 from stock_same_run_native_provider import exact_original_job_handles
 
 
+from stock_role4_operational_budget import HOSTED_ROLE4_MAX_SECONDS
+
+
 def _run_private_descendant(argv, *, cwd, env, scratch, deadline_ns, outer_job, cancel, supervisor):
+    return _run_descendant(argv,cwd=cwd,env=env,scratch=scratch,deadline_ns=deadline_ns,
+                           outer_job=outer_job,cancel=cancel,supervisor=supervisor,hosted_cutoff_ns=None)
+
+
+def _run_hosted_role4_descendant(argv, *, cwd, env, scratch, deadline_ns, original_cutoff_ns,
+                                outer_job, cancel, supervisor):
+    core.require(type(original_cutoff_ns) is int and type(deadline_ns) is int
+                 and deadline_ns<=original_cutoff_ns,"compiler exceeded its retained hosted original")
+    return _run_descendant(argv,cwd=cwd,env=env,scratch=scratch,deadline_ns=deadline_ns,
+                           outer_job=outer_job,cancel=cancel,supervisor=supervisor,
+                           hosted_cutoff_ns=original_cutoff_ns)
+
+
+def _run_descendant(argv, *, cwd, env, scratch, deadline_ns, outer_job, cancel, supervisor, hosted_cutoff_ns):
     """Wait directly on original cancellation/parent and stop only the exact nested job."""
     core.require(os.name=="nt" and argv and Path(argv[0]).is_absolute()
                  and cwd.is_absolute() and scratch.is_absolute()
-                 and type(deadline_ns) is int and 0<deadline_ns-time.monotonic_ns()<=180*10**9,
+                 and type(deadline_ns) is int
+                 and 0<deadline_ns-time.monotonic_ns()<=(180 if hosted_cutoff_ns is None else HOSTED_ROLE4_MAX_SECONDS)*10**9,
                  "not a bounded candidate compiler descendant")
     import _winapi
     import ctypes as c
@@ -100,11 +118,16 @@ def _run_private_descendant(argv, *, cwd, env, scratch, deadline_ns, outer_job, 
               hStdInput=a,hStdOutput=b,hStdError=d,lpAttributeList={"handle_list":[a,b,d]})
         must_live()
         core.require(time.monotonic_ns()<deadline_ns,"candidate compiler expired before process creation")
-        # Explicit stdio, no console inheritance or new console host process.
+        # The hosted compiler's tools inherit one windowless console instead
+        # of allocating a separate console from a detached parent. Stdio and
+        # both exact Job assignments still use the existing held capabilities.
+        creation=0x4|(subprocess.CREATE_NO_WINDOW if hosted_cutoff_ns is not None else subprocess.DETACHED_PROCESS)
         child,thread,_,_=_winapi.CreateProcess(str(argv[0]),subprocess.list2cmdline([str(v) for v in argv]),
-              None,None,True,0x4|subprocess.DETACHED_PROCESS,env,str(cwd),si)
-        stack.callback(_winapi.CloseHandle,child)
-        stack.callback(_winapi.CloseHandle,thread)
+              None,None,True,creation,env,str(cwd),si)
+        child_refs=stack.enter_context(ExitStack())
+        child_refs.callback(_winapi.CloseHandle,child)
+        child_refs.callback(_winapi.CloseHandle,thread)
+        child_retained=True
         assigned=False
         finished=False
         try:
@@ -121,10 +144,17 @@ def _run_private_descendant(argv, *, cwd, env, scratch, deadline_ns, outer_job, 
             core.require(outcome==2 and time.monotonic_ns()<deadline_ns,
                          "candidate compiler cancelled, supervisor exited, or original timeout elapsed")
             must_live()
-            # Job accounting can lag a naturally signaled process handle.
-            # Require actual empty accounting under the same deadline and
-            # cancellation signals; persistent descendants are never success.
-            retire_by=min(deadline_ns,time.monotonic_ns()+250*10**6)
+            # Preserve exact signaled child exit before closing only our own
+            # references. Do not release the held Job or accept a PID snapshot.
+            if hosted_cutoff_ns is not None:
+                code=_winapi.GetExitCodeProcess(child)
+                child_retained=False
+                child_refs.close()
+                if code!=0:
+                    raise subprocess.CalledProcessError(code,[str(x) for x in argv])
+            # Hosted retirement consumes the same earlier original deadline;
+            # other callers keep their shorter operational check.
+            retire_by=deadline_ns if hosted_cutoff_ns is not None else min(deadline_ns,time.monotonic_ns()+250*10**6)
             while active_count(descendant):
                 remaining=remaining_ms(retire_by)
                 core.require(remaining>0,"compiler descendants did not retire with the exact child")
@@ -133,7 +163,8 @@ def _run_private_descendant(argv, *, cwd, env, scratch, deadline_ns, outer_job, 
             must_live()
             core.require(time.monotonic_ns()<deadline_ns,"candidate compiler original expired during retirement")
             finished=True
-            code=_winapi.GetExitCodeProcess(child)
+            if hosted_cutoff_ns is None:
+                code=_winapi.GetExitCodeProcess(child)
             output.seek(0)
             data=output.read(1024*1024+1)
             core.require(len(data)<=1024*1024,"compiler candidate output exceeded its bound")
@@ -145,6 +176,7 @@ def _run_private_descendant(argv, *, cwd, env, scratch, deadline_ns, outer_job, 
                 if assigned:
                     # Only the fresh descendant Job; never terminate the app or the original Job.
                     terminate(descendant,1)
-                elif _winapi.WaitForSingleObject(child,0)==0x102:
+                elif child_retained and _winapi.WaitForSingleObject(child,0)==0x102:
                     _winapi.TerminateProcess(child,1)
-                _winapi.WaitForSingleObject(child,1000)
+                if child_retained:
+                    _winapi.WaitForSingleObject(child,1000)

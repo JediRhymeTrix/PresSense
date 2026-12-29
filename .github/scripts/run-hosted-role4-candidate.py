@@ -14,7 +14,7 @@ from initial_alpha_commission_intake import ScopeRead
 from stock_native_role4_candidate import BASE,RECORD
 from stock_role4_hosted_origin import FLOW,JOB,REPO,REF,HostedCandidate
 from stock_hosted_role4_protocol import result_packet
-from stock_hosted_role4_parent import run_hosted_role4_candidate
+from stock_hosted_role4_parent import CandidatePhase,run_hosted_role4_candidate
 
 
 MEASUREMENT="presense-role4-native-candidate-measurement-v1"
@@ -46,7 +46,12 @@ def retain_exact_metadata(root,scope,candidate):
         os.fsync(out.fileno())
 
 
-def main():
+def _refusal(value):
+    safe=value if type(value) is CandidatePhase else CandidatePhase.SETUP
+    return f"Protected native Role4 candidate refused (stage={safe.value}); no result authorized."
+
+
+def main(progress):
     env=os.environ
     if (os.name!="nt" or len(sys.argv)!=1 or env.get("GITHUB_JOB")!=JOB
             or env.get("GITHUB_WORKFLOW_REF")!=f"{REPO}/{FLOW}@{REF}"):
@@ -63,14 +68,16 @@ def main():
     if not output.is_absolute() or output.resolve(strict=True)!=output or (output/MEASUREMENT_LEAF).exists():
         return 1
     run_hosted_role4_candidate(ScopeRead(env),env,seal_entry=seal_candidate,
-                               capture_result=lambda scope,raw:retain_exact_metadata(output,scope,raw))
+                               capture_result=lambda scope,raw:retain_exact_metadata(output,scope,raw),progress=progress)
     return 0
 
 
 if __name__=="__main__":
+    progress=[CandidatePhase.SETUP]
     try:
-        status=main()
+        status=main(progress)
     except Exception:
-        sys.stderr.write("Protected native Role4 candidate refused; no result authorized.\n")
         status=1
+    if status:
+        sys.stderr.write(_refusal(progress[0])+"\n")
     raise SystemExit(status)

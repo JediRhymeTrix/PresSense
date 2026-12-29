@@ -47,6 +47,22 @@ def measurement():
 
 
 class HostScope(TestCase):
+    def test_child_window_rounds_down_and_never_outlives_the_original(self):
+        from stock_hosted_role4_parent import child_window
+        ns=10**9
+        # Existing 900s outer ceiling stays, without a separate 180s
+        # child deadline cutting short the already retained original.
+        self.assertEqual(child_window(1000, 950*ns, 100*ns, 50*ns), (1000,950*ns))
+        self.assertEqual(child_window(1100, 1200*ns, 100*ns, 50*ns), (1000,950*ns))
+        self.assertEqual(child_window(115, 54*ns, 100*ns, 50*ns), (104,54*ns))
+        self.assertEqual(child_window(103, 100*ns, 100*ns, 50*ns), (103,53*ns))
+        expiry,cutoff=child_window(1000, 950*ns, 100*ns+1, 50*ns)
+        self.assertEqual((expiry,cutoff),(1000,950*ns-1))
+        for limits in ((100, 51*ns), (200, 50*ns), (200, 50*ns+1)):
+            with self.assertRaises(ValueError):
+                child_window(*limits,100*ns+1,50*ns)
+
+
     def test_wrong_job_never_reaches_github(self):
         reader=Mock()
         with self.assertRaisesRegex(ValueError,"not the original"):
@@ -283,7 +299,9 @@ class NeutralCandidateTransport(TestCase):
             scratch=Path(directory)
             child=scratch/"neutral.py"
             child.write_text(neutral,encoding="utf-8")
-            deadline=time.monotonic_ns()+15*10**9
+            from stock_hosted_role4_parent import child_window
+            wall,mono=time.time_ns(),time.monotonic_ns()
+            _,deadline=child_window(wall//10**9+900,mono+900*10**9,wall,mono)
             with own_role4_cancel() as (master,query), open_candidate_pipe_pair(cutoff=deadline,cancel=query) as pair:
                 stdin,stdout,supervisor,_=pair.child_handles
                 with start_role_worker(executable,child,cwd=scratch,stdin_read=stdin,stdout_write=stdout,
@@ -297,6 +315,31 @@ class NeutralCandidateTransport(TestCase):
                                      measurement())
                     self.assertEqual(worker.finish(),0)
                     self.assertFalse((scratch/"role4.exe").exists())
+
+
+    def test_cancelled_original_cannot_start_worker_under_a_fresh_deadline(self):
+        import ctypes as c
+        from ctypes import wintypes as w
+        from stock_candidate_pipe_transport import open_candidate_pipe_pair
+        from stock_hosted_role4_parent import child_window
+        from stock_role4_win_child import own_role4_cancel,start_role_worker
+
+        set_event=c.WinDLL("kernel32",use_last_error=True).SetEvent
+        set_event.argtypes=(w.HANDLE,)
+        set_event.restype=w.BOOL
+        wall,mono=time.time_ns(),time.monotonic_ns()
+        _,deadline=child_window(wall//10**9+900,mono+900*10**9,wall,mono)
+        with tempfile.TemporaryDirectory() as directory:
+            scratch=Path(directory)
+            script=scratch/"never-runs.py"
+            script.write_text("raise RuntimeError('stale child was started')",encoding="ascii")
+            with own_role4_cancel() as (master,query), open_candidate_pipe_pair(cutoff=deadline,cancel=query) as pair:
+                stdin,stdout,supervisor,_=pair.child_handles
+                self.assertTrue(set_event(master))
+                with self.assertRaisesRegex(RuntimeError,"cancellation or supervisor"):
+                    with start_role_worker(Path(sys.executable).resolve(strict=True),script,cwd=scratch,
+                            stdin_read=stdin,stdout_write=stdout,supervisor=supervisor,deadline_ns=deadline,cancel=master):
+                        self.fail("canceled original started a child")
 
 
     def test_shipped_worker_refuses_no_original_without_a_review_request(self):

@@ -7,6 +7,10 @@ from typing import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 
+from stock_role4_operational_budget import HOSTED_ROLE4_MAX_SECONDS
+
+ROLE_WORKER_CUTOFF_NS = HOSTED_ROLE4_MAX_SECONDS * 10**9
+
 
 @dataclass(frozen=True)
 class RoleWorker:
@@ -59,7 +63,7 @@ def start_role_worker(executable, script, *, cwd, stdin_read, stdout_write, supe
     exe, code, directory = Path(executable), Path(script), Path(cwd)
     if (not exe.is_absolute() or not code.is_absolute() or not directory.is_absolute()
             or type(deadline_ns) is not int
-            or not 0 < deadline_ns - time.monotonic_ns() <= 180 * 10**9):
+            or not 0 < deadline_ns - time.monotonic_ns() <= ROLE_WORKER_CUTOFF_NS):
         raise ValueError("Role4 worker requires exact absolute paths and a bounded deadline")
     exe = exe.resolve(strict=True)
     code = code.resolve(strict=True)
@@ -164,9 +168,11 @@ def start_role_worker(executable, script, *, cwd, stdin_read, stdout_write, supe
                 None, None, True,
                 0x4 | subprocess.DETACHED_PROCESS, env, str(directory), si,
             )
-            hold(child)
-            hold(thread)
+            child_refs=stack.enter_context(ExitStack())
+            child_refs.callback(_winapi.CloseHandle,child)
+            child_refs.callback(_winapi.CloseHandle,thread)
 
+        child_retained = True
         assigned = finished = False
         try:
             checked(assign(job, child), "could not bind suspended Role4 worker to exact Job")
@@ -185,7 +191,7 @@ def start_role_worker(executable, script, *, cwd, stdin_read, stdout_write, supe
                     and resume(thread) == 1, "Role4 worker could not resume exactly once")
 
             def finish():
-                nonlocal finished
+                nonlocal finished, child_retained
                 if finished:
                     raise RuntimeError("Role4 worker completion is one use")
                 if (_winapi.WaitForMultipleObjects([*signals, child], False, remaining_ms()) != 2
@@ -194,7 +200,11 @@ def start_role_worker(executable, script, *, cwd, stdin_read, stdout_write, supe
                 result = _winapi.GetExitCodeProcess(child)
                 if result != 0:
                     checked(terminate(job, 1), "Role4 refused and exact Job cleanup could not be confirmed")
-                retire_to = min(deadline_ns, time.monotonic_ns() + 250_000_000)
+                # Read exact exit before releasing our own references, and
+                # require the independently observed held Job to empty.
+                child_retained = False
+                child_refs.close()
+                retire_to = deadline_ns
                 while True:
                     checked(inspect(job, 1, c.byref(counts), c.sizeof(counts), None),
                             "could not verify exact Role4 Job retirement")
@@ -215,7 +225,8 @@ def start_role_worker(executable, script, *, cwd, stdin_read, stdout_write, supe
                 set_event(cancel)
                 if assigned:
                     terminate(job, 1)
-                elif _winapi.WaitForSingleObject(child, 0) == 0x102:
+                elif child_retained and _winapi.WaitForSingleObject(child, 0) == 0x102:
                     # A never-resumed process created by this exact invocation.
                     _winapi.TerminateProcess(child, 1)
-                _winapi.WaitForSingleObject(child, 1000)
+                if child_retained:
+                    _winapi.WaitForSingleObject(child, 1000)

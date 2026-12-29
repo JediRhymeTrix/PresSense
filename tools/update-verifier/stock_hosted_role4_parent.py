@@ -1,6 +1,7 @@
 """Job-owning Windows parent of the private Role4 candidate, never a signer."""
 from contextlib import ExitStack
 from dataclasses import dataclass
+from enum import Enum
 import hashlib
 import json
 import os
@@ -18,13 +19,27 @@ from stock_hosted_role4_protocol import BOOT,serve_parent
 from stock_native_role4_candidate import BASE,RECORD,SCHEMA
 from stock_role4_hosted_origin import observe_hosted_candidate_material
 from stock_role4_worker_inventory import WORKER_FILES
+from stock_role4_win_child import ROLE_WORKER_CUTOFF_NS
 
 
 WORKER=Path("tools/update-verifier/stock_hosted_role4_worker.py")
 ASSETS="approved-role4-worker-assets.json"
 WORKER_INVENTORY="worker-inventory.json"
 PYTHON_INVENTORY="python-inventory.json"
-MAX_ACTUAL_WINDOW=900
+MAX_ACTUAL_WINDOW=ROLE_WORKER_CUTOFF_NS//10**9
+
+class CandidatePhase(Enum):
+    SETUP="runner-setup"
+    ORIGINAL="original-readback"
+    MATERIAL="held-inputs"
+    TRANSPORT="native-transport"
+    RECORD="sealed-original-record"
+    PRELAUNCH="prelaunch-original-readback"
+    START="private-worker-start"
+    PROTOCOL="private-worker-protocol"
+    RETIRE="private-worker-retirement"
+    FINAL_ORIGINAL="final-original-readback"
+    METADATA="metadata-retention"
 
 
 def _git_blob(body):
@@ -111,12 +126,31 @@ def write_original_record(mount,review,windows_identity,*,expires,kickoff,deadli
     return core.digest(raw)
 
 
-def run_hosted_role4_candidate(read,env,*,seal_entry,capture_result):
+def child_window(outer_expires, outer_deadline_ns, wall_ns, monotonic_ns):
+    """Narrow the retained original once; the worker cannot renew either clock."""
+    core.require(all(type(x) is int for x in (outer_expires, outer_deadline_ns, wall_ns, monotonic_ns))
+                 and 0 < wall_ns < outer_expires * 10**9 and 0 <= monotonic_ns < outer_deadline_ns,
+                 "native Role4 original expired before child deadline selection")
+    remaining_ns = min(outer_expires * 10**9 - wall_ns, outer_deadline_ns - monotonic_ns,
+                       ROLE_WORKER_CUTOFF_NS)
+    child_expires = (wall_ns + remaining_ns) // 10**9
+    child_deadline_ns = monotonic_ns + child_expires * 10**9 - wall_ns
+    core.require(monotonic_ns < child_deadline_ns <= outer_deadline_ns and child_expires <= outer_expires,
+                 "native Role4 worker has no whole-second approved finish time")
+    return child_expires, child_deadline_ns
+
+
+def run_hosted_role4_candidate(read,env,*,seal_entry,capture_result,progress=None):
     """Existing read-only GitHub caller runs one Windows candidate: only its metadata ever leaves."""
     from stock_candidate_pipe_transport import open_candidate_pipe_pair
     from stock_role4_win_child import own_role4_cancel,start_role_worker
 
+    def phase(value):
+        if progress is not None:
+            progress[0]=value
+
     core.require(os.name=="nt" and callable(capture_result),"candidate parent requires the original Windows guest and metadata output")
+    phase(CandidatePhase.ORIGINAL)
     original=observe_hosted_candidate_material(read,env,time.time)
     kickoff,review,asset_digest=original.review_kickoff,original.review,original.assets_sha256
     begun_wall,begun_mono=time.time_ns(),time.monotonic_ns()
@@ -136,6 +170,7 @@ def run_hosted_role4_candidate(read,env,*,seal_entry,capture_result):
         core.require(check==original and current() is True,"hosted Windows candidate original changed")
         return check.review
 
+    phase(CandidatePhase.MATERIAL)
     core.require(os.name=="nt" and mount.resolve(strict=True)==mount,"independent Windows candidate material is not mounted")
     with ExitStack() as stack:
         stack.enter_context(core.windows_stage(mount,directory_check=custody.admin_owned_handle))
@@ -147,23 +182,45 @@ def run_hosted_role4_candidate(read,env,*,seal_entry,capture_result):
         core.require(Path(sys.executable).resolve(strict=True)==executable,
                      "the hosted parent did not run the exact independently held interpreter")
         current()
+        phase(CandidatePhase.TRANSPORT)
+        child_expires, child_deadline_ns = child_window(expires, deadline_ns, time.time_ns(), time.monotonic_ns())
+
+        def child_current():
+            current()
+            core.require(time.time_ns() < child_expires * 10**9 and time.monotonic_ns() < child_deadline_ns,
+                         "native Role4 worker deadline ended")
+            return True
+
+        def observe_child():
+            child_current()
+            value = observe()
+            child_current()
+            return value
+
         cancel,query_cancel=stack.enter_context(own_role4_cancel())
-        pair=stack.enter_context(open_candidate_pipe_pair(cutoff=deadline_ns,cancel=query_cancel))
+        pair=stack.enter_context(open_candidate_pipe_pair(cutoff=child_deadline_ns,cancel=query_cancel))
         stdin,stdout,supervisor,_=pair.child_handles
-        digest=write_original_record(mount,review,pair.supervisor_identity,expires=expires,kickoff=kickoff,
-                                     deadline_ns=deadline_ns,seal_entry=seal_entry,current=current)
-        prelaunch_review=observe()
+        phase(CandidatePhase.RECORD)
+        digest=write_original_record(mount,review,pair.supervisor_identity,expires=child_expires,kickoff=kickoff,
+                                     deadline_ns=child_deadline_ns,seal_entry=seal_entry,current=child_current)
+        phase(CandidatePhase.PRELAUNCH)
+        prelaunch_review=observe_child()
+        phase(CandidatePhase.START)
         worker=stack.enter_context(start_role_worker(executable,script,cwd=mount,
-                    stdin_read=stdin,stdout_write=stdout,supervisor=supervisor,deadline_ns=deadline_ns,cancel=cancel))
+                    stdin_read=stdin,stdout_write=stdout,supervisor=supervisor,deadline_ns=child_deadline_ns,cancel=cancel))
         pair.retire_child_aliases()
         frame=custody.canonical(dict(schema=BOOT,run=review.run,kickoff=kickoff,record_sha256=digest,
-              source=review.source,tree=review.tree,review_sha256=review.plan_sha256,cutoff_ns=deadline_ns,
+              source=review.source,tree=review.tree,review_sha256=review.plan_sha256,cutoff_ns=child_deadline_ns,
               job=worker.job_aliases[0],job_twin=worker.job_aliases[1],
               cancel=worker.cancel_aliases[0],cancel_twin=worker.cancel_aliases[1]))
-        measurement=serve_parent(pair.frames,frame,prelaunch_review,observe,current)
+        phase(CandidatePhase.PROTOCOL)
+        measurement=serve_parent(pair.frames,frame,prelaunch_review,observe_child,child_current)
+        phase(CandidatePhase.RETIRE)
         core.require(worker.finish()==0,"actual native candidate worker did not retire normally")
+        phase(CandidatePhase.FINAL_ORIGINAL)
         observe()
         core.require(current(),"candidate original elapsed before metadata")
+        phase(CandidatePhase.METADATA)
         capture_result(original,measurement)
         core.require(current(),"candidate original elapsed during metadata")
         return measurement
