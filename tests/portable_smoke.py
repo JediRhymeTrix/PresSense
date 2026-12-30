@@ -83,7 +83,22 @@ def smoke_linux_loader(folder, work):
                    cwd=work, env=env, timeout=10, check=True)
 
 
-def smoke(folder, *, verified_linux_release=False):
+def windows_release_adapters(agent, desktop, output):
+    # Check the two extracted release images and the running desktop's own
+    # self-test. A feature-enabled sibling test owner cannot satisfy this.
+    native, owner = agent.read_bytes(), desktop.read_bytes()
+    assert hashlib.sha256(native).hexdigest().encode("ascii") in owner, "wrong or unpinned native helper"
+    for label in (b"Developer Events and webhooks", b"Configure Developer Events",
+                  b"Best-effort Dolby Vision playback", b"Match playback on this display",
+                  b"EnableTraceEx2", b"--developer-events-v1"):
+        assert label in owner, f"missing Windows release adapter {label}"
+    for marker in (b"PSER1 ", b"--developer-events-v1", b"PSM2 ", b"PSW2 "):
+        assert marker in native, f"missing native bridge {marker}"
+    assert "Windows developer ready decoder and Dolby playback decoder passed with opt-ins off." in output
+    assert "Automatic Dolby discovery, display routing and end delay passed offline." in output
+
+
+def smoke(folder, *, verified_linux_release=False, windows_release=False):
     agent, desktop = package_binaries(folder)
     count = 0
 
@@ -109,7 +124,9 @@ def smoke(folder, *, verified_linux_release=False):
         for args in [("--self-test", "--setup-self-test"), ("--demo", "--background"),
                      ("--portable", "--demo"), ("--pipe-fixture", "sample")]:
             run(desktop, *args, code=2)
-        run(desktop, "--portable", Path(work) / "profile", "--self-test", contains="passed")
+        output = run(desktop, "--portable", Path(work) / "profile", "--self-test", contains="passed")
+        if windows_release:
+            windows_release_adapters(agent, desktop, output)
         assert not (Path(work) / "profile").exists()
         if os.name == "nt":
             run(agent, "monitor-cycle", "", "0F,0f", code=1, contains="distinct")
@@ -151,15 +168,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--holdout-only", action="store_true")
+    parser.add_argument("--windows-release", action="store_true")
     parser.add_argument("--verified-linux-release", action="store_true",
                         help="audit loader only for the exact Linux release package already verified by CI")
     arguments = parser.parse_args()
+    if arguments.windows_release and (os.name != "nt" or arguments.holdout_only):
+        parser.error("--windows-release requires the extracted Windows release")
     if arguments.verified_linux_release and (sys.platform != "linux" or arguments.holdout_only):
         parser.error("--verified-linux-release requires Linux release smoke")
     folder = arguments.folder.resolve()
     if arguments.holdout_only:
         smoke_holdout(folder)
     else:
-        smoke(folder, verified_linux_release=arguments.verified_linux_release)
+        smoke(folder, verified_linux_release=arguments.verified_linux_release, windows_release=arguments.windows_release)
         if (folder / "internal" / "support").exists():
             smoke_holdout(folder)

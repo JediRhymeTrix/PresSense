@@ -152,7 +152,12 @@ Observer* start_with(std::shared_ptr<Sink> sink) noexcept {
         observer->signal->sink = std::move(sink);
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         observer->apartment = true;
-        observer->request = Manager::RequestAsync();
+        // This observer can retire the last MTA. As in the Away worker,
+        // do not reuse a cached activation factory after apartment teardown.
+        const auto factory = winrt::try_get_activation_factory<Manager,
+            IGlobalSystemMediaTransportControlsSessionManagerStatics>();
+        if (!factory) return nullptr;
+        observer->request = factory.RequestAsync();
         observer->request.Completed(observer->notify());
         return observer.release();
     } catch (...) { return nullptr; }

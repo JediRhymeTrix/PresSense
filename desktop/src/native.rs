@@ -688,7 +688,7 @@ pub struct CameraTiming {
 }
 
 #[cfg(any(windows, test))]
-fn timings(output: &str, elapsed_ms: u64, code: Option<i32>) -> CameraTiming {
+pub(crate) fn timings(output: &str, elapsed_ms: u64, code: Option<i32>) -> CameraTiming {
     let status = match code {
         Some(40..=43) => "completed",
         Some(44) => "denied",
@@ -914,6 +914,16 @@ fn receive_telemetry_with_developer(
     use std::io::BufRead;
     let mut buffer = Vec::with_capacity(256);
     while matches!(telemetry::line(&mut reader, &mut buffer), Ok(true)) {
+        if buffer.starts_with(b"PSM2 ") || buffer.starts_with(b"PSW2 ") {
+            if !cfg!(windows) { continue; }
+            let changed = publish.lock().is_ok_and(|mut inbox| {
+                inbox.break_calibration_pair();
+                if buffer.starts_with(b"PSW2 ") { inbox.accept_wake_status(&buffer) }
+                else { inbox.accept_media_status(&buffer) }
+            });
+            if changed { repaint(); }
+            continue;
+        }
         // Wait out all in-flight summaries, even across rapid off/on/off/on.
         if buffer == b"PSN0\n" || buffer == b"PSN0\r\n" {
             if let Ok(mut inbox) = publish.lock() {
@@ -1002,6 +1012,50 @@ fn developer_pipe_is_separate_from_ps2_and_disabled_by_default() {
     receive_telemetry_with_developer(BufReader::new(&data[..]), &inbox, wake, Some(&mut sink));
     assert_eq!(accepted, [1]);
     assert_eq!(wake_count, 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn native_media_status_requires_current_debug_subscription() {
+    let inbox = Mutex::new(Inbox::default());
+    let input = |wire: &[u8]| {
+        let mut count = 0;
+        receive_telemetry(BufReader::with_capacity(5, wire), &inbox, || count += 1);
+        count
+    };
+    assert_eq!(inbox.lock().unwrap().set_view(true), Some(1));
+    assert_eq!(input(b"PSM2 1 1 7\n"), 0);
+    {
+        let mut state = inbox.lock().unwrap();
+        assert_eq!(state.set_view(false), Some(0));
+        assert_eq!(state.set_view(true), Some(2));
+        assert_eq!(state.capture_command(true), None);
+        assert!(state.begin_capture(Instant::now()));
+        assert_eq!(state.capture_command(true), Some(('M', 2, 1)));
+    }
+    assert_eq!(input(b"PSM2 1 1 7\nPSM2 2 1 7 extra\nPSM2 2 1 40\n"), 0);
+    assert_eq!(input(b"PSM2 2 1 36\nPSM2 2 1 37\nPSM2 2 1 38\nPSM2 2 1 39\n"), 4);
+    assert_eq!(input(b"PSW2 1 1 1 3 4 1 7 1 1\nPSW2 2 1 9 3 4 1 7 1 1\nPSW2 2 1 1 3 4 1 7 1 1 extra\n"), 0);
+    assert_eq!(input(b"PSW2 2 1 1 3 4 1 7 1 1\nPSW2 2 1 1 3 4 1 7 1 1\r\n"), 1);
+    assert_eq!(inbox.lock().unwrap().wake_status.as_ref().unwrap(),
+        &["Wake · Win On · basis Off · learned Return · rearmed", "Wake · sent · used · OS accepted"]);
+    assert_eq!(input(b"PSM2 2 1 21\nPSM2 2 1 24\nPSM2 2 1 34\n"), 0);
+    assert_eq!(input(b"PSM2 2 1 13\nPSM2 2 1 22\nPSM2 2 1 25\nPSM2 2 1 26\nPSM2 2 1 28\n"), 5);
+    assert_eq!(input(b"PSM2 1 1 30\nPSM2 2 1 30\nPSM2 2 1 31\nPSM2 2 1 32\n"), 3);
+    assert_eq!(inbox.lock().unwrap().media_status,
+        Some("Media · The same player was no longer confirmed paused on return"));
+    assert_eq!(input(b"PSM2 2 1 4\r\nPSM2 2 1 4\n"), 1);
+    assert_eq!(inbox.lock().unwrap().media_status, Some("Media · Request expired before Pause"));
+    assert_eq!(input(b"PSM2 2 1 7\n"), 1);
+    assert_eq!(inbox.lock().unwrap().media_status, Some("Media · Windows accepted at least one Pause"));
+    assert_eq!(input(b"PSM2 2 1 13\nPSM2 2 1 18\n"), 2);
+    let mut state = inbox.lock().unwrap();
+    assert_eq!(state.media_status, Some("Media · Windows accepted at least one Play"));
+    assert!(state.trace.rows.is_empty() && state.alerts.is_empty() && state.sensor.generation == 0);
+    assert_eq!(state.set_view(false), Some(0));
+    assert!(state.media_status.is_none() && state.wake_status.is_none());
+    drop(state);
+    assert_eq!(input(b"PSM2 2 1 7\n"), 0);
 }
 
 #[test]
@@ -1355,17 +1409,17 @@ impl Live {
     }
 
     pub fn view(&mut self, active: bool) -> Result<(), String> {
-        self.scoped_view(active, None)
+        self.scoped_view(active, None, false)
     }
 
-    pub fn scoped_view(&mut self, active: bool, focus_scope: Option<(u64, u64)>) -> Result<(), String> {
+    pub fn scoped_view(&mut self, active: bool, focus_scope: Option<(u64, u64)>, capture_permitted: bool) -> Result<(), String> {
         #[cfg(all(windows, debug_assertions))]
         let start = Instant::now();
-        let epoch = self
-            .inbox
-            .lock()
-            .map_err(|_| "Telemetry state is unavailable")?
-            .set_scoped_view(active, focus_scope);
+        let (epoch, diagnostics) = {
+            let mut inbox = self.inbox.lock().map_err(|_| "Telemetry state is unavailable")?;
+            let epoch = inbox.set_scoped_view(active, focus_scope);
+            (epoch, inbox.capture_command(capture_permitted))
+        };
         #[cfg(all(windows, debug_assertions))]
         if epoch.is_some() {
             super::app::resident::focus_probe("subscribe-inbox", start.elapsed().as_micros());
@@ -1387,7 +1441,23 @@ impl Live {
             super::app::resident::focus_probe("subscribe-stdin", write_start.elapsed().as_micros());
             sent.map_err(|error| error.to_string())?;
         }
+        self.send_diagnostics(diagnostics);
         Ok(())
+    }
+
+    pub(crate) fn revoke_diagnostics(&mut self) {
+        let command = self.inbox.lock().ok().and_then(|mut state| state.capture_command(false));
+        self.send_diagnostics(command);
+    }
+
+    fn send_diagnostics(&mut self, diagnostics: Option<(char, u64, u64)>) {
+        // Only Windows produces PSM2/PSW2. Optional diagnostics must never
+        // interrupt the sensor stream or start a new subscription epoch.
+        if cfg!(windows) {
+            if let (Some((command, epoch, id)), Some(pipe)) = (diagnostics, self.child.stdin.as_mut()) {
+                let _ = writeln!(pipe, "{command} {epoch} {id}");
+            }
+        }
     }
 }
 
@@ -1562,6 +1632,9 @@ fn review_live_unsubscribe_without_monitor_restart() {
     live.configure_alerts(Default::default(), &ctx).unwrap();
     live.configure_alerts(on, &ctx).unwrap();
     live.configure_alerts(on, &ctx).unwrap();
+    // Alert changes do not clear a trace. Explicit diagnostics revocation
+    // does, even in this fixture with no change of the sensor epoch.
+    assert!(live.inbox.lock().unwrap().trace.recording(now));
     live.view(false).unwrap();
     assert!(live.alerts.is_some());
     live.configure_alerts(Default::default(), &ctx).unwrap();
@@ -1570,7 +1643,7 @@ fn review_live_unsubscribe_without_monitor_restart() {
     live.configure_alerts(on, &ctx).unwrap();
     assert!(live.alerts.is_some());
     assert_eq!(live.child.id(), pid);
-    assert!(live.inbox.lock().unwrap().trace.recording(now));
+    assert!(!live.inbox.lock().unwrap().trace.recording(now));
     drop(live);
     assert_eq!(fs::read_to_string(log).unwrap(), "N\nn\nN\n");
 }

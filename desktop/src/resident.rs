@@ -249,7 +249,12 @@ impl eframe::App for View {
         app.update_window(ctx, Some(frame));
         #[cfg(feature = "verified-app-updates")]
         if !app.closing && !app.hidden {
-            if let Some(session)=app.user_update.as_mut(){session.first_frame();}
+            let login = app.user_update.as_mut().is_some_and(crate::user_update::Session::first_frame);
+            if login {
+                if app.prefs.start_at_login && !app.prefs.paused { app.start(ctx); }
+                // Use the normal close-to-tray path. Without a tray, keep the window accessible.
+                if app.tray.is_some() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+            }
             if app.authorize_hdr_after_user_commit() { ctx.request_repaint(); }
         }
         if app.hidden { self.0.closing_view.set(true); }

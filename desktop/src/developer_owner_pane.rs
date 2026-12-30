@@ -78,6 +78,11 @@ pub(super) struct Pane {
 }
 
 impl Pane {
+    // The owner loads these only on request. Never read endpoints or count a draft.
+    pub(super) fn saved_webhook_count(&self) -> Option<usize> {
+        self.saved.as_ref().map(|saved| saved.settings.webhook_count())
+    }
+
     pub(super) fn hide(&mut self) {
         self.editor.retire();
         self.draft = None;

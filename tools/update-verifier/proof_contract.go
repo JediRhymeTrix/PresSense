@@ -16,7 +16,7 @@ const (
 )
 
 var (
-	subjectName = regexp.MustCompile(`^(update-index\.json|PresSense-v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?-(windows-x64(-(transient|managed))?\.zip|macos-(arm64|x64)\.tar\.gz|linux-x64\.tar\.gz))$`)
+	subjectName = regexp.MustCompile(`^(update-index\.json|PresSense-v0\.2\.0-alpha\.19\.1-windows-x64-managed\.zip|PresSense-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.[1-9][0-9]{0,8})?-(windows-x64(-(transient|managed))?\.zip|macos-(arm64|x64)\.tar\.gz|linux-x64\.tar\.gz))$`)
 	hash40      = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	hash64      = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	denied      = errors.New("update verification failed")

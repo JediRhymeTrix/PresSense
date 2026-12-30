@@ -158,12 +158,11 @@ fn version_of(tag: &str) -> Option<(Version, Channel)> {
     if tag.len() > 64 { return None; }
     let v = Version::parse(tag.strip_prefix('v')?).ok()?;
     if !v.build.is_empty() || format!("v{v}") != tag { return None; }
-    let channel = if v.pre.is_empty() { Channel::Stable } else {
-        let (track, ordinal) = v.pre.as_str().split_once('.')?;
-        if !(1..=9).contains(&ordinal.len()) || ordinal.starts_with('0') || !ordinal.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        match track { "alpha" => Channel::Alpha, "beta" | "rc" => Channel::Beta, _ => return None }
+    use crate::app_update_policy::{release_channel, Channel as Track};
+    let channel = match release_channel(&v)? {
+        Track::Stable => Channel::Stable,
+        Track::Beta => Channel::Beta,
+        Track::Alpha => Channel::Alpha,
     };
     Some((v, channel))
 }
@@ -355,6 +354,29 @@ mod tests {
         }, &gate, &Version::parse(installed).unwrap(), selected);
         assert_eq!(calls, 2);
         result
+    }
+
+    #[test]
+    fn signed_hotfix_discovery_orders_the_single_dotted_alpha_without_replay() {
+        let before = "0.2.0-alpha.19";
+        let fix = "0.2.0-alpha.19.1";
+        let after = "0.2.0-alpha.20";
+        let rows = || vec![release("v0.2.0-alpha.19.1", 3), release("v0.2.0-alpha.19", 1),
+                            release("v0.2.0-alpha.20", 2)];
+        let found = collect_installed(Channel::Alpha, before, rows()).unwrap();
+        assert_eq!(found.iter().map(Candidate::tag).collect::<Vec<_>>(),
+                   ["v0.2.0-alpha.20", "v0.2.0-alpha.19.1"]);
+        assert_eq!(collect_installed(Channel::Alpha, fix, rows()).unwrap().len(), 1);
+        assert!(collect_installed(Channel::Alpha, after, rows()).unwrap().is_empty());
+        assert!(collect_installed(Channel::Beta, before, rows()).unwrap().is_empty());
+        assert!(collect_installed(Channel::Stable, before, rows()).unwrap().is_empty());
+        assert_eq!(collect_installed(Channel::Beta, after, vec![release("v0.2.0-beta.1", 4)])
+                   .unwrap()[0].tag(), "v0.2.0-beta.1");
+        for tag in ["v0.2.0-alpha.19.01", "v0.2.0-alpha.019.1", "v0.2.0-alpha.19.1+meta",
+                    "v0.2.0-alpha.19.2", "v0.2.0-beta.19.1", "v0.2.1-alpha.19.1",
+                    "v0.2.0-alpha.19.1.0", "V0.2.0-alpha.19.1"] {
+            assert!(version_of(tag).is_none(), "{tag}");
+        }
     }
 
     #[test]

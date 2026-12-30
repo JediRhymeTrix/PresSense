@@ -228,6 +228,11 @@ impl Webhooks {
         }
     }
 
+    #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+    pub(crate) fn delivery_stats(&self) -> Option<Stats> {
+        self.worker.as_ref().map(|_| self.stats())
+    }
+
     pub fn stats(&self) -> Stats {
         self.worker.as_ref().map_or_else(Stats::default, |w| Stats {
             dropped_full: w.stats.dropped_full.load(Relaxed),

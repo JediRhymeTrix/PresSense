@@ -17,17 +17,38 @@ using Session = GlobalSystemMediaTransportControlsSession;
 using Manager = GlobalSystemMediaTransportControlsSessionManager;
 using PlaybackStatus = GlobalSystemMediaTransportControlsSessionPlaybackStatus;
 
-// Only event kind/count: no title, app ID, timeline position, or user input.
-struct ChangeFence {
-    static constexpr std::uint64_t lost = 3;
-    std::atomic<std::uint64_t> version{0};
+// Each Away worker owns a short-lived MTA. The projected static RequestAsync
+// caches an agile factory across workers, even after the last MTA shuts down
+// and Windows unloads its implementation. Acquire a fresh local factory here.
+inline auto manager_factory() noexcept {
+    return winrt::try_get_activation_factory<Manager, IGlobalSystemMediaTransportControlsSessionManagerStatics>();
+}
 
-    void playback() noexcept {
-        auto seen = version.load();
-        while (seen < lost && !version.compare_exchange_weak(seen, seen + 1)) {}
+// Only wait on a positively identified, in-progress transition. Nothing
+// here extends a deadline, submits a transport command or grants authority.
+enum class Evidence { waiting, ready, denied };
+template<class Live, class Observe, class Yield>
+bool await_evidence(Live live, Observe observe, Yield yield) {
+    while (live()) {
+        const auto status = observe();
+        if (status != Evidence::waiting) return status == Evidence::ready && live();
+        yield();
     }
+    return false;
+}
 
-    void revoke() noexcept { version.store(lost); }
+// Notifications can revoke ownership, never grant it. A provider may
+// report the same Paused state more than once, or send no event at all.
+struct ChangeFence {
+    std::atomic<MediaResult> cause{MediaResult::none};
+    void revoke(MediaResult reason = MediaResult::no_receipt) noexcept {
+        auto clean = MediaResult::none;
+        cause.compare_exchange_strong(clean, reason);
+    }
+    bool unchanged() const noexcept { return cause.load() == MediaResult::none; }
+    void playback(PlaybackStatus status) noexcept {
+        if (status != PlaybackStatus::Paused) revoke(MediaResult::playback_changed);
+    }
 };
 
 // The retained native scope surrounds the final read of player facts. After
@@ -45,16 +66,14 @@ public:
     HeldSession(const Manager& manager, const Session& session, MediaDeadline expires)
         : session_(session), fence_(std::make_shared<ChangeFence>()), receipt_(expires) {
         const std::weak_ptr<ChangeFence> weak = fence_;
-        const auto dirty = [weak](const auto&, const auto&) noexcept {
-            if (const auto state = weak.lock()) state->revoke();
+        const auto dirty = [weak](MediaResult reason) {
+            return [weak, reason](const auto&, const auto&) noexcept {
+                if (const auto state = weak.lock()) state->revoke(reason);
+            };
         };
         try {
-            playback_ = session.PlaybackInfoChanged(winrt::auto_revoke, [weak](const auto&, const auto&) noexcept {
-                if (const auto state = weak.lock()) state->playback();
-            });
-            media_ = session.MediaPropertiesChanged(winrt::auto_revoke, dirty);
-            timeline_ = session.TimelinePropertiesChanged(winrt::auto_revoke, dirty);
-            sessions_ = manager.SessionsChanged(winrt::auto_revoke, dirty);
+            media_ = session.MediaPropertiesChanged(winrt::auto_revoke, dirty(MediaResult::content_changed));
+            sessions_ = manager.SessionsChanged(winrt::auto_revoke, dirty(MediaResult::sessions_changed));
         } catch (...) {
             fence_->revoke();
         }
@@ -64,26 +83,31 @@ public:
     HeldSession& operator=(const HeldSession&) = delete;
     const Session& exact_session() const noexcept { return session_; }
 
-    bool pause_revision_clean() const noexcept { return fence_->version.load() == 0; }
-
     static bool playing_and_can_pause(const Session& session) {
         const auto info = session.GetPlaybackInfo();
         if (!info || info.PlaybackStatus() != PlaybackStatus::Playing) return false;
         const auto controls = info.Controls();
         return controls && controls.IsPauseEnabled();
     }
-    bool before_pause() const {
-        return fence_->version.load() == 0 && state_is(PlaybackStatus::Playing)
-            && fence_->version.load() == 0;
+    bool seal(bool accepted) {
+        if (!accepted || !unchanged()) return false;
+        // A later play/stop gives control back to the user even if the
+        // same session is paused again before Return. Never count events.
+        const std::weak_ptr<ChangeFence> weak = fence_;
+        playback_ = session_.PlaybackInfoChanged(winrt::auto_revoke, [weak](const Session& sender, const auto&) noexcept {
+            if (const auto state = weak.lock()) {
+                try {
+                    const auto info = sender.GetPlaybackInfo();
+                    state->playback(info ? info.PlaybackStatus() : PlaybackStatus::Closed);
+                } catch (...) { state->revoke(MediaResult::session_changed); }
+            }
+        });
+        return receipt_.seal(accepted, unchanged(), MediaClock::now());
     }
 
-    bool seal(bool accepted, MediaDeadline now) {
-        const auto before = fence_->version.load();
-        const auto paused = state_is(PlaybackStatus::Paused);
-        const auto after = fence_->version.load();
-        return receipt_.seal(accepted, before == 1 && after == 1,
-            paused ? MediaResumeReceipt::State::paused : MediaResumeReceipt::State::uncertain,
-            after, now);
+    MediaResult refusal() const noexcept {
+        const auto cause = fence_->cause.load();
+        return cause == MediaResult::none ? reason_ : cause;
     }
 
     bool confirmed_return(MediaDeadline now, MediaDeadline cutoff) noexcept {
@@ -93,6 +117,7 @@ public:
     // Use only after current local Default desktop/session authorization.
     // Any unsupported or unstable COM object identity is a safe no-op.
     bool consume_for_play(const Manager& manager) {
+        reason_ = MediaResult::session_missing;
         const auto expected = session_.as<::IUnknown>();
         bool current = false;
         const auto snapshot = manager.GetSessions();
@@ -106,29 +131,31 @@ public:
                 break;
             }
         }
+        if (!current || !unchanged()) {
+            receipt_.revoke();
+            return false;
+        }
         const auto info = session_.GetPlaybackInfo();
         const bool paused = info && info.PlaybackStatus() == PlaybackStatus::Paused;
         const auto controls = info ? info.Controls() : nullptr;
-        return receipt_.consume(current,
+        const bool can_play = controls && controls.IsPlayEnabled();
+        reason_ = !paused ? MediaResult::no_longer_paused :
+            !can_play ? MediaResult::play_disabled : MediaResult::return_retired;
+        return receipt_.consume(unchanged(),
             paused ? MediaResumeReceipt::State::paused : MediaResumeReceipt::State::uncertain,
-            controls && controls.IsPlayEnabled(), fence_->version.load(), MediaClock::now());
+            can_play, MediaClock::now());
     }
 
     // Recheck cheap callback state again after any other native checks.
-    bool unchanged() const noexcept { return fence_->version.load() == 1; }
+    bool unchanged() const noexcept { return fence_->unchanged(); }
 
 private:
-    bool state_is(PlaybackStatus desired) const {
-        const auto info = session_.GetPlaybackInfo();
-        return info && info.PlaybackStatus() == desired;
-    }
-
     Session session_;
     std::shared_ptr<ChangeFence> fence_;
     MediaResumeReceipt receipt_;
+    MediaResult reason_ = MediaResult::no_receipt;
     Session::PlaybackInfoChanged_revoker playback_;
     Session::MediaPropertiesChanged_revoker media_;
-    Session::TimelinePropertiesChanged_revoker timeline_;
     Manager::SessionsChanged_revoker sessions_;
 };
 

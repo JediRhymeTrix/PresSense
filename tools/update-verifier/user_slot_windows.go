@@ -18,7 +18,7 @@ import (
 	"strings"
 )
 
-// Exact signed payload for the maintained Alpha.19/Beta.1 per-user route.
+// Exact signed payload for the maintained per-user route.
 // Earlier published pilot binaries retain their original four-PE contract.
 var userLeaves = func() []string {
 	files := []string{
@@ -431,7 +431,7 @@ type userPending struct {
 func userRecover(root string, current userSlot, p userPending) error {
 	if len(p.Consent) != 48 || strings.Trim(p.Consent, "0123456789abcdef") != "" ||
 		p.Snapshot != "profile-backup-"+p.Consent || !hash64.MatchString(p.ProfileSHA) ||
-		p.Prior.Version.Tag != userSeedTag || p.Next.Version.Tag != userTargetTag ||
+		!userTransition(p.Prior.Version, p.Next.Version) ||
 		p.Prior.Version.Images["pressense-launcher.exe"] != p.Next.Version.Images["pressense-launcher.exe"] {
 		return denied
 	}

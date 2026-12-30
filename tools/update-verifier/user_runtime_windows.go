@@ -21,6 +21,7 @@ import (
 type userEngine struct {
 	root         string
 	rollbackOnce bool
+	background   bool
 	fetch        func(context.Context, string) (userPackage, error)
 }
 type userOffer struct {
@@ -75,20 +76,30 @@ func userLock(root string) (windows.Handle, error) {
 	return windows.CreateFile(p, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_ALWAYS,
 		windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 }
+// Recovery and staging must agree on the same directed, non-replayed edge.
+func userTransition(old, next userVersion) bool {
+	target := userNextTag(old.Tag)
+	return target != "" && next.Tag == target && next.Commit != old.Commit &&
+		next.Run != old.Run && next.Release != old.Release &&
+		next.Index != next.Managed && next.Index != old.Index && next.Managed != old.Managed &&
+		next.Index != old.Managed && next.Managed != old.Index &&
+		next.ManagedSHA != old.ManagedSHA && next.IndexSHA != old.IndexSHA
+}
+
 func (e *userEngine) check(current userSlot) (*userOffer, error) {
-	if current.Version.Tag != userSeedTag {
+	target := userNextTag(current.Version.Tag)
+	if target == "" {
 		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
-	p, err := e.fetch(ctx, userTargetTag)
+	p, err := e.fetch(ctx, target)
 	if err != nil {
 		return nil, err
 	}
 	v := p.Version
 	old := current.Version
-	if v.Tag != userTargetTag || v.Commit == old.Commit || v.Run == old.Run || v.Release == old.Release ||
-		v.Index == old.Index || v.Managed == old.Managed || v.ManagedSHA == old.ManagedSHA || v.IndexSHA == old.IndexSHA {
+	if !userTransition(old, v) {
 		return nil, denied
 	}
 	staged, err := userStage(e.root, p)
@@ -275,7 +286,14 @@ func (e *userEngine) runSlot(slot userSlot, pending *userPending, retired *userR
 	if err = e.receipt("ready", slot.Version, nonce); err != nil {
 		return true, nil, err
 	}
-	if _, err = fmt.Fprintln(to, "ACTIVE", nonce); err != nil {
+	// Use the authenticated pipe only after the existing slot reached Ready.
+	// Never carry the login request across an install, rollback or second open.
+	activation := "ACTIVE"
+	if e.background && pending == nil {
+		activation = "BACKGROUND"
+	}
+	e.background = false
+	if _, err = fmt.Fprintln(to, activation, nonce); err != nil {
 		return true, nil, err
 	}
 	installedID := ""

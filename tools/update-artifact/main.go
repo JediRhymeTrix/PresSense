@@ -135,7 +135,7 @@ func decode(in io.Reader) (request, bool) {
 }
 
 func (r request) valid() bool {
-	if r.protocol != 1 || len(r.tag) > 64 || !tagPattern.MatchString(r.tag) || !hexPattern.MatchString(r.sha) || r.size < 1 {
+	if r.protocol != 1 || len(r.tag) > 64 || (r.tag != "v0.2.0-alpha.19.1" && !tagPattern.MatchString(r.tag)) || !hexPattern.MatchString(r.sha) || r.size < 1 {
 		return false
 	}
 	if r.role == "index" {

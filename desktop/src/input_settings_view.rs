@@ -57,7 +57,15 @@ impl View<'_> {
     pub(super) fn render(&mut self, ui: &mut egui::Ui) -> Vec<Intent> {
         let mut intents = Vec::new();
         *self.input_slot = (*self.input_slot).min(inputs::SLOTS - 1);
-        ui.strong("Monitor inputs");
+        if self.supported && !self.demo {
+            // Clearing a label disables a complete, saved target. Incomplete
+            // slots and edits still waiting for autosave are not configured.
+            let saved = self.saved.iter().filter(|target| !target.destination.trim().is_empty()
+                && (!self.windows || !target.monitor.trim().is_empty())).count();
+            ui.strong(super::settings_view::counted_label("Monitor inputs", saved));
+        } else {
+            ui.strong("Monitor inputs");
+        }
         if !self.supported {
             muted(ui, "The KDE Wayland backend can manage display power. Input switching, tray, and app hotkeys are unavailable here.");
             return intents;
@@ -294,6 +302,7 @@ mod tests {
                 Some(text.pos + egui::vec2(4., 5.)),
             _ => None,
         });
+        assert!(find("Monitor inputs (1)").is_some());
         assert!(find("Menu label").is_some());
         assert!(find("Switch to saved input").is_some());
         let point = find("Scan inputs (read only)").expect("enabled scan button");

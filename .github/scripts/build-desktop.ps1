@@ -3,6 +3,7 @@ param(
     [switch]$WindowsTransientCandidate,
     [switch]$MacManualDownloadCandidate,
     [switch]$PlanOnly,
+    [switch]$TestWindowsRelease,
     [switch]$Offline,
     [string]$TargetDirectory
 )
@@ -11,16 +12,22 @@ Set-StrictMode -Version Latest
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $mode = 'default'
 $arguments = @('build', '--locked', '--release', '--bins')
+if ($TestWindowsRelease) {
+    if (-not $IsWindows -or $WindowsTransientCandidate -or $MacManualDownloadCandidate) {
+        throw 'The Windows release tests use only the ordinary Windows feature set.'
+    }
+    $arguments = @('test', '--locked')
+}
 if ($Offline) { $arguments += '--offline' }
 # Ordinary Linux release builds include the click-only portable extraction path.
 # Windows, macOS and the user's launch-check preference are unchanged.
 if ($IsLinux -and -not $WindowsTransientCandidate) {
     $arguments += @('--features', 'manual-app-download')
 }
-# The ordinary Windows release uses only the classic Developer transport.
-# Do not opt this package into the transient renderer or managed updates.
+# Compile the opt-in Dolby listener in the ordinary Windows desktop too.
+# This does not enroll a player, enable tracing or opt into managed updates.
 if ($IsWindows -and -not $WindowsTransientCandidate -and -not $MacManualDownloadCandidate) {
-    $arguments += @('--features', 'developer-webhooks-transport')
+    $arguments += @('--features', 'developer-webhooks-transport,windows-hdr-playback')
 }
 if ($WindowsTransientCandidate) {
     if (-not $IsWindows) { throw 'The transient candidate is Windows-only.' }

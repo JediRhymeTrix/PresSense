@@ -4,6 +4,7 @@ use eframe::egui;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Destination {
     Overview, Monitoring, Camera, Media, Oled, Inputs, Hdr,
+    About, Display, Power, Notifications, Shortcuts, Background, Developer,
 }
 
 impl Destination {
@@ -16,6 +17,7 @@ impl Destination {
             Self::Oled => "Open OLED protection settings",
             Self::Inputs => "Open monitor input settings",
             Self::Hdr => "Open Monitors / HDR format",
+            other => other.title(),
         }
     }
 }
@@ -128,13 +130,10 @@ fn inline_control_shortcuts_do_not_cover_long_action_or_settings_arrow() {
 
 impl Desktop {
     pub(crate) fn quick_access_anchor(&mut self, ui: &mut egui::Ui, destination: Destination) {
-        if self.quick_jump == Some(destination) {
-            self.quick_jump = None;
-            ui.scroll_to_cursor(Some(egui::Align::TOP));
-        }
+        self.settings_find.anchor(ui, &mut self.quick_jump, destination);
     }
 
-    fn quick_access_navigate(&mut self, destination: Destination) {
+    pub(super) fn quick_access_navigate(&mut self, destination: Destination) {
         self.navigate(match destination {
             Destination::Overview => Page::Live,
             Destination::Inputs | Destination::Hdr => Page::Monitors,
@@ -199,7 +198,8 @@ impl Desktop {
                 }
                 #[cfg(any(windows, target_os = "macos"))]
                 ui.horizontal(|ui| {
-                    ui.menu_button("Monitor input", |ui| {
+                    let count = self.input_targets.iter().filter(|route| route.active()).count();
+                    ui.menu_button(super::settings_view::counted_label("Monitor input", count), |ui| {
                         let keys = self.displayed_input_shortcuts();
                         let input_ready = available && self.input_task.is_none();
                         #[cfg(all(windows, any(debug_assertions, pressense_transient)))]

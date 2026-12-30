@@ -1,6 +1,6 @@
 //! HDR settings and hardware transactions run away from the render path.
 use crate::{
-    hdr_preference::{Content, Policy, Preference, Reason, Rule},
+    hdr_preference::{Content, PlaybackSource, Policy, Preference, Reason, Rule},
     hdr_preference_windows::{self, Availability, DisplayInfo, WindowsDisplay},
     hdr_process_windows, native,
     pinned_settings_file::{LeafMode, PinnedLocalFile},
@@ -42,6 +42,36 @@ impl Default for Settings {
 }
 
 impl Settings {
+    fn duplicate_rule(&self, display: &str, executable: &str, skip: Option<usize>) -> bool {
+        self.rules.iter().enumerate().any(|(index, rule)| Some(index) != skip && rule.display == display
+            && hdr_process_windows::same_executable(&rule.executable, executable))
+    }
+
+    fn select_executable(&mut self, id: &str, path: String, mode: Option<Preference>) -> Result<(), &'static str> {
+        if path.len() > 8192 || !hdr_process_windows::valid_executable(&path) {
+            return Err("Choose a local .exe file or select a running app.");
+        }
+        let known = self.apps.iter().find(|app| hdr_process_windows::same_executable(app, &path));
+        if known.is_none() && self.apps.len() >= MAX_RULES { return Err("The saved app list is full."); }
+        let executable = known.cloned().unwrap_or(path);
+        if let Some(preference) = mode {
+            if self.duplicate_rule(id, &executable, None) {
+                return Err("This app already has a rule on this display. Edit its preferred format above.");
+            }
+            if self.rules.len() >= MAX_RULES { return Err("The app rule list is full."); }
+            self.displays.entry(id.to_owned()).or_default();
+            self.rules.push(Rule { enabled: true, executable: executable.clone(), display: id.to_owned(), preference });
+        } else {
+            if self.players.iter().any(|app| hdr_process_windows::same_executable(app, &executable)) {
+                return Err("This player is already selected.");
+            }
+            if self.players.len() >= 16 { return Err("The player list is full."); }
+            self.players.push(executable.clone());
+        }
+        if known.is_none() { self.apps.push(executable); }
+        Ok(())
+    }
+
     fn quick_target(&self) -> Option<&str> {
         if let Some(id) = &self.quick_display {
             return self.displays.get(id).is_some_and(|entry| entry.manage).then_some(id.as_str());
@@ -171,9 +201,19 @@ impl State {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        let next_census = self.tick_needed().then_some(self.census_at).flatten();
+        // Check/CheckOne are read-only. If discovery makes a saved rule
+        // eligible again after a disconnect, arm its next ordinary tick.
+        let next_census = self.tick_needed().then(|| self.census_at.unwrap_or_else(|| Instant::now() + PERIOD));
         #[cfg(pressense_hdr_playback)]
-        { next_census.into_iter().chain(self.playback.deadline()).min() }
+        {
+            // A read-only check may rediscover an opted-in screen after HDR
+            // was off. Reconcile the subscription once, on the normal tick.
+            let changed = self.error.is_none() && self.configuration.displays.iter().any(|(id, d)| {
+                (d.manage && d.playback && self.ready(id)) != self.playback.targets(id)
+            });
+            next_census.into_iter().chain(self.playback.deadline())
+                .chain(changed.then(|| Instant::now() + PERIOD)).min()
+        }
         #[cfg(not(pressense_hdr_playback))]
         { next_census }
     }
@@ -365,7 +405,7 @@ struct View {
     configuration: Settings,
     displays: Vec<DisplayInfo>,
     reasons: BTreeMap<String, Reason>,
-    playback_capable: bool,
+    playback_source: PlaybackSource,
 }
 
 impl From<&State> for View {
@@ -374,9 +414,9 @@ impl From<&State> for View {
             error: source.error.clone(), configuration: source.configuration.clone(),
             displays: source.displays.clone(), reasons: source.reasons.clone(),
             #[cfg(pressense_hdr_playback)]
-            playback_capable: source.playback.available(),
+            playback_source: source.playback.source(),
             #[cfg(not(pressense_hdr_playback))]
-            playback_capable: false,
+            playback_source: PlaybackSource::NotBuilt,
         }
     }
 }
@@ -397,6 +437,49 @@ fn quick_hotkey_eligible(target: &str, displays: &[DisplayInfo], reasons: &BTree
         && matching.next().is_none()
         && !reasons.get(target).is_some_and(|reason| matches!(reason,
             Reason::Unavailable | Reason::WriteUnverified | Reason::External))
+}
+
+// Like the OLED running-app picker, discover on demand away from the
+// renderer. These paths are local to this picker, never CLI/MCP options.
+struct RunningPicker {
+    display: String,
+    expires: Instant,
+    result: mpsc::Receiver<Option<Vec<String>>>,
+    choices: Option<Vec<String>>,
+}
+
+impl RunningPicker {
+    fn start(display: &str, ctx: egui::Context) -> Option<Self> {
+        let (send, result) = mpsc::sync_channel(1);
+        std::thread::Builder::new().name("presense-hdr-picker".into()).spawn(move || {
+            let _ = send.send(hdr_process_windows::running_choices());
+            ctx.request_repaint();
+        }).ok()?;
+        Some(Self { display: display.into(), expires: Instant::now() + Duration::from_secs(60), result, choices: None })
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        if self.choices.is_none() {
+            self.choices = match self.result.try_recv() {
+                Ok(Some(paths)) => Some(paths),
+                Err(mpsc::TryRecvError::Empty) => { ui.label("Checking running apps..."); return None; }
+                _ => Some(Vec::new()),
+            };
+        }
+        let choices = self.choices.as_ref()?;
+        if choices.is_empty() { ui.label("No accessible apps found. Choose an executable instead."); return None; }
+        let mut selected = None;
+        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+            for path in choices {
+                ui.push_id(path, |ui| {
+                    let name = path.rsplit('\\').next().unwrap_or(path);
+                    if ui.selectable_label(false, name).on_hover_text(path).clicked() { selected = Some(path.clone()); }
+                    ui.weak(path);
+                });
+            }
+        });
+        selected
+    }
 }
 
 #[derive(Default)]
@@ -421,6 +504,8 @@ pub(crate) struct Manager {
     hotkey_topology_dirty: bool,
     selected: Option<String>,
     rule_preference: Option<Preference>,
+    running_picker: Option<RunningPicker>,
+    selection_error: Option<&'static str>,
 }
 
 impl Manager {
@@ -483,6 +568,10 @@ impl Manager {
 
     pub(crate) fn tick(&mut self, ctx: &egui::Context, paths: &native::Paths, enabled: bool) {
         if !self.authorized_entry { return; }
+        if let Some(picker) = &self.running_picker {
+            if !enabled || Instant::now() >= picker.expires { self.running_picker = None; }
+            else { ctx.request_repaint_after(picker.expires.saturating_duration_since(Instant::now())); }
+        }
         if enabled && !self.initialized {
             self.initialized = true;
             let mut nonce = [0u8; 16];
@@ -713,10 +802,10 @@ impl Manager {
                 exact(revision)?;
                 let d = display(id)?;
                 if *enabled && (!cfg!(pressense_hdr_playback)
-                    || edited.players.is_empty() || !state.ready(&d.key)
+                    || !state.ready(&d.key)
                     || !edited.displays.get(&d.key).is_some_and(|target| target.manage)) { return Err(Fault::Unavailable); }
                 edited.displays.entry(d.key.clone()).or_default().playback = *enabled;
-                (format!("{} best-effort Dolby Vision playback matching for {}? Selected displays may briefly switch, and Dolby Vision may stay on until the player closes or you override it.", if *enabled {"Enable"} else {"Disable"}, d.label), Request::Configure(edited))
+                (format!("{} automatic Dolby Vision detection from compatible players for {}? Selected displays may briefly switch, and Dolby Vision may stay on until the player closes or you override it.", if *enabled {"Enable"} else {"Disable"}, d.label), Request::Configure(edited))
             }
             SetPlaybackPlayer { revision, app_id, enabled } => {
                 exact(revision)?;
@@ -724,7 +813,7 @@ impl Manager {
                 if *enabled && !cfg!(pressense_hdr_playback) { return Err(Fault::Unavailable); }
                 edited.players.retain(|entry| entry != player);
                 if *enabled { edited.players.push(player.clone()); }
-                (format!("{} {} {} Dolby Vision playback matching?", if *enabled {"Add"} else {"Remove"}, player, if *enabled {"to"} else {"from"}), Request::Configure(edited))
+                (format!("{} {} {} optional late display matching? Automatic detection still requires Dolby playback events.", if *enabled {"Add"} else {"Remove"}, player, if *enabled {"to"} else {"from"}), Request::Configure(edited))
             }
             AddRule { revision, app_id, display_id, mode, enabled } |
             UpdateRule { revision, app_id, display_id, mode, enabled, .. } => {
@@ -732,6 +821,8 @@ impl Manager {
                 let d = display(display_id)?;
                 if *enabled && !state.ready(&d.key) { return Err(Fault::Unavailable); }
                 let path = app(app_id)?;
+                let skip = if let UpdateRule { rule_id, .. } = change { Some(rule(rule_id)?) } else { None };
+                if edited.duplicate_rule(&d.key, path, skip) { return Err(Fault::Invalid); }
                 let next = Rule { enabled:*enabled, executable:path.clone(), display:d.key.clone(), preference:format(*mode) };
                 edited.displays.entry(d.key.clone()).or_default();
                 let verb = if let UpdateRule { rule_id, .. } = change {
@@ -768,6 +859,57 @@ impl Manager {
         Ok((text, operation))
     }
 
+    // Unlike the per-display API, the local report contains neither tokens
+    // nor labels. Read the committed view, even during a pending change.
+    pub(crate) fn diagnostics(&self) -> Option<crate::diagnostics::Hdr> {
+        let (config, displays, reasons, source, error) = if let Some(v) = &self.cached {
+            (&v.configuration, &v.displays, &v.reasons, v.playback_source, v.error.is_some())
+        } else {
+            let s = self.state.as_ref()?;
+            #[cfg(pressense_hdr_playback)]
+            let source = s.playback.source();
+            #[cfg(not(pressense_hdr_playback))]
+            let source = PlaybackSource::NotBuilt;
+            (&s.configuration, &s.displays, &s.reasons, source, s.error.is_some())
+        };
+        let mut summary = crate::diagnostics::Hdr {
+            pending: self.inflight.is_some(), error,
+            managed: config.displays.values().filter(|d| d.manage).count(),
+            playback_enabled: config.displays.values().filter(|d| d.manage && d.playback).count(),
+            rules: config.rules.len(), active_rules: config.rules.iter().filter(|r| r.enabled).count(),
+            optional_players: config.players.len(),
+            playback_source: match source {
+                PlaybackSource::NotBuilt => "not_built", PlaybackSource::Inactive => "inactive",
+                PlaybackSource::Listening => "listening", PlaybackSource::PermissionDenied => "permission_denied",
+                PlaybackSource::SessionBlocked => "session_blocked", PlaybackSource::Unavailable => "unavailable",
+                PlaybackSource::Lost => "lost",
+            },
+            ..Default::default()
+        };
+        for d in displays {
+            match d.state {
+                Availability::Ready(Preference::Hdr10) => summary.hdr10 += 1,
+                Availability::Ready(Preference::DolbyVision) => summary.dolby_vision += 1,
+                Availability::HdrOff => summary.off += 1,
+                Availability::Unsupported => summary.unsupported += 1,
+                Availability::Ambiguous => summary.ambiguous += 1,
+                Availability::Unavailable => summary.unavailable += 1,
+            }
+            match reasons.get(&d.key) {
+                Some(Reason::Application) => summary.app_rule += 1,
+                Some(Reason::Baseline) => summary.baseline += 1,
+                Some(Reason::Manual) => summary.manual += 1,
+                Some(Reason::External) => summary.external += 1,
+                Some(Reason::Playback) => summary.playback_matched += 1,
+                Some(Reason::PlaybackPending) => summary.playback_pending += 1,
+                Some(Reason::PlaybackHeld) => summary.playback_held += 1,
+                Some(Reason::WriteUnverified) => summary.unverified += 1,
+                _ => {}
+            }
+        }
+        Some(summary)
+    }
+
     pub(crate) fn summary(&self) -> serde_json::Value {
         let state = self.state.as_ref().map(View::from);
         let view = self.cached.as_ref().or(state.as_ref());
@@ -795,15 +937,18 @@ impl Manager {
                 else if !v.configuration.displays.get(&d.key).is_some_and(|target| target.playback) { "disabled" }
                 else { match control {
                     "playback_pending" => "pending", "playback_matched" => "matched", "playback_held" => "held",
-                    _ if v.playback_capable => "waiting", _ => "unavailable",
+                    _ if v.playback_source == PlaybackSource::Listening => "waiting", _ => "unavailable",
                 }};
             Some(serde_json::json!({"id":self.token("display",0,&d.key)?, "managed": managed, "preference": preference,
                 "control":control, "playback":playback, "reason":reason}))
         }).collect::<Vec<_>>()).unwrap_or_default();
         let available = displays.iter().any(|d| d["preference"] != "unknown");
+        let source = view.map_or(if cfg!(pressense_hdr_playback) { PlaybackSource::Inactive }
+            else { PlaybackSource::NotBuilt }, |v| v.playback_source);
         serde_json::json!({"version":1,"availability": if available {"available"} else if view.is_some_and(|v| !v.displays.is_empty()) {"unavailable"} else {"unchecked"},
             "pending": pending, "managed": displays.iter().any(|d| d["managed"] == true),
-            "playback_matching": if view.is_some_and(|v| v.playback_capable) {"available"} else {"unavailable"}, "displays": displays})
+            "playback_matching": if source == PlaybackSource::Listening {"available"} else {"unavailable"},
+            "playback_source": source, "displays": displays})
     }
 
     #[cfg(any(test, pressense_hdr_playback))]
@@ -834,10 +979,9 @@ impl Manager {
         }
         let ids = state.configuration.displays.keys().cloned().collect::<Vec<_>>();
         let active = fixture.running().clone();
-        let fixture_player = fixture.picked_app();
         fixture.set_targets(ids.iter().filter_map(|id| {
             let setting = state.configuration.displays.get(id)?;
-            (setting.manage && setting.playback && state.ready(id) && state.configuration.players.contains(&fixture_player))
+            (setting.manage && setting.playback && state.ready(id))
                 .then_some(id.as_str())
         }));
         for id in ids {
@@ -898,12 +1042,29 @@ impl Manager {
             return;
         }
         ui.label("Changes the preference in Windows. The display may blink briefly.");
+        // Keep the same button and focus target while the worker owns the display.
+        // A disabled egui widget surrenders keyboard focus on every automatic check.
+        let checking = self.inflight.is_some();
+        let check = ui.horizontal(|ui| {
+            let button = egui::Button::new("Check display");
+            if checking {
+                const STATUS: &str = "Checking HDR format...";
+                let response = ui.add(button.sense(egui::Sense::focusable_noninteractive()));
+                ctx.accesskit_node_builder(response.id, |node| {
+                    node.set_disabled();
+                    node.set_busy();
+                    node.set_description(STATUS);
+                });
+                ui.add(egui::Label::new(STATUS).selectable(false).truncate());
+                false
+            } else {
+                ui.add(button).clicked()
+            }
+        }).inner;
+        if check { self.send(ctx, paths, Request::Check); }
+        // Keep rendering the last observation on the dispatch frame and throughout
+        // refresh. Only a live, ready display can accept a new change.
         let pending = self.inflight.is_some();
-        if pending { ui.label("Checking HDR format..."); }
-        if ui.add_enabled(!pending, egui::Button::new("Check display")).clicked() {
-            self.send(ctx, paths, Request::Check);
-            return;
-        }
         let fresh = self.state.as_ref().map(View::from);
         let Some(state) = self.cached.as_ref().or(fresh.as_ref()) else {
             ui.label("Check which displays support changing the Windows HDR format preference.");
@@ -923,16 +1084,19 @@ impl Manager {
             }
         });
         let Some(id) = self.selected.as_deref() else { return; };
+        if self.running_picker.as_ref().is_some_and(|picker| picker.display != id || simulated) {
+            self.running_picker = None;
+        }
         let Some(info) = state.displays.iter().find(|d| d.key == id) else { return; };
         let enrolled = state.configuration.displays.get(id).cloned().unwrap_or_default();
-        let ready = match info.state {
+        let observed_ready = match info.state {
             Availability::Ready(value) => { ui.label(format!("{} preference", value.label())); true }
             Availability::Unavailable => { ui.label("This display is unavailable. Reconnect it, then check again."); false }
             Availability::HdrOff => { ui.label("HDR is off. Enable HDR in Windows, then check the display."); false }
             Availability::Unsupported => { ui.label("Windows or this display doesn't expose a supported HDR format preference."); false }
             Availability::Ambiguous => { ui.label("Windows reported this display more than once. No changes are safe."); false }
         };
-        let ready = ready && !pending;
+        let ready = observed_ready && !pending;
         if let Some(reason) = state.reasons.get(id) { ui.label(reason.label()); }
         let mut next = state.configuration.clone();
         let mut changed = false;
@@ -952,27 +1116,36 @@ impl Manager {
                 });
             });
             #[cfg(not(pressense_hdr_playback))]
-            ui.label("Playback matching is unavailable. Windows doesn't reliably identify which playback session is using this display.");
+            ui.label("This build does not include playback matching. Use the Windows release or an app rule.");
             #[cfg(pressense_hdr_playback)]
-            ui.collapsing("Best-effort Dolby Vision playback (Experimental)", |ui| {
+            crate::app::settings_view::counted_header(ui, "Best-effort Dolby Vision playback (Experimental)",
+                state.configuration.players.len()).show(ui, |ui| {
+                ui.label("Automatically detects supported Windows Media Foundation players. No player list is required.");
                 ui.label("Your selected displays may briefly switch before Windows identifies the playback display.");
                 ui.label("If Windows can't tell which stream ended, Dolby Vision may stay on until you close the player or override it.");
-                if enrolled.playback && !state.playback_capable && !simulated {
-                    ui.label("Playback detection is unavailable for this session. App rules and manual choices still work. Turn matching off and back on to retry.");
+                if !simulated && enrolled.playback && observed_ready {
+                    match state.playback_source {
+                        PlaybackSource::PermissionDenied => { ui.label("Windows denied access to Dolby playback events. Use an app rule or choose a format manually."); }
+                        PlaybackSource::SessionBlocked => { ui.label("Playback detection needs the local unlocked desktop. Turn matching off and back on when you return."); }
+                        PlaybackSource::Unavailable | PlaybackSource::Lost => { ui.label("Dolby playback events are unavailable. Turn matching off and back on to retry, or use an app rule."); }
+                        PlaybackSource::Inactive | PlaybackSource::NotBuilt => { ui.label("Playback detection is inactive. Check the display, then turn matching off and back on."); }
+                        PlaybackSource::Listening if !matches!(state.reasons.get(id), Some(Reason::Playback | Reason::PlaybackPending | Reason::PlaybackHeld)) => {
+                            ui.label("Listening for Dolby Vision events from compatible players.");
+                        }
+                        _ => {}
+                    }
                 }
                 let mut playback = enrolled.playback;
-                if ui.add_enabled(!pending && ready && (!next.players.is_empty() || playback),
+                if ui.add_enabled(!pending && (ready || playback),
                     egui::Checkbox::new(&mut playback, "Match playback on this display")).changed() {
                     next.displays.entry(id.to_owned()).or_default().playback = playback;
                     changed = true;
                 }
+                ui.label("If Windows reports the display late, you can add that player here. This cannot enable detection in an unsupported player.");
                 if ui.add_enabled(!pending && next.players.len() < 16, egui::Button::new("Choose supported player executable...")).clicked() {
                     if let Some(player) = pick.take().and_then(|choose| choose()) {
-                        if hdr_process_windows::valid_executable(&player) {
-                            if !next.apps.contains(&player) { next.apps.push(player.clone()); }
-                            if !next.players.contains(&player) { next.players.push(player); }
-                            changed = true;
-                        }
+                        self.selection_error = next.select_executable(id, player, None).err();
+                        changed |= self.selection_error.is_none();
                     }
                 }
                 let mut remove = None;
@@ -996,8 +1169,20 @@ impl Manager {
                 }
             });
         }
-        ui.collapsing("App rules", |ui| {
-            ui.label("Applies while the app is running, even in the background. First matching rule wins.");
+        // The cached snapshot remains authoritative until the owner confirms a save.
+        let saved_rules = state.configuration.rules.iter().filter(|rule| rule.display == id).count();
+        crate::app::settings_view::counted_header(ui, "App rules", saved_rules).show(ui, |ui| {
+            if pending { ui.disable(); }
+            ui.label("Checks running apps every five seconds, even in the background or with radar paused. First match wins.");
+            if !enrolled.manage {
+                ui.label("Rules are saved but inactive. Enable Manage HDR format on this display.");
+            } else if observed_ready && next.rules.iter().any(|r| r.enabled && r.display == id) {
+                match state.reasons.get(id) {
+                    Some(Reason::Baseline) => { ui.label("No matching process. Check the executable path or select a running app."); }
+                    Some(Reason::Unknown) => { ui.label("Waiting for a verified app or playback reading. Check the app path and local session."); }
+                    _ => {}
+                }
+            }
             let mut swap = None;
             let mut remove = None;
             let indices = next.rules.iter().enumerate().filter(|(_, r)| r.display == id)
@@ -1026,17 +1211,26 @@ impl Manager {
                 ui.selectable_value(chosen, Preference::Hdr10, "HDR10");
                 ui.selectable_value(chosen, Preference::DolbyVision, "Dolby Vision");
             });
-            if ui.add_enabled(ready && next.rules.len() < MAX_RULES, egui::Button::new("Choose app executable...")).clicked() {
-                if let Some(executable) = pick.take().and_then(|choose| choose()) {
-                    if hdr_process_windows::valid_executable(&executable) {
-                        next.displays.entry(id.to_owned()).or_default();
-                        if !next.apps.contains(&executable) { next.apps.push(executable.clone()); }
-                        next.rules.push(Rule { enabled: true, executable, display: id.to_owned(), preference: *chosen });
-                        changed = true;
-                    }
-                }
+            let can_add = ready && next.rules.len() < MAX_RULES;
+            let mut selected = None;
+            if !simulated && ui.add_enabled(can_add && self.running_picker.is_none(), egui::Button::new("Choose running app")).clicked() {
+                self.running_picker = RunningPicker::start(id, ctx.clone());
+                self.selection_error = self.running_picker.is_none().then_some("Could not list running apps. Choose an executable instead.");
+            }
+            if let Some(picker) = &mut self.running_picker {
+                selected = ui.add_enabled_ui(can_add, |ui| picker.show(ui)).inner;
+                if selected.is_some() || ui.button("Close app list").clicked() { self.running_picker = None; }
+            }
+            if ui.add_enabled(can_add, egui::Button::new("Choose app executable...")).clicked() {
+                self.running_picker = None;
+                selected = pick.take().and_then(|choose| choose());
+            }
+            if let Some(executable) = selected {
+                self.selection_error = next.select_executable(id, executable, Some(*chosen)).err();
+                changed |= self.selection_error.is_none();
             }
         });
+        if let Some(error) = self.selection_error { ui.label(error); }
         if changed { request = Some(Request::Configure(next)); }
         if let Some(request) = request { self.send(ctx, paths, request); }
     }
@@ -1046,6 +1240,226 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(pressense_hdr_playback)]
+    #[test]
+    fn hdr_enrollment_requires_a_checked_managed_display_but_no_player() {
+        use crate::control::{Fault, HdrChange};
+        let mut owner = Manager {
+            simulation: Some(crate::hdr_simulation_panel::Fixture::default()),
+            review_until: Some(Instant::now() + Duration::from_secs(60)),
+            nonce: Some([7;16]), ..Manager::default()
+        };
+        owner.operate_fixture(Request::Bootstrap);
+        let key = owner.state.as_ref().unwrap().displays[0].key.clone();
+        let edit = HdrChange::SetPlaybackDisplay {
+            id: owner.token("display", 0, &key).unwrap(),
+            revision: owner.token("revision", 0, "").unwrap(), enabled: true,
+        };
+        assert!(matches!(owner.resolve_change(&edit), Err(Fault::Unavailable)));
+        let state = owner.state.as_mut().unwrap();
+        state.configuration.displays.insert(key.clone(), DisplaySettings { manage: true, playback: false });
+        let (_, Request::Configure(next)) = owner.resolve_change(&edit).unwrap() else { panic!() };
+        assert!(next.displays[&key].playback && next.players.is_empty());
+        let mut saved = State { configuration: next, ..State::default() };
+        assert!(saved.deadline().is_none());
+        saved.displays = owner.simulation.as_ref().unwrap().inspect();
+        assert!(saved.deadline().is_some());
+        let state = owner.state.as_mut().unwrap();
+        assert!(!state.configuration.displays[&key].playback);
+        state.displays[0].state = Availability::HdrOff;
+        assert!(matches!(owner.resolve_change(&edit), Err(Fault::Unavailable)));
+    }
+
+    #[test]
+    fn configured_count_uses_committed_hdr_scope_and_keeps_disclosure_focus() {
+        use egui::accesskit::{Action, ActionRequest};
+        let temp = tempfile::tempdir().unwrap();
+        let paths = native::Paths::new(temp.path().join("unused"), temp.path().join("profile"), true);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut manager = Manager::default();
+        manager.simulation = Some(crate::hdr_simulation_panel::Fixture::default());
+        manager.operate_fixture(Request::Bootstrap);
+        let state = manager.state.as_mut().unwrap();
+        let a = state.displays[0].key.clone();
+        let b = state.displays[1].key.clone();
+        let settings = &mut state.configuration;
+        settings.displays.insert(a.clone(), DisplaySettings { manage: true, playback: false });
+        let player = r"C:\PresSenseFixtures\Player.exe";
+        settings.select_executable(&a, player.into(), None).unwrap();
+        for display in [&a, &b] {
+            settings.select_executable(display, player.into(), Some(Preference::Hdr10)).unwrap();
+        }
+        settings.rules[0].enabled = false;
+        let summary = manager.diagnostics().unwrap();
+        assert_eq!((summary.rules, summary.active_rules, summary.optional_players), (2, 1, 1));
+        let draw = |m: &mut Manager, events, count, open| {
+            let input = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO, egui::vec2(275., 1500.))), ..Default::default() };
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| m.view(ui, ctx, &paths, || None));
+            });
+            let tree = out.platform_output.accesskit_update.unwrap();
+            let title = format!("App rules ({count})");
+            let id = tree.nodes.iter().find(|(_, n)| n.label() == Some(title.as_str())).unwrap().0;
+            assert_eq!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                if t.galley.text().starts_with("Checks running apps"))), open);
+            #[cfg(pressense_hdr_playback)]
+            if m.selected.as_ref() == Some(&a) {
+                let (_, players) = tree.nodes.iter().find(|(_, n)| n.label() ==
+                    Some("Best-effort Dolby Vision playback (Experimental) (1)")).unwrap();
+                assert!(players.bounds().unwrap().x1 <= 275.);
+            }
+            (id, tree.focus)
+        };
+        let (id, _) = draw(&mut manager, vec![], 1, false);
+        let focus = egui::Event::AccessKitActionRequest(ActionRequest { action: Action::Focus, target: id, data: None });
+        assert_eq!(draw(&mut manager, vec![focus], 1, false), (id, id));
+        let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None,
+            pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        assert_eq!(draw(&mut manager, vec![enter(true)], 1, true), (id, id));
+        let mut state = manager.state.take().unwrap();
+        manager.cached = Some(View::from(&state));
+        let (_tx, rx) = mpsc::sync_channel(1);
+        manager.inflight = Some(rx);
+        state.configuration.select_executable(&a, r"C:\PresSenseFixtures\Editor.exe".into(), Some(Preference::Hdr10)).unwrap();
+        assert_eq!(draw(&mut manager, vec![enter(false)], 1, true), (id, id));
+        manager.inflight = None;
+        manager.cached = None;
+        manager.state = Some(state);
+        assert_eq!(draw(&mut manager, vec![], 2, true), (id, id));
+        manager.selected = Some(b);
+        assert_eq!(draw(&mut manager, vec![], 1, true), (id, id));
+        assert!(!paths.root.exists());
+    }
+
+    #[test]
+    fn hdr_refresh_keeps_the_check_row_and_keyboard_focus_in_place() {
+        use egui::accesskit::{Action, ActionRequest, Role};
+        let temp = tempfile::tempdir().unwrap();
+        let paths = native::Paths::new(temp.path().join("unused"), temp.path().to_owned(), true);
+        for width in [275.0, 720.0] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut manager = Manager::default();
+            manager.simulation = Some(crate::hdr_simulation_panel::Fixture::default());
+            manager.operate_fixture(Request::Bootstrap);
+            let draw = |m: &mut Manager, events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0))),
+                    events, ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| m.view(ui, ctx, &paths, || None));
+                });
+                let tree = output.platform_output.accesskit_update.unwrap();
+                let (id, button) = tree.nodes.iter().find(|(_, node)| node.role() == Role::Button
+                    && node.label() == Some("Check display")).unwrap();
+                let status = output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.text() == concat!("Checking HDR ", "format...")));
+                let below = tree.nodes.iter().find(|(_, node)|
+                    node.label() == Some("Manage HDR format on this display")).unwrap().1.bounds().unwrap();
+                let busy = m.inflight.is_some();
+                assert_eq!(status, busy);
+                assert_eq!(button.is_disabled(), busy);
+                assert_eq!(button.is_busy(), busy);
+                assert_eq!(button.supports_action(Action::Click), !busy);
+                assert!(button.supports_action(Action::Focus));
+                ((*id, button.bounds().unwrap(), below), tree.focus)
+            };
+            let (resting, _) = draw(&mut manager, vec![]);
+            let focus = egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Focus, target: resting.0, data: None,
+            });
+            assert_eq!(draw(&mut manager, vec![focus]), (resting, resting.0));
+            let state = manager.state.take().unwrap();
+            manager.cached = Some(View::from(&state));
+            let (_tx, rx) = mpsc::sync_channel(1);
+            manager.inflight = Some(rx);
+            let enter = |pressed| egui::Event::Key {
+                key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+            };
+            assert_eq!(draw(&mut manager, vec![enter(true)]), (resting, resting.0));
+            assert!(manager.state.is_none(), "Enter cannot dispatch during refresh");
+            manager.inflight = None;
+            manager.cached = None;
+            manager.state = Some(state);
+            assert_eq!(draw(&mut manager, vec![enter(false)]), (resting, resting.0));
+            manager.state.as_mut().unwrap().displays[0].label.clear();
+            assert_eq!(draw(&mut manager, vec![enter(true)]), (resting, resting.0));
+            assert_eq!(manager.state.as_ref().unwrap().displays[0].label, "Fixture OLED A");
+        }
+    }
+
+    #[test]
+    fn hdr_default_enabled_first_save_and_reload_match_an_already_running_app() {
+        use crate::{developer_event_wire::{EventPayload, HdrTrigger}, hdr_simulation_panel::Fixture};
+        for (initial, desired) in [(Preference::Hdr10, Preference::DolbyVision), (Preference::DolbyVision, Preference::Hdr10)] {
+            for background in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let paths = native::Paths::new(temp.path().join("unused"), temp.path().to_owned(), true);
+                let fixture = Fixture::already_running(background, initial);
+                let display = fixture.inspect()[0].key.clone();
+                let path = fixture.picked_app();
+                let mut settings = Settings::default();
+                settings.displays.insert(display.clone(), DisplaySettings { manage: true, playback: false });
+                let saved = save(&paths, &settings, &None).unwrap();
+                settings.select_executable(&display, path.clone(), Some(desired)).unwrap();
+                let bytes = save(&paths, &settings, &Some(saved)).unwrap();
+                let (reopened, retained) = load(&paths).unwrap();
+                assert_eq!(retained, Some(bytes));
+                assert_eq!(reopened.rules, [Rule { enabled: true, display: display.clone(), executable: path,
+                    preference: desired }]);
+                for reload in [false, true] {
+                    let mut owner = Manager {
+                        simulation: Some(Fixture::already_running(background, initial)),
+                        ..Manager::default()
+                    };
+                    if reload {
+                        owner.state = Some(State { configuration: reopened.clone(), loaded: true, ..State::default() });
+                        owner.operate_fixture(Request::Bootstrap);
+                    } else {
+                        owner.operate_fixture(Request::Configure(settings.clone()));
+                    }
+                    let state = owner.state.as_ref().unwrap();
+                    assert!(state.deadline().is_some());
+                    assert_eq!(state.reasons.get(&display), Some(&Reason::Application));
+                    assert_eq!(state.displays[0].state, Availability::Ready(desired));
+                    assert!(matches!(owner.simulation_events.as_slice(), [
+                        EventPayload::HdrPreference { verified: false, trigger: HdrTrigger::AppRule, .. },
+                        EventPayload::HdrPreference { verified: true, trigger: HdrTrigger::AppRule, .. },
+                    ]));
+                    owner.operate_fixture(Request::Tick);
+                    assert_eq!(owner.simulation_events.len(), 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hdr_picker_preserves_full_paths_and_avoids_shadow_rules() {
+        let mut settings = Settings::default();
+        let a = r"\\?\display#fixture#one";
+        let b = r"\\?\display#fixture#two";
+        let first = r"C:\Apps\Player.exe";
+        assert!(settings.select_executable(a, "Player.exe".into(), Some(Preference::Hdr10)).is_err());
+        assert!(settings.apps.is_empty() && settings.rules.is_empty());
+        settings.select_executable(a, first.into(), Some(Preference::Hdr10)).unwrap();
+        assert!(settings.select_executable(a, r"c:\apps\PLAYER.exe".into(), Some(Preference::DolbyVision)).is_err());
+        settings.select_executable(b, r"C:\APPS\player.exe".into(), Some(Preference::DolbyVision)).unwrap();
+        settings.select_executable(a, r"D:\Apps\Player.exe".into(), Some(Preference::DolbyVision)).unwrap();
+        assert_eq!(settings.rules.len(), 3);
+        assert_eq!(settings.rules[1].executable, first);
+        assert_eq!(settings.apps.len(), 2);
+        assert!(settings.players.is_empty() && settings.displays.values().all(|d| !d.manage && !d.playback));
+        assert!(settings.validate());
+        let temp = tempfile::tempdir().unwrap();
+        let paths = native::Paths::new(temp.path().join("unused"), temp.path().to_owned(), true);
+        save(&paths, &settings, &None).unwrap();
+        assert_eq!(load(&paths).unwrap().0.rules, settings.rules);
+    }
 
     #[test]
     fn settings_are_versioned_bounded_and_require_executable_and_monitor_identity() {
@@ -1080,6 +1494,12 @@ mod tests {
             display: id, preference: Preference::Hdr10 });
         manager.state = Some(state);
         let result = manager.summary();
+        let shared = serde_json::to_value(manager.diagnostics().unwrap()).unwrap();
+        assert_eq!(shared["managed"], 1);
+        assert_eq!(shared["playback_enabled"], 0);
+        assert_eq!(shared["rules"], 1);
+        assert_eq!(shared["hdr10"], 1);
+        assert!(!shared.to_string().to_lowercase().contains("private"));
         assert_eq!(result["displays"][0]["preference"], "hdr10");
         assert_eq!(result["displays"][0]["managed"], true);
         assert!(!result.to_string().contains("private"));
@@ -1097,11 +1517,15 @@ mod tests {
         state.configuration.rules.push(Rule { enabled: true, executable: r"C:\Apps\example.exe".into(),
             display: id.clone(), preference: Preference::DolbyVision });
         assert!(state.tick_needed());
+        assert!(state.deadline().is_some());
         state.displays[0].state = Availability::Unavailable;
         assert!(!state.tick_needed());
+        assert!(state.deadline().is_none());
         state.displays[0].state = Availability::Ready(Preference::Hdr10);
+        assert!(state.deadline().is_some());
         state.configuration.displays.get_mut(&id).unwrap().manage = false;
         assert!(!state.tick_needed());
+        assert!(state.deadline().is_none());
     }
 }
 

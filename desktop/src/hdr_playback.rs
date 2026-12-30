@@ -1,4 +1,5 @@
 //! Process-scoped playback claims. No trace, native API, or preference writer.
+use crate::hdr_etw_fixture::Signal;
 use std::{collections::{BTreeMap, BTreeSet}, time::{Duration, Instant}};
 
 const WINDOW: Duration = Duration::from_secs(5);
@@ -18,10 +19,30 @@ enum Phase {
     Provisional { recipients: BTreeSet<String>, expires: Instant },
     Waiting { recipients: BTreeSet<String>, expires: Instant },
     Anchored { display: String, ambiguous: bool },
+    Outside,
+    TimedOut,
     Spent,
 }
 
-struct Episode { sample: u64, phase: Phase, ambiguous_seed: bool }
+struct Episode {
+    sample: u64,
+    phase: Phase,
+    ambiguous_seed: bool,
+    initialized: bool,
+    first: bool,
+    frames: bool,
+    overlap: bool,
+    ending: Option<Instant>,
+    // Early Dolby activation is positive, but setup may abort before input.
+    startup_until: Option<Instant>,
+    late: Option<Early>,
+}
+impl Episode {
+    fn deadline(&self) -> Option<Instant> {
+        self.ending.into_iter().chain(self.startup_until).min()
+    }
+}
+
 struct Early { sample: u64, display: String, ambiguous: bool }
 const EARLY_MAX_AGE: u64 = 30_000_000; // FILETIME ticks (~3 seconds)
 
@@ -35,7 +56,109 @@ pub(crate) struct Detector {
 
 impl Detector {
     pub(crate) fn ready(&mut self) { self.healthy = true; }
-    pub(crate) fn lose(&mut self) { self.healthy = false; self.early.clear(); }
+    pub(crate) fn lose(&mut self) {
+        self.healthy = false;
+        self.early.clear();
+        for e in self.producers.values_mut() {
+            e.ending = None;
+            e.late = None;
+            e.overlap = true;
+            if let Phase::Anchored { ambiguous, .. } = &mut e.phase { *ambiguous = true; }
+        }
+    }
+
+    // Matches the published DolbyVisionPlugin lifecycle. The caller has
+    // verified the ETW source, local session, exact live process and any
+    // monitor path. No window title or application census participates.
+    pub(crate) fn renderer(
+        &mut self, id: Producer, sample: u64, signal: Signal, targets: &BTreeSet<String>,
+        now: Instant, supplemental: impl FnOnce() -> bool,
+    ) {
+        // The worker can deliver a queued packet before servicing its timer.
+        // Retire old affinity before comparing timestamps or cancelling an End.
+        self.expire(now);
+        if !self.healthy || id.pid == 0 || id.birth == 0 || sample < id.birth || targets.is_empty()
+            || self.producers.get(&id).is_some_and(|e| sample <= e.sample)
+        { return; }
+        match signal {
+            Signal::DisplayPath(key) => {
+                if let Some(e) = self.producers.get_mut(&id) {
+                    // A single renderer with positive frame evidence can move
+                    // between outputs, including off a managed screen. Conflicting
+                    // startup hints or overlapping streams cannot transfer a claim.
+                    if !e.ambiguous_seed && !e.overlap && e.ending.is_none() {
+                        if e.frames && matches!(e.phase, Phase::Anchored { ambiguous: false, .. } | Phase::Outside) {
+                            e.sample = sample;
+                            e.phase = if targets.contains(&key) {
+                                Phase::Anchored { display: key, ambiguous: false }
+                            } else { Phase::Outside };
+                            return;
+                        }
+                        if matches!(e.phase, Phase::TimedOut) && supplemental() {
+                            // Optional exact executable: a late path AND a new
+                            // frame may identify one display. Never repeat fanout.
+                            let late = e.late.get_or_insert_with(|| Early { sample, display: key.clone(), ambiguous: false });
+                            late.ambiguous |= late.display != key;
+                            late.sample = sample;
+                            e.sample = sample;
+                            return;
+                        }
+                    }
+                }
+                self.hint(id, sample, &key, now);
+            }
+            Signal::End => {
+                self.early.remove(&id);
+                let Some(e) = self.producers.get_mut(&id) else { return; };
+                if e.overlap || e.ambiguous_seed || matches!(e.phase, Phase::Anchored { ambiguous: true, .. }) {
+                    self.ambiguous_end(id, sample);
+                } else {
+                    e.sample = sample;
+                    e.late = None;
+                    e.ending.get_or_insert(now + WINDOW);
+                }
+            }
+            Signal::Initialize | Signal::OutputReady | Signal::Active | Signal::Heartbeat => {
+                if !self.tracks(id) { self.positive_start(id, sample, targets.clone(), now); }
+                let Some(e) = self.producers.get_mut(&id) else { return; };
+                let restarting = e.ending.take().is_some();
+                if restarting {
+                    // Renegotiation or consecutive episodes within five seconds.
+                    e.first = false;
+                    e.initialized = false;
+                }
+                e.sample = sample;
+                if matches!(signal, Signal::Initialize | Signal::OutputReady) && (!e.frames || restarting)
+                    && !matches!(e.phase, Phase::Spent | Phase::TimedOut | Phase::Outside) {
+                    // Exact StreamActive messages switch immediately. Repeated
+                    // negotiation cannot keep a frame-less startup alive.
+                    e.startup_until.get_or_insert(now + WINDOW);
+                }
+                if signal == Signal::Initialize {
+                    e.overlap |= e.initialized || e.first;
+                    e.initialized = true;
+                }
+                if signal == Signal::Active {
+                    e.overlap |= e.first;
+                    e.first = true;
+                }
+                if e.overlap {
+                    e.late = None;
+                    if let Phase::Anchored { ambiguous, .. } = &mut e.phase { *ambiguous = true; }
+                }
+                if matches!(signal, Signal::Active | Signal::Heartbeat) {
+                    e.frames = true;
+                    e.startup_until = None;
+                    if let Some(hint) = e.late.take() {
+                        if !hint.ambiguous && !e.overlap && sample - hint.sample <= EARLY_MAX_AGE
+                            && targets.contains(&hint.display) && supplemental() {
+                            e.phase = Phase::Anchored { display: hint.display, ambiguous: false };
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     pub(crate) fn positive_start(
         &mut self, identity: Producer, sample: u64, recipients: BTreeSet<String>, now: Instant,
@@ -49,7 +172,7 @@ impl Detector {
         let ambiguous_seed = early.as_ref().is_some_and(|hint| hint.ambiguous);
         let phase = match early.filter(|hint| !hint.ambiguous) {
             Some(hint) if recipients.contains(&hint.display) => Phase::Anchored { display: hint.display, ambiguous: false },
-            Some(_) => Phase::Spent, // Known selected player; known unselected output.
+            Some(_) => Phase::Outside, // Known, unselected output.
             None if self.next_open.is_some_and(|before| now < before) =>
                 Phase::Waiting { recipients, expires: now + WINDOW },
             None => {
@@ -57,7 +180,8 @@ impl Detector {
                 Phase::Provisional { recipients, expires: now + WINDOW }
             }
         };
-        self.producers.insert(identity, Episode { sample, phase, ambiguous_seed });
+        self.producers.insert(identity, Episode { sample, phase, ambiguous_seed, initialized: false,
+            first: false, frames: false, overlap: false, ending: None, startup_until: None, late: None });
     }
 
     pub(crate) fn hint(&mut self, identity: Producer, sample: u64, display: &str, now: Instant) {
@@ -77,13 +201,13 @@ impl Detector {
         episode.sample = sample;
         match &mut episode.phase {
             Phase::Provisional { recipients, expires } | Phase::Waiting { recipients, expires }
-                if !episode.ambiguous_seed && now < *expires => {
+                if !episode.ambiguous_seed && !episode.overlap && now < *expires => {
                 episode.phase = if recipients.contains(display) {
                     Phase::Anchored { display: display.to_owned(), ambiguous: false }
                 } else {
                     // A validated exact non-selected output ends speculation
                     // without granting authority over that output.
-                    Phase::Spent
+                    Phase::Outside
                 };
             }
             Phase::Anchored { display: anchored, ambiguous } if anchored != display => { *ambiguous = true; }
@@ -98,6 +222,8 @@ impl Detector {
         let Some(episode) = self.producers.get_mut(&identity) else { return; };
         if sample <= episode.sample { return; }
         episode.sample = sample;
+        episode.ending = None;
+        episode.overlap = true;
         if let Phase::Anchored { ambiguous, .. } = &mut episode.phase { *ambiguous = true; }
     }
 
@@ -110,6 +236,7 @@ impl Detector {
 
     pub(crate) fn retire_display(&mut self, id: &str) {
         for episode in self.producers.values_mut() {
+            if episode.late.as_ref().is_some_and(|hint| hint.display == id) { episode.late = None; }
             match &mut episode.phase {
                 Phase::Provisional { recipients, .. } | Phase::Waiting { recipients, .. } => { recipients.remove(id); }
                 Phase::Anchored { display, .. } if display == id => episode.phase = Phase::Spent,
@@ -121,16 +248,20 @@ impl Detector {
     pub(crate) fn expire(&mut self, now: Instant) {
         for episode in self.producers.values_mut() {
             if matches!(episode.phase, Phase::Provisional { expires, .. } | Phase::Waiting { expires, .. } if now >= expires) {
-                episode.phase = Phase::Spent;
+                // Keep the consumed fanout budget. Only the existing exact
+                // supplemental path plus a fresh frame may recover it.
+                episode.phase = Phase::TimedOut;
+                episode.startup_until = None;
             }
         }
+        self.producers.retain(|_, e| e.deadline().is_none_or(|until| now < until));
     }
 
     pub(crate) fn next_wait_deadline(&self) -> Option<Instant> {
         self.producers.values().filter_map(|episode| match episode.phase {
             Phase::Waiting { expires, .. } => Some(expires),
             _ => None,
-        }).min()
+        }).chain(self.producers.values().filter_map(Episode::deadline)).min()
     }
 
     pub(crate) fn next_expiry(&self) -> Option<Instant> {
@@ -143,6 +274,7 @@ impl Detector {
     pub(crate) fn vote(&self, target: &str, now: Instant) -> Option<Vote> {
         let mut best = None;
         for e in self.producers.values() {
+            if e.deadline().is_some_and(|until| now >= until) { continue; }
             match &e.phase {
                 Phase::Anchored { display, ambiguous } if display == target => {
                     let vote = if *ambiguous || !self.healthy { Vote::Held } else { Vote::Matched };
@@ -164,6 +296,58 @@ mod tests {
     fn set(x: &[&str]) -> BTreeSet<String> { x.iter().map(|s| s.to_string()).collect() }
     const A: Producer = Producer { pid: 10, birth: 100 };
     const B: Producer = Producer { pid: 11, birth: 100 };
+
+    #[test]
+    fn hdr_queued_activity_cannot_revive_an_expired_display() {
+        let start = Instant::now();
+        let targets = set(&["a", "b"]);
+        for delay in [4999_u64, 5000, 5001] {
+            let mut d = Detector::default();
+            d.ready();
+            let end = start + Duration::from_secs(1);
+            let queued = end + Duration::from_millis(delay);
+            d.renderer(A, 101, Signal::DisplayPath("a".into()), &targets, start, || false);
+            d.renderer(A, 102, Signal::Active, &targets, start, || false);
+            d.renderer(A, 103, Signal::End, &targets, end, || false);
+            assert_eq!(d.next_wait_deadline(), Some(end + WINDOW));
+            // The real worker can drain the packet before its scheduled expiry tick.
+            d.renderer(A, 104, Signal::Heartbeat, &targets, queued, || false);
+            d.expire(queued);
+            if delay < 5000 {
+                assert_eq!(d.vote("a", queued), Some(Vote::Matched));
+                assert_eq!(d.vote("b", queued), None);
+                assert!(d.next_wait_deadline().is_none());
+            } else {
+                assert_eq!(d.vote("a", queued), Some(Vote::Pending));
+                assert_eq!(d.vote("b", queued), Some(Vote::Pending));
+                d.renderer(A, 105, Signal::DisplayPath("b".into()), &targets, queued, || false);
+                assert_eq!(d.vote("a", queued), None);
+                assert_eq!(d.vote("b", queued), Some(Vote::Matched));
+            }
+            assert_eq!(d.vote("unselected", queued), None);
+        }
+    }
+
+    #[test]
+    fn hdr_queued_early_start_is_immediate_but_an_aborted_start_cannot_hold_a_display() {
+        let start = Instant::now();
+        let targets = set(&["a", "b"]);
+        for signal in [Signal::Initialize, Signal::OutputReady] {
+            let mut d = Detector::default();
+            d.ready();
+            d.renderer(A, 101, Signal::DisplayPath("a".into()), &targets, start, || false);
+            d.renderer(A, 102, signal, &targets, start, || false);
+            assert_eq!(d.vote("a", start), Some(Vote::Matched));
+            assert_eq!(d.vote("b", start), None);
+            let before = start + WINDOW - Duration::from_millis(1);
+            d.renderer(A, 103, Signal::OutputReady, &targets, before, || false);
+            assert_eq!(d.vote("a", before), Some(Vote::Matched));
+            assert_eq!(d.next_wait_deadline(), Some(start + WINDOW));
+            assert_eq!(d.vote("a", start + WINDOW), None);
+            d.expire(start + WINDOW);
+            assert_eq!(d.vote("a", start + WINDOW), None);
+        }
+    }
 
     #[test]
     fn hdr_provisional_lease_is_healthy_selected_once_and_bounded() {

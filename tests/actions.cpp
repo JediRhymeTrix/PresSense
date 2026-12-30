@@ -70,6 +70,35 @@ void assertions_are_transition_based() {
     check(mock.events[9] == std::pair{IdleRequest::system, false});
 }
 
+void independent_presence_actions() {
+    for (bool display : {false, true}) for (bool system : {false, true})
+    for (bool lock : {false, true}) for (bool supported : {false, true}) {
+        MockPower mock;
+        mock.native_lock = supported;
+        PresenceActions actions({display, system, lock ? 100u : 0u}, mock);
+        std::vector<std::pair<IdleRequest, bool>> expected;
+        unsigned locks = 0;
+        for (Millis t : {0, 500}) {
+            actions.update(t, State::present);
+            if (system) expected.emplace_back(IdleRequest::system, true);
+            if (display) expected.emplace_back(IdleRequest::display, true);
+            actions.update(t + 10, State::pending);
+            check(mock.events == expected);
+            actions.update(t + 20, State::away);
+            if (display) expected.emplace_back(IdleRequest::display, false);
+            if (system) expected.emplace_back(IdleRequest::system, false);
+            actions.update(t + 120, State::away, true);
+            check(!actions.deadline() && mock.locks == locks && mock.events == expected);
+            actions.update(t + 130, State::away);
+            check(!actions.update(t + 229, State::away));
+            check(actions.update(t + 230, State::away) == (lock && supported));
+            if (lock && supported) ++locks;
+            actions.update(t + 340, State::away);
+            check(mock.locks == locks && mock.events == expected);
+        }
+    }
+}
+
 void lock_is_once_per_confirmed_absence() {
     MockPower mock;
     PresenceActions controller({false, false, 100}, mock);
@@ -144,6 +173,7 @@ void freshness_and_handoff_cancel_lock() {
 
 int main() {
     assertions_are_transition_based();
+    independent_presence_actions();
     lock_is_once_per_confirmed_absence();
     freshness_and_handoff_cancel_lock();
 }

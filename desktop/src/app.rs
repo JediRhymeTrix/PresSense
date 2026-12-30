@@ -476,6 +476,8 @@ pub struct Desktop {
     camera_task: Option<mpsc::Receiver<CameraSetupResult>>,
     jump_to_camera: bool,
     quick_jump: Option<quick_access::Destination>,
+    settings_find: settings_find::Finder,
+    about: about::About,
     hidden: bool,
     pending_tray_reopen: bool,
     #[cfg(windows)]
@@ -1181,6 +1183,7 @@ impl Desktop {
             autosave: AutoSave::default(),
             match_theme,
             alert_preview: None,
+            about: about::About::load(&paths),
             paths,
             executable,
             #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
@@ -1238,6 +1241,7 @@ impl Desktop {
             camera_task: None,
             jump_to_camera: false,
             quick_jump: None,
+            settings_find: Default::default(),
             page: Page::Live,
             live: None,
             replay: None,
@@ -2163,6 +2167,8 @@ impl Desktop {
         #[cfg(windows)]
         if self.resident_context.is_some() { self.reset_view_review(); }
         self.hidden = true;
+        self.about.end_visit();
+        self.settings_find.clear();
         self.tuning.stop();
         self.playing = None;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -2382,7 +2388,7 @@ impl Desktop {
     }
 
     fn overview_debug_settings(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Developer Settings");
+        ui.strong(quick_access::Destination::Developer.title());
         let available = !self.input_demo && self.overview_debug_saved.is_some() && self.display_group_prefs_current();
         if let Some(next) = settings_view::overview_debug_choice(ui, self.show_overview_debug(), available) {
             if let Err(error) = self.save_overview_debug(next) { self.notice = error; }
@@ -2392,12 +2398,21 @@ impl Desktop {
         self.overview_debug_saved.as_ref().is_some_and(|saved| saved.visible)
     }
 
+    fn accept_overview_debug(&mut self, saved: developer_view_preference::Saved) {
+        if !saved.visible {
+            self.sharing = None;
+            if let Some(live) = self.live.as_mut() { live.revoke_diagnostics(); }
+        }
+        self.overview_debug_saved = Some(saved);
+    }
+
     fn save_overview_debug(&mut self, enabled: bool) -> Result<(), String> {
         if self.input_demo || !self.display_group_prefs_current() {
             return Err("The Overview preference is unavailable in this view.".into());
         }
         let saved = self.overview_debug_saved.as_ref().ok_or("Developer Settings could not be verified.")?;
-        self.overview_debug_saved = Some(saved.stage(&self.paths, enabled)?.commit(|| true)?);
+        let saved = saved.stage(&self.paths, enabled)?.commit(|| true)?;
+        self.accept_overview_debug(saved);
         Ok(())
     }
     fn save_preferences(&mut self) -> Result<(), String> {
@@ -3070,8 +3085,9 @@ impl Desktop {
         let split_scope = None;
         #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
         let split_scope = self.split_overview_scope.filter(|_| self.hidden && !self.closing).or(split_scope);
+        let capture_permitted = view.active() && self.show_overview_debug() && !self.input_demo && self.replay.is_none();
         if let Some(live) = &mut self.live {
-            if let Err(error) = live.scoped_view(view.active() || split_scope.is_some(), split_scope) {
+            if let Err(error) = live.scoped_view(view.active() || split_scope.is_some(), split_scope, capture_permitted) {
                 self.stop_transport();
                 self.notice = error;
                 self.refresh_tray();
@@ -3151,6 +3167,58 @@ impl Desktop {
                 ("Monitoring off", "Connect your radar to get started.", "No sensor yet? Try the demo."),
         };
         OverviewCopy { hidden, title, reason: reason.to_owned(), next }
+    }
+
+    // Called only by the Share action. No discovery, file reads, device access,
+    // subscription, endpoint lookup, or updater work is permitted here.
+    fn diagnostic_report(&self) -> crate::diagnostics::Report<'_> {
+        use crate::diagnostics::{AppHealth, Monitoring, Report};
+        let monitoring = if self.replay.is_some() || self.input_demo { Monitoring::Simulation } else {
+            match self.monitoring_menu() {
+                platform::MonitoringMenu::Running => Monitoring::Running,
+                platform::MonitoringMenu::Paused => Monitoring::Paused,
+                platform::MonitoringMenu::Stopped => Monitoring::Stopped,
+            }
+        };
+        let transport = self.live.as_ref().and_then(|live| {
+            let inbox = live.inbox.try_lock().ok()?;
+            Some(inbox.snapshot(Instant::now(), live.stale))
+        });
+        let app = AppHealth {
+            save_pending: self.autosave.due.is_some(),
+            settings_error: !self.autosave.error.is_empty(),
+            input_error: !self.autosave.input_error.is_empty(),
+            setup_busy: self.wizard.busy(), camera_test_busy: self.camera_task.is_some(),
+            #[cfg(windows)]
+            display_retry: Some(self.display_retry_required),
+            #[cfg(windows)]
+            oled_error: Some(!self.oled.error.is_empty()),
+            #[cfg(not(windows))]
+            display_retry: None,
+            #[cfg(not(windows))]
+            oled_error: None,
+        };
+        #[cfg(windows)]
+        let hdr = self.hdr_format.diagnostics();
+        #[cfg(not(windows))]
+        let hdr = None;
+        #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+        let developer_events = self.developer_events.diagnostics(self.developer_pane.saved_webhook_count());
+        #[cfg(not(all(windows, feature = "developer-webhooks-transport")))]
+        let developer_events = None;
+        let updates = self.update_information.diagnostics();
+        #[cfg(all(windows, feature = "verified-app-updates"))]
+        let updates = {
+            let mut updates = updates;
+            if let Some(session) = &self.user_update {
+                updates.active_confirmed = Some(session.committed());
+                updates.stage = Some(session.diagnostic_stage());
+            } else if self.managed_retirement.is_some() { updates.stage = Some("handoff"); }
+            else if self.managed_review.is_some() { updates.stage = Some("review"); }
+            else if self.managed_checks.busy() { updates.stage = Some("checking"); }
+            updates
+        };
+        Report { camera_test: self.camera_timing.as_ref(), transport, monitoring, app, hdr, developer_events, updates }
     }
 
     fn overview(
@@ -3336,15 +3404,15 @@ impl Desktop {
             }
         }
         if !self.show_overview_debug() { return; }
-        egui::CollapsingHeader::new("Local diagnostics").show(ui, |ui| {
+        let diagnostics = egui::CollapsingHeader::new("Local diagnostics").show(ui, |ui| {
             egui::CollapsingHeader::new("Tray and window events").show(ui, |ui| {
                 for (stage, event) in self.window_route.events() { ui.label(format!("{stage} ┬╖ {event}")); }
             });
             if !self.input_demo && self.sharing.is_none() {
-                muted(ui, "Share a local snapshot for 60 seconds. Includes Windows test timings and optional radar event counts and times. No images or device names.");
-                if ui.button("Share redacted diagnostics").clicked() {
-                    let transport = self.live.as_ref().and_then(|live| live.inbox.lock().ok().map(|i| i.snapshot(link)));
-                    match crate::diagnostics::Share::begin(&self.camera_timing, transport) {
+                muted(ui, "Share one local file for 60 seconds. It includes platform, version, app and monitoring health, available camera test timings and counts, HDR, Developer Events and update status, plus captured radar, camera, wake and media diagnostics.");
+                muted(ui, "No images, device names, titles or addresses. Nothing is uploaded. A local reader can keep a copy.");
+                if ui.add_enabled(view, egui::Button::new("Share redacted diagnostics")).clicked() {
+                    match crate::diagnostics::Share::begin(&self.diagnostic_report()) {
                         Ok(share) => { self.sharing = Some(share); ctx.request_repaint(); }
                         Err(_) => self.notice = "Could not create a temporary local report.".into(),
                     }
@@ -3352,9 +3420,17 @@ impl Desktop {
             }
             if let Some(live) = self.live.as_ref().filter(|_| view) {
                 let now = Instant::now();
+                let Ok((media, wake, busy)) = live.inbox.lock()
+                    .map(|i| (i.media_status, i.wake_status.clone(), i.trace.recording(now))) else { return };
+                if let Some(status) = media { ui.monospace(status); }
+                if let Some(lines) = wake { for line in lines { ui.monospace(line); } }
+                muted(ui, "Capture records up to 15 seconds of radar events and camera status. Windows also records wake and media outcomes. Closing this panel or leaving Overview clears the capture.");
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Trace radar for 15 seconds").clicked() {
-                        if let Ok(mut inbox) = live.inbox.lock() { inbox.trace.begin(now); }
+                    if ui.add_enabled(!busy, egui::Button::new("Capture diagnostics")).clicked() {
+                        if let Ok(mut inbox) = live.inbox.lock() { inbox.begin_capture(now); }
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Trace radar for 15 seconds")).clicked() {
+                        if let Ok(mut inbox) = live.inbox.lock() { inbox.clear_trace(); inbox.trace.begin(now); }
                     }
                     if ui.button("Inspect transport").clicked() {
                         if let Ok(mut inbox) = live.inbox.lock() {
@@ -3362,19 +3438,21 @@ impl Desktop {
                         }
                     }
                     if ui.button("Stop and clear trace").clicked() {
-                        if let Ok(mut inbox) = live.inbox.lock() { inbox.trace.clear(); }
+                        if let Ok(mut inbox) = live.inbox.lock() { inbox.clear_trace(); }
                     }
                 });
-                if let Ok(trace) = live.inbox.lock().map(|inbox| inbox.trace.clone()) {
-                    if let Some(snapshot) = &trace.snapshot {
+                if let Ok((snapshot, recording, text)) = live.inbox.lock().map(|inbox| {
+                    let trace = &inbox.trace;
+                    (trace.snapshot.clone(), trace.recording(now), trace.rows.join("\n"))
+                }) {
+                    if let Some(snapshot) = &snapshot {
                         ui.monospace(snapshot);
                     }
-                    if trace.recording(now) {
+                    if recording {
                         ctx.request_repaint_after(Duration::from_secs(1));
                         muted(ui, "Observing decoded reports. Leaving this view clears the trace.");
                     }
-                    if !trace.rows.is_empty() {
-                        let text = trace.rows.join("\n");
+                    if !text.is_empty() {
                         let mut report = text.as_str();
                         ui.add(egui::TextEdit::multiline(&mut report).desired_rows(6).font(egui::TextStyle::Monospace));
                     }
@@ -3382,6 +3460,11 @@ impl Desktop {
             }
 
         });
+        if diagnostics.header_response.clicked() {
+            if let Some(live) = self.live.as_ref() {
+                if let Ok(mut inbox) = live.inbox.lock() { inbox.close_capture(); }
+            }
+        }
     }
 
     #[cfg(all(windows, any(debug_assertions, pressense_transient)))]
@@ -3395,8 +3478,11 @@ impl Desktop {
         if let Some(inbox) = self.live.as_ref().and_then(|live| live.inbox.lock().ok()) {
             state.trace_active = inbox.trace.recording(Instant::now());
             state.transport = inbox.trace.snapshot.as_ref().map(|text| crate::view_process::bounded_label(text, 320));
-            state.rows = inbox.trace.rows.iter().rev().take(12).rev()
+            let limit = 12 - usize::from(inbox.media_status.is_some()) - 2 * usize::from(inbox.wake_status.is_some());
+            state.rows = inbox.trace.rows.iter().rev().take(limit).rev()
                 .map(|line| crate::view_process::bounded_label(line, 90)).collect();
+            if let Some(status) = inbox.media_status { state.rows.push(status.into()); }
+            if let Some(lines) = &inbox.wake_status { state.rows.extend(lines.iter().cloned()); }
         }
         Some(state)
     }
@@ -4646,7 +4732,7 @@ impl Desktop {
     fn away_media_settings(&mut self, ui: &mut egui::Ui, policy: &str) {
         self.quick_access_anchor(ui, quick_access::Destination::Media);
         let current = self.media_view_state(policy);
-        let label = self.shortcut_label("Pause media when away", crate::profile_fields::MEDIA_ENABLED);
+        let label = self.shortcut_label(quick_access::Destination::Media.title(), crate::profile_fields::MEDIA_ENABLED);
         let patch = settings_view::away_media(ui, current, &label);
         if patch.valid_for(current) {
             Self::apply_settings_patch(&mut self.profile, settings_view::ProfileEdit::Media(patch));
@@ -4867,24 +4953,50 @@ impl Desktop {
         }
     }
 
-    fn settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn settings_navigation(&mut self, ui: &mut egui::Ui) {
+        use quick_access::Destination as D;
         header(
             ui,
             Page::Settings,
             "Configure radar, presence actions, camera checks and shortcuts. Valid changes save automatically.",
         );
-        card(ui, |ui| {
-            ui.heading("About");
-            #[cfg(not(all(windows, feature = "verified-app-updates")))]
-            self.update_information.render(ui, ctx);
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            if self.update_information.render_manual_install(ui,ctx) {
-                self.window_route.dispatch(ctx,&self.action_tx,Action::Quit);
+        let demo = self.input_demo;
+        let destination = self.settings_find.show(ui, |target| match target {
+            D::Oled => cfg!(windows),
+            D::Hdr => cfg!(windows) && !demo,
+            D::Inputs => cfg!(any(windows, target_os = "macos")) && !demo,
+            _ => true,
+        });
+        if let Some(target) = destination {
+            if matches!(target, D::Hdr | D::Inputs) {
+                self.quick_access_navigate(target);
+            } else {
+                self.quick_jump = Some(target);
             }
-            #[cfg(all(windows, feature = "verified-app-updates"))]
-            self.render_managed_updates(ui, ctx);
-            ui.separator();
-            crate::contributors::render(ui);
+        }
+    }
+
+    fn settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        use quick_access::Destination as D;
+        let jump = self.quick_jump;
+        self.quick_access_anchor(ui, D::About);
+        card(ui, |ui| {
+            let owner = (!self.input_demo && !self.hidden && !self.closing).then_some(&self.paths);
+            if self.about.header(ui, jump, owner) {
+                #[cfg(not(all(windows, feature = "verified-app-updates")))]
+                self.update_information.render(ui, ctx);
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if self.update_information.render_manual_install(ui,ctx) {
+                    self.window_route.dispatch(ctx,&self.action_tx,Action::Quit);
+                }
+                #[cfg(all(windows, feature = "verified-app-updates"))]
+                self.render_managed_updates(ui, ctx);
+                ui.separator();
+                crate::contributors::render(ui);
+            } else {
+                // The open panel already collects the owner's pending work.
+                self.update_information.collect();
+            }
             crate::app_update_view::documentation(ui);
         });
         #[cfg(windows)]
@@ -4902,7 +5014,8 @@ impl Desktop {
         self.quick_access_anchor(ui, quick_access::Destination::Monitoring);
         self.presence_timing(ui);
         card(ui, |ui| {
-            ui.strong("Display");
+            self.quick_access_anchor(ui, D::Display);
+            ui.strong(D::Display.title());
             muted(ui, "Choose what happens when you step away.");
             use settings_view::DisplayPolicy;
             let mut choice = DisplayPolicy::parse(self.profile.value("away_action"));
@@ -5095,7 +5208,8 @@ impl Desktop {
             }
         });
         card(ui, |ui| {
-            ui.strong("Presence actions");
+            self.quick_access_anchor(ui, D::Power);
+            ui.strong(D::Power.title());
             muted(
                 ui,
                 "These choices affect the whole computer, including displays outside your group.",
@@ -5117,8 +5231,12 @@ impl Desktop {
                 self.toggle_presence(ctx);
             }
         });
-        card(ui, |ui| self.camera_settings(ui, ctx));
         card(ui, |ui| {
+            self.quick_access_anchor(ui, D::Camera);
+            self.camera_settings(ui, ctx);
+        });
+        card(ui, |ui| {
+            self.quick_access_anchor(ui, D::Notifications);
             let context = self.alert_rule_context();
             self.alert_draft.settings(ui, context);
             self.notification_theme(ui, ctx);
@@ -5126,6 +5244,7 @@ impl Desktop {
         });
         card(ui, |ui| {
             let before = (!self.notice.is_empty()).then(|| self.shortcut_draft.clone());
+            self.quick_access_anchor(ui, D::Shortcuts);
             let hdr_visible = self.hdr_shortcut_visible();
             let hdr_registered = self.displayed_shortcuts().get(shortcuts::HDR_KEY).is_some_and(|chord| !chord.trim().is_empty());
             let monitors = shortcut_settings_view::render(ui, &mut self.recorder, &mut self.shortcut_draft, hdr_visible, hdr_registered);
@@ -5140,6 +5259,7 @@ impl Desktop {
             }
         });
         card(ui, |ui| {
+            self.quick_access_anchor(ui, D::Background);
             let registration_ready = self.legacy_registration_allowed();
             let edit = background_settings_view::render_standard(ui, self.background_state(), registration_ready);
             if !registration_ready { muted(ui, self.login_registration_summary()); }
@@ -5158,12 +5278,18 @@ impl Desktop {
             }
         });
         card(ui, |ui| {
+            self.quick_access_anchor(ui, D::Developer);
             self.overview_debug_settings(ui);
             #[cfg(all(windows, feature = "developer-webhooks-transport"))]
             {
                 let allowed = !self.closing && !self.input_demo && !self.hidden && !self.wizard.open
                     && !ctx.input(|i| i.viewport().close_requested() || i.viewport().focused != Some(true));
-                let panel = ui.collapsing("Developer Events and webhooks", |ui| {
+                let title = "Developer Events and webhooks";
+                let header = match self.developer_pane.saved_webhook_count() {
+                    Some(count) if allowed => settings_view::counted_header(ui, title, count),
+                    _ => egui::CollapsingHeader::new(title),
+                };
+                let panel = header.show(ui, |ui| {
                     self.developer_pane.show(ui, &self.paths, allowed, &self.developer_events, || {
                         if let Some(live) = self.live.as_mut() { live.disable_developer_for_config_save(); }
                     });
@@ -5246,7 +5372,9 @@ impl Desktop {
 
     fn navigate(&mut self, page: Page) {
         self.quick_jump = None;
+        self.about.end_visit();
         if self.page != page {
+            self.settings_find.clear();
             self.range_blip = Default::default();
             if self.save_feedback() { self.notice.clear(); }
             self.show_verdict = false;
@@ -5953,6 +6081,10 @@ pub(crate) mod range_blip;
 #[path = "quick_access.rs"]
 pub(crate) mod quick_access;
 
+#[path = "about.rs"]
+pub(crate) mod about;
+#[path = "settings_find.rs"]
+pub(crate) mod settings_find;
 #[path = "settings_view.rs"]
 pub(crate) mod settings_view;
 #[path = "developer_view_preference.rs"]
@@ -6418,7 +6550,7 @@ impl Desktop {
             }
         }
         if let Some(share) = &self.sharing {
-            if Instant::now() >= share.expires || self.hidden || self.closing {
+            if Instant::now() >= share.expires || self.hidden || self.closing || !self.show_overview_debug() {
                 self.sharing = None;
             } else {
                 ctx.request_repaint_after(share.expires.saturating_duration_since(Instant::now()));
@@ -7118,6 +7250,7 @@ impl Desktop {
                     egui::ScrollArea::vertical().id_salt(("tuning-readout", self.tuning.validation.learned_review.is_some(), self.tuning.posture_preview.active())).max_height(height)
                         .auto_shrink([false, !preview]).show(ui, |ui| self.tuning_readout(ui, now));
                 }
+                if self.page == Page::Settings { self.settings_navigation(ui); }
                 egui::ScrollArea::vertical()
                     .id_salt(self.page.label())
                     .animated(!self.show_verdict)
@@ -7586,6 +7719,26 @@ mod profile_tests {
             assert!(labels.contains(&expected), "{expected}: {labels:?}");
         }
         assert!(!labels.contains(&"Saved · Away"));
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "macos"))]
+    fn configured_count_inputs_excludes_drafts_and_counts_saved_disabled_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join("unused"), tmp.path().join("profile"), true);
+        let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(960., 860.), time: 0. };
+        let mut app = Desktop::new_inner(&ui.ctx, paths, PathBuf::new(), false, false, true);
+        app.navigate(Page::Monitors);
+        app.input_targets[0].monitor = "Desk".into();
+        app.input_targets[0].destination = if cfg!(windows) { "0F" } else { "Laptop" }.into();
+        app.input_targets[1].monitor = "Incomplete".into();
+        app.input_draft = app.input_targets.clone();
+        app.input_draft[2] = app.input_targets[0].clone();
+        app.input_draft[2].label = "Pending".into();
+        assert!(ui.visible(&mut app, "Monitor inputs (1)"));
+        app.input_targets = app.input_draft.clone();
+        assert!(ui.visible(&mut app, "Monitor inputs (2)"));
+        assert!(!app.paths.root.exists() && app.input_task.is_none());
     }
 
     #[test]
@@ -8140,6 +8293,224 @@ mod profile_tests {
             }]);
             for _ in 0..8 { self.draw(app, vec![]); }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn configured_count_oled_includes_off_rules_and_skips_empty_overrides() {
+        use crate::oled::{Action, Mode, Overrides, Rule, Screen};
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path().join("unused"), temp.path().join("profile"), true);
+        let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(860., 2200.), time: 0. };
+        let mut app = Desktop::new_inner(&ui.ctx, paths, PathBuf::new(), false, false, true);
+        app.navigate(Page::Settings);
+        app.oled.settings.mode = Mode::ForceOff;
+        app.oled.settings.screens = vec![Screen::new("a".into()), Screen::new("b".into())];
+        let rule = |exe: &str, action| Rule { exe: exe.into(), action, foreground: true,
+            playback: Default::default(), overrides: Default::default() };
+        app.oled.settings.apps = vec![rule("disabled.exe", Action::Off), rule("reader.exe", Action::Inherit)];
+        let overrides = &mut app.oled.settings.apps[1].overrides;
+        overrides.insert("a".into(), Overrides { enabled: Some(false), ..Default::default() });
+        overrides.insert("b".into(), Overrides::default());
+        app.oled.settings.validate().unwrap();
+        ui.click(&mut app, "App rules (2)");
+        assert!(ui.visible(&mut app, "Customize screens (1)"));
+        // The existing editor normalizes empty overrides on open. Continue
+        // with the canonical saved representation for the interaction check.
+        app.oled.settings.apps[1].overrides.remove("b");
+        ui.click(&mut app, "Customize screens (1)");
+        assert!(ui.visible(&mut app, "Reset screen"));
+        app.oled.settings.apps.remove(0);
+        assert!(ui.visible(&mut app, "App rules (1)"));
+        assert!(ui.visible(&mut app, "Reset screen"));
+        assert!(!app.paths.root.exists());
+    }
+
+    #[test]
+    fn settings_about_remembers_explicit_choices_but_never_saves_a_search_reveal() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path().join("absent"), temp.path().join("profile"), true);
+        let open = || {
+            let ui = Workspace { ctx: Default::default(), size: egui::vec2(940., 960.), time: 0. };
+            let mut app = Desktop::new_inner(&ui.ctx, paths.clone(), PathBuf::new(), false, false, true);
+            app.navigate(Page::Settings);
+            (ui, app)
+        };
+        let check = |ui: &mut Workspace, app: &mut Desktop, expanded: bool| {
+            ui.draw(app, vec![]);
+            let rows = ui.draw(app, vec![]);
+            let pos = |label: &str| rows.iter().position(|(s, _)| s == label).unwrap_or_else(|| panic!("missing {label}"));
+            let version = concat!("Current version: ", env!("CARGO_PKG_VERSION"));
+            let labels = ["About", "App updates", version, "Updates & more", "Documentation", "Source on GitHub"];
+            assert!(labels.windows(2).all(|pair| pos(pair[0]) < pos(pair[1])));
+            let details = ["GitHub Releases", "Update channel", "Check for updates on launch", "Check now", "Contributors", "Owner"];
+            if expanded {
+                assert!(pos("Updates & more") < pos(details[0]));
+                assert!(details.windows(2).all(|pair| pos(pair[0]) < pos(pair[1])));
+                assert!(pos("Owner") < pos("Documentation"));
+            } else {
+                assert_eq!(pos("Documentation"), pos("Updates & more") + 1);
+                assert!(details.iter().all(|label| !rows.iter().any(|(s, _)| s == label)));
+            }
+        };
+        let (mut ui, mut app) = open();
+        check(&mut ui, &mut app, false);
+        assert!(!paths.root.exists());
+        ui.click(&mut app, "Updates & more");
+        check(&mut ui, &mut app, true);
+        app.apply_appearance(Appearance::Oled, 2, &ui.ctx);
+        check(&mut ui, &mut app, true);
+        drop(app);
+        let (mut ui, mut app) = open();
+        check(&mut ui, &mut app, true);
+        ui.click(&mut app, "Updates & more");
+        app.apply_appearance(Appearance::Light, 2, &ui.ctx);
+        check(&mut ui, &mut app, false);
+        let saved = std::fs::read(paths.root.join("about-expanded")).unwrap();
+        ui.click(&mut app, "Find a setting");
+        ui.draw(&mut app, vec![egui::Event::Text("contributors".into())]);
+        ui.draw(&mut app, vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None,
+            pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        check(&mut ui, &mut app, true);
+        assert_eq!(std::fs::read(paths.root.join("about-expanded")).unwrap(), saved);
+        app.hide(&ui.ctx);
+        app.hidden = false;
+        check(&mut ui, &mut app, false);
+        app.quick_jump = Some(quick_access::Destination::About);
+        check(&mut ui, &mut app, true);
+        app.navigate(Page::Live);
+        app.navigate(Page::Settings);
+        check(&mut ui, &mut app, false);
+        drop(app);
+        let (mut ui, mut app) = open();
+        check(&mut ui, &mut app, false);
+        assert!(!paths.prefs.exists() && !paths.profile.exists());
+        {
+            let _busy = native::profile_writer(&paths).unwrap();
+            ui.click(&mut app, "Updates & more");
+            assert!(ui.visible(&mut app, "This view choice could not be saved"));
+            assert_eq!(std::fs::read(paths.root.join("about-expanded")).unwrap(), saved);
+        }
+        assert!(std::fs::read_dir(paths.root).unwrap().all(|entry|
+            matches!(entry.unwrap().file_name().to_str(), Some("about-expanded" | ".profile-writer.lock"))));
+    }
+
+    #[test]
+    fn settings_find_jumps_from_a_pinned_field_without_editing_any_settings() {
+        let key = |key| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+        for (width, height, mode) in [(480., 610., Appearance::Oled), (1060., 760., Appearance::Light)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let paths = Paths::new(tmp.path().join("absent"), tmp.path().join("profile"), true);
+            let mut ui = Workspace { ctx: Default::default(), size: egui::vec2(width, height), time: 0. };
+            let mut app = Desktop::new_inner(&ui.ctx, paths, PathBuf::new(), false, false, true);
+            theme(&ui.ctx, mode);
+            app.navigate(Page::Settings);
+            // The sidebar also has a Settings label. Use the page title in the content pane.
+            ui.draw(&mut app, vec![]);
+            let rows = ui.draw(&mut app, vec![]);
+            let point = |label: &str| rows.iter().rev().find(|(text, _)| text == label).unwrap().1;
+            let (search, sections) = (point("Find a setting"), point("Sections"));
+            assert!(point("Settings").y < search.y && search.y < point("About").y);
+            assert!((search.y - sections.y).abs() < 6. && search.x < sections.x);
+            assert!(point("About").y < point("Updates & more").y);
+            let before = app.profile.0.clone();
+            ui.click(&mut app, "Find a setting");
+            ui.draw(&mut app, vec![egui::Event::Text("webcam".into())]);
+            assert!(ui.visible(&mut app, "Camera presence checks"));
+            ui.draw(&mut app, vec![key(egui::Key::Enter)]);
+            for _ in 0..4 { ui.draw(&mut app, vec![]); }
+            assert!(ui.visible(&mut app, "Camera presence checks"), "camera at {width}");
+            assert!(ui.visible(&mut app, "Find a setting"));
+            assert!(ui.ctx.memory(|m| m.focused().is_some()), "lost focus at {width}");
+            ui.click(&mut app, "Find a setting");
+            ui.draw(&mut app, vec![egui::Event::Text("absent-query-876".into())]);
+            assert!(ui.visible(&mut app, "No settings found"));
+            ui.draw(&mut app, vec![key(egui::Key::Escape)]);
+            assert!(ui.visible(&mut app, "Find a setting"));
+            assert!(ui.visible(&mut app, "Camera presence checks"));
+            ui.click(&mut app, "Find a setting");
+            ui.draw(&mut app, vec![egui::Event::Text("hotkey".into())]);
+            ui.click(&mut app, "Keyboard shortcuts");
+            for _ in 0..4 { ui.draw(&mut app, vec![]); }
+            assert!(ui.visible(&mut app, "Keyboard Shortcuts"));
+            #[cfg(windows)]
+            {
+                ui.click(&mut app, "Find a setting");
+                ui.draw(&mut app, vec![egui::Event::Text("playback".into())]);
+                ui.draw(&mut app, vec![key(egui::Key::ArrowDown)]);
+                ui.draw(&mut app, vec![key(egui::Key::Enter)]);
+                for _ in 0..4 { ui.draw(&mut app, vec![]); }
+                assert!(ui.visible(&mut app, "Protect by default"));
+            }
+            ui.click(&mut app, "Sections");
+            ui.click(&mut app, "Presence timing");
+            for _ in 0..4 { ui.draw(&mut app, vec![]); }
+            assert!(ui.visible(&mut app, "Absence delay"));
+            assert_eq!(before, app.profile.0);
+            assert!(!app.paths.root.exists() && app.live.is_none() && app.camera_task.is_none());
+            assert!(app.tray_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn diagnostics_overview_requires_click_and_retires_on_collapse() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::new(root.path().join("absent-helper"), root.path().join("sensitive"), true);
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut app = Desktop::new_inner(&ctx, paths, PathBuf::new(), false, false, true);
+        app.navigate(Page::Live);
+        let commands = root.path().join("commands");
+        app.live = Some(Live::control_fixture(&app.prefs, "OS idle", &commands));
+        let inbox = app.live.as_ref().unwrap().inbox.clone();
+        let click = |app: &mut Desktop, label| {
+            click_control(&ctx, label, |ui, ctx| {
+                let active = app.sync_view(ctx).active();
+                app.overview(ui, ctx, active, Observation::default());
+                app.sync_view(ctx);
+            });
+        };
+        app.save_overview_debug(true).unwrap();
+        click(&mut app, "Local diagnostics");
+        assert!(!inbox.lock().unwrap().trace.recording(Instant::now()));
+        assert!(app.sharing.is_none());
+        click(&mut app, "Capture diagnostics");
+        assert!(inbox.lock().unwrap().trace.recording(Instant::now()));
+        app.notice = "sensitive: https://example.invalid/token".into();
+        app.autosave.error = "sensitive: C:\\private\\settings".into();
+        app.autosave.input_error = "sensitive: display ID".into();
+        app.prefs.port = "sensitive port".into();
+        let data = app.diagnostic_report().encode().unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(report["monitoring"], "running");
+        assert_eq!(report["app"]["settings_error"], true);
+        assert_eq!(report["app"]["input_error"], true);
+        assert_eq!(report["transport"]["trace_active"], true);
+        assert!(!report.to_string().contains("sensitive"));
+        assert!(app.sharing.is_none());
+        click(&mut app, "Local diagnostics");
+        assert!(!inbox.lock().unwrap().trace.recording(Instant::now()));
+        assert!(serde_json::from_slice::<serde_json::Value>(&app.diagnostic_report().encode().unwrap())
+            .unwrap()["transport"]["capture"].is_null());
+        click(&mut app, "Local diagnostics");
+        click(&mut app, "Trace radar for 15 seconds");
+        click(&mut app, "Stop and clear trace");
+        click(&mut app, "Trace radar for 15 seconds");
+        assert!(inbox.lock().unwrap().trace.recording(Instant::now()));
+        app.save_overview_debug(false).unwrap();
+        assert!(!inbox.lock().unwrap().trace.recording(Instant::now()));
+        app.save_overview_debug(true).unwrap();
+        click(&mut app, "Capture diagnostics");
+        assert!(inbox.lock().unwrap().trace.recording(Instant::now()));
+        app.save_overview_debug(false).unwrap();
+        assert!(!inbox.lock().unwrap().trace.recording(Instant::now()));
+        assert!(app.sharing.is_none());
+        drop(app.live.take());
+        assert_eq!(std::fs::read_to_string(commands).unwrap(), if cfg!(windows) {
+            "S 1\nM 1 1\nm 1 1\nM 1 2\nm 1 2\n"
+        } else { "S 1\n" });
     }
 
     #[test]
@@ -9220,12 +9591,12 @@ mod profile_tests {
             assert!(!ui.draw(&mut app,vec![]).is_empty());
         }
         assert!(ui.visible(&mut app,"Checking screens"));
-        ui.reveal(&mut app,"App rules",-220.);
-        ui.click(&mut app,"App rules");
+        ui.reveal(&mut app,"App rules (0)",-220.);
+        ui.click(&mut app,"App rules (0)");
         ui.reveal(&mut app,"Choose running app",-220.);
         assert!(ui.visible(&mut app,"Choose running app"));
-        ui.reveal(&mut app,"App rules",220.);
-        ui.click(&mut app,"App rules");
+        ui.reveal(&mut app,"App rules (0)",220.);
+        ui.click(&mut app,"App rules (0)");
         assert!(app.display_scan.is_some());
         app.display_scan.as_mut().unwrap().expire_for_test();
         app.poll_displays();
@@ -9451,7 +9822,7 @@ mod profile_tests {
                         assert_eq!(count("Show as"), 0);
                     }
                     Page::Monitors => {
-                        assert_eq!(count("Monitor inputs"), 1);
+                        assert_eq!(count(if platform::SUPPORTED { "Monitor inputs (0)" } else { "Monitor inputs" }), 1);
                         assert_eq!(count("Read configured refresh"), 0);
                     }
                     _ => {}

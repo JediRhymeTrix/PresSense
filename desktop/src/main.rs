@@ -338,6 +338,23 @@ fn smoke(paths: &native::Paths, fixture: Option<&Path>) -> Result<(), String> {
     }
     inputs::smoke(&paths.agent)?;
     diagnostics::smoke()?;
+    #[cfg(all(windows, feature = "developer-webhooks-transport", pressense_hdr_playback))]
+    {
+        // Exercise the shipped decoders and default-off policy in process.
+        // No live lease, trace, player, webhook, profile or display operation.
+        let event: Vec<u16> = "[fixture] CRendererEffect::ProcessInput: 1st call\0".encode_utf16().collect();
+        if developer_event_wire::ready_scope(b"PSER1 1 ready\n") != Some(1)
+            || developer_settings::Settings::default().plan(true).map(|plan| plan.availability(true))
+                != Ok(developer_settings::Availability::Off)
+            || hdr_etw_fixture::parse_signal(&event) != Some(hdr_etw_fixture::Signal::Active)
+            || !hdr_playback_runtime::offline_reference()
+            || hdr_playback_runtime::Runtime::default().source() != hdr_preference::PlaybackSource::Inactive
+        {
+            return Err("Windows release adapter check failed.".into());
+        }
+        println!("Windows developer ready decoder and Dolby playback decoder passed with opt-ins off.");
+        println!("Automatic Dolby discovery, display routing and end delay passed offline.");
+    }
     #[cfg(target_os = "macos")]
     for operation in ["camera-test", "camera-snapshot"] {
         // Invalid sensitivity must fail before requesting permission or opening a camera.

@@ -24,6 +24,9 @@ func TestStrictProtocol(t *testing.T) {
 		`{"kind":"releases","value":"01"}`,
 		`{"kind":"releases","value":"4"}`,
 		`{"kind":"tag-ref","value":"v0.0.0-alpha.01"}`,
+		`{"kind":"tag-ref","value":"v0.2.0-alpha.19.01"}`,
+		`{"kind":"tag-ref","value":"v0.2.0-alpha.19.2"}`,
+		`{"kind":"tag-ref","value":"v0.2.0-alpha.19.1+meta"}`,
 		`{"kind":"tag-ref","value":"v0.0.0-alpha.1234567890"}`,
 		`{"kind":"tag-ref","value":"v18446744073709551616.1.0"}`,
 		`{"kind":"tag-ref","value":"v0.0.0%2f.."}`,
@@ -40,6 +43,7 @@ func TestStrictProtocol(t *testing.T) {
 	for raw, suffix := range map[string]string{
 		`{"kind":"repo"}`:                                                    "",
 		`{"kind":"releases","value":"2"}`:                                    "/releases?per_page=20&page=2",
+		`{"kind":"tag-ref","value":"v0.2.0-alpha.19.1"}`:                     "/git/ref/tags/v0.2.0-alpha.19.1",
 		`{"kind":"tag-ref","value":"v0.2.0-rc.1"}`:                           "/git/ref/tags/v0.2.0-rc.1",
 		`{"kind":"asset-meta","value":"761"}`:                                "/releases/assets/761",
 		`{"kind":"annotated-tag","value":"` + strings.Repeat("a", 40) + `"}`: "/git/tags/" + strings.Repeat("a", 40),

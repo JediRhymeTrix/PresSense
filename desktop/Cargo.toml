@@ -1,6 +1,6 @@
 [package]
 name = "pressense-desktop"
-version = "0.2.0-alpha.19"
+version = "0.2.0-alpha.19.1"
 edition = "2021"
 rust-version = "1.88"
 publish = false
@@ -14,8 +14,10 @@ informational-update-check = ["dep:reqwest", "dep:rustls", "dep:tokio", "dep:web
 manual-app-download = ["informational-update-check", "dep:flate2", "dep:tar"]
 # Private opt-in; do not enable by default until full qualification.
 windows-transient-settings = []
-# Additional local fixture selector. Managed Windows A uses its existing exact feature profile.
-windows-hdr-playback-qualification = []
+# The ordinary Windows package opts in to the adapter at compile time only.
+# The managed package retains its existing exact feature profile.
+windows-hdr-playback = []
+windows-hdr-playback-qualification = ["windows-hdr-playback"]
 # Optional Windows release transport; never turns on Developer Events at runtime.
 developer-webhooks-transport = ["dep:reqwest", "dep:hickory-resolver", "dep:tokio", "dep:rustls", "dep:webpki-roots", "windows-sys/Win32_System_SystemInformation", "windows-sys/Win32_Security_Cryptography"]
 # Private macOS Sparkle linking fixture; the installed update route is disabled.

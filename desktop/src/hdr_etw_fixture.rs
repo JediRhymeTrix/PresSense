@@ -1,5 +1,6 @@
-//! Qualification-only decoder for the published DolbyVisionPlugin message format.
-//! These process-scoped signals do not authorize any per-display preference change.
+//! Decoder shared by the Windows listener and offline checks. Published event
+//! semantics: https://github.com/sasirven/DoviSwitch/blob/main/docs/how-it-works.md
+//! Process signals alone do not identify a particular output or renderer.
 #[cfg(test)]
 const PROVIDER: u128 = 0xaa87dd56_ed85_4776_9af0_6eff9bdb9c53;
 const LIMIT: usize = 2048;
@@ -7,6 +8,8 @@ const LIMIT: usize = 2048;
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Signal {
     DisplayPath(String),
+    Initialize,
+    OutputReady,
     Active,
     Heartbeat,
     End,
@@ -50,6 +53,8 @@ pub(crate) fn parse_signal(words: &[u16]) -> Option<Signal> {
         return path_signal(path);
     }
     match body {
+        "CRendererEffect::InitDoviComponents: InitDoviComponents" => Some(Signal::Initialize),
+        "CRendererEffect::SetOutputType: API End SetOutputType" => Some(Signal::OutputReady),
         "CRendererEffect::ProcessInput: 1st call" => Some(Signal::Active),
         "CRendererEffect::ProcessMessage: MFT_MESSAGE_NOTIFY_END_STREAMING" => Some(Signal::End),
         _ => {
@@ -116,7 +121,7 @@ mod tests {
         assert!(interpretations.iter().any(|&(active, ended)| active != ended));
         assert!(interpretations.iter().any(|&(active, _)| active == "A"));
         assert!(interpretations.iter().any(|&(active, _)| active == "B"));
-        // Shipping producer supplies Unknown; parser is not linked into it.
+        // The parser supplies no default display vote.
         assert_eq!(Content::default(), Content::Unknown);
     }
 }

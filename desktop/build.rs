@@ -63,7 +63,7 @@ fn main() {
     }
     println!("cargo:rustc-check-cfg=cfg(pressense_hdr_playback)");
     let hdr_playback = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
-        && (std::env::var_os("CARGO_FEATURE_WINDOWS_HDR_PLAYBACK_QUALIFICATION").is_some()
+        && (std::env::var_os("CARGO_FEATURE_WINDOWS_HDR_PLAYBACK").is_some()
             || ["CARGO_FEATURE_DEVELOPER_WEBHOOKS_TRANSPORT", "CARGO_FEATURE_VERIFIED_APP_UPDATES",
                 "CARGO_FEATURE_WINDOWS_TRANSIENT_SETTINGS"]
                 .iter().all(|feature| std::env::var_os(feature).is_some()));

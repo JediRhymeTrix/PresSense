@@ -2,9 +2,11 @@
 
 #include "presence.hpp"
 #include "developer_event_wire.hpp"
+#include "media_pause.hpp"
 
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -45,6 +47,8 @@ class DesktopBridge {
     };
     struct Record {
         std::uint64_t epoch;
+        // Diagnostics have no timestamp. Their slot carries the originating
+        // capture ID instead, keeping the ordinary radar/alert record size.
         Millis timestamp;
         Link link;
         std::optional<Reading> reading;
@@ -54,6 +58,8 @@ class DesktopBridge {
         std::optional<developer::Record> developer_record = std::nullopt;
         std::uint64_t developer_retired = 0;
         std::uint64_t developer_ready_notice = 0;
+        MediaResult media = MediaResult::none;
+        std::optional<std::array<unsigned, 7>> wake = std::nullopt;
     };
 
 public:
@@ -72,6 +78,7 @@ public:
     void request_stop() {
         const std::lock_guard lock(mutex_);
         if (stop_requested_.exchange(true, std::memory_order_acq_rel)) return;
+        end_diagnostics();
         developer_epoch_.store(0, std::memory_order_release);
         developer_pending_.store(0, std::memory_order_release);
         developer_ready_notice_ = 0;
@@ -98,6 +105,7 @@ public:
     void subscribe(std::uint64_t epoch) {
         const std::lock_guard lock(mutex_);
         epoch_.store(epoch, std::memory_order_release);
+        end_diagnostics();
         status_.reset();
         reading_.reset();
         camera_.reset();
@@ -106,6 +114,71 @@ public:
             status_ = Record{epoch, timestamp_, link_, std::nullopt, std::nullopt};
             ready_.notify_one();
         }
+    }
+
+    // A capture is a short lease on the current Overview subscription. There
+    // is no background timer. Even a stalled client cannot extend this lease.
+    std::uint64_t diagnostics_generation() const noexcept {
+        auto id = diagnostics_id_.load(std::memory_order_acquire);
+        if (!id) return 0;
+        if (diagnostic_clock() < diagnostics_until_.load(std::memory_order_acquire))
+            return id == diagnostics_id_.load(std::memory_order_acquire) ? id : 0;
+        // A concurrent restart must never lose the newer lease.
+        diagnostics_id_.compare_exchange_strong(id, 0, std::memory_order_acq_rel);
+        return 0;
+    }
+
+    bool diagnostics_active() const noexcept { return diagnostics_generation() != 0; }
+
+    void request_media_status(std::uint64_t epoch, std::uint64_t id, bool start = true) {
+        const std::lock_guard lock(mutex_);
+        if (!enabled_ || !epoch || !id || epoch != epoch_.load() || stopping()) return;
+        if (start ? id <= last_diagnostics_id_ : id != last_diagnostics_id_) return;
+        end_diagnostics();
+        if (start) {
+            last_diagnostics_id_ = id;
+            diagnostics_until_.store(diagnostic_clock() + 15000, std::memory_order_release);
+            diagnostics_id_.store(id, std::memory_order_release);
+        }
+    }
+
+    void diagnostics_request(std::string_view line) {
+        if (line.size() < 5 || (line[0] != 'M' && line[0] != 'm') || line[1] != ' ') return;
+        const auto split = line.find(' ', 2);
+        if (split == std::string_view::npos) return;
+        const auto positive = [](std::string_view field) -> std::uint64_t {
+            if (field.empty() || field.front() == '0') return 0;
+            std::uint64_t value = 0;
+            const auto end = field.data() + field.size();
+            const auto parsed = std::from_chars(field.data(), end, value);
+            return parsed.ec == std::errc{} && parsed.ptr == end ? value : 0;
+        };
+        request_media_status(positive(line.substr(2, split - 2)), positive(line.substr(split + 1)), line[0] == 'M');
+    }
+
+    // An older caller without a source lease cannot publish a wake decision.
+    void wake_status(std::array<unsigned, 7> value, std::uint64_t id = 0) {
+        if (!id || id != diagnostics_generation()) return;
+        const std::lock_guard lock(mutex_);
+        if (id != diagnostics_generation()) return;
+        wake_ = Record{epoch_.load(), id, link_, {}, {}};
+        wake_->wake = value;
+        ready_.notify_one();
+    }
+    MediaReport media_report() noexcept {
+        return {this, [](void* owner, MediaResult result, std::uint64_t id) noexcept {
+            auto& bridge = *static_cast<DesktopBridge*>(owner);
+            if (result == MediaResult::none || !id || id != bridge.diagnostics_generation()) return;
+            try {
+                const std::lock_guard lock(bridge.mutex_);
+                if (id != bridge.diagnostics_generation()) return;
+                bridge.media_ = Record{bridge.epoch_.load(), id, bridge.link_, {}, {}};
+                bridge.media_->media = result;
+                bridge.ready_.notify_one();
+            } catch (...) {} // Best effort. No effect on transport decisions.
+        }, [](void* owner) noexcept {
+            return static_cast<DesktopBridge*>(owner)->diagnostics_generation();
+        }};
     }
 
     void clear_alerts(Millis time) {
@@ -373,9 +446,21 @@ private:
         }
     }
 
+    static std::int64_t diagnostic_clock() noexcept {
+        using namespace std::chrono;
+        return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+    }
+
+    void end_diagnostics() {
+        if (diagnostics_id_.load(std::memory_order_relaxed))
+            diagnostics_id_.store(0, std::memory_order_release);
+        media_.reset();
+        wake_.reset();
+    }
+
     std::optional<Record> next(bool wait) {
         std::unique_lock lock(mutex_);
-        if (wait) ready_.wait(lock, [&] { return stopping() || alert_stops_ || !alert_.empty() || status_ || camera_ || reading_ || developer_ready_ || developer_retired_ || developer_ready_notice_; });
+        if (wait) ready_.wait(lock, [&] { return stopping() || alert_stops_ || !alert_.empty() || status_ || camera_ || reading_ || media_ || wake_ || developer_ready_ || developer_retired_ || developer_ready_notice_; });
         if (developer_retired_) {
             Record retired{0, 0, link_, {}, {}};
             retired.developer_retired = developer_retired_;
@@ -407,7 +492,7 @@ private:
             record.developer_record = *event;
             return record;
         }
-        auto& slot = status_ ? status_ : camera_ ? camera_ : reading_;
+        auto& slot = status_ ? status_ : camera_ ? camera_ : reading_ ? reading_ : media_ ? media_ : wake_;
         auto record = slot;
         slot.reset();
         return record;
@@ -443,6 +528,20 @@ private:
             return;
         }
         if (record.epoch != epoch_.load(std::memory_order_acquire)) return;
+        // Never relabel a record already removed from the mailbox. A client
+        // that receives an in-flight write after rearming also checks this ID.
+        if ((record.wake || record.media != MediaResult::none) &&
+            (!record.timestamp || record.timestamp != diagnostics_generation())) return;
+        if (record.wake) {
+            out << "PSW2 " << record.epoch << ' ' << record.timestamp;
+            for (auto value : *record.wake) out << ' ' << value;
+            out << '\n' << std::flush;
+            return;
+        }
+        if (record.media != MediaResult::none) {
+            out << "PSM2 " << record.epoch << ' ' << record.timestamp << ' ' << static_cast<unsigned>(record.media) << '\n' << std::flush;
+            return;
+        }
         // Format one mailbox record at a time. Keep frame and detail in the
         // same flush without paying formatted stream overhead for each gate.
         std::string line;
@@ -534,30 +633,39 @@ private:
     std::optional<Record> status_;
     std::optional<Record> reading_;
     std::optional<Record> camera_;
+    std::uint64_t last_diagnostics_id_ = 0; // guarded by mutex_, never reused
+    mutable std::atomic<std::uint64_t> diagnostics_id_{0};
+    std::atomic<std::int64_t> diagnostics_until_{0};
+    std::optional<Record> media_;
+    std::optional<Record> wake_;
 };
 
 inline void start_desktop_io(std::shared_ptr<DesktopBridge> bridge) {
     std::cin.tie(nullptr);
     std::thread([bridge] { bridge->stream(std::cout); }).detach();
     std::thread([bridge] {
-        std::array<char, 32> line{};
+        std::array<char, 48> line{}; // command and two decimal u64 values
         std::size_t length = 0;
         for (char byte; std::cin.get(byte);) {
             if (byte != '\n') {
                 if (length < line.size()) line[length++] = byte;
                 continue;
             }
-            if (length < line.size() && length && (line[0] == 'E' || line[0] == 'e'))
+            if (length < line.size() && length && (line[0] == 'M' || line[0] == 'm'))
+                bridge->diagnostics_request(std::string_view(line.data(), length));
+            if (length < 32 && length && (line[0] == 'E' || line[0] == 'e'))
                 bridge->developer_request(std::string_view(line.data(), length));
             if (length == 1 && line[0] == 'N') bridge->enable_alerts();
             if (length == 1 && line[0] == 'n') bridge->disable_alerts();
             if (length == 1 && line[0] == 'U') bridge->subscribe(0);
             if (length == 1 && (line[0] == 'P' || line[0] == 'R' || line[0] == 'C')) bridge->control(line[0]);
-            if (length > 2 && length < line.size() && line[0] == 'S' && line[1] == ' ') {
+            if (length > 2 && length < 32 && line[0] == 'S' && line[1] == ' ') {
                 std::uint64_t epoch = 0;
                 const auto end = line.data() + length;
                 const auto parsed = std::from_chars(line.data() + 2, end, epoch);
-                if (parsed.ec == std::errc{} && parsed.ptr == end && epoch) bridge->subscribe(epoch);
+                if (parsed.ec == std::errc{} && parsed.ptr == end && epoch) {
+                    bridge->subscribe(epoch);
+                }
             }
             length = 0;
         }

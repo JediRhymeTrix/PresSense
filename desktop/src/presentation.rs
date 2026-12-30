@@ -140,12 +140,14 @@ pub(super) fn theme(ctx: &egui::Context, appearance: Appearance) {
     ctx.set_style(style);
 }
 
+pub(super) const CARD_RADIUS: egui::CornerRadius = egui::CornerRadius::same(13);
+
 pub(super) fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
     let c = colors(ui);
     let margin = if ui.available_width() < 520. { 12 } else { 15 };
     Frame::new()
         .fill(c.panel)
-        .corner_radius(13)
+        .corner_radius(CARD_RADIUS)
         .stroke(Stroke::new(1., c.border))
         .inner_margin(margin)
         .show(ui, |ui| {

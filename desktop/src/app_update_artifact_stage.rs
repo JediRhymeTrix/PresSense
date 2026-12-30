@@ -100,12 +100,8 @@ impl ArtifactRequest {
     ) -> Option<Self> {
         use crate::app_update_policy::Operation::{Check, Download};
         let version = tag.strip_prefix('v')?.parse::<semver::Version>().ok()?;
-        if tag.len() > 64 || tag != format!("v{version}") || !version.build.is_empty()
-            || (!version.pre.is_empty()
-                && !version.pre.split_once('.').is_some_and(|(kind, counter)| {
-                    matches!(kind, "alpha" | "beta" | "rc") && counter.len() <= 9
-                        && !counter.starts_with('0') && counter.bytes().all(|b| b.is_ascii_digit())
-                }))
+        // job.channel.allows below owns the same version grammar as release discovery.
+        if tag.len() > 64 || tag != format!("v{version}")
             || !matches!((role, job.operation), (ArtifactRole::Index, Check) | (ArtifactRole::Windows | ArtifactRole::WindowsTransient | ArtifactRole::WindowsManagedV1, Download))
             || !(1..=role.cap()).contains(&size) || !job.is_current() || !job.channel.allows(&version)
         {

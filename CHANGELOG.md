@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.2.0-alpha.19.1
+
+- Allow one scoped Windows display wake on a fresh Return after confirmed Away, including OS idle when Windows still reports On or Dim. A late Off after restoring an owned display or shade cannot repeat the request.
+- Capture live diagnostics explicitly in Classic Overview. Share a redacted, temporary local snapshot on Windows, macOS or Linux without enabling background collection.
+- Let a fresh Windows Off report and new radar readings qualify for wake if an earlier request while closing the screensaver failed.
+- On Windows, resume only the same paused media session after an accepted Pause and confirmed return. Repeated timeline notifications no longer cancel Resume.
+- Limit automatic Windows wake requests after external display power-off to one per continuous presence, even if Windows repeats power or topology notifications.
+- Keep Windows monitoring alive across repeated media requests. When a camera check delays screensaver dismissal, wait for that check and the unlocked desktop before resuming the same paused media within the original return deadline.
+- Keep reading radar reports while Windows retires a screensaver at idle. Unrelated Windows settings broadcasts no longer reset a monitoring session.
+- Rearm wake when a calibrated radar confirms a new departure while an OS saver is already running. Overview diagnostics now distinguish power evidence, wake requests and desktop checks.
+- Clear expired Dolby Vision display assignments before processing queued events. Release an abandoned startup after five seconds without input.
+- Detect compatible Dolby Vision playback automatically on opted-in Windows displays. An optional player path can help with late display reports.
+- Include Developer Events and experimental Dolby Vision playback matching in the ordinary Windows package. Both start off. Choose a running app by path for HDR rules and see when a manual override takes priority.
+- Find a setting by topic and keep the About section compact. PresSense remembers your disclosure choice.
+- For this hotfix, use the official release page. Earlier versions cannot discover this dotted tag. A verified managed installation can check for Alpha.20 on the Alpha channel once it is published.
+
 ## v0.2.0-alpha.19
 
 - Choose HDR10 or Dolby Vision on supported Windows displays, or set per-app rules that follow running apps in the background. The optional global shortcut, Controls and tray entry switch just the chosen quick-control display.

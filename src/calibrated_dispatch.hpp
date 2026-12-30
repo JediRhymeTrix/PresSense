@@ -74,6 +74,11 @@ public:
         cancel();
     }
 
+    bool return_vetoed() const {
+        return blocked_ && blocked_->direction == LearnedDirection::returning &&
+               blocked_->verdict == LearnedVerdict::contradicts;
+    }
+
     // An independently observed dark/saver episode can need a qualified
     // Return even if this learner has never accepted an Away action.
     bool external_return(bool wanted) {

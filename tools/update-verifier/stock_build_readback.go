@@ -67,7 +67,7 @@ func parseBuildReadback(in io.Reader, candidate bool) (stockBuildReadback, error
 		"PresSense-" + req.Tag + "-windows-x64-first-enrollment.zip"}
 	if candidate {
 		switch req.Tag {
-		case "v0.2.0-alpha.18", "v0.2.0-alpha.19", "v0.2.0-beta.1":
+		case "v0.2.0-alpha.18", "v0.2.0-alpha.19", "v0.2.0-alpha.19.1", "v0.2.0-alpha.20", "v0.2.0-beta.1":
 		default:
 			return req, denied
 		}

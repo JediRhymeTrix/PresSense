@@ -58,6 +58,8 @@ pub enum Availability {
 }
 
 impl Settings {
+    pub(crate) fn webhook_count(&self) -> usize { self.webhooks.len() }
+
     pub fn parse(contents: &[u8]) -> Result<Self, Reject> {
         if contents.len() > MAX_BYTES { return Err(Reject::Size); }
         let settings: Self = serde_json::from_slice(contents).map_err(|_| Reject::Format)?;
@@ -255,6 +257,7 @@ mod tests {
                    Err(DraftError::Invalid(Reject::Endpoint(Refusal::Address))));
         draft.edit(3, ReplaceWebhook { event, exact_endpoint: "https://example.net/never-project-this".into(), allow_same_host: false }).unwrap();
         let snap = draft.snapshot().unwrap();
+        assert_eq!(base.webhook_count(), 0);
         assert!(snap.routes.contains(&(event, true)) && snap.local.cli && !snap.local.mcp);
         assert!(!format!("{snap:?}").contains("never-project-this"));
         assert_eq!(snap.availability, Availability::SourceUnavailable);
@@ -275,6 +278,8 @@ mod tests {
         draft.edit(7, RemoveWebhook(event)).unwrap();
         let prepared = draft.prepare_save(7).unwrap();
         assert_eq!(prepared.plan(false).unwrap().availability(true), Availability::Ready);
+        assert_eq!(configured.webhook_count(), 1);
+        assert_eq!(prepared.webhook_count(), 0);
         assert!(configured.plan(false).unwrap().configured_webhooks > 0);
     }
 

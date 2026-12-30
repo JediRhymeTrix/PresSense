@@ -104,11 +104,21 @@ jobs:
             "PRESSENSE_TEST_AGENT=$((Resolve-Path 'build/Release/pressense.exe').Path)" >> $env:GITHUB_ENV
           }
       - name: Test Rust desktop
+        if: runner.os != 'Windows'
         env:
           PRESSENSE_BUILD_ID: ${{ github.sha }}
         working-directory: desktop
         run: cargo test --locked
+      - name: Test and build the ordinary Windows release adapters
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PRESSENSE_BUILD_ID: ${{ github.sha }}
+        run: |
+          ./.github/scripts/build-desktop.ps1 -TestWindowsRelease
+          ./.github/scripts/build-desktop.ps1
       - name: Build Rust desktop
+        if: runner.os != 'Windows'
         working-directory: desktop
         env:
           PRESSENSE_BUILD_ID: ${{ github.sha }}
@@ -179,7 +189,8 @@ jobs:
           $relativeAgent = if ($IsMacOS) { "PresSense-portable/PresSense.app/Contents/MacOS/pressense" } else { "PresSense-portable/pressense$ext" }
           & $python -B tests/radar_continuity.py (Join-Path $extracted $relativeAgent)
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $python -B tests/portable_smoke.py (Join-Path $extracted "PresSense-portable")
+          $releaseChecks = if ($IsWindows) { @("--windows-release") } else { @() }
+          & $python -B tests/portable_smoke.py (Join-Path $extracted "PresSense-portable") @releaseChecks
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $relativeApp = if ($IsMacOS) { "PresSense-portable/PresSense.app/Contents/MacOS/pressense-desktop" } else { "PresSense-portable/pressense-desktop$ext" }
           $application = Join-Path $extracted $relativeApp

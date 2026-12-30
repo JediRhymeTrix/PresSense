@@ -75,7 +75,7 @@ The console reads the installed build's registry. Check the supported, class and
 
 ### Guided actions and plans
 
-Use `radar record` with monitoring running on Overview. After confirmation, keep Overview focused for 15 seconds. Open Local diagnostics to view the trace. Switching windows can clear it. The console receives no individual readings. `effect preview` plays a synthetic ramp in Effects.
+Enable **Show debugging tools on Overview** in **Settings → Developer Settings** before requesting `radar record` with monitoring running on Overview. Disabling that permission blocks a pending review and clears any trace. After confirmation, keep Overview focused for 15 seconds. Open Local diagnostics to view the trace. Switching windows can clear it. The console receives no individual readings. `effect preview` plays a synthetic ramp in Effects.
 
 Check `display group plan` for coverage of the last listed screens. `saver plan` and `lock plan` explain loaded policy without predicting a deadline. Neither changes the session or unlocks it. `firmware plan` lists targets and prerequisites offline, even without setup files. It does not identify a connected board.
 
@@ -141,11 +141,11 @@ A supported Windows package can expose [explicitly enabled live event cursors](d
 
 ## Windows HDR format
 
-Run `pressensectl hdr status` for cached preference and capability results. The read-only MCP tool exposes the same status without executable paths, monitor identifiers, or native probes. Run `pressensectl hdr setup` to request opening Monitors for attended changes; it does not apply a preference.
+Run `pressensectl hdr status` for cached preference and capability results. The read-only MCP tool exposes the same status without executable paths, monitor identifiers or native probes. The `playback_source` field distinguishes `not_built`, `inactive`, `listening`, `permission_denied`, `session_blocked`, `unavailable` and `lost`. Listening alone does not establish playback. Check the display's `control` for a manual override or a winning app rule. Run `pressensectl hdr setup` to request opening Monitors for attended changes. This does not apply a preference.
 
 - `pressensectl hdr options --json` returns short-lived opaque display, app, and rule IDs and the current revision. Select executables locally in Monitors before using an app ID. Check the Monitors page if the cache is empty or stale.
 - `pressensectl hdr edit --change JSON` requests one change for local confirmation. The request does not apply hardware or settings. The MCP tool uses the same typed payload and is exposed only in request-review mode.
-- Supported operation names: `check_display`, `set_managed`, `set_override`, `toggle_override`, `set_quick_display`, `set_playback_display`, `set_playback_player`, `add_rule`, `update_rule`, `move_rule`, `remove_rule`. Playback enrollment operations return unavailable unless the build supports the feature. Rules accept `hdr10` or `dolby_vision`. Overrides also accept `follow_automation`. For example, using current IDs from the options command:
+- Supported operation names: `check_display`, `set_managed`, `set_override`, `toggle_override`, `set_quick_display`, `set_playback_display`, `set_playback_player`, `add_rule`, `update_rule`, `move_rule`, `remove_rule`. Playback enrollment operations return unavailable unless the build supports the feature. Enable automatic detection on a checked managed display with `set_playback_display`. The optional `set_playback_player` supplements late monitor matching for a selected executable. It cannot enable an unsupported playback pipeline. Rules accept `hdr10` or `dolby_vision`. Overrides also accept `follow_automation`. For example, using current IDs from the options command:
 
 ```json
 {"op":"set_override","revision":"0123456789abcdef0123456789abcdef","id":"fedcba9876543210fedcba9876543210","mode":"hdr10"}

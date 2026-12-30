@@ -163,6 +163,41 @@ mod tests{
     let mut bytes=[0u8,65,0,0,0];r.UserData=bytes[1..].as_mut_ptr().cast();r.UserDataLength=4;
     f(&mut r);
  }
+ #[test]
+ fn hdr_documented_frame_reaches_only_the_local_dolby_receiver() {
+    use crate::hdr_etw_fixture::{parse_signal, Signal};
+    let (tx, rx) = mpsc::sync_channel(2);
+    let sink = Sink { parse: parse_signal, tx, lost: Arc::new(AtomicBool::new(false)),
+        session: 7, wake: None, notify: None };
+    for (text, expected) in [
+        ("[RendererEffect.cpp:323] CRendererEffect::InitDoviComponents: InitDoviComponents", Signal::Initialize),
+        ("[RendererEffect.cpp:1081] CRendererEffect::SetOutputType: API End SetOutputType", Signal::OutputReady),
+        ("[RendererEffect.cpp:1580] CRendererEffect::ProcessInput: displayMode=0", Signal::Heartbeat),
+    ] {
+      fixture(|event| {
+        let mut words = text.encode_utf16().chain([0]).collect::<Vec<_>>();
+        event.UserData = words.as_mut_ptr().cast();
+        event.UserDataLength = (words.len() * 2) as u16;
+        event.EventHeader.ProviderId = GUID::default();
+        sink.ingest(event);
+        assert!(rx.try_recv().is_err());
+        event.EventHeader.ProviderId = PROVIDER;
+        sink.ingest(event);
+        let packet = rx.try_recv().unwrap();
+        assert_eq!((packet.pid, &packet.value), (345, &expected));
+      });
+    }
+    for text in ["[RendererEffect.cpp:1081] CRendererEffect::SetOutputType: API Begin SetOutputType",
+                 "[RendererEffect.cpp:323] CRendererEffect::InitDoviComponents: InitDoviComponents failed"] {
+        fixture(|event| {
+            let mut words = text.encode_utf16().chain([0]).collect::<Vec<_>>();
+            event.UserData = words.as_mut_ptr().cast();
+            event.UserDataLength = (words.len() * 2) as u16;
+            sink.ingest(event);
+            assert!(rx.try_recv().is_err());
+        });
+    }
+ }
  #[test] fn bounded_unaligned_record_is_typed_and_notifies(){
     let(s,rx,w)=sink(1);fixture(|r|s.ingest(r));w.try_recv().unwrap();
     let e=rx.try_recv().unwrap();assert_eq!((e.pid,e.value),(345,9));assert!(fresh(e.filetime,now()));

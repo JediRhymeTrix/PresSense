@@ -71,6 +71,10 @@ func shape(kind, value string) (request, error) {
 		}
 		r.path, r.limit = repo+"/releases?per_page=20&page="+value, listLimit
 	case "tag-ref":
+		if value == "v0.2.0-alpha.19.1" {
+			r.path = repo + "/git/ref/tags/" + value
+			break
+		}
 		if len(value) > 64 || !tagPattern.MatchString(value) {
 			return request{}, errRequest
 		}

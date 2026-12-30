@@ -22,12 +22,19 @@ pub(crate) fn exact_release_link(ui:&mut egui::Ui,version:Option<&str>){
 
 #[test]
 fn release_browser_link_is_exact_or_falls_back() {
+    assert_eq!(canonical_release_page(Some("0.2.0-alpha.19.1")),format!("{RELEASES}/tag/v0.2.0-alpha.19.1"));
+    assert_eq!(canonical_release_page(Some("0.2.0-alpha.19.01")),RELEASES);
     assert_eq!(canonical_release_page(Some("0.2.0-beta.4")),format!("{RELEASES}/tag/v0.2.0-beta.4"));
     for bad in [None,Some("https://other.example"),Some("0.2.0+meta"),Some("0.2.0-preview.2")] {
         assert_eq!(canonical_release_page(bad),RELEASES);
     }
 }
 
+
+pub(crate) fn information_heading(ui: &mut egui::Ui) {
+    ui.strong("App updates");
+    ui.label(concat!("Current version: ", env!("CARGO_PKG_VERSION")));
+}
 
 pub(crate) fn documentation(ui: &mut egui::Ui) {
     ui.horizontal_wrapped(|ui| {
@@ -76,6 +83,32 @@ fn owner_gate(owner: &std::sync::atomic::AtomicBool, scope: Option<&crate::alert
 }
 
 impl Information {
+    // Snapshot only. Never collect a job, open a file or run a check on Share.
+    pub(crate) fn diagnostics(&self) -> crate::diagnostics::Updates {
+        use crate::diagnostics::Check;
+        let check = match self.phase {
+            InfoPhase::Idle if !self.permitted => Check::Unavailable,
+            InfoPhase::Idle => Check::Idle,
+            InfoPhase::Checking => Check::Checking,
+            InfoPhase::Current => Check::Current,
+            InfoPhase::Found(_) => Check::Listed,
+            InfoPhase::Failed => Check::Failed,
+        };
+        #[cfg(not(any(target_os="macos",target_os="linux")))]
+        let stage = None;
+        #[cfg(any(target_os="macos",target_os="linux"))]
+        let stage = {
+            #[cfg(not(all(any(target_os="linux",all(target_os="macos",target_arch="aarch64")),feature="manual-app-download",feature="informational-update-check")))]
+            let download = (false, false, false);
+            #[cfg(all(any(target_os="linux",all(target_os="macos",target_arch="aarch64")),feature="manual-app-download",feature="informational-update-check"))]
+            let download = (self.manual_download.is_some(), self.manual_failure, self.extracted.is_some());
+            crate::diagnostics::archive_stage(self.manual_verify.is_some(), self.manual_result.as_ref().map(Result::is_ok),
+                download.0, download.1, download.2)
+        };
+        crate::diagnostics::Updates { check, preferences_error: self.preference_error, stage,
+            active_confirmed: None, rollback_confirmed: None }
+    }
+
     pub(crate) fn new(paths: &crate::native::Paths, permitted: bool) -> Self {
         let mut state = Self { preferences: Settings { check_on_launch: false, ..Settings::default() },
             phase: InfoPhase::Idle, last_release: None, job: None, permitted: permitted && crate::update_information::supported(), inspected_launch: false,
@@ -454,8 +487,6 @@ impl InformationView {
     }
 
     fn render_mode(&self, ui: &mut egui::Ui, focused: bool, managed: bool) -> Option<InfoEdit> {
-        ui.strong("App updates");
-        ui.label(concat!("Current version: ", env!("CARGO_PKG_VERSION")));
         exact_release_link(ui,self.release.as_ref().map(|(version,_)|version.as_str()));
         let focused = self.permitted && focused;
         let mut edit = self.preferences;
@@ -514,6 +545,30 @@ fn information_owner_quit_during_native_focus_probe_denies_late_request() {
     });
     assert!(!owner_gate(&current, Some(&native)));
     assert_eq!(flow.lock().unwrap().explicit_quit(), Some(token));
+}
+
+#[test]
+fn diagnostics_update_results_never_promote_check_failure_to_rollback() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = crate::native::Paths::new(root.path().join("unused"), root.path().to_owned(), true);
+    let mut info = Information::new(&paths, false);
+    assert!(matches!(info.diagnostics().check, crate::diagnostics::Check::Unavailable));
+    info.last_release = Some(("sensitive".into(), "token".into()));
+    info.phase = InfoPhase::Failed;
+    info.preference_error = true;
+    let summary = serde_json::to_value(info.diagnostics()).unwrap();
+    assert_eq!(summary["check"], "failed");
+    assert_eq!(summary["preferences_error"], true);
+    assert!(summary["active_confirmed"].is_null() && summary["rollback_confirmed"].is_null());
+    assert!(!summary.to_string().contains("sensitive") && !summary.to_string().contains("token"));
+    assert!(info.job.is_none() && info.saving.is_none());
+    #[cfg(any(target_os="macos",target_os="linux"))]
+    {
+        info.manual_result = Some(Err("sensitive"));
+        assert_eq!(info.diagnostics().stage, Some("verification_failed"));
+        info.manual_result = Some(Ok(()));
+        assert_eq!(info.diagnostics().stage, Some("verified"));
+    }
 }
 
 #[cfg(all(test, any(windows, unix), feature = "informational-update-check"))]

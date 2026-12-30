@@ -39,7 +39,7 @@ concurrency:
 
 jobs:
   eligibility:
-    if: github.repository == 'JediRhymeTrix/PresSense' && github.ref == 'refs/heads/main' && !inputs.stock_first_preflight && (!inputs.publish || inputs.tag != 'v0.1.999-alpha.1' || inputs.managed_candidate) && (!inputs.stock_first || (github.actor_id == '26216205' && github.run_attempt == 1 && github.ref_protected && inputs.tag == 'v0.1.999-alpha.1' && vars.PS_INITIAL_STOCK_APPROVED_SOURCE == github.sha && !inputs.publish)) && (!inputs.managed_candidate || (github.repository == 'JediRhymeTrix/PresSense' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '41898282' && vars.PS_MANAGED_CANDIDATE_APPROVED_SOURCE == github.sha && (inputs.tag == 'v0.1.999-alpha.1' || inputs.tag == 'v0.2.0-alpha.18' || inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-beta.1') && inputs.managed_candidate && inputs.managed_kickoff != '' && !inputs.stock_first && !inputs.stock_first_preflight)) && (!inputs.publish || (inputs.tag != 'v0.2.0-alpha.18' && inputs.tag != 'v0.2.0-alpha.19' && inputs.tag != 'v0.2.0-beta.1') || inputs.managed_candidate)
+    if: github.repository == 'JediRhymeTrix/PresSense' && github.ref == 'refs/heads/main' && !inputs.stock_first_preflight && (!inputs.publish || inputs.tag != 'v0.1.999-alpha.1' || inputs.managed_candidate) && (!inputs.stock_first || (github.actor_id == '26216205' && github.run_attempt == 1 && github.ref_protected && inputs.tag == 'v0.1.999-alpha.1' && vars.PS_INITIAL_STOCK_APPROVED_SOURCE == github.sha && !inputs.publish)) && (!inputs.managed_candidate || (github.repository == 'JediRhymeTrix/PresSense' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '41898282' && vars.PS_MANAGED_CANDIDATE_APPROVED_SOURCE == github.sha && (inputs.tag == 'v0.1.999-alpha.1' || inputs.tag == 'v0.2.0-alpha.18' || inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-alpha.19.1' || inputs.tag == 'v0.2.0-alpha.20' || inputs.tag == 'v0.2.0-beta.1') && inputs.managed_candidate && inputs.managed_kickoff != '' && !inputs.stock_first && !inputs.stock_first_preflight)) && (!inputs.publish || (inputs.tag != 'v0.2.0-alpha.18' && inputs.tag != 'v0.2.0-alpha.19' && inputs.tag != 'v0.2.0-alpha.19.1' && inputs.tag != 'v0.2.0-alpha.20' && inputs.tag != 'v0.2.0-beta.1') || inputs.managed_candidate)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -57,7 +57,7 @@ jobs:
           from pathlib import Path
 
           tag = os.environ["RELEASE_TAG"]
-          if not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(alpha|beta|rc)\.[1-9][0-9]*", tag):
+          if tag != "v0.2.0-alpha.19.1" and not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(alpha|beta|rc)\.[1-9][0-9]*", tag):
               raise SystemExit("Use a version such as v0.2.0-alpha.1")
           with open("desktop/Cargo.toml", "rb") as manifest:
               version = tomllib.load(manifest)["package"]["version"]
@@ -66,10 +66,10 @@ jobs:
           PY
   build:
     needs: [eligibility, managed-release-firmware]
-    if: ${{ !cancelled() && needs.eligibility.result == 'success' && (needs.managed-release-firmware.result == 'success' || (!(inputs.managed_candidate && (inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-beta.1')) && needs.managed-release-firmware.result == 'skipped')) }}
+    if: ${{ !cancelled() && needs.eligibility.result == 'success' && (needs.managed-release-firmware.result == 'success' || (!(inputs.managed_candidate && (inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-alpha.19.1' || inputs.tag == 'v0.2.0-alpha.20' || inputs.tag == 'v0.2.0-beta.1')) && needs.managed-release-firmware.result == 'skipped')) }}
     uses: ./.github/workflows/ci.yml
     with:
-      release_firmware_ready: ${{ inputs.managed_candidate && (inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-beta.1') }}
+      release_firmware_ready: ${{ inputs.managed_candidate && (inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-alpha.19.1' || inputs.tag == 'v0.2.0-alpha.20' || inputs.tag == 'v0.2.0-beta.1') }}
   dry-run:
     needs: build
     if: ${{ !inputs.publish }}
@@ -91,7 +91,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
   publish:
-    if: inputs.publish && !inputs.stock_first && !inputs.stock_first_preflight && inputs.tag != 'v0.1.999-alpha.1' && inputs.tag != 'v0.2.0-alpha.18' && inputs.tag != 'v0.2.0-alpha.19' && inputs.tag != 'v0.2.0-beta.1' && !inputs.managed_candidate
+    if: inputs.publish && !inputs.stock_first && !inputs.stock_first_preflight && inputs.tag != 'v0.1.999-alpha.1' && inputs.tag != 'v0.2.0-alpha.18' && inputs.tag != 'v0.2.0-alpha.19' && inputs.tag != 'v0.2.0-alpha.19.1' && inputs.tag != 'v0.2.0-alpha.20' && inputs.tag != 'v0.2.0-beta.1' && !inputs.managed_candidate
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -307,7 +307,7 @@ jobs:
           overwrite: false
           retention-days: 3
   confirm-managed-source:
-    if: ${{ github.repository == 'JediRhymeTrix/PresSense' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '41898282' && vars.PS_MANAGED_CANDIDATE_APPROVED_SOURCE == github.sha && (inputs.tag == 'v0.1.999-alpha.1' || inputs.tag == 'v0.2.0-alpha.18' || inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-beta.1') && inputs.managed_candidate && inputs.managed_kickoff != '' && !inputs.stock_first && !inputs.stock_first_preflight }}
+    if: ${{ github.repository == 'JediRhymeTrix/PresSense' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '41898282' && vars.PS_MANAGED_CANDIDATE_APPROVED_SOURCE == github.sha && (inputs.tag == 'v0.1.999-alpha.1' || inputs.tag == 'v0.2.0-alpha.18' || inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-alpha.19.1' || inputs.tag == 'v0.2.0-alpha.20' || inputs.tag == 'v0.2.0-beta.1') && inputs.managed_candidate && inputs.managed_kickoff != '' && !inputs.stock_first && !inputs.stock_first_preflight }}
     needs: eligibility
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -328,7 +328,7 @@ jobs:
         run: python3 -I -B .github/scripts/managed_review.py confirm
   managed-release-firmware:
     needs: confirm-managed-source
-    if: ${{ inputs.managed_candidate && (inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-beta.1') }}
+    if: ${{ inputs.managed_candidate && (inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-alpha.19.1' || inputs.tag == 'v0.2.0-alpha.20' || inputs.tag == 'v0.2.0-beta.1') }}
     strategy:
       fail-fast: false
       matrix:
@@ -345,7 +345,7 @@ jobs:
           target: ${{ matrix.target }}
   compile-managed-candidate:
     needs: [confirm-managed-source, managed-release-firmware]
-    if: ${{ !cancelled() && needs.confirm-managed-source.result == 'success' && (needs.managed-release-firmware.result == 'success' || (!(inputs.managed_candidate && (inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-beta.1')) && needs.managed-release-firmware.result == 'skipped')) }}
+    if: ${{ !cancelled() && needs.confirm-managed-source.result == 'success' && (needs.managed-release-firmware.result == 'success' || (!(inputs.managed_candidate && (inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-alpha.19.1' || inputs.tag == 'v0.2.0-alpha.20' || inputs.tag == 'v0.2.0-beta.1')) && needs.managed-release-firmware.result == 'skipped')) }}
     runs-on: windows-2022
     timeout-minutes: 45
     permissions:
@@ -390,14 +390,14 @@ jobs:
           "GOROOT=$goHome" >> $env:GITHUB_ENV
           (Join-Path $goHome 'bin') >> $env:GITHUB_PATH
       - name: Read exact same-run default firmware
-        if: ${{ inputs.managed_candidate && (inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-beta.1') }}
+        if: ${{ inputs.managed_candidate && (inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-alpha.19.1' || inputs.tag == 'v0.2.0-alpha.20' || inputs.tag == 'v0.2.0-beta.1') }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           path: ${{ runner.temp }}/managed-firmware-input
           pattern: PresSense-firmware-*
           merge-multiple: false
       - name: Prepare the exact version-bound setup and pinned uv
-        if: ${{ inputs.managed_candidate && (inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-beta.1') }}
+        if: ${{ inputs.managed_candidate && (inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-alpha.19.1' || inputs.tag == 'v0.2.0-alpha.20' || inputs.tag == 'v0.2.0-beta.1') }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

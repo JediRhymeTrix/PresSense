@@ -4,7 +4,7 @@ PresSense can manage the Windows HDR format preference for supported displays. C
 
 1. In **Monitors → HDR format**, select **Check display** and choose a display. Windows HDR must already be on for that display.
 2. Turn on **Manage HDR format on this display**. You can select **HDR10** or **Dolby Vision** directly.
-3. Under **App rules**, choose the app's executable and its preferred format. The first enabled matching rule wins while the app is running, including in the background. It stops matching when its last instance exits.
+3. Under **App rules**, select the format and **Choose running app**. Check the full path if two apps have the same name. You can also browse to the actual executable. A launcher or shortcut can start a different executable. The first enabled matching rule wins. PresSense checks about every five seconds while a managed display and rule are eligible, including when the app is in the background or radar monitoring is paused. A rule stops matching after the last instance exits.
 4. Choose **Follow automation** to clear a manual override. If another app or Windows Settings changes a preference PresSense was using, PresSense stops managing that display until you resume.
 
 Changing the Windows preference can briefly blank a display. Turning management off or quitting normally restores the original preference only when the display is still connected, HDR is still active, and the current preference is still the one PresSense set. If Windows cannot confirm that, PresSense leaves it alone.
@@ -17,10 +17,16 @@ The Controls dropdown and Windows tray offer **Toggle Dolby Vision** for that on
 
 ### Experimental playback matching
 
-Where **Best-effort Dolby Vision playback (Experimental)** is available, choose supported player executables in Monitors and enable playback matching on each eligible display you want it to manage. It is off by default. If a positive playback event arrives before Windows identifies the playback display, selected displays may briefly switch. If Windows cannot tell which stream ended, Dolby Vision may stay on until you close the player or override it.
+**Match playback on this display** is off by default. Under **Best-effort Dolby Vision playback (Experimental)**, enable it on each checked, managed display you want PresSense to control. Choose **Follow automation** to release a manual override. A matching app rule still takes priority.
 
-Manual choices and per-app rules take precedence. If detection is unavailable or Windows denies access, PresSense does not guess a playback format. Manual choices and app rules are still available on supported Windows displays.
+Windows Media Foundation players that emit supported Dolby Vision renderer events are detected automatically. You do not need to add a player. **Listening** means the Windows event source is open. Missing events, HDR10, and a running process alone do not trigger Dolby Vision. If Windows denies access or your player uses a different pipeline, use an app rule or choose the format manually. PresSense does not change Windows permissions.
+
+The Dolby Vision plugin can report playback before the first video frame. PresSense responds immediately to its specific initialization and completed output setup messages. If no matching input follows within five seconds, an abandoned startup loses its display assignment. Repeated setup messages do not extend this window.
+
+If playback starts before Windows reports a monitor, eligible selected displays can switch together for up to five seconds. A verified monitor report narrows the change. If a compatible player consistently reports its monitor late, use **Choose supported player executable** to select that exact renderer. This allows a late monitor report followed by a fresh Dolby frame to identify a single display. It cannot make an unsupported player emit events.
+
+Moving a video can transfer the preference to a different selected display. When a single stream ends, PresSense waits five seconds before restoring the prior preference so a new episode can start without another switch. After that delay, new playback must establish its own display assignment. Once a frame arrives, a pause alone does not end the match. When the player closes, its claim ends. If Windows cannot distinguish multiple streams in one process, PresSense may hold the preference until that process exits or you override it. PresSense restores only changes it still owns.
 
 For automation, [the CLI and MCP tools](cli.md) can read cached status without opening displays or sharing app paths, and request an edit for local review. Optional [developer events](developer-events.md) report requested or verified changes without disclosing the display or app identity.
 
-PresSense's independent Rust implementation references [DoviSwitch's DisplayConfig protocol notes](https://github.com/sasirven/DoviSwitch/blob/main/docs/how-it-works.md). No DoviSwitch code is bundled or linked.
+PresSense's independent Rust implementation references [DoviSwitch's DisplayConfig and DolbyVisionPlugin event documentation](https://github.com/sasirven/DoviSwitch/blob/main/docs/how-it-works.md). No DoviSwitch code is bundled or linked.
