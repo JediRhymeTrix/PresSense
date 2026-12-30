@@ -20,11 +20,6 @@ namespace pressense {
 
 namespace wallpaper_saver {
 inline bool desktop(std::wstring_view name) { return name == L"Screen-saver"; }
-// This only classifies a route; it never bypasses the live trusted-saver,
-// local console, nonsecure resume and cancellation checks.
-inline bool media_saver_desktop(bool accepted_saver, std::wstring_view name) {
-    return accepted_saver && desktop(name);
-}
 
 enum class MediaDesktop { default_desktop, saver_desktop, unavailable };
 inline MediaDesktop media_input_desktop(std::wstring_view name) {

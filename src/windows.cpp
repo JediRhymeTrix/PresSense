@@ -37,7 +37,9 @@
 namespace {
 
 using namespace pressense;
+using windows_serial_detail::Handle;
 using windows_serial_detail::Serial;
+using windows_serial_detail::system_error;
 using windows_serial_detail::port_path;
 using windows_serial_detail::verify_capture_handle;
 
@@ -48,18 +50,6 @@ constexpr int reload_key = 2;
 constexpr int status_key = 3;
 constexpr int calibration_key = 4;
 constexpr int escape_shade_key = 5;
-
-[[noreturn]] void system_error(const char* action) {
-    throw std::runtime_error(std::string(action) + " (Win32 " + std::to_string(GetLastError()) + ")");
-}
-
-struct Handle {
-    HANDLE value;
-    explicit Handle(HANDLE handle) : value(handle) {}
-    ~Handle() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
-    Handle(const Handle&) = delete;
-    Handle& operator=(const Handle&) = delete;
-};
 
 struct Window {
     HWND value;

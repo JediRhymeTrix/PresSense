@@ -1,4 +1,5 @@
 #include "windows_exact_serial.hpp"
+#include "windows_exact_health.hpp"
 
 #include <cstdlib>
 #include <vector>
@@ -80,6 +81,32 @@ struct FakeCompletion final : CompletionApi {
 } // namespace
 
 int main() {
+    {
+        using pressense::exact_serial::resolve_health_route;
+        using pressense::calibrated::BoardRule;
+        PressensePrivateHealthRoute route{{'X'}, 1, "P", 1, "B", 1, "F", 1};
+        const auto resolve = [](void* ctx, PressensePrivateHealthRoute* out) -> std::uint32_t {
+            *out = *static_cast<PressensePrivateHealthRoute*>(ctx);
+            return 1;
+        };
+        const auto selected = resolve_health_route(&route, resolve);
+        require(selected && selected->interface_path == L"X" && selected->port == "P" &&
+            selected->board == "B" && selected->firmware == "F");
+        route.board_bytes = 0;
+        require(!resolve_health_route(&route, resolve));
+        require(resolve_health_route(&route, resolve, BoardRule::observe_supported_setup_board).has_value());
+        route.board_bytes = 1;
+        route.board[0] = ' ';
+        require(!resolve_health_route(&route, resolve, BoardRule::observe_supported_setup_board));
+        route.board[0] = 'B';
+        route.interface_path_units = 2; // Embedded NUL.
+        require(!resolve_health_route(&route, resolve));
+        route.interface_path_units = 513;
+        require(!resolve_health_route(&route, resolve));
+        route.interface_path_units = 1;
+        route.port_bytes = 17;
+        require(!resolve_health_route(&route, resolve));
+    }
     {
         OVERLAPPED terminal{};
         require(!pressense::exact_serial::completion_proven(terminal, ERROR_IO_INCOMPLETE));

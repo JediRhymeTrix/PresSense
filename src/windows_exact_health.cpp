@@ -68,15 +68,6 @@ HealthResult check_health(const SelectHealthRoute& select, const ContinueHealth&
 } // namespace pressense::exact_serial
 
 namespace {
-template <std::size_t N>
-bool ascii_label(const char (&value)[N], std::uint32_t length) noexcept {
-    if (length == 0 || length > N) return false;
-    for (std::uint32_t i = 0; i < length; ++i) {
-        if (value[i] <= 32 || value[i] > 126) return false;
-    }
-    return true;
-}
-
 std::uint32_t check_from_abi(
     void* context, PressensePrivateHealthResolve resolve, PressensePrivateHealthAllowed allowed, std::uint32_t* board, bool setup_compat = false) noexcept {
     using namespace pressense::exact_serial;
@@ -84,21 +75,10 @@ std::uint32_t check_from_abi(
     try {
         BridgeBoard observed = BridgeBoard::unknown;
         bool alpha13 = false;
-        const auto status = check_health_impl([&]() -> std::optional<HealthSelection> {
-            PressensePrivateHealthRoute route{};
-            if (resolve(context, &route) != 1 ||
-                route.interface_path_units == 0 || route.interface_path_units > 512 ||
-                !ascii_label(route.port, route.port_bytes) ||
-                (!(board && route.board_bytes == 0) && !ascii_label(route.board, route.board_bytes)) ||
-                !ascii_label(route.firmware, route.firmware_bytes)) return std::nullopt;
-            std::wstring path;
-            path.reserve(route.interface_path_units);
-            for (std::uint32_t i = 0; i < route.interface_path_units; ++i) {
-                if (route.interface_path[i] == 0) return std::nullopt;
-                path.push_back(static_cast<wchar_t>(route.interface_path[i]));
-            }
-            return HealthSelection{std::move(path), std::string(route.port, route.port_bytes),
-                std::string(route.board, route.board_bytes), std::string(route.firmware, route.firmware_bytes)};
+        const auto status = check_health_impl([&] {
+            using pressense::calibrated::BoardRule;
+            return resolve_health_route(context, resolve, board
+                ? BoardRule::observe_supported_setup_board : BoardRule::require_expected);
         }, [&] { return allowed(context) == 1; }, board ? &observed : nullptr, setup_compat ? &alpha13 : nullptr);
         if (board && status == HealthResult::ready) {
             if (observed == BridgeBoard::unknown) return static_cast<std::uint32_t>(HealthResult::bridge_unverified);
