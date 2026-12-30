@@ -13,6 +13,7 @@ class Fixture final : public pressense::Display, public pressense::DisplayPower 
 public:
     bool shade(pressense::Shade) override { return true; }
     bool supports_sleep(std::span<const std::string>) const override { return true; }
+    bool supports_system_saver() const override { return true; }
     bool sleep_displays() override { std::abort(); }
     bool wake_displays() override { std::abort(); }
 };
