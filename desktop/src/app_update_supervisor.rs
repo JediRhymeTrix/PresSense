@@ -361,13 +361,6 @@ pub(crate) struct MetadataPipe<P: Send + 'static> {
 impl<P: Send + 'static> MetadataPipe<P> {
     pub(crate) fn new() -> Self { Self { retiring: None } }
 
-    pub(crate) fn read(&mut self, request: &crate::update_discovery::Request,
-        scope: &crate::update_discovery::Scope<'_>,
-        park_metadata: impl FnOnce() -> Option<Parked<P>>,
-    ) -> Result<crate::update_discovery::Response, crate::update_discovery::Error> {
-        self.read_guarded(request, scope, park_metadata, || true)
-    }
-
     pub(crate) fn read_guarded(&mut self, request: &crate::update_discovery::Request,
         scope: &crate::update_discovery::Scope<'_>,
         park_metadata: impl FnOnce() -> Option<Parked<P>>, current: impl Fn() -> bool,

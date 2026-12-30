@@ -206,11 +206,6 @@ impl PinnedSourceFiles {
     }
 }
 
-#[cfg(test)]
-fn same_usb(witness: &Witness, catalog: &Catalog) -> bool {
-    catalog.selected(&witness.source.port) == Some(&witness.device)
-}
-
 pub(crate) struct Connected {
     pub scope: Scope,
     pub witness: Witness,

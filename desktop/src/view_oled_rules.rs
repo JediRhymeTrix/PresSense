@@ -496,7 +496,6 @@ impl Projection {
     }
 
     pub fn render_screens(&self, ui: &mut eframe::egui::Ui, writable: bool, revision: [u8; 32]) -> Option<ScreenChange> {
-        use eframe::egui;
         let mut change = None;
         if self.screens.is_empty() { return None; }
         ui.label("Selected screens");

@@ -20,11 +20,10 @@ fn guid(a:&GUID,b:&GUID)->bool {a.data1==b.data1 && a.data2==b.data2 && a.data3=
 pub struct Record<T> {pub pid:u32,pub filetime:u64,pub value:T}
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReceiveError { Lost, Closed }
-struct Sink<T> { parse:fn(&[u16])->Option<T>, tx:SyncSender<Record<T>>, lost:Arc<AtomicBool>, session:u32, wake:Option<SyncSender<()>>, notify:Option<Arc<dyn Fn()+Send+Sync>> }
+struct Sink<T> { parse:fn(&[u16])->Option<T>, tx:SyncSender<Record<T>>, lost:Arc<AtomicBool>, session:u32, notify:Arc<dyn Fn()+Send+Sync> }
 
 impl<T> Sink<T> {
-    fn wake(&self){if let Some(w)=&self.wake {let _=w.try_send(());} if let Some(notify)=&self.notify {notify();}}
-    fn lose(&self){if !self.lost.swap(true,Ordering::AcqRel){self.wake()}}
+    fn lose(&self){if !self.lost.swap(true,Ordering::AcqRel){(self.notify)()}}
     fn ingest(&self, r:&EVENT_RECORD) {
         let h=&r.EventHeader;
         if guid(&h.ProviderId,&LOST) && matches!(h.EventDescriptor.Opcode,32..=34) {self.lose();return}
@@ -49,7 +48,7 @@ impl<T> Sink<T> {
         for (w,pair) in words.iter_mut().zip(bytes.chunks_exact(2)){*w=u16::from_le_bytes([pair[0],pair[1]])}
         if words.last()!=Some(&0) || words[..words.len()-1].contains(&0) {return}
         if let Some(value)=(self.parse)(words) {
-            if self.tx.try_send(Record{pid:h.ProcessId,filetime:stamp,value}).is_err(){self.lose()}else{self.wake()}
+            if self.tx.try_send(Record{pid:h.ProcessId,filetime:stamp,value}).is_err(){self.lose()}else{(self.notify)()}
         }
     }
 }
@@ -84,14 +83,7 @@ pub struct EtwSubscription<T>{
     consumer:Option<Consumer>, owner:Option<Controller>
 }
 impl<T:Send+'static> EtwSubscription<T>{
-    pub fn start(parse:fn(&[u16])->Option<T>)->io::Result<Self>{
-        Self::open(parse,None,None)
-    }
-    pub fn start_with_wake(parse:fn(&[u16])->Option<T>, wake:SyncSender<()>)->io::Result<Self>{ Self::open(parse,Some(wake),None) }
     pub fn start_with_notify(parse:fn(&[u16])->Option<T>, notify:Arc<dyn Fn()+Send+Sync>)->io::Result<Self>{
-        Self::open(parse,None,Some(notify))
-    }
-    fn open(parse:fn(&[u16])->Option<T>,wake:Option<SyncSender<()>>,notify:Option<Arc<dyn Fn()+Send+Sync>>)->io::Result<Self>{
         let mut session=0;
         if unsafe{ProcessIdToSessionId(std::process::id(),&mut session)}==0{return Err(io::Error::last_os_error())}
         if session==0{return Err(io::Error::new(io::ErrorKind::PermissionDenied,"no interactive session"))}
@@ -106,7 +98,7 @@ impl<T:Send+'static> EtwSubscription<T>{
         let owner=Controller(h);
         let (tx,rx)=mpsc::sync_channel(DEPTH);
         let lost=Arc::new(AtomicBool::new(false));
-        let sink=Sink{parse,tx,lost:lost.clone(),session,wake,notify};
+        let sink=Sink{parse,tx,lost:lost.clone(),session,notify};
         let (ready, opened)=mpsc::sync_channel(1);
         let reader=thread::Builder::new().name("dv-events".into()).spawn(move|| {
             let mut sink=Box::new(sink);
@@ -150,7 +142,7 @@ mod tests{
  fn parse(w:&[u16])->Option<u8>{(w==[65,0]).then_some(9)}
  fn sink(depth:usize)->(Sink<u8>,Receiver<Record<u8>>,Receiver<()>) {
     let(tx,rx)=mpsc::sync_channel(depth);let(wake,w)=mpsc::sync_channel(1);
-    (Sink{parse,tx,lost:Arc::new(AtomicBool::new(false)),session:7,wake:Some(wake),notify:None},rx,w)
+    (Sink{parse,tx,lost:Arc::new(AtomicBool::new(false)),session:7,notify:Arc::new(move || { let _=wake.try_send(()); })},rx,w)
  }
  // Fabricated callback record and backing buffers, valid only during f. No ETW calls.
  fn fixture(mut f:impl FnMut(&mut EVENT_RECORD)){
@@ -168,7 +160,7 @@ mod tests{
     use crate::hdr_etw_fixture::{parse_signal, Signal};
     let (tx, rx) = mpsc::sync_channel(2);
     let sink = Sink { parse: parse_signal, tx, lost: Arc::new(AtomicBool::new(false)),
-        session: 7, wake: None, notify: None };
+        session: 7, notify: Arc::new(|| {}) };
     for (text, expected) in [
         ("[RendererEffect.cpp:323] CRendererEffect::InitDoviComponents: InitDoviComponents", Signal::Initialize),
         ("[RendererEffect.cpp:1081] CRendererEffect::SetOutputType: API End SetOutputType", Signal::OutputReady),

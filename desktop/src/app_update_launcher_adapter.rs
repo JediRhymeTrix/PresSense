@@ -119,7 +119,6 @@ impl Drop for NativeManagedRoute {
     fn drop(&mut self) { unsafe { (self.release)(self.endpoint.as_ptr()); } }
 }
 
-type RetirementRx = std::sync::mpsc::Receiver<crate::app_update_policy::ManagedRetirement>;
 type NativeRetirementRx = std::sync::mpsc::Receiver<(NativeOwnerAction, crate::app_update_policy::ManagedRetirement)>;
 type RuntimeRetirement = (NativeRetirementRx, NativeActiveSession, u64);
 type SubmitFactory = Box<dyn FnMut(NativeLocalReview<'_>)
@@ -138,20 +137,13 @@ pub(crate) struct ManagedLauncher {
 }
 
 impl ManagedLauncher {
-    pub(crate) fn attach_once(&mut self, endpoint: NativeManagedRoute) -> bool {
-        if self.used || self.endpoint.is_some() || self.submit_factory.is_some() || !endpoint.grant.current(tick()) { return false; }
-        self.endpoint = Some(endpoint);
-        true
-    }
-
     pub(crate) fn available(&self) -> bool {
         !self.used && (self.submit_factory.is_some()
             || self.endpoint.as_ref().is_some_and(|route| route.grant.current(tick())))
     }
 
-    fn acquire_submit_route(&mut self, handoff: Option<&mut ManagedHandoff>) -> Option<NativeManagedRoute> {
+    fn acquire_submit_route(&mut self, handoff: &mut ManagedHandoff) -> Option<NativeManagedRoute> {
         if let Some(factory) = &mut self.submit_factory {
-            let handoff=handoff?;
             let review=handoff.offer_native_review(tick,native_review_nonce()?)?;
             let (route, quit, session) = factory(review)?;
             let guard = route.original.as_ref()?;
@@ -180,26 +172,10 @@ impl ManagedLauncher {
         request.retained_by(cutoff, original)
     }
 
-
-    pub(crate) fn dispatch(&mut self, request: ManagedInstallRequest, wake: impl FnOnce() + Send + 'static) -> bool {
-        if !self.available() { return false; }
-        let Some(mut remote) = self.acquire_submit_route(None) else { return false; };
-        self.used = true;
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        if std::thread::Builder::new().name("PresSense managed update handoff".into()).spawn(move || {
-            let result = remote.submit_once(request, tick);
-            drop(remote);
-            let _ = tx.send(result);
-            wake();
-        }).is_err() { return false; }
-        self.completion = Some(rx);
-        true
-    }
-
     pub(crate) fn dispatch_reviewed(&mut self, mut handoff: ManagedHandoff, parent: std::path::PathBuf,
         wake: impl FnOnce() + Send + 'static) -> bool {
         if !self.available() { return false; }
-        let Some(mut remote) = self.acquire_submit_route(Some(&mut handoff)) else { return false; };
+        let Some(mut remote) = self.acquire_submit_route(&mut handoff) else { return false; };
         self.used = true;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         if std::thread::Builder::new().name("PresSense managed update handoff".into()).spawn(move || {

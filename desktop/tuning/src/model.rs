@@ -1,3 +1,4 @@
+#[cfg(test)]
 use crate::telemetry::Presence;
 
 pub const DEFAULT_PROFILE: &str = include_str!("../../../config.example.conf");
@@ -98,6 +99,7 @@ impl Draft {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Step {
     #[default]
@@ -108,34 +110,14 @@ pub enum Step {
     Complete,
 }
 
-impl Step {
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Sit => "Sit normally",
-            Self::Lean => "Lean back",
-            Self::Away => "Step away",
-            Self::Return => "Return to your seat",
-            Self::Complete => "Check complete",
-        }
-    }
-
-    pub fn instruction(self) -> &'static str {
-        match self {
-            Self::Sit => "Settle into your usual position and wait for Present.",
-            Self::Lean => "Lean back as you normally would. PresSense should still see you.",
-            Self::Away => "Leave the detection area. This step records itself when the absence delay expires.",
-            Self::Return => "Come back and wait for Present before recording this step.",
-            Self::Complete => "Review your draft and apply it when you are ready.",
-        }
-    }
-}
-
+#[cfg(test)]
 #[derive(Default)]
 pub struct Guide {
     pub step: Step,
     after: u64,
 }
 
+#[cfg(test)]
 impl Guide {
     pub fn restart(&mut self, sequence: u64) {
         *self = Self { step: Step::Sit, after: sequence };

@@ -5931,17 +5931,6 @@ impl Desktop {
     }
 
     #[cfg(all(windows, feature = "verified-app-updates"))]
-    fn submit_reviewed_managed_install(&mut self, ctx: &egui::Context,
-        request: crate::app_update_policy::ManagedInstallRequest) -> bool {
-        if self.input_demo || self.hidden || self.closing || self.page != Page::Settings
-            || !ctx.input(|input| input.focused && !input.viewport().close_requested()) {
-            return false;
-        }
-        let ctx = self.worker_context(ctx).clone();
-        self.managed_launcher.dispatch(request, move || ctx.request_repaint())
-    }
-
-    #[cfg(all(windows, feature = "verified-app-updates"))]
     fn poll_managed_install(&mut self, ctx: &egui::Context) {
         use crate::app_update_artifact_stage::Delivery;
         use crate::app_update_launcher_adapter::ManagedCheckResult;

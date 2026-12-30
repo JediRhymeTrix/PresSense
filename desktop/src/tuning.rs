@@ -537,10 +537,6 @@ impl Tuning {
         self.live.is_some()
     }
 
-    pub fn is_current(&self) -> bool {
-        self.live.as_ref().is_some_and(|(_, _, snapshot)| Some(snapshot) == self.draft.as_ref())
-    }
-
     pub fn start(&mut self, paths: &Paths, port: &str, ctx: &egui::Context) -> Result<(), String> {
         self.start_capture_preview(paths, port, ctx, None)
     }
