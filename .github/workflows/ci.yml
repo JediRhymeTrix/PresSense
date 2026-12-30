@@ -189,7 +189,8 @@ jobs:
           $relativeAgent = if ($IsMacOS) { "PresSense-portable/PresSense.app/Contents/MacOS/pressense" } else { "PresSense-portable/pressense$ext" }
           & $python -B tests/radar_continuity.py (Join-Path $extracted $relativeAgent)
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $releaseChecks = if ($IsWindows) { @("--windows-release") } else { @() }
+          $releaseChecks = @()
+          if ($IsWindows) { $releaseChecks = @("--windows-release") }
           & $python -B tests/portable_smoke.py (Join-Path $extracted "PresSense-portable") @releaseChecks
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $relativeApp = if ($IsMacOS) { "PresSense-portable/PresSense.app/Contents/MacOS/pressense-desktop" } else { "PresSense-portable/pressense-desktop$ext" }
