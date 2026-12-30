@@ -3,7 +3,7 @@
 use std::{sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc}, time::{Duration, Instant}};
 
 use crate::{pinned_settings_file::{LeafMode, PinnedLocalFile}, tuning::{PreparedPreview, view_tune_pipe::paired::StopPortal}, tuning_model::Draft, validation::Source,
-    view_process::FocusProof, view_settings::Request, wizard::setup_usb_windows::{Catalog, Row}};
+    view_process::FocusProof, view_settings::Request, wizard::setup_usb_windows::Row};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Action { Connect, Disconnect, Capture(crate::tuning::tune_owner::Stage), Fit,

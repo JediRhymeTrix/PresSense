@@ -1,7 +1,4 @@
-#[cfg(test)]
-use crate::telemetry::Presence;
-
-pub const DEFAULT_PROFILE: &str = include_str!("../../../config.example.conf");
+pub const DEFAULT_PROFILE: &str = include_str!("../../config.example.conf");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Draft {
@@ -100,58 +97,6 @@ impl Draft {
 }
 
 #[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Step {
-    #[default]
-    Sit,
-    Lean,
-    Away,
-    Return,
-    Complete,
-}
-
-#[cfg(test)]
-#[derive(Default)]
-pub struct Guide {
-    pub step: Step,
-    after: u64,
-}
-
-#[cfg(test)]
-impl Guide {
-    pub fn restart(&mut self, sequence: u64) {
-        *self = Self { step: Step::Sit, after: sequence };
-    }
-
-    pub fn ready(&self, sequence: u64, presence: Option<Presence>) -> bool {
-        sequence > self.after && match self.step {
-            Step::Sit | Step::Lean | Step::Return => presence == Some(Presence::Present),
-            Step::Away => presence == Some(Presence::Away),
-            Step::Complete => false,
-        }
-    }
-
-    pub fn observe(&mut self, sequence: u64, presence: Option<Presence>) {
-        // Walking away must not require reaching for the keyboard.
-        if self.step == Step::Away {
-            self.record(sequence, presence);
-        }
-    }
-
-    pub fn record(&mut self, sequence: u64, presence: Option<Presence>) -> bool {
-        if !self.ready(sequence, presence) { return false; }
-        self.after = sequence;
-        self.step = match self.step {
-            Step::Sit => Step::Lean,
-            Step::Lean => Step::Away,
-            Step::Away => Step::Return,
-            Step::Return | Step::Complete => Step::Complete,
-        };
-        true
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -167,26 +112,5 @@ mod tests {
         assert!(preview.contains("away_action=os_idle\n") && preview.contains("camera_master=false\n"));
         assert!(!preview.contains("away_action=sleep") && !preview.contains("keep_awake_display=true"));
         assert!(preview.contains("auto_lock_ms=0\n") && preview.contains("wake_route_port=\n"));
-    }
-
-    #[test]
-    fn guide_requires_fresh_evidence_after_each_step() {
-        use Presence::{Away, Pending, Present};
-        let mut guide = Guide::default();
-        assert!(guide.record(1, Some(Present)));
-        assert!(!guide.record(1, Some(Present)));
-        assert!(guide.record(2, Some(Present)));
-        assert!(!guide.record(3, Some(Pending)));
-        assert!(!guide.record(4, None));
-        guide.observe(2, Some(Away));
-        guide.observe(4, Some(Pending));
-        assert_eq!(guide.step, Step::Away);
-        guide.observe(5, Some(Away));
-        assert_eq!(guide.step, Step::Return);
-        assert!(!guide.record(5, Some(Present)));
-        assert!(guide.record(6, Some(Present)));
-        assert_eq!(guide.step, Step::Complete);
-        guide.restart(40);
-        assert!(!guide.record(39, Some(Present)));
     }
 }

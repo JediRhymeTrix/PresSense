@@ -112,7 +112,6 @@ mod calibrated_model;
 mod posture_preview;
 mod posture_holdout;
 mod saved_posture_preview;
-#[path = "../tuning/src/model.rs"]
 mod tuning_model;
 mod app_update_policy;
 mod app_update_view;

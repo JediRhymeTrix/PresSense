@@ -1487,7 +1487,7 @@ pub(crate) fn run_with_mode(
                         }
                     } else { view.settings_replied(request, None); }
                 } else if let crate::view_settings::Edit::TuneConnection(intent) = request.edit {
-                    use crate::view_tune_connection::{Action, Scope};
+                    use crate::view_tune_connection::Action;
                     let mut accepted = false;
                     let exact = tune_connection_scope.filter(|scope| Some(scope.focus) == proof && scope.accepts(intent));
                     if let Some(scope) = exact {

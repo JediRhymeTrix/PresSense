@@ -36,7 +36,9 @@ fn guide(command: Command) -> &'static str {
     }
 }
 
-use super::{inputs, native, platform::MonitoringMenu, CameraSetup, Desktop, Preferences};
+use super::{inputs, platform::MonitoringMenu, CameraSetup, Desktop, Preferences};
+#[cfg(test)]
+use super::native;
 use crate::{
     control::{Answer, Command, Edit, Fault, Kind, Request},
     owner,
