@@ -116,6 +116,11 @@ jobs:
           PRESSENSE_BUILD_ID: ${{ github.sha }}
         run: |
           ./.github/scripts/build-desktop.ps1 -TestWindowsRelease
+          # The bench adds a second test binary with Cargo's default features.
+          $owner = @(Get-ChildItem desktop/target/debug/deps/pressense_desktop-*.exe -File)
+          if ($owner.Count -ne 1) { throw "Expected one Windows release-feature test owner" }
+          $digest = (Get-FileHash -LiteralPath $owner[0].FullName -Algorithm SHA256).Hash
+          "PS_CI_TEST_OWNER_SHA256=$digest" >> $env:GITHUB_ENV
           ./.github/scripts/build-desktop.ps1
       - name: Build Rust desktop
         if: runner.os != 'Windows'
@@ -198,7 +203,8 @@ jobs:
           $console = Join-Path (Split-Path $application) "pressensectl$ext"
           $fixtureArgs = @()
           if ($IsWindows) {
-            $testOwner = @(Get-ChildItem desktop/target/debug/deps/pressense_desktop-*.exe -File)
+            $testOwner = @(Get-ChildItem desktop/target/debug/deps/pressense_desktop-*.exe -File |
+              Where-Object { (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash -ceq $env:PS_CI_TEST_OWNER_SHA256 })
             if ($testOwner.Count -ne 1) { throw "Expected one Rust test owner" }
             $fixtureArgs = @($testOwner[0].FullName, "build/Release/pressense_control_identity_tests.exe")
           }
