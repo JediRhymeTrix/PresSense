@@ -29,7 +29,9 @@ A QIQIAZI board marked **Super Mini ESP32-S3** with the reported 18 edge positio
 | `VCC` | A stable, regulated 5 V supply rated above 200 mA |
 | `OUT` | Leave disconnected for the USB bridge |
 
-Wire with power disconnected. This is **3.3 V UART**, 256000 baud, 8N1. Keep 5 V off the GPIO and 3V3 pins. During first bring-up, feed only the radar from the separate 5 V supply and use USB for the ESP. Join grounds and avoid tying the supply's 5 V into the host USB rail. Before using a board's 5 V pad to power the radar, verify its routing, available current and backfeed protection on that exact revision. Check the pin order at both ends of any supplied cable. [Hi-Link LD2410C manual](https://device.report/m/64582bca6f55d0c09d5d7b3ffc549558f6f93b66dc7d68162837f7949c335a87)
+Wire with power disconnected. This is **3.3 V UART**, 256000 baud, 8N1. Keep 5 V off the GPIO and 3V3 pins. During first bring-up, feed only the radar from the separate 5 V supply and use USB for the ESP. Join grounds and avoid tying the supply's 5 V into the host USB rail. Before using a board's 5 V pad to power the radar, verify its routing, available current and backfeed protection on that exact revision. Check the pin order at both ends of any supplied cable.
+
+[Hi-Link LD2410C documentation](https://www.hlktech.net/index.php?id=1154) · [User manual, pinout and electrical requirements, pp. 7–8](https://make.net.za/wp-content/datasheets/HLK%20LD2410C%20User%20Manual%20v1.00.pdf#page=7)
 
 ## Choose the desktop package
 
