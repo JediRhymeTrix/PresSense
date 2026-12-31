@@ -2,9 +2,9 @@
 
 Read [the developer handbook](docs/developer.md) before changing a device, packaging or profile boundary. Use a clean topic branch based on the intended integration commit. Preserve other checkouts and dirty files.
 
-Use the `suat` skill for Synthetic UAT (S.UAT, pronounced “swat”). See [the developer handbook](docs/developer.md) for the workflow.
+Use the [`suat` skill](https://github.com/JediRhymeTrix/synthetic-uat) from The Skill Gap for Synthetic UAT (S.UAT, pronounced “swat”). See [the developer handbook](docs/developer.md) for the workflow.
 
-For diagnostics, use the [shared schema 2 reference](docs/protocol.md#shared-diagnostics-schema-2). Keep sources, redaction, enum names and consent gates aligned with the serializer. Test delayed rows across a restart and permission withdrawal without a focus change. Distinguish startup cleanup, steady-state collection and explicit capture or sharing in resource reports.
+For diagnostics, use the [shared schema 2 reference](docs/protocol.md#shared-diagnostics-schema-2). Check `availability` before interpreting the redacted snapshot. Keep a missing observation distinct from a measured zero, and a baseline distinct from events in the current capture. Preserve the separate capture and local share controls, redaction and enum names in the serializer. Test delayed rows across a restart and permission withdrawal without a focus change. Distinguish startup cleanup, steady-state collection and explicit capture or sharing in resource reports.
 
 Follow the [PresSense UX standard](docs/developer.md#pressense-ux-standard) for changes to the desktop, tray and setup guides. In each independent review, record the visible UX consistency check or explain why it does not apply.
 

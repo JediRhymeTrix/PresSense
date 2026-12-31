@@ -1,6 +1,6 @@
 <p align="center"><img width="92" src="docs/media/pressense-mark.svg" alt=""></p>
 <h1 align="center">PresSense</h1>
-<p align="center"><strong>The all-in-one OLED protection toolkit built around local presence detection.</strong></p>
+<p align="center"><strong>An all-in-one OLED protection toolkit built around local presence detection.</strong></p>
 <p align="center">
 <a href="https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml/badge.svg?branch=main"></a>
 <a href="docs/desktop.md"><img alt="Native Rust desktop" src="docs/media/native.svg"></a>
@@ -8,25 +8,24 @@
 </p>
 <p align="center"><a href="docs/START-HERE.md#protect-displays-without-a-sensor">Protect displays</a> · <a href="docs/START-HERE.md#add-presence-detection">Add presence detection</a> · <a href="#try-the-presence-demo">Try the demo</a> · <a href="https://github.com/JediRhymeTrix/PresSense/releases">Downloads</a></p>
 
-Darken an idle display without interrupting the screen you're using. Add a USB radar to keep your displays awake while you're there and let them sleep when you leave. The radar can detect movement and stillness, and PresSense processes its readings locally. A camera is optional.
+## The companion your OLED deserves
 
-Built in Rust to stay lightweight and out of the way. Keep monitoring from the Windows tray or macOS menu bar while you work.
+Keep your game in view while your second screen goes dark. On Windows, give each display its own idle timer, then change just one rule when an app comes into focus. Start without a sensor or add a USB radar to detect motion and stillness at your desk. A camera is optional.
+
+The Rust desktop is designed for lightweight use. Opt into the Windows tray or macOS menu bar to keep monitoring with the window closed. Radar processing stays on your computer.
 
 ## Quick start
 
-Use the guide bundled with your download for version-specific controls.
+Choose your platform on [Releases](https://github.com/JediRhymeTrix/PresSense/releases). For an ordinary archive, [verify the checksum](docs/releases.md#verify-a-download), extract the whole folder and keep the desktop and agent together. Open the bundled **START-HERE.md** for controls matching that build.
 
-Download your platform's portable archive from [Releases](https://github.com/JediRhymeTrix/PresSense/releases), [verify the checksum](docs/releases.md#verify-a-download) and extract the entire archive. Keep the desktop app and its companion agent together.
-
-| [Protect displays without a sensor](docs/START-HERE.md#protect-displays-without-a-sensor) | [Add presence detection](docs/START-HERE.md#add-presence-detection) |
-| --- | --- |
-| On Windows, open **Settings → OLED protection**. Choose which screens to darken and set different rules for the apps you use. | Connect a USB radar to let your displays sleep after you leave and wake on your return, on supported setups. |
+- **[Protect a screen without radar](docs/START-HERE.md#protect-displays-without-a-sensor)** on Windows. Try software Blackout on one extended display first. Move the pointer back to restore it before clicking.
+- **[Set up presence detection](docs/START-HERE.md#add-presence-detection)** with a USB radar. Practice with replay first, then check the live bridge, tune your range and verify the USB route before requesting direct display power.
 
 ![Illustration of the display staying awake during presence, sleeping after confirmed absence and waking on return](docs/media/presence-loop.svg)
 
 ### Try the presence demo
 
-There's no sensor or live display action in the replay. From the extracted folder:
+The replay needs no sensor and has no live display actions. Run the command for your platform from the extracted folder.
 
 **Windows x64** (PowerShell)
 
@@ -48,28 +47,20 @@ There's no sensor or live display action in the replay. From the extracted folde
 
 In **Presence overview**, try the built-in replay. Open **Tune presence** to [practice a capture and recover from mistakes](docs/desktop-tuning.md#practice-without-hardware). To set up hardware, launch the app normally and select **Devices → Set up & validate radar**. The wizard identifies your board, prepares its own flashing tools, offers matching firmware and checks the bridge and radar separately. [Setup guide](docs/FIRMWARE-START-HERE.md) · [Board wiring](docs/compatibility.md#wire-and-power-the-radar)
 
-Use `--portable ./profile` if you want settings beside the extracted app. Portable mode disables login-launch changes. Ordinary Windows and Linux archives are unsigned. Eligible Windows builds use a separate signed in-app update path; see [updating PresSense](docs/releases.md). The macOS app is signed ad hoc, without Apple Developer ID or notarization.
-
-Optional local camera checks run on Windows 11 x64, macOS, and KDE Plasma Wayland x64. A clear no-person result vetoes radar-triggered display wake until a fresh absence and return. Windows and macOS also support global shortcuts. [Camera and shortcut setup](docs/camera-presence.md)
+Choose `--portable ./profile` to store settings beside the extracted app and disable login-launch changes. Ordinary Windows and Linux archives are unsigned. The macOS app uses ad hoc signing without Developer ID or notarization. The [managed Windows update route](docs/releases.md) requires a separate verified installation.
 
 ## Make the desk respond to you
 
-- **OLED protection that fits the app.** Set different idle behavior for individual Windows displays and tune exceptions per app instead of applying one rule to games, video, and work.
-- **Media follows presence, not your display action.** [Pause supported playback while away](docs/presence-actions.md#pause-media-when-away), and optionally resume only playback PresSense paused. Platform and player support vary.
-- **HDR that follows the app.** On supported Windows displays, [prefer HDR10 or Dolby Vision](docs/desktop.md#hdr-format-on-windows) while a selected app runs, without changing the main HDR switch. Optional playback matching is experimental and off by default.
-- **Automate from your own tools.** Use the [CLI and local MCP](docs/cli.md), or opt into [developer events and webhooks](docs/developer-events.md).
-
-| What you want | What PresSense provides |
+| At your desk | What to try |
 | --- | --- |
-| A less distracting empty desk | Request display sleep after confirmed absence and request wake on qualifying presence. New profiles start with animations off. |
-| Different behavior on each screen | Assign displays to groups and override the optional transitions per display. If an active output is unselected, the OS keeps control of display power. |
-| Keep an idle screen dark while you work on another | Customize [Windows OLED protection](docs/oled.md) by screen and app. For example, leave your game screen alone while an idle second screen goes dark. Choose software Blackout for an eligible screen or dim a verified SDR display. |
-| A calmer animation | Preview a short SDR transition and adjust intensity, motion and effect-local black point. The overlay clears before the sleep request. |
-| Normal OS behavior when you leave | Optionally keep the display or system awake during presence. Optionally lock Windows or macOS after confirmed absence and a grace period. macOS requires Accessibility permission for the native agent. |
-| Switch your monitor between computers | Save labeled targets under **Monitors**, then use the tray/menu bar or your own shortcuts. [Windows DDC/CI and macOS BetterDisplay setup](docs/monitor-inputs.md) |
-| A warning before the screen changes | Choose [notifications](#notifications) and preview a countdown without changing display power. |
-| Check your setup from a terminal | Run diagnostics with the [PresSense CLI](docs/cli.md) or connect a client to the local MCP server, which defaults to read-only access. |
-| A dashboard you can put away | Keep sensor automation running in the Windows tray or macOS menu bar. Live readings stream into the app only while the Overview is visible and focused. |
+| **Work on one screen, play on another** | In [Windows OLED protection](docs/oled.md), match an app **In front** or while **Running**. Override its delay, activity conditions or method per screen. Choose Blackout or dim a verified SDR display. Protection starts off. |
+| **Switch between films and games** | [Choose Dolby Vision or HDR10](docs/hdr-format.md) manually or per app with Windows HDR already on. Experimental playback matching starts off and requires supported Dolby Vision events from a compatible Media Foundation player. The Windows preference alone cannot tell you the actual video format. |
+| **Step away during a video** | [Pause supported players on confirmed absence](docs/presence-actions.md#pause-media-when-away) on Windows or Plasma Wayland, even with OS idle. Windows can also resume eligible sessions PresSense paused when you return to an unlocked desktop. Both actions are opt-in. |
+| **Keep reading without moving the mouse** | [Keep the display awake](docs/presence-actions.md) during presence. On Windows and macOS, separately choose delayed lock after absence. macOS needs Accessibility permission for the agent. Signing back in stays with the OS. |
+| **Choose which displays respond** | Configure [groups](docs/display-groups.md) and preview optional [transitions](docs/animation-presets.md) per screen. New profiles start with animations off. A partial selection leaves display power with the OS. |
+| **Share a monitor between computers** | [Name your inputs](docs/monitor-inputs.md) and switch from the tray, menu bar or a shortcut using Windows DDC/CI or macOS BetterDisplay Shortcuts. |
+| **Check a detection** | Add [local camera checks](docs/camera-presence.md) on Windows 11 x64, macOS or Plasma Wayland x64. A clear no-person result blocks radar-triggered wake until a fresh absence and return. |
+| **Connect your own tools** | Use the [CLI or local MCP](docs/cli.md) with read-only MCP access by default. In supported Windows builds, choose [Developer Events](docs/developer-events.md) readers and outbound webhooks separately. |
 
 ## Notifications
 
@@ -90,12 +81,12 @@ Linux setup, runtime dependencies and camera scope are documented in the [Plasma
 
 ## Privacy and support
 
-Radar processing and live telemetry stay on your computer. Keep optional diagnostic exports private. Where Developer Events are available, they are off by default. Optional webhooks send event data to the destinations you choose; display actions do not wait for delivery.
+Developer Events start off. Webhooks send selected events to destinations you configure. Display actions do not wait for delivery. [Share redacted diagnostics](docs/desktop.md#local-diagnostics) creates a local file for up to 60 seconds. Review it before passing on a copy. A reader can retain its copy after sharing ends.
 
 **Pause monitoring** suspends automation and can leave a sleeping screen dark. Use ordinary keyboard or mouse input to wake it and sign in if prompted. Each host uses an independent local profile. The [hardware guide](docs/hardware.md) covers radar Bluetooth commissioning and KVM handoff.
 
 - [Desktop workspace and guided tuning](docs/desktop-tuning.md) · [Developer handbook](docs/developer.md)
 - [Start here and troubleshoot](docs/START-HERE.md) · [Desktop controls](docs/desktop.md) · [Multiple displays](docs/display-groups.md)
 - [Build from source and verify](docs/getting-started.md#build-and-test-the-desktop) · [Architecture](docs/architecture.md) · [Validation and hardware checklist](docs/validation.md)
-- [S.UAT](https://github.com/JediRhymeTrix/synthetic-uat) · [How PresSense separates simulated checks from live validation](docs/validation.md)
+- [S.UAT](https://github.com/JediRhymeTrix/synthetic-uat) from The Skill Gap · [How PresSense separates simulated checks from live validation](docs/validation.md)
 - [Release process](docs/releases.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Private security reports](SECURITY.md)

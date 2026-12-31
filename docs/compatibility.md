@@ -37,10 +37,14 @@ Wire with power disconnected. This is **3.3 V UART**, 256000 baud, 8N1. Keep 5 V
 
 | System | Install and initial connection | Current scope |
 | --- | --- | --- |
-| Windows x64 | Extract the ZIP fully and run `pressense-desktop.exe`. Select the COM port, with a direct USB data route first. | Live radar, local camera checks on Windows 11 x64, tray and delayed lock. Display control remains experimental. |
+| Windows x64 · ordinary ZIP | Extract the ZIP fully and run `pressense-desktop.exe`. Select the COM port, with a direct USB data route first. | Live radar, local camera checks on Windows 11 x64, tray and delayed lock. Display control remains experimental. |
 | macOS Apple silicon | Extract the archive, open `PresSense.app` from Finder and approve the USB accessory while unlocked if prompted. | Live radar, local camera checks, menu bar and opt-in lock. Experimental build lacks Developer ID notarization. |
 | Linux x64 · KDE Plasma Wayland | Extract, run `./pressense-desktop`, and choose the stable port. Use `./pressense linux-probe` to check udev, session and permissions. | Live radar, PowerDevil, optional V4L2 YUYV USB camera checks. Direct KWin power is separately opt-in. |
 | Other desktops and hardware | Use supported packages for demo/replay where applicable. | Full-system suspend wake, cross-desktop Linux display automation, and simultaneous USB ownership by two hosts are outside the preview. |
+
+The ordinary Windows ZIP includes [Developer Events](developer-events.md) and [Dolby Vision playback matching](hdr-format.md#experimental-playback-matching). Both are off by default. Managing the HDR format requires a compatible display with Windows HDR already on. macOS and Linux lack these Windows features. [Local diagnostics](desktop.md#local-diagnostics) are available on all three systems in Classic Overview.
+
+For a managed Windows installation, follow the [release instructions](releases.md). Its launcher and profile are separate. Extracting the ordinary ZIP does not enroll the updater or migrate an existing profile.
 
 For a working bridge, keep the radar connected and choose **Devices → Set up & validate radar → Validate bridge & radar**. For installation or ROM inspection, power down, disconnect the radar, then connect just the board directly by USB. Selecting **Identify and check board** attempts automatic BOOT entry, identifies the actual ROM chip and selects the bundled 4 MiB board profile. Read the confirmation before flashing. After readback, check wiring with power disconnected, then reconnect and validate the bridge and fresh radar reports from the same screen. Keep display control in OS-idle mode during initial validation. [Wizard and platform caveats](FIRMWARE-START-HERE.md) · [KVM routing](host-handoff.md)
 

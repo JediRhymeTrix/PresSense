@@ -1,6 +1,8 @@
 # Builds and releases
 
-[View experimental downloads](https://github.com/JediRhymeTrix/PresSense/releases).
+[View releases and prereleases](https://github.com/JediRhymeTrix/PresSense/releases).
+
+## Ordinary downloads
 
 | Asset suffix | Contents |
 | --- | --- |
@@ -12,9 +14,16 @@
 | `SHA256SUMS` | SHA-256 for the packages and build record |
 | `BUILDINFO.txt` | Exact Git commit, hosted workflow run and attempt, targets and signing status |
 
-Keep both desktop executables together and follow the included [START-HERE](START-HERE.md). The [firmware guide](FIRMWARE-START-HERE.md) covers explicit device identification and flashing. Downloads use ad hoc signing on macOS without Developer ID or notarization. Windows and Linux archives are unsigned and separate from the app’s signed local-feed staging mechanism. Physical hardware qualification is separate.
+Keep the desktop and native agent together and follow the included [START-HERE](START-HERE.md). The [firmware guide](FIRMWARE-START-HERE.md) explains board identification and flashing. The macOS app uses ad hoc signing without Apple Developer ID or notarization. Ordinary Windows and Linux archives are unsigned.
 
-On Windows, macOS and Linux builds with **App updates**, [check the selected release channel in Settings](desktop.md#check-for-an-app-release) and open the official release notes and download links. A version listing is not a verified package. An eligible Windows portable installation can offer a signed in-app update in Settings; review the available release before installing it. For the ordinary packages above, download and verify the matching archive, then follow your platform's normal installation method. On macOS, download in your browser and compare the published SHA-256 before extracting in Finder. PresSense does not extract or install Mac updates. Supported Linux x64 portable builds can download the matching archive, compare it with the release SHA-256 and extract it into Downloads without installing it. For package-managed installations, use the package manager. The signed Windows route is separate from ordinary archive downloads. If Settings does not offer an install, the official GitHub release page remains available.
+### Choose an update route
+
+Expand **Updates & more** in **Settings → About** (under **General** in the separate Windows window). [Check your channel](desktop.md#check-for-an-app-release) and review the release notes. A listing alone cannot verify a download.
+
+- **Ordinary Windows ZIP**. Download and verify a fresh archive. Extract to its own folder. Keep the previous installation and back up your settings before switching. Checking a channel does not enroll this ZIP in managed updates.
+- **Managed Windows installation**. Use the enrolled launcher. Only eligible, verified successors can be installed in the app. Review the exact version and identity before choosing **Install and restart**. Stop if the offer differs from the release you intended. See [the managed hotfix instructions](#install-the-windows-alpha191-hotfix) for the separate bootstrap.
+- **macOS**. Verify the downloaded archive before extracting in Finder. PresSense leaves extraction and installation to you.
+- **Linux**. Use your package manager where applicable. For a portable installation, verify the matching archive. Builds with the download helper can verify and extract it into Downloads. Installation remains manual.
 
 ## Verify a download
 
@@ -38,9 +47,9 @@ Use [the Windows release procedure](../tools/managed-update/REHEARSAL.md) for **
 
 ### Install the Windows Alpha.19.1 hotfix
 
-Earlier clients cannot discover the dotted version. Use the [official Alpha.19.1 release](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.19.1) when published. Alpha.19 remains immutable. The signed route uses the Windows managed archive and its update index. Verify both GitHub attestations against the release workflow and the reviewed source before running any file. Follow the [managed installation procedure](../tools/managed-update/REHEARSAL.md). Keep the previous installation and profile for rollback. The ordinary Windows ZIP has a different purpose and does not enroll the managed updater.
+Earlier clients cannot discover the dotted version. On [Releases](https://github.com/JediRhymeTrix/PresSense/releases), look for the exact tag `v0.2.0-alpha.19.1`. Stop if the release or either required asset is missing. Alpha.19 remains immutable. The signed route requires `PresSense-v0.2.0-alpha.19.1-windows-x64-managed.zip` and `update-index.json`. Verify both GitHub attestations against the release workflow and the reviewed source before running any file. Follow the [managed installation procedure](../tools/managed-update/REHEARSAL.md). Keep the previous installation and profile for rollback. The ordinary Windows ZIP has a different purpose and does not enroll the managed updater.
 
-After installation, select Alpha in **Settings → App updates** to check for the reviewed Alpha.20 successor when available. Review the exact version before approving an install. A missing or unverifiable successor cannot be installed.
+Enrollment creates a separate profile. It does not import your settings or register login launch. Keep only one monitoring process in control of the radar. The Alpha.19.1 launcher accepts only its pinned Alpha successor. Selecting Beta cannot skip that requirement. See the [managed release procedure](../tools/managed-update/REHEARSAL.md) for the exact route and recovery steps.
 
 ## Cut an experimental release
 

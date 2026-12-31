@@ -2,7 +2,9 @@
 
 [Shared diagnostics schema 2](protocol.md#shared-diagnostics-schema-2) · [Control flow](flows.md) · [Decisions](adr/0003-input-readback.md) · [Research](research.md) · [Release procedure](releases.md) · [Roadmap](roadmap.md)
 
-Use the [canonical diagnostics reference](protocol.md#shared-diagnostics-schema-2) for all platforms. Keep the report fields and their tests in sync. From `desktop`, run `cargo test --locked --bin pressense-desktop -- diagnostics` on the exact integrated source before acceptance. Include the Windows feature build, the native `display-groups` tests and the existing Unix lease and crash-recovery tests on their own hosts. Rebuild and verify the guides and check the links in the generated site. A collector-only idle measurement cannot establish whole-app startup or hardware costs.
+The [schema 2 field reference](protocol.md#shared-diagnostics-schema-2) covers all three platforms. A redacted snapshot includes build capabilities, available operational state and any retained events. A capability does not prove permission or success. Preserve the distinction between null, zero and an empty trace. Showing debugging tools must leave collection idle. Test the separate bounded capture and local share, including expiry and clearing.
+
+Keep report fields and tests in sync. From `desktop`, run `cargo test --locked --bin pressense-desktop -- diagnostics` on the exact integrated source before acceptance. Include the Windows feature build, the native `display-groups` tests and the existing Unix lease and crash-recovery tests on their own hosts. Rebuild and verify the guides and check the links in the generated site. A collector-only idle measurement cannot establish whole-app startup or hardware costs.
 
 ## Prepare a checkout
 
@@ -46,7 +48,7 @@ Add a CTest target in CMakeLists.txt for native cases, a Rust test next to the r
 
 ### Synthetic UAT (S.UAT, pronounced “swat”)
 
-Use the [S.UAT skill](https://github.com/JediRhymeTrix/synthetic-uat) (`suat`) for the iterative acceptance workflow. Keep the blind, docs-only S.UAT run and original-finder regression on separate clean profiles of the same frozen candidate. Follow the skill’s narrow minor-change exception and label any skipped run. Audit the evidence for each round. Keep developer checks, S.UAT and separately authorized live smoke results distinct. Follow the [release guide](releases.md#productization-and-beta-promotion) for re-freeze ownership and evaluator handoff; neither synthetic UAT nor evaluator acceptance replaces formal promotion review.
+Use the [S.UAT skill](https://github.com/JediRhymeTrix/synthetic-uat) (`suat`) from The Skill Gap for the iterative acceptance workflow. Keep the blind, docs-only S.UAT run and original-finder regression on separate clean profiles of the same frozen candidate. Follow the skill’s narrow minor-change exception and label any skipped run. Audit the evidence for each round. Keep developer checks, S.UAT and separately authorized live smoke results distinct. Follow the [release guide](releases.md#productization-and-beta-promotion) for re-freeze ownership and evaluator handoff; neither synthetic UAT nor evaluator acceptance replaces formal promotion review.
 
 ### Autosave and notification previews
 
