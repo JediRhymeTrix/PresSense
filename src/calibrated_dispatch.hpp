@@ -5,7 +5,8 @@
 namespace pressense::calibrated {
 
 enum class LearnedDirection { away, returning };
-enum class LearnedCertainty { settled_radar, camera_boundary };
+enum class LearnedCertainty { settled_radar, camera_boundary, return_recheck };
+enum class ReturnAttempt { first, waiting, recheck, need_clear };
 enum class LearnedVerdict { confirms, contradicts, unavailable_or_inconclusive };
 
 struct LearnedTicket {
@@ -79,6 +80,10 @@ public:
                blocked_->verdict == LearnedVerdict::contradicts;
     }
 
+    bool recheck_denied() const {
+        return blocked_ && blocked_->certainty == LearnedCertainty::return_recheck;
+    }
+
     // An independently observed dark/saver episode can need a qualified
     // Return even if this learner has never accepted an Away action.
     bool external_return(bool wanted) {
@@ -106,7 +111,8 @@ public:
     }
 
     LearnedOutput observe(NativeFrameIdentity frame, Observation observation,
-                          bool legacy_safe_occupied, bool camera_away, bool camera_return) {
+                          bool legacy_safe_occupied, bool camera_away, bool camera_return,
+                          ReturnAttempt attempt = ReturnAttempt::first) {
         if (!bound_ || frame.transport_epoch != epoch_ ||
             (seen_ && (frame.sequence <= seen_->sequence || frame.received_at < seen_->received_at))) {
             cancel();
@@ -138,6 +144,14 @@ public:
         }
 
         const auto direction = away_ || external_return_ ? LearnedDirection::returning : LearnedDirection::away;
+        const bool returning = direction == LearnedDirection::returning;
+        if (returning && (attempt == ReturnAttempt::waiting || attempt == ReturnAttempt::need_clear)) {
+            if (match == Pose::away && !observation.match.overlap) blocked_.reset();
+            cancel();
+            require_retry_hold_ = true;
+            return {observation, {}, true, false};
+        }
+        const bool verify_again = returning && camera_return && attempt == ReturnAttempt::recheck;
         const bool matching = match && (*match == Pose::away) == (direction == LearnedDirection::away)
             && !observation.match.overlap;
         const bool settled = direction == LearnedDirection::away
@@ -165,9 +179,15 @@ public:
             }
         }
 
-        // Camera-only confirmation of an overlap can change the dispatched
-        // state without promoting the model's independent internal phase. A
-        // later clear match still needs its transition or its own evidence hold.
+        // Re-open only the first veto. A second camera ticket must be
+        // confirmed, even for settled radar (including after a timeout).
+        if (verify_again && matching && return_vetoed() &&
+            blocked_->certainty != LearnedCertainty::return_recheck) {
+            blocked_.reset();
+            require_retry_hold_ = true;
+        }
+        // A camera-only decision cannot promote the model's internal phase.
+        // A clear match still needs its transition or an independent hold.
         if (blocked_ && blocked_->direction == direction) {
             if (match && !matching) blocked_.reset();
             // An inconclusive camera on ambiguous radar only blocks that
@@ -189,7 +209,8 @@ public:
             return {observation, {}, true, false};
         }
 
-        const auto certainty = boundary ? LearnedCertainty::camera_boundary : LearnedCertainty::settled_radar;
+        const auto certainty = verify_again ? LearnedCertainty::return_recheck :
+            boundary ? LearnedCertainty::camera_boundary : LearnedCertainty::settled_radar;
         if (!pending_ || pending_->certainty != certainty || pending_->direction != direction) {
             cancel();
             pending_ = Pending{direction, certainty, frame.received_at};

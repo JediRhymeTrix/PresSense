@@ -44,6 +44,7 @@ public:
         if (latest_ == SessionDisplay::on) boundary_ = true;
         if (latest_ == SessionDisplay::off) saw_off_ = true;
     }
+    bool fresh_on() const { return boundary_ && latest_ == SessionDisplay::on; }
     // A batched On can delimit episodes without being the effective power state.
     bool take_new_off() {
         if (latest_ != SessionDisplay::off && latest_ != SessionDisplay::on) return false;
@@ -173,7 +174,7 @@ public:
     void pause(Millis now, bool value);
     void session_locked(Millis now, bool value);
     void relinquish_sleep();
-    void display_woke() { return_check_ = {}; relinquish_sleep(); }
+    void display_woke() { cancel_wake_recheck(); return_check_ = {}; relinquish_sleep(); }
     void session_display(SessionDisplay status);
     void session_power_events(SessionPowerEvents& events, bool subscribed);
     CustomWake last_custom_wake() const { return custom_wake_; }
@@ -229,6 +230,9 @@ private:
     } wake_snapshot_;
     void note_return(bool learned);
     void note_request(bool accepted, bool inferred = false);
+    void cancel_wake_recheck();
+    void defer_wake_recheck(Millis now);
+    void admit_wake_recheck(Millis now);
     void rearm_external_wake();
     void rearm_on_fresh_away();
     bool start_idle_saver();
@@ -309,6 +313,23 @@ private:
     bool wake_sent_ = false;
     // Power and topology notifications alone do not establish a new occupancy.
     bool external_wake_used_ = false;
+    // A denial is not illumination. Retain only the original scope check,
+    // never a radar verdict, camera result, saver close or media permit.
+    using ReturnAttempt = calibrated::ReturnAttempt;
+    struct WakeRetry {
+        ReturnAttempt phase = ReturnAttempt::first;
+        Millis denied_at = 0;
+        DisplayPower::ReturnCheck bound;
+        bool clear_report = false;
+        bool deferred() const { return phase == ReturnAttempt::waiting || phase == ReturnAttempt::need_clear; }
+        void observe_clear(bool clear) {
+            // After a second denial, require a real break in the evidence.
+            // A single negative frame, silence and timers cannot rearm.
+            if (phase != ReturnAttempt::need_clear) return;
+            if (clear && clear_report) phase = ReturnAttempt::waiting;
+            clear_report = clear;
+        }
+    } wake_retry_;
     bool verifying_dark_ = false;
     std::optional<MediaDeadline> dark_media_deadline_;
     std::optional<Millis> dark_positive_;
