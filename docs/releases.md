@@ -18,7 +18,7 @@ Keep the desktop and native agent together and follow the included [START-HERE](
 
 ### Choose an update route
 
-Expand **Updates & more** in **Settings → About** (under **General** in the separate Windows window). [Check your channel](desktop.md#check-for-an-app-release) and review the release notes. A listing alone cannot verify a download.
+Expand **Updates & more** in **Settings → About**. [Check your channel](desktop.md#check-for-an-app-release) and review the release notes. A listing alone cannot verify a download.
 
 - **Ordinary Windows ZIP**. Download and verify a fresh archive. Extract to its own folder. Keep the previous installation and back up your settings before switching. Checking a channel does not enroll this ZIP in managed updates.
 - **Managed Windows installation**. Use the enrolled launcher. Only eligible, verified successors can be installed in the app. Review the exact version and identity before choosing **Install and restart**. Stop if the offer differs from the release you intended. See [the managed hotfix instructions](#install-the-windows-alpha191-hotfix) for the separate bootstrap.
@@ -49,7 +49,7 @@ Use [the Windows release procedure](../tools/managed-update/REHEARSAL.md) for **
 
 Earlier clients cannot discover the dotted version. On [Releases](https://github.com/JediRhymeTrix/PresSense/releases), look for the exact tag `v0.2.0-alpha.19.1`. Stop if the release or either required asset is missing. Alpha.19 remains immutable. The signed route requires `PresSense-v0.2.0-alpha.19.1-windows-x64-managed.zip` and `update-index.json`. Verify both GitHub attestations against the release workflow and the reviewed source before running any file. Follow the [managed installation procedure](../tools/managed-update/REHEARSAL.md). Keep the previous installation and profile for rollback. The ordinary Windows ZIP has a different purpose and does not enroll the managed updater.
 
-Enrollment creates a separate profile. It does not import your settings or register login launch. Keep only one monitoring process in control of the radar. The Alpha.19.1 launcher accepts only its pinned Alpha successor. Selecting Beta cannot skip that requirement. See the [managed release procedure](../tools/managed-update/REHEARSAL.md) for the exact route and recovery steps.
+Enrollment creates a separate profile. It does not import your settings or register login launch. Keep only one monitoring process in control of the radar. The Alpha.19.1 launcher accepts only its pinned Alpha successor. Selecting Beta cannot skip that requirement. Check the managed installation procedure above for the exact route and recovery steps.
 
 ## Cut an experimental release
 

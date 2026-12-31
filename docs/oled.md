@@ -2,7 +2,7 @@
 
 Keep a second screen dark while you work on the first. You can give each app its own screens, delays and activity rules. OLED protection is off by default and works without radar. It requires the normal Windows desktop outside the replay demo. It limits static content on idle screens but cannot guarantee against burn-in. macOS and Linux do not offer this control.
 
-The steps below use Classic Settings. If you have a separate Settings window, open **Monitors** with protection off. Choose **Find displays** and add a screen. To add an app, use **Find running apps** or **Pick foreground app**. With the latter, switch to the app and return within 15 seconds. For a Blackout setup, choose **Turn on blackout protection** when ready.
+Choose a display you can restore easily. For your first test, keep another screen active and the mouse nearby.
 
 1. Open **Settings → OLED protection → Find screens**. Choose **Add** beside a screen. Start with one extended screen and **Blackout**. If the list changes, choose **Refresh screens**. After a timeout, check the Windows desktop and retry manually.
 2. Set the delay (1 second to 24 hours, default 30 seconds). Select at least one way to keep this screen active. Any selected condition restarts its timer.

@@ -8,7 +8,7 @@ macOS, KDE Linux and feature-disabled source builds do not produce live Develope
 
 ## Enable and test your setup
 
-1. In Classic Settings, open **Developer Settings → Developer Events and webhooks**. In the separate Windows Settings window, select **Developer** and keep the window focused. Choose **Configure Developer Events**.
+1. Open **Settings → Developer Settings → Developer Events and webhooks**. Choose **Configure Developer Events**.
 2. Turn on **Enable Developer Events**. Under **Read-only local access**, select only the readers you need. For a webhook, find the event under **Webhooks**, choose **Enter destination**, enter the URL and select **Use this destination**. The saved URL stays hidden. You can replace it or choose **Remove destination**.
 3. Choose **Review changes** and **Save Developer Events settings**. This does not send a test. It retires the previous event scope. Stop and start monitoring in an unlocked local Windows session to use the new settings. Playback, the Overview debugging switch, and notification settings don't enable events.
 4. To test the CLI reader, select **Allow the PresSense CLI** in step 2 and [open a cursor](#read-locally) before moving away. Return normally with a live, verified radar source, then read the next page with that cursor. Simulated, preview and prior events never send webhooks.

@@ -48,7 +48,7 @@ Measure present-edge to visible wake with an external high-frame-rate recording 
 
 ## Measure background radar use on Windows
 
-Use the [benchmark tools](../tools/bench/README.md) on the exact extracted or installed build. Record the archive hash, OS build, CPU count, power plan, firmware, displays and active features. Keep ordinary and managed results separate.
+Use `tools/bench/perf_tree.py` with its sibling `bench.py` from the same revision as the exact extracted or installed build. Record the archive hash, OS build, CPU count, power plan, firmware, displays and active features. Keep ordinary and managed results separate.
 
 1. Start live monitoring and confirm fresh radar reports. For the lightweight case, turn off OLED protection, camera checks, Developer Events and diagnostics. Close the window to the tray. Verify monitoring continues and the rendering session has ended. Record visible, minimized and active OLED-rule runs separately.
 2. Include the desktop, radar helper and any other resident product process, including a retained launcher. Confirm process identity before and after each run. After 60 seconds of steady monitoring, sample once per second for two separate 60-second windows. Record elapsed times, expected and actual samples, missed intervals, read errors and interruptions. Keep incomplete runs and repeat them before quoting a figure.
@@ -57,7 +57,7 @@ Use the [benchmark tools](../tools/bench/README.md) on the exact extracted or in
 
 ## Desktop and multi-display acceptance
 
-For the UI branch, use the [combined UI and maintenance acceptance matrix](qa/ui-combined-acceptance.md).
+Use the [combined UI and maintenance acceptance matrix](qa/ui-combined-acceptance.md).
 
 - Exercise paused, active, locked, stale, and returned states in demo, then confirm the actual native pipe with the desktop self-test.
 - Validate a three-monitor plan with a group override, an individual override and a protected or unsupported target. Reverse the display order, attach a mirror, and disconnect one output mid-animation. Verify the other outputs continue, and verify independent restoration on return.

@@ -4,13 +4,13 @@ For a first look, [try the replay](#try-the-presence-demo). To customize an idle
 
 For an ordinary download, [verify the archive](releases.md#verify-a-download) and extract the entire folder. Keep the agent beside the desktop. Open `pressense-desktop.exe` on Windows or `PresSense.app` in Finder on macOS. On Linux run `./pressense-desktop` from the unpacked folder. A managed Windows installation uses its own launcher and [update procedure](releases.md).
 
-In **Settings**, use **Find a setting** or **Sections** to jump to a topic. Search changes no settings. To check your version, open **About** under **General** in the separate Windows window or at the top of Classic Settings. Expand **Updates & more** to see update details. See [desktop controls](desktop.md) or [command line and local MCP](cli.md).
+In **Settings**, use **Find a setting** or **Sections** to jump to a topic. Search changes no settings. To check your version, look under **About** at the top of Settings. Expand **Updates & more** to see update details. See [desktop controls](desktop.md) or [command line and local MCP](cli.md).
 
 ## Protect displays without a sensor
 
-1. On Windows, leave protection off while you find displays. Use **Settings → OLED protection → Find screens** in Classic or **Monitors → Find displays** in the separate Settings window.
-2. Start with one extended screen and software **Blackout**. Use **Pointer is here** in Classic or **Pointer** in the separate window as the only activity condition for this test. Check the delay and defaults, then enable protection and move to the other display. Return the pointer to the dark screen before clicking. Clicks can reach the app underneath.
-3. With protection off, set an app exception. For example, keep the game screen visible and adjust just the second screen’s delay. See [activity conditions, rules and recovery](oled.md). For Windows HDR preferences, see [Dolby Vision and HDR10](hdr-format.md).
+1. On Windows, leave protection off while you find displays. Open **Settings → OLED protection → Find screens**. Choose **Add** beside the display you want to protect.
+2. Start with one extended screen and software **Blackout**. Use **Pointer is here** as the only activity condition for this test. Check the delay, select **Follow app rules** and check **Protect by default**. Move to the other display and wait for the timer. Return the pointer to the dark screen before clicking. Clicks can reach the app underneath.
+3. Expand **App rules** to set an exception. For example, keep the game screen visible and adjust just the second screen’s delay. See [activity conditions, rules and recovery](oled.md). For Windows HDR preferences, see [Dolby Vision and HDR10](hdr-format.md).
 
 ## Add presence detection
 
