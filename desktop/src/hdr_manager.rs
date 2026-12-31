@@ -346,6 +346,14 @@ impl State {
             event_sink: self.event_sink.take(),
         };
         for id in keys {
+            let managed = self.configuration.displays.get(&id).is_some_and(|d| d.manage);
+            let playback = cfg!(pressense_hdr_playback)
+                && self.configuration.displays.get(&id).is_some_and(|d| d.playback);
+            let running = self.census.as_ref().and_then(|c| c.running_if_current());
+            #[cfg(pressense_hdr_playback)]
+            let content = self.playback.content(&id, Instant::now());
+            #[cfg(not(pressense_hdr_playback))]
+            let content = Content::Unknown;
             let mut previous_policy = None;
             if let Some((target, follow, guard)) = &quick {
                 if target == &id {
@@ -356,23 +364,21 @@ impl State {
                         owner.follow();
                     } else {
                         let reason = owner.toggle_manual(&id, &mut backend);
-                        if !backend.quick_withdrawn { self.reasons.insert(id, reason); }
+                        if !backend.quick_withdrawn {
+                            if reason == Reason::Manual {
+                                owner.observe_automation(&id, &self.configuration.rules, running,
+                                    playback, content);
+                            }
+                            self.reasons.insert(id, reason);
+                        }
                         continue;
                     }
                 }
             }
-            let managed = self.configuration.displays.get(&id).is_some_and(|d| d.manage);
-            let playback = cfg!(pressense_hdr_playback)
-                && self.configuration.displays.get(&id).is_some_and(|d| d.playback);
             let policy = self.policies.entry(id.clone()).or_default();
-            let running = self.census.as_ref().and_then(|c| c.running_if_current());
-            #[cfg(pressense_hdr_playback)]
-            let content = self.playback.content(&id, Instant::now());
-            #[cfg(not(pressense_hdr_playback))]
-            let content = Content::Unknown;
             // Revoking playback is itself a valid release, not inferred HDR10.
             let reason = policy.reconcile(&id, managed, &self.configuration.rules, running,
-                playback || content == Content::Released, content, &mut backend);
+                playback, content, &mut backend);
             if let Some(previous) = previous_policy.filter(|_| backend.quick_withdrawn) {
                 *policy = previous;
                 continue;
@@ -436,7 +442,7 @@ fn quick_hotkey_eligible(target: &str, displays: &[DisplayInfo], reasons: &BTree
     matching.next().is_some_and(|item| matches!(item.state, Availability::Ready(_)))
         && matching.next().is_none()
         && !reasons.get(target).is_some_and(|reason| matches!(reason,
-            Reason::Unavailable | Reason::WriteUnverified | Reason::External))
+            Reason::Unavailable | Reason::WriteUnverified))
 }
 
 // Like the OLED running-app picker, discover on demand away from the
