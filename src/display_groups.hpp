@@ -41,8 +41,15 @@ public:
         latest_ = value == 0 ? SessionDisplay::off : value == 1 ? SessionDisplay::on :
                   value == 2 ? SessionDisplay::dim : SessionDisplay::unknown;
         raw_ = latest_;
+        off_report_ = latest_ == SessionDisplay::off;
         if (latest_ == SessionDisplay::on) boundary_ = true;
         if (latest_ == SessionDisplay::off) saw_off_ = true;
+    }
+    // The native loop drains this accumulator even without new messages.
+    bool take_off_report() {
+        const bool observed = off_report_;
+        off_report_ = false;
+        return observed;
     }
     bool fresh_on() const { return boundary_ && latest_ == SessionDisplay::on; }
     // A batched On can delimit episodes without being the effective power state.
@@ -64,6 +71,7 @@ private:
     SessionDisplay latest_ = SessionDisplay::unknown;
     SessionDisplay raw_ = SessionDisplay::unknown;
     bool saw_off_ = false;
+    bool off_report_ = false;
     bool boundary_ = false;
 };
 
@@ -231,7 +239,7 @@ private:
     void note_return(bool learned);
     void note_request(bool accepted, bool inferred = false);
     void cancel_wake_recheck();
-    void defer_wake_recheck(Millis now);
+    void defer_wake_recheck(Millis now, bool await_off = false);
     void admit_wake_recheck(Millis now);
     void rearm_external_wake();
     void rearm_on_fresh_away();
@@ -318,14 +326,15 @@ private:
     using ReturnAttempt = calibrated::ReturnAttempt;
     struct WakeRetry {
         ReturnAttempt phase = ReturnAttempt::first;
-        Millis denied_at = 0;
+        Millis attempted_at = 0;
+        bool await_off = false;
         DisplayPower::ReturnCheck bound;
         bool clear_report = false;
-        bool deferred() const { return phase == ReturnAttempt::waiting || phase == ReturnAttempt::need_clear; }
+        bool deferred() const { return phase == ReturnAttempt::waiting || phase == ReturnAttempt::backoff; }
         void observe_clear(bool clear) {
-            // After a second denial, require a real break in the evidence.
-            // A single negative frame, silence and timers cannot rearm.
-            if (phase != ReturnAttempt::need_clear) return;
+            // A short verified break can shorten the cooldown. Continued
+            // eligible presence can still recover at the slower rate.
+            if (phase != ReturnAttempt::backoff) return;
             if (clear && clear_report) phase = ReturnAttempt::waiting;
             clear_report = clear;
         }

@@ -6,7 +6,7 @@ namespace pressense::calibrated {
 
 enum class LearnedDirection { away, returning };
 enum class LearnedCertainty { settled_radar, camera_boundary, return_recheck };
-enum class ReturnAttempt { first, waiting, recheck, need_clear };
+enum class ReturnAttempt { first, waiting, recheck, backoff };
 enum class LearnedVerdict { confirms, contradicts, unavailable_or_inconclusive };
 
 struct LearnedTicket {
@@ -145,7 +145,7 @@ public:
 
         const auto direction = away_ || external_return_ ? LearnedDirection::returning : LearnedDirection::away;
         const bool returning = direction == LearnedDirection::returning;
-        if (returning && (attempt == ReturnAttempt::waiting || attempt == ReturnAttempt::need_clear)) {
+        if (returning && (attempt == ReturnAttempt::waiting || attempt == ReturnAttempt::backoff)) {
             if (match == Pose::away && !observation.match.overlap) blocked_.reset();
             cancel();
             require_retry_hold_ = true;
@@ -179,10 +179,9 @@ public:
             }
         }
 
-        // Re-open only the first veto. A second camera ticket must be
-        // confirmed, even for settled radar (including after a timeout).
-        if (verify_again && matching && return_vetoed() &&
-            blocked_->certainty != LearnedCertainty::return_recheck) {
+        // Only the scoped, rate-limited owner can request another hold.
+        // Every renewed camera ticket still needs a positive verdict.
+        if (verify_again && matching && (return_vetoed() || recheck_denied())) {
             blocked_.reset();
             require_retry_hold_ = true;
         }

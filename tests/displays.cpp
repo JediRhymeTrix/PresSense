@@ -1014,6 +1014,96 @@ void idle_return_ordering() {
     }
 }
 
+// An API acceptance is not an On notification. Exercise the real power
+// accumulator, including the empty drains between Windows messages.
+void sustained_dark_returns() {
+    enum class Trial { accepted, refused_twice, confirmed, refused_once, dropout, refused_on,
+                       cached, single_report, batched_on, topology, locked, paused, stale };
+    using enum Trial;
+    for (auto test : {accepted, refused_twice, confirmed, refused_once, dropout, refused_on,
+                      cached, single_report, batched_on, topology, locked, paused, stale}) {
+        auto cfg = camera_config(false, false);
+        cfg.camera.master = false;
+        cfg.away_action = AwayAction::os_idle;
+        cfg.absence_ms = 10000;
+        cfg.stale_ms = 900;
+        cfg.return_ms = 80;
+        CustomBench os;
+        os.layered_saver = true;
+        DisplayFleet fleet(cfg, os, {}, {}, false, nullptr, &os, "desk");
+        SessionPowerEvents power;
+        const auto drain = [&] {
+            fleet.session_power_events(power, true);
+            if (power.take_wake()) fleet.display_woke();
+        };
+        power.observe(1);
+        drain();
+        fleet.observe(0, occupied());
+        for (Millis t = 100; t < 11000; t += 100) fleet.observe(t, {});
+        power.observe(0);
+        drain();
+        std::vector<Millis> calls;
+        for (Millis t = 11000; t <= 101000; t += 100) {
+            os.accepted = test == accepted || test == confirmed || test >= cached ||
+                (test == refused_once && t > 12000) || t >= 18000;
+            if (t == 12000) {
+                if (test == confirmed || test == refused_on || test == batched_on) power.observe(1);
+                if (test == batched_on) power.observe(0);
+                if (test == topology) power.topology_changed();
+                if (test == locked) fleet.session_locked(t, true);
+                if (test == paused) fleet.pause(t, true);
+                if (test == stale) fleet.reset(t, Reason::stale);
+            }
+            if (test != confirmed && test != refused_on && test != cached && t >= 13000 &&
+                t % 2000 == 1000 && (test != single_report || t == 13000)) power.observe(0);
+            const auto before = os.events.size();
+            drain();
+            fleet.tick(t);
+            check(os.events.size() == before);
+            fleet.observe(t, test == dropout && t == 27000 ? Sample{} : occupied());
+            if (os.events.size() != before) {
+                check(os.events.size() == before + 1 && os.events.back() == 'W');
+                calls.push_back(t);
+            }
+        }
+        const std::vector<Millis> sustained{11100, 31200, 51300, 71400, 91500};
+        const std::vector<Millis> initially_refused{11100, 16200, 36300, 56400, 76500, 96600};
+        const bool refused = test == refused_once || test == refused_twice || test == dropout;
+        check(calls == (test == accepted ? sustained : refused ? initially_refused :
+            test == single_report ? std::vector<Millis>{11100, 31200} : std::vector<Millis>{11100}));
+    }
+}
+
+// A changed input stamp denies the On-only inference. A subsequent
+// authoritative Off must qualify anew even if it interrupted that retry.
+void observed_off_supersedes_inference() {
+    for (unsigned visible : {1u, 2u}) {
+        auto cfg = camera_config(false, false);
+        cfg.away_action = AwayAction::os_idle;
+        CustomBench os;
+        os.layered_saver = true;
+        DisplayFleet fleet(cfg, os, {}, {}, false, nullptr, &os, "desk");
+        SessionPowerEvents power;
+        power.observe(visible);
+        fleet.session_power_events(power, true);
+        departure(fleet, 0);
+        fleet.observe(1100, {});
+        os.input_changed = true;
+        fleet.observe(1200, occupied());
+        fleet.observe(1280, occupied());
+        for (Millis t = 1380; t <= 6280; t += 100) fleet.observe(t, occupied());
+        check(os.events.empty());
+        power.observe(0);
+        fleet.session_power_events(power, true);
+        fleet.tick(6380);
+        fleet.observe(6400, occupied());
+        fleet.observe(6479, occupied());
+        check(os.events.empty());
+        fleet.observe(6480, occupied());
+        check(os.events == "W");
+    }
+}
+
 void fresh_wake_recheck() {
     enum class Case { failed, brief, partial, veto, negative, unavailable, acknowledged, accepted, paused,
                       locked, stale, topology, still_failed, input };
@@ -3767,6 +3857,8 @@ int main(int argc, char** argv) {
     camera_requires_authorized_return();
     scoped_external_rearm();
     idle_return_ordering();
+    sustained_dark_returns();
+    observed_off_supersedes_inference();
     fresh_wake_recheck();
     independent_dark_episode();
     topology_event_order();
