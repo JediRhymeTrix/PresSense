@@ -8,13 +8,11 @@ from zipfile import ZipFile
 
 import package_windows as core
 from stock_enrollment_payload import _stored
-from managed_full_archive import TAGS as FULL_TAGS, inspect_full, package_full
+from managed_full_archive import FULL_CHANNELS, TAGS as FULL_TAGS, inspect_full, package_full
 
 LOWER = "v0.1.999-alpha.1"
 UPPER = "v0.2.0-alpha.18"
-QA = "v0.2.0-alpha.19"
-BETA = "v0.2.0-beta.1"
-CANDIDATE_CHANNELS = {UPPER: "alpha", QA: "alpha", BETA: "beta"}
+CANDIDATE_CHANNELS = {UPPER: "alpha", **FULL_CHANNELS}
 MANAGED_TAGS = (LOWER, *CANDIDATE_CHANNELS)
 INDEX = "update-index.json"
 REPO = "JediRhymeTrix/PresSense"

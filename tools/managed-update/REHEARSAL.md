@@ -6,8 +6,10 @@ The independent approval and publication boundary is a single run of [Release](.
 | --- | --- | --- | --- |
 | 1 | v0.1.999-alpha.1 | first | Windows managed ZIP, update-index.json, FIRST ZIP |
 | 2 | v0.2.0-alpha.18 | candidate | Windows managed ZIP, update-index.json |
-| QA (only if separately approved for publication) | v0.2.0-alpha.19 | candidate | Windows managed ZIP, Alpha update-index.json |
-| Beta candidate | v0.2.0-beta.1 | candidate | Windows managed ZIP, Beta update-index.json |
+| Original Alpha.19 (immutable) | v0.2.0-alpha.19 | candidate | Windows managed ZIP, Alpha update-index.json |
+| Wake hotfix | v0.2.0-alpha.19.1 | candidate | Windows managed ZIP, Alpha update-index.json |
+| Next Alpha | v0.2.0-alpha.20 | candidate | Windows managed ZIP, Alpha update-index.json |
+| Reserved Beta path, subject to independent review and owner approval | v0.2.0-beta.1 | candidate | Windows managed ZIP, Beta update-index.json |
 
 ## Review and publish each version
 
@@ -17,6 +19,14 @@ The independent approval and publication boundary is a single run of [Release](.
 4. In that Release run, inspect the computed subjects, artifact ID, SHA-256 values, build policy and exact source. The Windows job compiles offline after fetching pinned dependencies. It receives no signing token. The separate Linux inspector reads back the same final subjects. No private role kit, machine credential or fixture issuer is an input.
 5. Only after independent review, the owner approves the pending managed-windows-offline-build deployment in GitHub with the exact single-line comment printed by the inspector. Retain the main-only rule, prevention of self-review and disabled admin bypass. A new run requires new review.
 6. The signer has no checkout or release write permission. The publisher verifies the exact same-run GitHub signatures with the pinned Sigstore reader and assembles one draft with the ordinary desktop and firmware assets, subjects, public bundles, build record and checksums. It compares every server digest and downloads the signed subjects by numeric asset ID. Confirm the immutable tag and identical inventory after publication. Stop on a mismatch. Never overwrite or retag a published release.
+
+## Install the managed hotfix
+
+Use only the immutable v0.2.0-alpha.19.1 release in JediRhymeTrix/PresSense. Older clients cannot discover that dotted version. Compare the release tag target, run, asset IDs, sizes and SHA-256 values with the approved release inventory. Verify the GitHub attestations on both PresSense-v0.2.0-alpha.19.1-windows-x64-managed.zip and update-index.json for this repository, the exact source commit and .github/workflows/release.yml. Confirm the Alpha index names this exact archive and hash. Stop on any difference.
+
+As a standard user, copy only pressense-launcher.exe from the verified archive to a new empty PresSense-Managed directory under LocalAppData. Keep any existing managed installation, pilot, portable application or privileged installation separate. Stop other monitoring before starting the launcher. It retrieves the signed release itself, verifies the index, payload and launcher, then initializes a separate profile. It does not migrate settings or register itself for login. With both applications closed, back up the prior settings and login command, transfer only approved settings, rebind any settings paths and verify the selected devices before resuming monitoring. For an existing login preference, the enrolled launcher accepts --background on its own. Restore the previous login command and original installation on failure.
+
+The managed hotfix follows Alpha.20 on the Alpha channel. Only that successor can offer the reserved Beta update on the Beta channel. Require identical stable launcher bytes, distinct release identities and fresh consent on each hop. Verify compatibility before changing any reserved version.
 
 ## Prove the Settings update
 

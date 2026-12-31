@@ -249,7 +249,12 @@ impl eframe::App for View {
         app.update_window(ctx, Some(frame));
         #[cfg(feature = "verified-app-updates")]
         if !app.closing && !app.hidden {
-            if let Some(session)=app.user_update.as_mut(){session.first_frame();}
+            let login = app.user_update.as_mut().is_some_and(crate::user_update::Session::first_frame);
+            if login {
+                if app.prefs.start_at_login && !app.prefs.paused { app.start(ctx); }
+                // Use the normal close-to-tray path. Without a tray, keep the window accessible.
+                if app.tray.is_some() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+            }
             if app.authorize_hdr_after_user_commit() { ctx.request_repaint(); }
         }
         if app.hidden { self.0.closing_view.set(true); }
@@ -1482,7 +1487,7 @@ pub(crate) fn run_with_mode(
                         }
                     } else { view.settings_replied(request, None); }
                 } else if let crate::view_settings::Edit::TuneConnection(intent) = request.edit {
-                    use crate::view_tune_connection::{Action, Scope};
+                    use crate::view_tune_connection::Action;
                     let mut accepted = false;
                     let exact = tune_connection_scope.filter(|scope| Some(scope.focus) == proof && scope.accepts(intent));
                     if let Some(scope) = exact {

@@ -127,13 +127,27 @@ func userRun(ctx context.Context, commit string, n uint64) error {
 // This maintained, per-user route is distinct from the retired Alpha.18
 // qualification pair and from the separately privileged stock verifier.
 const (
-	userSeedTag   = "v0.2.0-alpha.19"
+	userSeedTag   = "v0.2.0-alpha.19.1"
+	userRCTag     = "v0.2.0-alpha.20"
 	userTargetTag = "v0.2.0-beta.1"
 )
 
-func userChannel(tag string) string {
+// The same launcher must be byte-identical across both hops. Never infer a
+// successor from GitHub's ordering or from a caller-supplied tag.
+func userNextTag(tag string) string {
 	switch tag {
 	case userSeedTag:
+		return userRCTag
+	case userRCTag:
+		return userTargetTag
+	default:
+		return ""
+	}
+}
+
+func userChannel(tag string) string {
+	switch tag {
+	case userSeedTag, userRCTag:
 		return "alpha"
 	case userTargetTag:
 		return "beta"
@@ -169,7 +183,7 @@ func userFetch(ctx context.Context, tag string) (userPackage, error) {
 	if err := userMeta(ctx, "/releases/tags/"+tag, &r); err != nil {
 		return none, err
 	}
-	if r.Tag != tag || r.ID == 0 || r.Draft || (tag == userSeedTag && !r.Prerelease) || !r.Immutable || !hash40.MatchString(r.Commit) ||
+	if r.Tag != tag || r.ID == 0 || r.Draft || (userChannel(tag) == "alpha" && !r.Prerelease) || !r.Immutable || !hash40.MatchString(r.Commit) ||
 		userMeta(ctx, "/commits/"+tag+"?per_page=1", &commit) != nil || commit.SHA != r.Commit {
 		return none, denied
 	}

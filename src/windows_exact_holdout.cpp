@@ -8,27 +8,6 @@ using namespace pressense::exact_serial;
 using namespace pressense::verified_holdout;
 using windows_serial_detail::Serial;
 using windows_serial_detail::system_error;
-
-template<std::size_t N>
-bool short_ascii(const char (&text)[N], std::uint32_t size) {
-    return size > 0 && size <= N &&
-        std::all_of(text, text + size, [](char c) { return c > 32 && c <= 126; });
-}
-
-std::optional<HealthSelection> held_route(void* ctx, PressensePrivateHealthResolve resolve) {
-    PressensePrivateHealthRoute route{};
-    if (resolve(ctx, &route) != 1 || !route.interface_path_units || route.interface_path_units > 512
-        || !short_ascii(route.port, route.port_bytes) || !short_ascii(route.board, route.board_bytes)
-        || !short_ascii(route.firmware, route.firmware_bytes)) return std::nullopt;
-    std::wstring path;
-    path.reserve(route.interface_path_units);
-    for (std::uint32_t i = 0; i < route.interface_path_units; ++i) {
-        if (!route.interface_path[i]) return std::nullopt;
-        path.push_back(static_cast<wchar_t>(route.interface_path[i]));
-    }
-    return HealthSelection{std::move(path), {route.port, route.port_bytes},
-        {route.board, route.board_bytes}, {route.firmware, route.firmware_bytes}};
-}
 } // namespace
 
 extern "C" std::uint32_t pressense_private_windows_run_exact_holdout(
@@ -50,7 +29,7 @@ extern "C" std::uint32_t pressense_private_windows_run_exact_holdout(
         const ContinueHealth allowed = [&] { return startup.allowed(state()); };
         if (!starting()) return 2;
         Transaction transport;
-        const auto selected = negotiate(transport, [&] { return held_route(ctx, resolve); }, starting);
+        const auto selected = negotiate(transport, [&] { return resolve_health_route(ctx, resolve); }, starting);
         if (!selected) return 2;
 
         bool accepted_finished = false;

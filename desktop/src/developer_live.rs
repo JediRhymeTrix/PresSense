@@ -54,6 +54,31 @@ impl Default for LiveEvents {
 }
 
 impl LiveEvents {
+    // Do not create a cursor, request configuration or look inside an endpoint.
+    #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+    pub(crate) fn diagnostics(&self, saved_destinations: Option<usize>) -> Option<crate::diagnostics::Developer> {
+        let state = self.0.try_lock().ok()?;
+        let mut result = crate::diagnostics::Developer {
+            source_active: state.owner.observing(), saving: state.saving, saved_destinations,
+            ..Default::default()
+        };
+        if result.source_active {
+            if let Some((native, wire, evicted)) = state.owner.losses() {
+                result.native_dropped = Some(native);
+                result.wire_missing = Some(wire);
+                result.history_evicted = Some(evicted);
+            }
+            result.hdr_dropped = state.hdr_drops.as_ref().map(|v| v.load(std::sync::atomic::Ordering::Relaxed));
+            if let Some(stats) = state.owner.delivery_stats() {
+                result.delivered = Some(stats.delivered);
+                result.failed = Some(stats.failed);
+                result.expired = Some(stats.expired);
+                result.queue_full = Some(stats.dropped_full);
+            }
+        }
+        Some(result)
+    }
+
     pub(crate) fn launch_mark(&self) -> Option<u64> {
         let state = self.0.lock().ok()?;
         if state.saving { return None; }
@@ -312,6 +337,29 @@ mod tests {
     }
     fn test_clock() -> OriginClock { OriginClock { native_now_ms: 1000, at: Instant::now() } }
     const SURFACE: EventSurface = EventSurface::CliRead;
+
+    #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+    #[test]
+    fn diagnostics_reports_only_existing_counters_without_a_cursor_or_transport() {
+        let events = LiveEvents::default();
+        {
+            let state = events.0.lock().unwrap();
+            assert!(events.diagnostics(None).is_none());
+            assert!(state.cursors.is_empty());
+        }
+        let empty = events.diagnostics(None).unwrap();
+        assert!(!empty.source_active && empty.saved_destinations.is_none() && empty.delivered.is_none());
+        let mut lease = events.prepare(events.launch_mark().unwrap(), scope(1), plan(), never).unwrap();
+        lease.receive(b"PSER1 1 ready\n", test_clock());
+        lease.receive(b"PSE1 1 1 999 0 presence.away.confirmed\n", test_clock());
+        let live = events.diagnostics(Some(0)).unwrap();
+        assert!(live.source_active && live.delivered.is_none());
+        assert_eq!(live.native_dropped, Some(0));
+        assert!(!serde_json::to_string(&live).unwrap().contains("presence"));
+        assert!(events.0.lock().unwrap().cursors.is_empty());
+        drop(lease);
+        assert!(!events.diagnostics(None).unwrap().source_active);
+    }
 
     #[test]
     fn only_an_exact_attached_helper_can_open_the_epoch() {

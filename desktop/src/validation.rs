@@ -1,5 +1,7 @@
+#[cfg(any(test, unix))]
+use std::fs;
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Child, Stdio},

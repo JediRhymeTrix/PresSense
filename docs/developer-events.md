@@ -61,6 +61,8 @@ The event store is bounded. Each response includes loss counters for native drop
 - PresSense sends a versioned JSON POST. A webhook receives the same scalar event shape, not local reader cursor or status information. The endpoint is protected for your Windows account at rest and is not part of the ordinary profile, diagnostic exports, or renderer projections. Only add endpoints you control or trust.
 - Delivery has a short deadline. The display and media actions never wait for delivery, and one failure does not trigger retries or substitute another URL. Full queues can drop new messages, and events older than their original limit are not sent. Turning off the feature cancels work that has not already been submitted; it cannot recall a request a receiver already got.
 
+[Local diagnostics](desktop.md#local-diagnostics) can include build support, observer and save status, the saved destination count if already loaded, and available loss and delivery counters. Sharing opens no reader or webhook connection and includes no endpoint, payload or cursor. A missing counter means it was unavailable.
+
 ### HDR format events
 
 On supported Windows builds, the desktop owner can emit `display.hdr.preference.will_change` just before requesting an HDR preference change, and `display.hdr.preference.changed` only after Windows confirms the new value. Verified restores are included; previews and no-ops do not emit either event. A failed write or readback does not emit `changed`.

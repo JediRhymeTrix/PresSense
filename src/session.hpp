@@ -2,7 +2,30 @@
 
 #include "presence.hpp"
 
+#include <iterator>
+
 namespace pressense {
+
+// A previously open reader may fail without another hot-plug event.
+// Opening a handle alone is not proof of recovery. Bound retries until a
+// fresh decoded report, then go back to normal event-driven operation.
+class SerialReconnect {
+public:
+    void failed(Millis now) noexcept {
+        constexpr Millis delays[] = {0, 250, 1000, 4000};
+        due_.reset();
+        if (attempt_ < std::size(delays)) due_ = now + delays[attempt_++];
+    }
+    void opened() noexcept { due_.reset(); }
+    void report() noexcept { opened(); attempt_ = 0; }
+    std::optional<Millis> remaining(Millis now, bool eligible) const noexcept {
+        if (!eligible || !due_) return {};
+        return *due_ > now ? *due_ - now : 0;
+    }
+private:
+    std::optional<Millis> due_;
+    unsigned attempt_ = 0;
+};
 
 // A generation belongs to one exclusive OS handle. The display is cleared before that
 // handle is released and bytes queued by a previous handle cannot seed a new session.

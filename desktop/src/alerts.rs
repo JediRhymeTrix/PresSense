@@ -890,7 +890,6 @@ impl Output{
  }
  fn paint(window:windows_sys::Win32::Foundation::HWND, messages:&[String], style:Banner, (sw,sh,dpi):(i32,i32,u32), allowed:&impl Fn()->bool)->bool {
      use windows_sys::Win32::{Foundation::RECT,Graphics::Gdi::*,UI::WindowsAndMessaging::*};
-     use std::ptr::null_mut;
      let rows = banner_rows(messages);
      let (w,h,scale) = dimensions(&rows,sw,sh,dpi);
      let rgb = |c:egui::Color32| u32::from_le_bytes([c.r(),c.g(),c.b(),0]);

@@ -38,6 +38,14 @@
       "managed",
       "index"
     ],
+    "v0.2.0-alpha.19.1": [
+      "managed",
+      "index"
+    ],
+    "v0.2.0-alpha.20": [
+      "managed",
+      "index"
+    ],
     "v0.2.0-beta.1": [
       "managed",
       "index"
@@ -58,6 +66,8 @@
   "full_managed_archive": {
     "tags": [
       "v0.2.0-alpha.19",
+      "v0.2.0-alpha.19.1",
+      "v0.2.0-alpha.20",
       "v0.2.0-beta.1"
     ],
     "layout": "pressense-windows-managed-full-zip32-v1",

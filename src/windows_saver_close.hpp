@@ -20,11 +20,6 @@ namespace pressense {
 
 namespace wallpaper_saver {
 inline bool desktop(std::wstring_view name) { return name == L"Screen-saver"; }
-// This only classifies a route; it never bypasses the live trusted-saver,
-// local console, nonsecure resume and cancellation checks.
-inline bool media_saver_desktop(bool accepted_saver, std::wstring_view name) {
-    return accepted_saver && desktop(name);
-}
 
 enum class MediaDesktop { default_desktop, saver_desktop, unavailable };
 inline MediaDesktop media_input_desktop(std::wstring_view name) {
@@ -78,8 +73,9 @@ public:
     enum class Dispatch { start, close };
     using ScopeCheck = bool (*)(void*);
     using BeforeDispatch = void (*)(void*, Dispatch) noexcept;
-    WindowsSaverClose(ScopeCheck scope, void* state, BeforeDispatch before = nullptr)
-        : scope_(scope), state_(state), before_(before) {}
+    WindowsSaverClose(ScopeCheck scope, void* state, BeforeDispatch before = nullptr,
+                      SaverStartIdentity* closed = nullptr)
+        : scope_(scope), state_(state), before_(before), closed_(closed) {}
 
     static bool configured() { return !configured_path().empty(); }
     static bool close_supported() {
@@ -154,6 +150,19 @@ public:
             start.configured_path == configured_path();
     }
 
+    static bool unlocked_default() {
+        if (!active_local_unlocked() || get_flag(SPI_GETSCREENSAVERRUNNING) != false) return false;
+        Desktop current(OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS));
+        return desktop_name(current.get()) == L"Default";
+    }
+
+    // The saver has exited on its own. Require the same nonsecure image,
+    // enabled saver, confirmed non-running state, unlocked Default desktop
+    // and complete current display coverage. Never close any window here.
+    bool ended_on_default(const SaverStartIdentity& start) const {
+        return current_accepted_nonsecure(start) && start_eligible();
+    }
+
     bool same_accepted_start(const SaverStartIdentity& start, const Target& target) const {
         return start.nonsecure && start.image && target.image &&
             start.configured_path == target.configured_path &&
@@ -184,12 +193,19 @@ public:
         return true;
     }
 
-    bool revalidate_and_close_once(const Target& target) const {
+    bool revalidate_and_close_once(Target& target) const {
         if (!revalidate_exact_target(target)) return false;
         DWORD_PTR result = 0;
         if (before_) before_(state_, Dispatch::close);
-        return SendMessageTimeoutW(target.window, WM_CLOSE, 0, 0,
-                                  SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, 750, &result) != 0;
+        if (!SendMessageTimeoutW(target.window, WM_CLOSE, 0, 0,
+                                 SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, 750, &result)) return false;
+        // Proof of this verified nonsecure dispatch, not of desktop restoration.
+        if (closed_) {
+            closed_->configured_path = std::move(target.configured_path);
+            closed_->image.reset(target.image.release());
+            closed_->nonsecure = true;
+        }
+        return true;
     }
 
 private:
@@ -200,11 +216,7 @@ private:
     }
 
     bool start_eligible() const {
-        if (!scope_ || !scope_(state_) || !active_local_unlocked() ||
-            get_flag(SPI_GETSCREENSAVEACTIVE) != true ||
-            get_flag(SPI_GETSCREENSAVERRUNNING) != false) return false;
-        Desktop current(OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS));
-        return desktop_name(current.get()) == L"Default";
+        return scope_ && scope_(state_) && get_flag(SPI_GETSCREENSAVEACTIVE) == true && unlocked_default();
     }
 
     static bool active_local_unlocked() {
@@ -382,6 +394,7 @@ private:
     ScopeCheck scope_;
     void* state_;
     BeforeDispatch before_;
+    SaverStartIdentity* closed_;
 };
 
 } // namespace pressense

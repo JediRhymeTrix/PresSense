@@ -47,13 +47,19 @@ func userMain() error {
 		return fmt.Errorf("another PresSense pilot is running")
 	}
 	defer windows.CloseHandle(lock)
-	var install, trial bool
+	var install, trial, background bool
 	for _, arg := range os.Args[1:] {
 		switch arg {
 		case "--install":
 			install = true
 		case "--rollback-first":
 			trial = true
+		case "--background":
+			// A login launch cannot enroll, upgrade or arm a rollback exercise.
+			if len(os.Args) != 2 {
+				return denied
+			}
+			background = true
 		default:
 			return denied
 		}
@@ -61,6 +67,9 @@ func userMain() error {
 	// Only bootstrap a new per-user installation. Never overlay an existing
 	// slot or a profile if the active record is damaged or missing.
 	if _, err = os.Lstat(filepath.Join(root, "active.json")); os.IsNotExist(err) {
+		if background {
+			return denied
+		}
 		for _, name := range []string{"pending.json", "rollback.json", "profile", "history.jsonl"} {
 			if _, err := os.Lstat(filepath.Join(root, name)); !os.IsNotExist(err) {
 				return fmt.Errorf("this installation needs recovery")
@@ -71,7 +80,7 @@ func userMain() error {
 	if err = userDir(filepath.Join(root, "versions")); err != nil {
 		return err
 	}
-	engine := userEngine{root, trial, userFetch}
+	engine := userEngine{root: root, rollbackOnce: trial, fetch: userFetch, background: background}
 	if install {
 		if _, err = os.Lstat(filepath.Join(root, "active.json")); !os.IsNotExist(err) {
 			return fmt.Errorf("this installation already exists")

@@ -59,7 +59,7 @@ NSURL *release_url(NSString *tag, NSString *asset) {
     if (tag == nil || tag.length > 64) { return nil; }
     // The owner supplies the exact canonical release tag. Repeat the narrow
     // format check before constructing either fixed-repo provenance URL.
-    NSString *pattern = @"\\Av(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})(-(alpha|beta|rc)\\.[1-9][0-9]{0,8})?\\z";
+    NSString *pattern = @"\\A(?:v0\\.2\\.0-alpha\\.19\\.1|v(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})(-(alpha|beta|rc)\\.[1-9][0-9]{0,8})?)\\z";
     if ([tag rangeOfString:pattern options:NSRegularExpressionSearch].location == NSNotFound) {
         return nil;
     }

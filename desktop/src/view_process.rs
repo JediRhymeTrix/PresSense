@@ -1823,10 +1823,7 @@ impl View {
 
 impl View {
     fn quick_anchor(&mut self, ui: &mut eframe::egui::Ui, destination: crate::app::quick_access::Destination) {
-        if self.quick_jump == Some(destination) {
-            self.quick_jump = None;
-            ui.scroll_to_cursor(Some(eframe::egui::Align::TOP));
-        }
+        self.settings_find.anchor(ui, &mut self.quick_jump, destination);
     }
 
     fn overview_navigation(&mut self, ui: &mut eframe::egui::Ui, focused: bool, compact: bool) {
@@ -1841,7 +1838,12 @@ impl View {
         self.section = match destination {
             Destination::Overview => Section::All,
             Destination::Camera => Section::Camera,
-            Destination::Monitoring | Destination::Media => Section::General,
+            Destination::About | Destination::Monitoring | Destination::Display |
+            Destination::Media | Destination::Power => Section::General,
+            Destination::Notifications => Section::Notifications,
+            Destination::Background => Section::Background,
+            Destination::Shortcuts => Section::Shortcuts,
+            Destination::Developer => Section::Developer,
             Destination::Oled | Destination::Inputs | Destination::Hdr => Section::Monitors,
         };
         self.quick_jump = Some(destination);
@@ -1849,6 +1851,8 @@ impl View {
     }
 
     fn reset_quick_navigation(&mut self) {
+        self.settings_find.clear();
+        self.about.end_visit();
         self.recorder.cancel();
         self.shade_open = false;
         self.effect_playing = None;
@@ -1963,7 +1967,9 @@ impl View {
                     if link { destination = Some(Destination::Hdr); ui.close_menu(); }
                 }
                 ui.horizontal(|ui| {
-                    ui.menu_button("Monitor input", |ui| {
+                    let title = self.snapshot.monitor_inputs.as_ref().map_or_else(|| "Monitor input".to_owned(),
+                        |saved| crate::app::settings_view::counted_label("Monitor input", saved.rows.len()));
+                    ui.menu_button(title, |ui| {
                         if let Some(saved) = &self.snapshot.monitor_inputs {
                             for row in &saved.rows {
                                 for cycle in [false, true].into_iter().filter(|cycle| !*cycle || row.can_cycle) {
@@ -2272,6 +2278,8 @@ impl Section {
 struct View {
     section: Section,
     quick_jump: Option<crate::app::quick_access::Destination>,
+    settings_find: crate::app::settings_find::Finder,
+    about: crate::app::about::About,
     sidebar_cache: crate::app::quick_access::SidebarCache,
     recorder: crate::shortcuts::Recorder,
     shade_open: bool,
@@ -2631,7 +2639,25 @@ impl eframe::App for View {
             egui::SidePanel::left("overview-navigation").exact_width(156.).resizable(false)
                 .show(ctx, |ui| self.overview_navigation(ui, focused && !closing, false));
         }
-        egui::CentralPanel::default().show(ctx, |ui| egui::ScrollArea::vertical().show(ui, |ui| {
+        use crate::app::quick_access::Destination as D;
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if focused && !closing && self.close_pending.is_none() {
+                let snapshot = &self.snapshot;
+                if let Some(target) = self.settings_find.show(ui, |target| match target {
+                    D::About => true,
+                    D::Monitoring | D::Camera | D::Display | D::Media | D::Power =>
+                        snapshot.settings.is_some() && snapshot.absence.is_some(),
+                    D::Developer => snapshot.settings.is_some(),
+                    D::Background => snapshot.background.is_some(),
+                    D::Notifications => snapshot.notifications.is_some(),
+                    D::Shortcuts => snapshot.shortcuts.is_some(),
+                    D::Oled => snapshot.hardware.is_some(),
+                    D::Hdr => snapshot.hardware.is_some() && snapshot.quick_hints.as_ref().is_some_and(|h| h.hdr.is_some()),
+                    D::Inputs => snapshot.hardware.is_some() && snapshot.monitor_inputs.is_some(),
+                    D::Overview => false,
+                }) { self.quick_navigate(target); }
+            }
+            egui::ScrollArea::vertical().show(ui, |ui| {
             if !self.close_feedback.is_empty() { ui.label(self.close_feedback); }
             if self.close_pending.is_some() { return; }
             self.quick_anchor(ui, crate::app::quick_access::Destination::Overview);
@@ -2684,7 +2710,9 @@ impl eframe::App for View {
                 if !self.snapshot.theme_writable { ui.weak("Reopen Settings to change the theme."); }
             }
             if self.section.shows(Section::General) {
-                egui::CollapsingHeader::new("About").default_open(true).show(ui, |ui| {
+                let jump = self.quick_jump;
+                self.quick_anchor(ui, D::About);
+                if self.about.header(ui, jump, None) {
                     if let Some(projected) = self.snapshot.updates.as_ref() {
                         if let Some(edit) = projected.render(ui, focused && self.pending_settings.is_none()) {
                             let seq = projected.sequence;
@@ -2698,8 +2726,8 @@ impl eframe::App for View {
                     }
                     ui.separator();
                     crate::contributors::render(ui);
-                    crate::app_update_view::documentation(ui);
-                });
+                }
+                crate::app_update_view::documentation(ui);
             }
             if let Some(settings) = self.snapshot.settings.filter(|_| self.section.shows(Section::General)) {
                 egui::CollapsingHeader::new("General settings").open(self.section.expand()).show(ui, |ui| {
@@ -2720,7 +2748,8 @@ impl eframe::App for View {
                         self.timing_draft = (draft != settings.timing).then_some((scope.revision, draft));
                         let enabled = scope.writable && self.pending_settings.is_none();
                         let mut policy = settings.display_policy;
-                        ui.heading("Display");
+                        self.quick_anchor(ui, D::Display);
+                        ui.heading(D::Display.title());
                         crate::app::settings_view::display_policy_choices(ui, &mut policy, "Sleep & wake", false, enabled, true);
                         let wake_pane = self.wake_page.filter(|page| page.active && page.focus == self.focus_epoch)
                             .map(|page| page.sequence);
@@ -2831,10 +2860,11 @@ impl eframe::App for View {
                         self.quick_anchor(ui, crate::app::quick_access::Destination::Media);
                         let media_enabled = scope.writable && self.pending_settings.is_none();
                         let media = ui.add_enabled_ui(media_enabled, |ui|
-                            crate::app::settings_view::away_media(ui, settings.media, "Pause media when away")).inner;
+                            crate::app::settings_view::away_media(ui, settings.media, D::Media.title())).inner;
                         if media_enabled && media != Default::default() && media.valid_for(settings.media) {
                             self.request_settings(scope.revision, settings_wire::Edit::Profile(ProfileEdit::Media(media)));
                         }
+                        self.quick_anchor(ui, D::Power);
                         ui.heading("System and display");
                         let enabled = scope.writable && self.pending_settings.is_none();
                         let power = ui.add_enabled_ui(enabled, |ui| crate::app::settings_view::power_policy(
@@ -2865,7 +2895,7 @@ impl eframe::App for View {
                 .filter(|_| self.section.shows(Section::Camera))
             {
                 use crate::app::settings_view::ProfileEdit;
-                egui::CollapsingHeader::new("Camera presence checks").open(self.section.expand()).show(ui, |ui| {
+                egui::CollapsingHeader::new(D::Camera.title()).open(self.section.expand()).show(ui, |ui| {
                     self.quick_anchor(ui, crate::app::quick_access::Destination::Camera);
                     let enabled = scope.writable && self.pending_settings.is_none();
                     let camera = ui.add_enabled_ui(enabled, |ui| crate::app::camera_settings_view::render_policy(
@@ -2899,7 +2929,8 @@ impl eframe::App for View {
                 });
             }
             if let Some(notification) = self.snapshot.notifications.filter(|_| self.section.shows(Section::Notifications)) {
-                egui::CollapsingHeader::new("Notifications").open(self.section.expand()).show(ui, |ui| {
+                self.quick_anchor(ui, D::Notifications);
+                egui::CollapsingHeader::new(D::Notifications.title()).open(self.section.expand()).show(ui, |ui| {
                     let mut draft = self.notifications_draft.filter(|draft| draft.0 == notification.scope.revision)
                         .map_or(notification.rules, |draft| draft.1);
                     let enabled = notification.scope.writable && self.pending_settings.is_none();
@@ -2930,7 +2961,8 @@ impl eframe::App for View {
             }
             if self.section.shows(Section::Developer) {
                 if let Some(settings) = self.snapshot.settings {
-                    egui::CollapsingHeader::new("Developer Settings").open(self.section.expand()).show(ui, |ui| {
+                    self.quick_anchor(ui, D::Developer);
+                    egui::CollapsingHeader::new(D::Developer.title()).open(self.section.expand()).show(ui, |ui| {
                         let scope = self.snapshot.notifications.map(|notification| notification.scope);
                         let ready = settings.overview_debug_editable && self.pending_settings.is_none() && scope.is_some_and(|scope| scope.writable);
                         if let Some(next) = crate::app::settings_view::overview_debug_choice(ui, settings.show_overview_debug, ready) {
@@ -2944,6 +2976,7 @@ impl eframe::App for View {
                 }
             }
             if let Some(background) = self.snapshot.background.filter(|_| self.section.shows(Section::Background)) {
+                self.quick_anchor(ui, D::Background);
                 egui::CollapsingHeader::new("Background").open(self.section.expand()).show(ui, |ui| {
                     startup_visible = true;
                     let scope = self.snapshot.notifications.map(|notification| notification.scope);
@@ -3175,7 +3208,8 @@ impl eframe::App for View {
                 });
             }
             if let Some(shortcuts) = self.snapshot.shortcuts.filter(|_| self.section.shows(Section::Shortcuts)) {
-                egui::CollapsingHeader::new("Keyboard shortcuts").open(self.section.expand()).show(ui, |ui| {
+                self.quick_anchor(ui, D::Shortcuts);
+                egui::CollapsingHeader::new(D::Shortcuts.title()).open(self.section.expand()).show(ui, |ui| {
                     let scope = self.snapshot.notifications.map(|view| view.scope);
                     let ready = self.snapshot.shortcuts_editable && self.pending_settings.is_none() && scope.is_some();
                     if let (Some(edit), Some(scope)) = (shortcuts.render(ui, &mut self.recorder, ready), scope) {
@@ -3333,7 +3367,10 @@ impl eframe::App for View {
                             ScreenChange::Remove(row) => Some(settings_wire::Edit::OledScreenRemove(row)),
                             ScreenChange::Add(_) => None,
                         });
-                        if !rules.rows.is_empty() { ui.label("Saved app rules"); }
+                        if !rules.rows.is_empty() {
+                            // The projected row list may be capped, the owner total is not.
+                            ui.label(crate::app::settings_view::counted_label("Saved app rules", usize::from(hardware.oled_rules)));
+                        }
                         let rule = rules.render(ui, ready, scope.revision).map(|change| match change {
                             Intent::Change(change) => settings_wire::Edit::OledRule(change),
                             Intent::Remove(index) => settings_wire::Edit::OledRemove(index),
@@ -3434,7 +3471,8 @@ impl eframe::App for View {
                 });
             }
             if !self.settings_feedback.is_empty() { ui.label(self.settings_feedback); }
-        }));
+            });
+        });
         self.report_tune_page(focused && tune_visible && !closing && self.close_pending.is_none());
         self.report_startup_page(focused && startup_visible && !closing && self.close_pending.is_none());
         self.report_wake_page(focused && wake_visible && !closing && self.close_pending.is_none());
@@ -3568,7 +3606,7 @@ pub(crate) fn child_main(args: &[std::ffi::OsString]) -> Result<(), String> {
             developer_pending: None,
             #[cfg(feature = "developer-webhooks-transport")]
             developer_input_error: false,
-            section: Section::default(), quick_jump: None, sidebar_cache: Default::default(), recorder: Default::default(), shade_open: false, pending_theme: None, pending_settings: None, camera_test_deadline: None, camera_test_result: None, pending_preview: None, preview_feedback: "", timing_draft: None, notifications_draft: None, settings_feedback: "", request_id: 0, feedback: "" }))
+            section: Section::default(), quick_jump: None, settings_find: Default::default(), about: Default::default(), sidebar_cache: Default::default(), recorder: Default::default(), shade_open: false, pending_theme: None, pending_settings: None, camera_test_deadline: None, camera_test_result: None, pending_preview: None, preview_feedback: "", timing_draft: None, notifications_draft: None, settings_feedback: "", request_id: 0, feedback: "" }))
     })).map_err(|error| error.to_string())
 }
 

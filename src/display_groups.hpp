@@ -30,13 +30,17 @@ enum class SessionDisplay { unknown, on, dim, off, unsubscribed };
 // Collapse a batch to its final observation. Dim does not confirm a wake.
 class SessionPowerEvents {
 public:
+    SessionDisplay raw(bool subscribed) const { return subscribed ? raw_ : SessionDisplay::unsubscribed; }
     void topology_changed() {
+        const auto previous = raw_;
         *this = {};
+        raw_ = previous; // diagnostic only, never used as power evidence
         boundary_ = true;
     }
     void observe(unsigned value) {
         latest_ = value == 0 ? SessionDisplay::off : value == 1 ? SessionDisplay::on :
                   value == 2 ? SessionDisplay::dim : SessionDisplay::unknown;
+        raw_ = latest_;
         if (latest_ == SessionDisplay::on) boundary_ = true;
         if (latest_ == SessionDisplay::off) saw_off_ = true;
     }
@@ -57,11 +61,14 @@ public:
     }
 private:
     SessionDisplay latest_ = SessionDisplay::unknown;
+    SessionDisplay raw_ = SessionDisplay::unknown;
     bool saw_off_ = false;
     bool boundary_ = false;
 };
 
 enum class WakeCause { none, return_confirmed, early_evidence, recovery, manual };
+// Tracks the one trusted saver-close request separately from an observed Off.
+enum class InferredWake { none, unconfirmed, accepted };
 enum class CustomWake { none, already_on, suppressed, requested, failed };
 
 class DisplayPower {
@@ -81,6 +88,7 @@ public:
     virtual bool saver_close_eligible(std::span<const std::string>) const { return false; }
     virtual bool saver_running() const { return false; }
     virtual MediaDeadline media_clock() const noexcept { return MediaClock::now(); }
+    virtual void media_expired() noexcept {}
     virtual void pause_current_media(bool, MediaDeadline) noexcept {}
     virtual bool media_resume_supported() const noexcept { return false; }
     virtual void pause_media_with_resume(MediaDeadline cutoff, bool accepted_saver) noexcept {
@@ -89,21 +97,28 @@ public:
     }
     virtual void media_return_tentative() noexcept {}
     virtual void media_return_confirmed(MediaDeadline) noexcept {}
+    virtual bool media_close_pending() const noexcept { return false; }
     virtual void pause_media_for_accepted_saver(bool toggle, MediaDeadline cutoff) noexcept { pause_current_media(toggle, cutoff); }
     virtual void cancel_media_pause() noexcept {}
     virtual void close_system_saver(std::span<const std::string>) {}
-    virtual bool supports_learned_saver() const { return false; }
+    // The same capability governs previews, camera admission and dispatch.
+    virtual bool supports_system_saver() const { return false; }
     virtual bool request_system_saver_start(std::span<const std::string>) { return false; }
-    virtual bool request_system_saver_start_for_idle(std::span<const std::string> displays, bool) {
+    // An optional one-shot check for a fresh Return without an Off notice.
+    // Only an adapter that can bind the local departure and recheck the
+    // interactive desktop, input, selected outputs and deadline opts in.
+    using ReturnCheck = std::function<bool(std::span<const std::string>, Millis)>;
+    virtual ReturnCheck bind_return(std::span<const std::string>) const { return {}; }
+    virtual bool request_system_saver_start_for_idle(std::span<const std::string> displays, bool,
+                                                      ReturnCheck* = nullptr) {
         return request_system_saver_start(displays);
     }
     virtual bool request_system_saver_close(std::span<const std::string>) { return false; }
-    // Only a native backend with verified saver authority may infer a wake
-    // without a display-off observation. Ordinary saver-close stays unchanged.
-    virtual void close_return_saver(std::span<const std::string> displays, bool, bool&) {
+    // While a saver is running only a trusted close can infer a wake.
+    virtual void close_return_saver(std::span<const std::string> displays, bool, InferredWake&) {
         close_system_saver(displays);
     }
-    virtual bool request_return_saver_close(std::span<const std::string> displays, bool, bool&) {
+    virtual bool request_return_saver_close(std::span<const std::string> displays, bool, InferredWake&) {
         return request_system_saver_close(displays);
     }
 };
@@ -158,12 +173,16 @@ public:
     void pause(Millis now, bool value);
     void session_locked(Millis now, bool value);
     void relinquish_sleep();
-    void display_woke() { relinquish_sleep(); }
+    void display_woke() { return_check_ = {}; relinquish_sleep(); }
     void session_display(SessionDisplay status);
     void session_power_events(SessionPowerEvents& events, bool subscribed);
     CustomWake last_custom_wake() const { return custom_wake_; }
     void escape_software_shade(Millis now) { restore_custom(now, WakeCause::manual); }
     bool wake_blocked() const { return wake_blocked_; }
+    // Discard only the prior diagnostic decision. A capture boundary must
+    // never clear a consumed wake, a camera veto or sensor evidence.
+    void reset_wake_diagnostics() noexcept { wake_snapshot_ = {session_display_}; }
+    std::array<unsigned, 7> wake_status(SessionDisplay raw) const;
     std::optional<SessionDisplay> last_wake_basis() const { return wake_basis_; }
     WakeCause last_wake_cause() const { return wake_cause_; }
     void manual_pause(Millis now, bool value);
@@ -187,7 +206,8 @@ private:
     };
 
     bool update_actions(Millis now);
-    bool learned_scope() const;
+    bool current_wake_scope() const;
+    bool learned_action_scope(calibrated::LearnedDirection);
     bool learned_external_return(Millis now);
     void clear_approved_render(Millis now);
     bool dispatch_learned(Millis now, calibrated::LearnedDirection direction);
@@ -196,6 +216,24 @@ private:
     bool learned_sleep_animated() const;
     void advance_learned_sleep(Millis now, bool just_locked, bool fresh_report);
     void update_power(Millis now, bool just_locked = false, bool report = false);
+    // Latest diagnostic only. No field in this snapshot authorizes an action.
+    enum class RadarEdge { none, away, learned_away, returned, learned_return, stationary, learned_stationary };
+    enum class WakeCheck { none, no_off, confirming, scope, camera, veto, used, requested };
+    enum class WakeSend { none, accepted, unconfirmed, inferred_accepted, inferred_unconfirmed };
+    struct WakeSnapshot {
+        SessionDisplay basis = SessionDisplay::unknown;
+        RadarEdge radar = RadarEdge::none;
+        bool rearmed = false;
+        WakeCheck check = WakeCheck::none;
+        WakeSend send = WakeSend::none;
+    } wake_snapshot_;
+    void note_return(bool learned);
+    void note_request(bool accepted, bool inferred = false);
+    void rearm_external_wake();
+    void rearm_on_fresh_away();
+    bool start_idle_saver();
+    bool return_eligible(Millis now) const;
+    void wake_on_return(Millis now);
     void cancel_dark_candidate();
     void cancel_saver_candidate();
     void stop_effect(Millis now);
@@ -212,6 +250,7 @@ private:
     void media_evidence(Millis now, bool occupied, bool away, bool tentative_return,
                         bool held_return, Millis stale_ms, Millis return_ms);
     void publish_media_for_away() noexcept;
+    void finish_media_report() noexcept;
     void cancel_media_pause() noexcept;
     bool has_return_evidence() const;
     std::optional<CameraPhase> capturing_phase() const { return camera_.capturing_phase(); }
@@ -237,6 +276,7 @@ private:
     bool media_learned_ = false;
     bool media_resume_pending_ = false;
     bool media_resume_returned_ = false;
+    std::optional<MediaDeadline> pending_media_return_;
     MediaDeadline media_report_start_{};
     MediaDeadline media_report_cutoff_{};
     bool media_saver_accepted_ = false;
@@ -253,10 +293,12 @@ private:
     bool backend_failed_ = false;
     SessionDisplay session_display_ = SessionDisplay::unknown;
     bool wake_blocked_ = false;
+    DisplayPower::ReturnCheck return_check_;
+    bool ordinary_away_ = false;
     bool saver_start_attempted_ = false;
     bool saver_return_attempted_ = false;
     bool saver_absence_seen_ = false;
-    bool saver_woke_this_return_ = false;
+    InferredWake inferred_wake_ = InferredWake::none;
     bool saver_camera_checked_ = false;
     bool saver_cached_running_ = false;
     bool legacy_saver_running_ = false;
@@ -265,7 +307,10 @@ private:
     WakeCause wake_cause_ = WakeCause::none;
     CustomWake custom_wake_ = CustomWake::none;
     bool wake_sent_ = false;
+    // Power and topology notifications alone do not establish a new occupancy.
+    bool external_wake_used_ = false;
     bool verifying_dark_ = false;
+    std::optional<MediaDeadline> dark_media_deadline_;
     std::optional<Millis> dark_positive_;
     std::optional<Millis> saver_positive_;
     std::optional<Millis> shade_until_;

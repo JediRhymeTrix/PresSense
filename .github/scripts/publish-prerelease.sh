@@ -6,7 +6,7 @@ tag="$RELEASE_TAG"
 source_sha="$GITHUB_SHA"
 mode="${1:-}"
 case "$tag" in
-  v0.1.999-alpha.1|v0.2.0-alpha.18|v0.2.0-alpha.19|v0.2.0-beta.1)
+  v0.1.999-alpha.1|v0.2.0-alpha.18|v0.2.0-alpha.19|v0.2.0-alpha.19.1|v0.2.0-alpha.20|v0.2.0-beta.1)
     if [[ "$mode" != --managed-candidate && "$mode" != --dry-run ]]; then
       echo "The exact managed tag requires the reviewed managed publisher" >&2
       exit 1

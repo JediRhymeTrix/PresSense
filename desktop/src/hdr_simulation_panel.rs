@@ -46,6 +46,14 @@ impl Default for Fixture {
 }
 
 impl Fixture {
+    #[cfg(test)]
+    pub(crate) fn already_running(background: bool, initial: Preference) -> Self {
+        let mut fixture = Self::default();
+        fixture.prefs[0] = initial;
+        fixture.set_app(if background { App::Background } else { App::Foreground });
+        fixture
+    }
+
     pub(crate) fn inspect(&self) -> Vec<DisplayInfo> {
         IDS.iter().enumerate().map(|(i, id)| DisplayInfo { key: (*id).into(),
             label: ["Fixture OLED A", "Fixture OLED B"][i].into(),
@@ -176,6 +184,56 @@ impl Display for Fixture {
 mod tests {
     use super::*;
     use crate::{developer_event_wire::EventPayload, hdr_preference::{Policy, Rule}};
+
+    #[test]
+    fn hdr_running_rule_survives_blur_then_restores_after_exit_and_follow() {
+        let mut f = Fixture::default();
+        let mut p = Policy::default();
+        let id = IDS[0];
+        let rules = [Rule { display: id.into(), executable: f.picked_app(), enabled: true, preference: Preference::DolbyVision }];
+        let tick = |p: &mut Policy, f: &mut Fixture| {
+            let running = f.running().clone();
+            p.reconcile(id, true, &rules, Some(&running), false, Content::Unknown, f)
+        };
+        for focus in [App::Foreground, App::Background] {
+            f.set_app(focus);
+            assert_eq!(tick(&mut p, &mut f), Reason::Application);
+            assert_eq!(f.prefs[0], Preference::DolbyVision);
+        }
+        assert_eq!(f.take_events().len(), 2);
+        p.manual(Preference::Hdr10);
+        assert_eq!(tick(&mut p, &mut f), Reason::Manual);
+        assert_eq!(f.prefs[0], Preference::Hdr10);
+        p.follow();
+        assert_eq!(tick(&mut p, &mut f), Reason::Application);
+        f.set_app(App::Stopped);
+        assert_eq!(tick(&mut p, &mut f), Reason::Baseline);
+        assert_eq!(f.prefs, [Preference::Hdr10; 2]);
+    }
+
+    #[test]
+    fn hdr_positive_with_unknown_route_then_known_display_only() {
+        let mut f = Fixture::default();
+        let mut policies = [Policy::default(), Policy::default()];
+        f.set_targets(IDS);
+        f.set_app(App::Background);
+        let tick = |policies: &mut [Policy; 2], f: &mut Fixture| {
+            for (policy, id) in policies.iter_mut().zip(IDS) {
+                policy.reconcile(id, true, &[], None, true, f.content(id), f);
+            }
+        };
+        tick(&mut policies, &mut f);
+        assert!(f.take_events().is_empty());
+        f.send(Signal::Start);
+        tick(&mut policies, &mut f);
+        assert_eq!(f.prefs, [Preference::DolbyVision; 2]);
+        f.send(Signal::HintB);
+        tick(&mut policies, &mut f);
+        assert_eq!(f.prefs, [Preference::Hdr10, Preference::DolbyVision]);
+        f.set_app(App::Stopped);
+        tick(&mut policies, &mut f);
+        assert_eq!(f.prefs, [Preference::Hdr10; 2]);
+    }
 
     #[test]
     fn selected_target_handles_positive_hint_loss_and_exit() {

@@ -108,7 +108,9 @@ def open_serial(serial, port, platform=None):
 
 def version_key(version):
     # An older IDF build can prefix a tag with v and append Git description metadata.
-    version = re.sub(r"-[0-9]+-g[0-9a-f]+(?:-dirty)?$", "", version.lstrip("v"))
+    version = re.sub(r"-[0-9]+-g[0-9a-f]+(?:-dirty)?$", "", version.removeprefix("v"))
+    if version == "0.2.0-alpha.19.1":
+        return (0, 2, 0, 0, 19, 1)
     match = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
                          r"(?:-(alpha|beta|rc)\.([1-9][0-9]*))?(?:\+[\w.-]+)?", version)
     if not match:

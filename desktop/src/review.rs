@@ -36,7 +36,9 @@ fn guide(command: Command) -> &'static str {
     }
 }
 
-use super::{inputs, native, platform::MonitoringMenu, CameraSetup, Desktop, Preferences};
+use super::{inputs, platform::MonitoringMenu, CameraSetup, Desktop, Preferences};
+#[cfg(test)]
+use super::native;
 use crate::{
     control::{Answer, Command, Edit, Fault, Kind, Request},
     owner,
@@ -154,7 +156,7 @@ impl Desktop {
                     .unwrap_or_else(|| format!("Restore your previous absence delay of {} ms?", prior.number("absence_ms")));
                 format!("{change} This consumes the last console backup.")
             }
-            (Record,None) if self.monitoring_menu()==MonitoringMenu::Running && self.page==super::Page::Live =>
+            (Record,None) if self.show_overview_debug() && self.monitoring_menu()==MonitoringMenu::Running && self.page==super::Page::Live =>
                 "Trace local radar reports for 15 seconds? Stay on Overview. Leaving clears the trace, and no readings go to the console.".into(),
             (Capture|Compare|Check|Apply,None) if self.live.is_none()=>format!("Open Tune to {}? Complete the steps in PresSense. Nothing will be captured or applied automatically.",guide(request.command)),
             (GroupApply,None) if self.live.is_none()=> "Open display selection in Settings? Review the connected screens and choose the group there.".into(),
@@ -481,6 +483,7 @@ impl Desktop {
             _ => false,
         };
         if !same_owner
+            || (r.request.command == Command::Record && !self.show_overview_debug())
             || !matches!(r.state, "pending" | "checking")
             || r.expires <= Instant::now()
             || self.snapshot_for_review()? != r.snapshot
@@ -798,6 +801,23 @@ mod tests {
         assert!(app.notice.contains("changed"), "{}", app.notice);
         assert_eq!(std::fs::read_to_string(&paths.profile).unwrap(), newer);
         assert_eq!(app.profile.0, original);
+    }
+
+    #[test]
+    fn diagnostics_review_cannot_rearm_radar_after_withdrawal() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let paths = native::Paths::new(dir.path().join("unused-helper"), dir.path().into(), true);
+        let mut app = Desktop::new_inner(&ctx, paths, "unused".into(), false, false, true);
+        app.live = Some(native::Live::control_fixture(&app.prefs, "OS idle", &dir.path().join("commands")));
+        assert_eq!(app.propose(Request::new(Command::Record), &ctx), Err(Fault::Conflict));
+        app.save_overview_debug(true).unwrap();
+        app.propose(Request::new(Command::Record), &ctx).unwrap();
+        let review = app.review.take().unwrap();
+        assert!(app.check_review(&review).is_ok());
+        app.save_overview_debug(false).unwrap();
+        assert_eq!(app.check_review(&review), Err(Fault::Conflict));
+        assert!(!app.live.as_ref().unwrap().inbox.lock().unwrap().trace.recording(Instant::now()));
     }
 
     #[test]

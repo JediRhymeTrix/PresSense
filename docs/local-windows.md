@@ -26,10 +26,10 @@ The in-memory view shows relative arrival times, parsed motion and still gates, 
 
 For local changes, use the offline mode first. Run GUI checks only on an authorized screen. Publish a private package after the candidate passes locally, then verify release metadata and repeat packaged tests before replacing the portable folder.
 
-## Share a one-shot report in alpha.13
+## Share a one-shot report
 
-On Live, select **Share redacted diagnostics** after a manual check. This exports one local snapshot for up to 60 seconds at the displayed random path. **Stop sharing** closes it early. The file includes only the latest Windows manual check timing, a broad status and optional bounded link events and counts from this instance. No image, radar energy, identity, profile, captured text or threshold result is exported. The desktop does not send reports over a network. A reader can retain its own copy. A process crash on Unix can leave the private file behind.
+Use [Local diagnostics](desktop.md#local-diagnostics) in Classic Overview. **Capture diagnostics** adds bounded wake, media, radar and camera categories while monitoring. **Share redacted diagnostics** reads current state once. Windows deletes the temporary file when the sharing handle closes.
 
-For a radar sample first select **Trace radar for 15 seconds** while the original agent is running and stay on Live. For camera timing, only the user starts **Test camera** in Settings. The timer for a manual test starts in the desktop. Individual stage markers start at worker initialization. A sampling marker proves one discarded warm-up sample arrived. It gives no evidence of how many later samples were usable.
+For camera timing, only the user starts **Test camera** in Settings. The timer for a manual test starts in the desktop. Individual stage markers start at worker initialization. A sampling marker proves one discarded warm-up sample arrived. It gives no evidence of how many later samples were usable.
 
 The desktop self-test exercises file creation, reading and early removal with synthetic data. The Windows CTest manual-camera-timing uses a separate mock worker and never invokes Media Foundation. Build the matching worker with the native agent before manual camera testing. The incremental development script alone does not rebuild that worker.

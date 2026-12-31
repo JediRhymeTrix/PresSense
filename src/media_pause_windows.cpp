@@ -49,7 +49,7 @@ wallpaper_saver::MediaDesktop input_desktop() {
 
 template <typename Action>
 bool permitted_desktop(std::stop_token stop, MediaIdleOrigin origin, const SaverStartIdentity* accepted,
-                       bool dispatch, Action action) {
+                       bool dispatch, Action action, MediaDeadline start_until = {}) {
     using wallpaper_saver::MediaDesktop;
     if (!unlocked_console(stop)) return false;
     const auto fire = [&](auto current_scope) {
@@ -88,6 +88,22 @@ bool permitted_desktop(std::stop_token stop, MediaIdleOrigin origin, const Saver
         return SystemParametersInfoW(SPI_GETSCREENSAVESECURE, 0, &secure, 0)
             && !secure && unlocked_console(stop);
     }
+    // Windows can switch to Screen-saver before it marks the newly
+    // accepted saver running. Wait only for that flag under the original
+    // Pause deadline. The full live target proof below is still required.
+    if (start_until != MediaDeadline{}) {
+        using media_resume_win::Evidence;
+        if (!media_resume_win::await_evidence([&] {
+            return !stop.stop_requested() && steady_clock::now() < start_until;
+        }, [&] {
+            BOOL running = FALSE;
+            if (!unlocked_console(stop) || input_desktop() != MediaDesktop::saver_desktop ||
+                !WindowsSaverClose::current_accepted_nonsecure(*accepted) ||
+                !SystemParametersInfoW(SPI_GETSCREENSAVERRUNNING, 0, &running, 0)) return Evidence::denied;
+            return running ? Evidence::ready : Evidence::waiting;
+        }, [&] { std::this_thread::sleep_until(std::min(start_until, steady_clock::now() + milliseconds(32))); }))
+            return false;
+    }
     WindowsSaverClose saver([](void* state) {
         return unlocked_console(*static_cast<std::stop_token*>(state));
     }, &stop);
@@ -117,19 +133,33 @@ bool completes(const Operation& operation, steady_clock::time_point end) {
 } // namespace
 
 void pause_exposed_media(std::stop_token stop, bool toggle, MediaDeadline cutoff, MediaIdleOrigin origin,
-                         std::shared_ptr<const SaverStartIdentity> saver_start, std::shared_ptr<MediaResumeSignal> resume) noexcept {
+                         std::shared_ptr<const SaverStartIdentity> saver_start, std::shared_ptr<MediaResumeSignal> resume,
+                         MediaReport report) noexcept {
+    bool reported = toggle;
+    const auto finish = [&](MediaResult result) {
+        if (!reported) report(result);
+        reported = true;
+    };
     try {
         const auto end = std::min(cutoff, steady_clock::now() + milliseconds(1300));
         const auto live = [&] { return !stop.stop_requested() && steady_clock::now() < end; };
-        if (!live()) return;
-        if (origin == MediaIdleOrigin::accepted_saver && (!saver_start || !saver_start->nonsecure)) return;
-        if (!permitted_desktop(stop, origin, saver_start.get(), false, [] { return true; })) return;
+        const auto skipped = [&](MediaResult reason) {
+            return stop.stop_requested() ? MediaResult::cancelled :
+                   steady_clock::now() >= end ? MediaResult::expired : reason;
+        };
+        const auto blocked = origin == MediaIdleOrigin::accepted_saver ?
+            MediaResult::saver_blocked : MediaResult::desktop_blocked;
+        if (!live() || (origin == MediaIdleOrigin::accepted_saver && (!saver_start || !saver_start->nonsecure)) ||
+            !permitted_desktop(stop, origin, saver_start.get(), false, [] { return true; }))
+            return finish(skipped(blocked));
         Apartment apartment;
-        if (!live()) return;
-        auto request = GlobalSystemMediaTransportControlsSessionManager::RequestAsync();
-        if (!completes(request, end) || !live()) return;
+        if (!live()) return finish(skipped(MediaResult::expired));
+        const auto factory = media_resume_win::manager_factory();
+        if (!factory || !live()) return finish(skipped(MediaResult::unavailable));
+        auto request = factory.RequestAsync();
+        if (!completes(request, end) || !live()) return finish(skipped(MediaResult::unavailable));
         const auto manager = request.GetResults();
-        if (!live()) return;
+        if (!manager || !live()) return finish(skipped(MediaResult::unavailable));
         if (toggle) {
             const auto current = manager.GetCurrentSession();
             if (!current) return;
@@ -152,6 +182,8 @@ void pause_exposed_media(std::stop_token stop, bool toggle, MediaDeadline cutoff
             std::unique_ptr<media_resume_win::HeldSession> receipt;
         };
         std::vector<Candidate> pauses;
+        MediaResult skipped_reason = MediaResult::no_player;
+        bool uncertain = false;
         unsigned receipt_budget = resume && sessions.Size() <= 64 ? 8u : 0u;
         for (const auto& session : sessions) {
             if (stop.stop_requested() || steady_clock::now() >= end) break;
@@ -165,49 +197,106 @@ void pause_exposed_media(std::stop_token stop, bool toggle, MediaDeadline cutoff
                         try {
                             receipt = std::make_unique<media_resume_win::HeldSession>(
                                 manager, session, steady_clock::now() + minutes(30));
-                            if (!receipt->before_pause()) receipt.reset();
+                            if (!receipt->unchanged()) receipt.reset();
                         } catch (...) { receipt.reset(); }
                     }
                     bool pause_observed_clean = false;
                     IAsyncOperation<bool> pending{nullptr};
                     const auto scope = [&](auto submit) {
-                        return permitted_desktop(stop, origin, saver_start.get(), true, submit);
+                        return permitted_desktop(stop, origin, saver_start.get(), true, submit, end);
                     };
                     const auto may_pause = [&] {
                         return live() && (!resume || resume->pause_allowed(steady_clock::now()));
                     };
                     const auto submit_pause = [&] {
                         if (!may_pause()) return false;
-                        pause_observed_clean = receipt && receipt->pause_revision_clean();
+                        pause_observed_clean = receipt && receipt->unchanged();
+                        // A transport exception after invocation is indeterminate.
+                        // Never retry a command to obtain a diagnostic result.
+                        skipped_reason = MediaResult::uncertain;
                         pending = session.TryPauseAsync();
                         return true;
                     };
+                    skipped_reason = blocked;
                     if (resume) {
                         if (!media_resume_win::verified_egress(scope,
-                            [&] { return media_resume_win::HeldSession::playing_and_can_pause(session); },
-                            may_pause, submit_pause)) continue;
+                            [&] {
+                                const bool playing = media_resume_win::HeldSession::playing_and_can_pause(session);
+                                if (!playing) skipped_reason = MediaResult::no_player;
+                                return playing;
+                            }, may_pause, submit_pause)) {
+                            if (!may_pause()) skipped_reason = MediaResult::cancelled;
+                            continue;
+                        }
                     } else if (!scope(submit_pause)) break;
                     pauses.push_back({std::move(pending), pause_observed_clean ? std::move(receipt) : nullptr});
+                    skipped_reason = MediaResult::no_player;
                 }
-            } catch (...) {} // A session can vanish while an application is closing.
+            } catch (...) {
+                if (skipped_reason == MediaResult::uncertain) uncertain = true;
+                skipped_reason = MediaResult::unavailable;
+            }
         }
+        if (pauses.empty()) return finish(uncertain ? MediaResult::uncertain : skipped(skipped_reason));
+        auto unsealed = MediaResult::no_receipt;
         bool eligible = false;
+        bool accepted = false;
         for (auto& pause : pauses) {
             try {
-                if (stop.stop_requested()) pause.pending.Cancel();
-                else if (completes(pause.pending, end) && live() && pause.receipt &&
-                         resume->pause_allowed(steady_clock::now()) &&
-                         pause.receipt->seal(pause.pending.GetResults(), steady_clock::now()) &&
-                         live() && resume->pause_allowed(steady_clock::now())) {
-                    eligible = true;
-                    continue;
+                if (stop.stop_requested()) {
+                    uncertain = true;
+                    pause.pending.Cancel();
+                } else if (completes(pause.pending, end) && live()) {
+                    const bool ok = pause.pending.GetResults();
+                    accepted |= ok;
+                    if (ok && pause.receipt && live() && resume->pause_allowed(steady_clock::now()) &&
+                        pause.receipt->seal(ok) && live() && resume->pause_allowed(steady_clock::now())) {
+                        eligible = true;
+                        continue;
+                    }
+                    if (ok && pause.receipt && pauses.size() == 1) unsealed = pause.receipt->refusal();
+                } else {
+                    uncertain = true;
                 }
-            } catch (...) {}
+            } catch (...) { uncertain = true; }
             pause.receipt.reset();
         }
+        finish(eligible ? MediaResult::resume_waiting : accepted && resume ? unsealed :
+            accepted ? MediaResult::accepted : uncertain ? MediaResult::uncertain : MediaResult::declined);
         if (!eligible) return;
         const auto returned = resume->wait_for_return(stop);
-        if (returned == MediaDeadline{}) return;
+        if (returned == MediaDeadline{}) {
+            if (pauses.size() == 1 && pauses.front().receipt && !pauses.front().receipt->unchanged())
+                return report(pauses.front().receipt->refusal());
+            return report(MediaResult::return_unconfirmed);
+        }
+        // Camera verification can defer saver start until after ordinary Pause.
+        // Wait only for our accepted saver or the exact verified nonsecure
+        // close on this Return. Never send Play outside the ordinary desktop.
+        const auto transition = origin == MediaIdleOrigin::accepted_saver ? saver_start : resume->closed_saver();
+        if (transition) {
+            using media_resume_win::Evidence;
+            using wallpaper_saver::MediaDesktop;
+            const auto current = [&] {
+                return !stop.stop_requested() && resume->return_allowed(steady_clock::now());
+            };
+            auto desktop_refusal = MediaResult::return_session_unavailable;
+            if (!media_resume_win::await_evidence(current, [&] {
+                desktop_refusal = MediaResult::return_session_unavailable;
+                if (!unlocked_console(stop)) return Evidence::denied;
+                const auto desktop = input_desktop();
+                if (desktop == MediaDesktop::default_desktop) return Evidence::ready;
+                desktop_refusal = MediaResult::return_desktop_unavailable;
+                if (desktop != MediaDesktop::saver_desktop) return Evidence::denied;
+                desktop_refusal = MediaResult::return_saver_unverified;
+                if (!WindowsSaverClose::current_accepted_nonsecure(*transition))
+                    return Evidence::denied;
+                return Evidence::waiting;
+            }, [&] { std::this_thread::sleep_until(std::min(returned, steady_clock::now() + milliseconds(32))); }))
+                return report(current() ? desktop_refusal : MediaResult::saver_transition_retired);
+        }
+        bool played = false, submitted = false, unknown = false;
+        auto denial = MediaResult::return_retired;
         for (auto& pause : pauses) {
             try {
                 const auto now = steady_clock::now();
@@ -215,23 +304,40 @@ void pause_exposed_media(std::stop_token stop, bool toggle, MediaDeadline cutoff
                     !resume->return_allowed(now) || !pause.receipt->confirmed_return(now, returned)) continue;
                 IAsyncOperation<bool> operation{nullptr};
                 const auto scope = [&](auto submit) {
+                    denial = MediaResult::return_blocked;
                     return permitted_desktop(stop, MediaIdleOrigin::ordinary, nullptr, true, submit);
                 };
                 if (!media_resume_win::verified_egress(scope,
-                    [&] { return pause.receipt->consume_for_play(manager); },
                     [&] {
-                        const auto current = steady_clock::now();
-                        return !stop.stop_requested() && current < returned &&
-                            resume->return_allowed(current) && pause.receipt->unchanged();
+                        denial = MediaResult::session_changed;
+                        if (!pause.receipt->consume_for_play(manager)) {
+                            denial = pause.receipt->refusal();
+                            return false;
+                        }
+                        denial = MediaResult::return_scope_changed;
+                        return true;
                     },
                     [&] {
+                        const auto current = steady_clock::now();
+                        if (stop.stop_requested() || current >= returned || !resume->return_allowed(current)) {
+                            denial = MediaResult::return_retired;
+                            return false;
+                        }
+                        if (!pause.receipt->unchanged()) { denial = pause.receipt->refusal(); return false; }
+                        return true;
+                    },
+                    [&] {
+                        submitted = true;
                         operation = pause.receipt->exact_session().TryPlayAsync();
                         return true;
                     })) continue;
-                (void)completes(operation, returned);
-            } catch (...) {}
+                if (completes(operation, returned)) played |= operation.GetResults();
+                else unknown = true;
+            } catch (...) { unknown = true; }
         }
-    } catch (...) {} // Unsupported WinRT/session or no media registrations: leave playback alone.
+        report(played ? MediaResult::play_accepted : submitted ?
+            (unknown ? MediaResult::play_uncertain : MediaResult::play_declined) : denial);
+    } catch (...) { finish(MediaResult::unavailable); }
 }
 
 } // namespace pressense

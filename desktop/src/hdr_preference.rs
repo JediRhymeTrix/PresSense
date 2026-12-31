@@ -50,6 +50,13 @@ pub(crate) enum Content {
     Released,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub(crate) enum PlaybackSource {
+    NotBuilt, Inactive, Listening, PermissionDenied, SessionBlocked, Unavailable, Lost,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Reason {
     Baseline,
@@ -70,9 +77,9 @@ impl Reason {
             Self::Baseline => "Following Windows",
             Self::Application => "App rule",
             Self::Playback => "Matching playback",
-            Self::PlaybackPending => "Checking the playback display",
+            Self::PlaybackPending => "Dolby Vision detected. Using selected displays while the playback display is unknown.",
             Self::PlaybackHeld => "Holding Dolby Vision until the player closes or you override it",
-            Self::Manual => "Manual override",
+            Self::Manual => "Manual override. Choose Follow automation to resume app rules and playback matching.",
             Self::External => "Changed outside PresSense. Choose Follow automation to resume.",
             Self::Unknown => "Waiting for a reliable reading",
             Self::Unavailable => "Display or HDR preference unavailable",

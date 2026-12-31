@@ -178,12 +178,14 @@ impl View<'_> {
             }
         });
         ui.label("Advanced color supports Blackout only on identified extended screens. Dim and monitor brightness require SDR. Unknown or mirrored screens stay untouched.");
-        ui.collapsing("App rules",|ui|{
+        use crate::app::settings_view::counted_header;
+        counted_header(ui, "App rules", self.settings.apps.len()).show(ui, |ui| {
             ui.label("Off wins. Only for limits the default to matching apps. On can start protection even when the default is off.");
             ui.label("For the same screen, In front wins, then the first matching Running rule. Rules use app names, never window titles.");
             let mut remove=None;
             for (i,r) in next.apps.iter_mut().enumerate(){
-                ui.push_id(i,|ui|{
+                let saved = &self.settings.apps[i];
+                ui.push_id(&saved.exe, |ui| {
                     ui.horizontal_wrapped(|ui|{
                         ui.strong(&r.exe);
                         ui.selectable_value(&mut r.foreground,true,"In front");
@@ -206,7 +208,8 @@ impl View<'_> {
                                 }
                             });
                         ui.weak("Playback applies to Software Blackout only, from any supported app.");
-                        eframe::egui::CollapsingHeader::new(format!("Customize screens ({})",r.overrides.len())).id_salt("custom").show(ui,|ui|{
+                        let count = saved.overrides.values().filter(|change| **change != Overrides::default()).count();
+                        counted_header(ui, "Customize screens", count).id_salt("custom").show(ui, |ui| {
                             if next.screens.is_empty(){ui.label("Add a screen above first.");}
                             for (j,base) in next.screens.iter().enumerate(){
                                 let row = screen_row(&base.id, j + 1, self.displays, self.names, self.checked);

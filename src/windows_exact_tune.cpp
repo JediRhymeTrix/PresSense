@@ -8,27 +8,6 @@ using namespace pressense::exact_serial;
 using namespace pressense::verified_preview;
 using windows_serial_detail::Serial;
 using windows_serial_detail::system_error;
-
-template<std::size_t N>
-bool ascii_label(const char (&text)[N], std::uint32_t size) {
-    return size > 0 && size <= N &&
-        std::all_of(text, text + size, [](char c) { return c > 32 && c <= 126; });
-}
-
-std::optional<HealthSelection> resolve_route(void* ctx, PressensePrivateHealthResolve resolve) {
-    PressensePrivateHealthRoute route{};
-    if (resolve(ctx, &route) != 1 || !route.interface_path_units || route.interface_path_units > 512 ||
-        !ascii_label(route.port, route.port_bytes) || !ascii_label(route.board, route.board_bytes)
-        || !ascii_label(route.firmware, route.firmware_bytes)) return std::nullopt;
-    std::wstring path;
-    path.reserve(route.interface_path_units);
-    for (std::uint32_t i = 0; i < route.interface_path_units; ++i) {
-        if (!route.interface_path[i]) return std::nullopt;
-        path.push_back(static_cast<wchar_t>(route.interface_path[i]));
-    }
-    return HealthSelection{std::move(path), {route.port, route.port_bytes},
-        {route.board, route.board_bytes}, {route.firmware, route.firmware_bytes}};
-}
 } // namespace
 
 extern "C" std::uint32_t pressense_private_windows_run_exact_tune(
@@ -43,7 +22,7 @@ extern "C" std::uint32_t pressense_private_windows_run_exact_tune(
         };
         if (!allowed()) return 2;
         Transaction transport;
-        const auto selected = negotiate(transport, [&] { return resolve_route(ctx, resolve); }, allowed);
+        const auto selected = negotiate(transport, [&] { return resolve_health_route(ctx, resolve); }, allowed);
         if (!selected) return 2;
         Serial serial(transport, allowed);
         if (!windows_serial_detail::verify_capture_handle(serial, selected->port.c_str(),

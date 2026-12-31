@@ -468,13 +468,15 @@ impl Tray {
                 }
             }
         }
-        let setup = if routes.iter().any(crate::inputs::Target::active) {
+        let count = routes.iter().filter(|route| route.active()).count();
+        let setup = if count > 0 {
             "Manage input targets..."
         } else {
             "Set up monitor inputs..."
         };
         self.inputs.append(&MenuItem::with_id("pressense.inputs.settings", setup, true, None))
             .map_err(|error| error.to_string())?;
+        self.inputs.set_text(crate::app::settings_view::counted_label("Switch monitor input", count));
         self.inputs.set_enabled(true);
         Ok(())
     }

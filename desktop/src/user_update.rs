@@ -81,6 +81,27 @@ struct Reply {
     #[serde(rename="ID")] id:String,
     tag:String,release:u64,index:u64,managed:u64,digest:String,commit:String,
 }
+const VERIFICATION_FAILED: &str = "Could not verify this update. Check again.";
+const CURRENT: &str = "This installation is up to date.";
+const STAGED: &str = "Finish pending changes, then check again.";
+
+// The protected launcher independently checks each edge and the signed index.
+fn successor(version: &str) -> Option<(Channel, &'static str)> {
+    match version {
+        "0.2.0-alpha.19.1" => Some((Channel::Alpha, "v0.2.0-alpha.20")),
+        "0.2.0-alpha.20" => Some((Channel::Beta, "v0.2.0-beta.1")),
+        _ => None,
+    }
+}
+
+#[test]
+fn signed_hotfix_settings_requires_the_exact_successor_and_selected_channel() {
+    assert_eq!(successor("0.2.0-alpha.19.1"), Some((Channel::Alpha, "v0.2.0-alpha.20")));
+    assert_eq!(successor("0.2.0-alpha.20"), Some((Channel::Beta, "v0.2.0-beta.1")));
+    assert_eq!(successor("0.2.0-alpha.19"), None);
+    assert_eq!(successor("0.2.0-beta.1"), None);
+}
+
 pub(crate) struct Session{
     token:String, ready:bool, busy:Option<mpsc::Receiver<Option<Reply>>>, offer:Option<Reply>,
     requested:Option<(String,Instant)>, epoch:u64, pending_epoch:u64, status:String,
@@ -90,13 +111,36 @@ impl Session{
         Some(Self{token:START.lock().ok()?.take()?,ready:false,busy:None,offer:None,
             requested:None,epoch:0,pending_epoch:0,status:String::new()})
     }
-    pub(crate) fn first_frame(&mut self){
-        if self.ready{return}
-        if message(&format!("READY {}",self.token)).is_none() ||
-            receive().as_deref()!=Some(&format!("ACTIVE {}",self.token)){std::process::exit(41)}
-        self.ready=true;
+    // A login request is accepted exactly once, only after the launcher's
+    // Ready acknowledgement for this measured slot and this private pipe.
+    fn activate(&mut self, reply: &str) -> Option<bool> {
+        if self.ready { return None; }
+        let background = reply == format!("BACKGROUND {}", self.token);
+        if !background && reply != format!("ACTIVE {}", self.token) { return None; }
+        self.ready = true;
+        Some(background)
+    }
+    pub(crate) fn first_frame(&mut self) -> bool {
+        if self.ready { return false; }
+        message(&format!("READY {}", self.token)).and_then(|_| receive())
+            .and_then(|line| self.activate(&line)).unwrap_or_else(|| std::process::exit(41))
     }
     pub(crate) fn committed(&self) -> bool { self.ready }
+
+    pub(crate) fn diagnostic_stage(&self) -> &'static str {
+        if !self.ready { "awaiting_active" }
+        else if self.busy.is_some() && self.requested.is_some() { "staging" }
+        else if self.busy.is_some() { "verifying" }
+        else if self.offer.is_some() { "offer" }
+        else {
+            match self.status.as_str() {
+                VERIFICATION_FAILED => "verification_failed",
+                CURRENT => "current",
+                STAGED => "staged",
+                _ => "active",
+            }
+        }
+    }
     #[cfg(test)]
     pub(crate) fn ready_fixture(ready: bool) -> Self {
         Self { token:String::new(),ready,busy:None,offer:None,
@@ -118,18 +162,18 @@ impl Session{
         self.offer=None; self.requested=None; self.epoch=self.epoch.wrapping_add(1);
     }
     pub(crate) fn render(&mut self,info:&mut Information,ui:&mut egui::Ui,ctx:&egui::Context){
-        let beta=|track| track==Channel::Beta;
-        let edit=info.render_for_owner(ui,ctx,beta(info.committed_track()),self.busy.is_some());
+        let managed=|track| successor(env!("CARGO_PKG_VERSION")).is_some_and(|(expected, _)| expected == track);
+        let edit=info.render_for_owner(ui,ctx,managed(info.committed_track()),self.busy.is_some());
         match edit{
             Some(InfoEdit::Preferences(_))=>{self.cancel();self.status.clear();}
-            Some(InfoEdit::Check) if beta(info.committed_track()) && self.ready=>{
+            Some(InfoEdit::Check) if managed(info.committed_track()) && self.ready=>{
                 self.cancel();
                 self.status="Verifying the GitHub release and package...".into();
                 self.action(ctx,format!("CHECK {}",self.token));
             }
             _=>{}
         }
-        if !beta(info.committed_track()){return}
+        if !managed(info.committed_track()){return}
         if !self.status.is_empty(){ui.label(&self.status);}
         let Some(ref o)=self.offer else{return};
         ui.strong(format!("Verified update {}",o.tag));
@@ -152,18 +196,20 @@ impl Session{
         };
         self.busy=None;
         if !visible||self.epoch!=self.pending_epoch {self.status.clear();return None}
-        self.status="Could not verify this update. Check again.".into();
+        self.status=VERIFICATION_FAILED.into();
         let reply=received?;
         match reply.result.as_str(){
-            "Offer" if reply.tag=="v0.2.0-beta.1" && reply.release>0 && reply.index>0 && reply.managed>0 &&
-                reply.index!=reply.managed && hex(&reply.digest,64) && hex(&reply.commit,40) && hex(&reply.id,48)=>{
+            "Offer" if successor(env!("CARGO_PKG_VERSION"))
+                .is_some_and(|(_, expected)| reply.tag == expected)
+                && reply.release>0 && reply.index>0 && reply.managed>0 && reply.index!=reply.managed &&
+                hex(&reply.digest,64) && hex(&reply.commit,40) && hex(&reply.id,48)=>{
                     self.status.clear();self.offer=Some(reply);
                 }
-            "Current"=>self.status="This installation is up to date.".into(),
+            "Current"=>self.status=CURRENT.into(),
             "Staged"=>{
                 let (id,when)=self.requested.take()?;
                 if reply.id==id && when.elapsed()<Duration::from_secs(30){
-                    self.status="Finish pending changes, then check again.".into();
+                    self.status=STAGED.into();
                     return Some(id);
                 }
             }
@@ -173,5 +219,40 @@ impl Session{
     }
     pub(crate) fn accepted_quit(&self,id:&str){
         let _=message(&format!("QUIT {} {id}",self.token));
+    }
+}
+
+#[test]
+fn signed_hotfix_login_requires_one_current_ready_ack() {
+    for (command, background) in [("BACKGROUND", true), ("ACTIVE", false)] {
+        let mut session = Session::ready_fixture(false);
+        session.token = "a".repeat(48);
+        assert_eq!(session.activate("BACKGROUND other"), None);
+        assert_eq!(session.activate(&format!("OPEN {}", session.token)), None);
+        assert!(!session.committed());
+        assert_eq!(session.activate(&format!("{command} {}", session.token)), Some(background));
+        assert!(session.committed());
+        assert_eq!(session.activate(&format!("BACKGROUND {}", session.token)), None);
+    }
+}
+
+#[test]
+fn diagnostics_managed_stages_read_existing_state_without_contacting_owner() {
+    let mut session = Session::ready_fixture(false);
+    assert_eq!(session.diagnostic_stage(), "awaiting_active");
+    session.ready = true;
+    session.token = "sensitive".into();
+    assert_eq!(session.diagnostic_stage(), "active");
+    let (tx, rx) = mpsc::channel();
+    session.busy = Some(rx);
+    assert_eq!(session.diagnostic_stage(), "verifying");
+    session.requested = Some(("sensitive".into(), Instant::now()));
+    assert_eq!(session.diagnostic_stage(), "staging");
+    tx.send(None).unwrap();
+    assert_eq!(session.poll(true), None);
+    assert_eq!(session.diagnostic_stage(), "verification_failed");
+    for (status, expected) in [(STAGED, "staged"), (CURRENT, "current"), ("sensitive", "active")] {
+        session.status = status.into();
+        assert_eq!(session.diagnostic_stage(), expected);
     }
 }

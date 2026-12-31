@@ -551,53 +551,8 @@ mod native {
     struct Request {
         action: usize,
         desired: Option<Chord>,
-        input_turnover: bool,
         lease: Reservation,
         reply: mpsc::SyncSender<Result<i32, String>>,
-        terminal: Option<SettlementReporter>,
-    }
-
-    #[cfg(any(debug_assertions, pressense_transient))]
-    impl Request {
-        fn settle_input(&self, value: InputSettlement) {
-            if let Some(report) = &self.terminal {
-                if report.send.try_send(value).is_ok() { (report.wake)(); }
-            }
-        }
-    }
-
-    #[cfg(any(debug_assertions, pressense_transient))]
-    struct SettlementReporter {
-        send: mpsc::SyncSender<InputSettlement>,
-        wake: Arc<dyn Fn() + Send + Sync>,
-    }
-
-    #[cfg(any(debug_assertions, pressense_transient))]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) enum InputSettlement { Activated, Restored, Unchanged, Unavailable }
-
-    #[cfg(any(debug_assertions, pressense_transient))]
-    pub(super) struct InputReceipt {
-        result: mpsc::Receiver<InputSettlement>,
-        until: std::time::Instant,
-        resolved: bool,
-    }
-
-    #[cfg(any(debug_assertions, pressense_transient))]
-    impl InputReceipt {
-        // Never block the owner pump. None means a worker is still retiring;
-        // timeout/disconnect is not evidence that the old key was restored.
-        pub(super) fn poll(&mut self, now: std::time::Instant) -> Option<Result<InputSettlement, &'static str>> {
-            if self.resolved { return None; }
-            let result = if now >= self.until { Err("Shortcut registrar did not confirm in time.") }
-                else { match self.result.try_recv() {
-                    Ok(value) => Ok(value),
-                    Err(mpsc::TryRecvError::Disconnected) => Err("Shortcut registrar closed before confirming."),
-                    Err(mpsc::TryRecvError::Empty) => return None,
-                } };
-            self.resolved = true;
-            Some(result)
-        }
     }
 
     // Monotone Windows registration IDs prevent a queued message from an
@@ -608,7 +563,6 @@ mod native {
         registration: Option<(i32, Mapped)>,
         previous: Option<i32>,
         alias: bool,
-        input_recovery: Option<i32>,
     }
 
     #[cfg(any(debug_assertions, pressense_transient))]
@@ -619,18 +573,10 @@ mod native {
         actor: Arc<Actor>,
         index: usize,
         staged: Option<i32>,
-        terminal: Option<mpsc::Receiver<InputSettlement>>,
     }
 
     #[cfg(any(debug_assertions, pressense_transient))]
     impl Candidate {
-        pub(super) fn settle_input(mut self, committed: bool, until: std::time::Instant) -> Option<InputReceipt> {
-            let result = self.terminal.take()?;
-            if committed { let _ = self.activate(); } else { drop(self); }
-            let until = until.min(std::time::Instant::now() + std::time::Duration::from_secs(1));
-            Some(InputReceipt { result, until, resolved: false })
-        }
-
         pub(super) fn recv(&mut self, until: std::time::Instant) -> Result<(), String> {
             self.staged = Some(self.reply.recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
                 .map_err(|_| "Shortcut registration timed out.".to_owned())??);
@@ -723,7 +669,7 @@ mod native {
                     if let Some((id, _)) = registration { unregister(id); }
                     return None;
                 }
-                Some(Pending { request, registration, previous: previous.map(|entry| entry.0), alias, input_recovery: None })
+                Some(Pending { request, registration, previous: previous.map(|entry| entry.0), alias })
             }
             Err(error) => { let _ = request.reply.send(Err(error)); None }
         }
@@ -932,6 +878,13 @@ mod native {
     }
 
     #[cfg(any(debug_assertions, pressense_transient))]
+    impl GroupRequest {
+        fn report_outcome(&self, outcome: InputGroupSettlement) {
+            if self.report.try_send(outcome).is_ok() { (self.wake_owner)(); }
+        }
+    }
+
+    #[cfg(any(debug_assertions, pressense_transient))]
     struct NativeInputGroup {
         group: Option<InputTransferGroup>,
         request: GroupRequest,
@@ -955,7 +908,7 @@ mod native {
                 let outcome = group.finish(decision, actor, held, || unsafe { GetTickCount64() },
                     |action, token, key| register_key(action, token, key).is_ok(),
                     |id| unsafe { UnregisterHotKey(ptr::null_mut(), id) != 0 });
-                if self.request.report.try_send(outcome).is_ok() { (self.request.wake_owner)(); }
+                self.request.report_outcome(outcome);
             }
             true
         }
@@ -969,7 +922,7 @@ mod native {
             // keys absent from the ordinary registered vector.
             if let Some(group) = self.group.take() {
                 let outcome = group.retire_on_actor_exit(unregister_key);
-                if self.request.report.try_send(outcome).is_ok() { (self.request.wake_owner)(); }
+                self.request.report_outcome(outcome);
             }
         }
     }
@@ -1305,43 +1258,6 @@ mod native {
         assert!(can_deliver(start + 2, 0, committed + 2)); // First clear post-commit tick across wrap.
     }
 
-    #[cfg(any(debug_assertions, pressense_transient))]
-    fn settle_input_turnover(
-        pending: &mut Option<Pending>, held: &mut Vec<RegisteredKey>, actor: &Actor,
-        tick: impl Fn() -> u64, mut register: impl FnMut(usize, i32, Mapped) -> bool,
-        unregister: impl FnOnce(i32) -> bool,
-    ) -> bool {
-        let Some(wait) = pending.as_ref().filter(|wait| wait.input_recovery.is_some()) else { return false; };
-        let state = wait.request.lease.state();
-        if state == State::Pending { return true; }
-        let Some(wait) = pending.take() else { return true; };
-        let (Some((new, key)), Some(recovery)) = (wait.registration, wait.input_recovery) else { return true; };
-        let action = wait.request.action;
-        let outcome = match state {
-            State::Active(at) => {
-                held.push((new, action, key, Some(at)));
-                if actor.accepts(action, actor.id, new) { InputSettlement::Activated } else { InputSettlement::Unavailable }
-            }
-            State::Revoked => {
-                let released = unregister(new);
-                if !released {
-                    // The OS still owns this ID: keep it muted and tracked
-                    // for eventual actor cleanup. Never publish it on cancel.
-                    held.push((new, action, key, Some(u64::MAX)));
-                    InputSettlement::Unavailable
-                } else if register(action, recovery, key) {
-                    let restored_at = tick();
-                    held.push((recovery, action, key, Some(restored_at)));
-                    actor.active[action].store(recovery, Ordering::Release);
-                    InputSettlement::Restored
-                } else { InputSettlement::Unavailable }
-            }
-            State::Pending => unreachable!("pending checked before consuming"),
-        };
-        wait.request.settle_input(outcome);
-        true
-    }
-
     #[cfg(all(test, any(debug_assertions, pressense_transient)))]
     #[test]
     fn input_hotkeys_settle_new_or_restore_old_binding_with_fresh_native_ids() {
@@ -1349,49 +1265,29 @@ mod native {
         let unrelated = super::FEATURES.len() + 2;
         let actor = Actor::new();
         actor.active[unrelated].store(9, Ordering::Release);
-        let make = |candidate, recovery| {
-            let (reply, _) = mpsc::sync_channel(1);
-            let (terminal, observed) = mpsc::sync_channel(1);
-            let woke = Arc::new(AtomicBool::new(false));
-            let worker = woke.clone();
-            let terminal = SettlementReporter { send: terminal, wake: Arc::new(move || worker.store(true, Ordering::Release)) };
-            let lease = Reservation::default();
-            let pending = Pending {
-                request: Request { action: binding, desired: None, input_turnover: true, lease: lease.clone(), reply, terminal: Some(terminal) },
-                registration: Some((candidate, (1, 66))), previous: None, alias: false, input_recovery: Some(recovery),
-            };
-            (Some(pending), lease, observed, woke)
-        };
-        let mut held = vec![(9, unrelated, (1, 67), None)];
-        let (mut revoked, revoke, restored, woke) = make(201, 202);
-        assert_eq!(restored.try_recv(), Err(mpsc::TryRecvError::Empty));
-        assert!(!woke.load(Ordering::Acquire));
-        revoke.revoke();
-        assert!(settle_input_turnover(&mut revoked, &mut held, &actor, || 89,
-            |index, token, key| (index, token, key) == (binding, 202, (1, 66)), |token| token == 201));
-        assert_eq!(restored.try_recv(), Ok(InputSettlement::Restored));
-        assert!(woke.load(Ordering::Acquire));
+        actor.active[binding].store(10, Ordering::Release);
+        let mut held = vec![(9, unrelated, (1, 67), None), (10, binding, (1, 66), None)];
+        let mut sequence = 201;
+        let prepare = |held: &mut Vec<RegisteredKey>, seq: &mut i32|
+            InputTransferGroup::prepare(&actor, held, &[binding], seq, || 80,
+                |_, _, _| true, |_| true).unwrap();
+        let restored = prepare(&mut held, &mut sequence).finish(InputPublish::Rollback, &actor,
+            &mut held, || 89, |index, token, key| (index, token, key) == (binding, 202, (1, 66)),
+            |token| token == 201);
+        assert_eq!(restored, InputGroupSettlement { active: 1, unavailable: 0 });
         assert_eq!(held, [(9, unrelated, (1, 67), None), (202, binding, (1, 66), Some(89))]);
         assert!(actor.accepts(binding, actor.id, 202) && actor.accepts(unrelated, actor.id, 9));
         assert!(!actor.accepts(binding, actor.id, 201));
 
-        // The old key has already been muted/removed by the reservation.
-        actor.active[binding].store(203, Ordering::Release);
-        held.retain(|entry| entry.1 != binding);
-        let (mut committed, approve, active, _) = make(203, 204);
-        approve.activate(100);
-        assert!(settle_input_turnover(&mut committed, &mut held, &actor, || 99,
-            |_, _, _| panic!("commit must not restore"), |_| panic!("commit keeps new token")));
+        let active = prepare(&mut held, &mut sequence).finish(InputPublish::Commit, &actor,
+            &mut held, || 100, |_, _, _| panic!("commit must not restore"), |_| panic!("commit keeps new token"));
+        assert_eq!(active, InputGroupSettlement { active: 1, unavailable: 0 });
         assert_eq!(held, [(9, unrelated, (1, 67), None), (203, binding, (1, 66), Some(100))]);
         assert!(!actor.accepts(binding, actor.id, 202));
-        assert_eq!(active.try_recv(), Ok(InputSettlement::Activated));
 
-        actor.active[binding].store(-1, Ordering::Release);
-        let (mut canceled, cancel, failed, _) = make(205, 206);
-        cancel.revoke();
-        assert!(settle_input_turnover(&mut canceled, &mut held, &actor, || 103,
-            |_, _, _| panic!("failed unregister cannot restore old chord"), |_| false));
-        assert_eq!(failed.try_recv(), Ok(InputSettlement::Unavailable));
+        let failed = prepare(&mut held, &mut sequence).finish(InputPublish::Rollback, &actor,
+            &mut held, || 103, |_, _, _| panic!("failed unregister cannot restore old chord"), |_| false);
+        assert_eq!(failed, InputGroupSettlement { active: 0, unavailable: 1 });
         assert!(!actor.accepts(binding, actor.id, 205));
         assert!(actor.accepts(unrelated, actor.id, 9));
     }
@@ -1402,60 +1298,19 @@ mod native {
         let now = std::time::Instant::now();
         let until = now + std::time::Duration::from_millis(100);
         let (report, result) = mpsc::sync_channel(1);
-        let mut receipt = InputReceipt { result, until, resolved: false };
+        let (ready, _) = mpsc::sync_channel(1);
+        let woke = Arc::new(AtomicBool::new(false));
+        let worker = woke.clone();
+        let request = GroupRequest { actions: vec![super::FEATURES.len()],
+            fence: Arc::new(InputCommitFence::new(until)), ready, report,
+            wake_owner: Arc::new(move || worker.store(true, Ordering::Release)) };
+        let mut receipt = InputGroupReceipt { result, until, resolved: false };
+        assert!(!woke.load(Ordering::Acquire));
         assert!(receipt.poll(now).is_none());
         assert!(receipt.poll(until).unwrap().is_err());
-        report.try_send(InputSettlement::Restored).unwrap();
+        request.report_outcome(InputGroupSettlement { active: 1, unavailable: 0 });
+        assert!(woke.load(Ordering::Acquire));
         assert!(receipt.poll(until).is_none());
-    }
-
-    #[cfg(any(debug_assertions, pressense_transient))]
-    fn reserve_input_turnover(
-        request: Request, held: &mut Vec<RegisteredKey>, actor: &Actor, sequence: &mut i32,
-    ) -> Option<Pending> {
-        if request.lease.state() != State::Pending {
-            request.settle_input(InputSettlement::Unchanged);
-            return None;
-        }
-        let Some(binding) = held.iter().copied().find(|entry| entry.1 == request.action
-            && actor.accepts(entry.1, actor.id, entry.0))
-        else {
-            request.settle_input(InputSettlement::Unavailable);
-            let _ = request.reply.try_send(Err("The saved monitor shortcut is not registered.".into()));
-            return None;
-        };
-        let register = |index, token, key| register_key(index, token, key).is_ok();
-        let unregister = |id| unsafe { UnregisterHotKey(ptr::null_mut(), id) != 0 };
-        let now = || unsafe { GetTickCount64() };
-        match turn_over_input_token(actor, binding, sequence, unregister, register) {
-            TokenTurnover::Prepared { candidate, recovery } => {
-                held.retain(|entry| entry.0 != binding.0);
-                if request.reply.try_send(Ok(candidate)).is_err() { request.lease.revoke(); }
-                let mut pending = Some(Pending { request, registration: Some((candidate, binding.2)),
-                    previous: None, alias: false, input_recovery: Some(recovery) });
-                settle_input_turnover(&mut pending, held, actor, now, register, unregister);
-                pending
-            }
-            TokenTurnover::Restored(token) => {
-                held.retain(|entry| entry.0 != binding.0);
-                held.push((token, binding.1, binding.2, Some(now())));
-                actor.active[binding.1].store(token, Ordering::Release);
-                request.settle_input(InputSettlement::Restored);
-                let _ = request.reply.try_send(Err("The shortcut was restored; no input settings were changed.".into()));
-                None
-            }
-            TokenTurnover::Unavailable => {
-                held.retain(|entry| entry.0 != binding.0);
-                request.settle_input(InputSettlement::Unavailable);
-                let _ = request.reply.try_send(Err("Windows couldn't restore this shortcut; input settings did not change.".into()));
-                None
-            }
-            TokenTurnover::Unchanged => {
-                request.settle_input(InputSettlement::Unchanged);
-                let _ = request.reply.try_send(Err("Could not reserve the monitor shortcut.".into()));
-                None
-            }
-        }
     }
 
     #[cfg(any(debug_assertions, pressense_transient))]
@@ -1507,8 +1362,8 @@ mod native {
         let command = |value: Option<&str>| {
             let (reply, receive) = mpsc::sync_channel(1);
             let lease = Reservation::default();
-            (Request { action: 0, desired: value.map(|value| Chord::parse(value).unwrap()), input_turnover: false,
-                lease: lease.clone(), reply, terminal: None }, lease, receive)
+            (Request { action: 0, desired: value.map(|value| Chord::parse(value).unwrap()),
+                lease: lease.clone(), reply }, lease, receive)
         };
         let (request, _, reply) = command(Some("Ctrl+Alt+M"));
         assert!(reserve(request, &held, &mut seq, |_, _, _| Err("occupied".into()), unregister).is_none());
@@ -1765,12 +1620,7 @@ mod native {
                             };
                             #[cfg(any(debug_assertions, pressense_transient))]
                             {
-                                if !settle_input_turnover(&mut pending, &mut registered, &life.0,
-                                    || GetTickCount64(), |action, token, key| register_key(action, token, key).is_ok(),
-                                    |id| UnregisterHotKey(window, id) != 0)
-                                {
-                                    settle(&mut pending, &mut registered, unregister_key);
-                                }
+                                settle(&mut pending, &mut registered, unregister_key);
                                 if pending_group.as_mut().is_some_and(|group| group.settle(&life.0, &mut registered)) {
                                     pending_group = None;
                                 }
@@ -1792,11 +1642,8 @@ mod native {
                                 }
                                 if let Ok(update) = inbox.try_recv() {
                                     if pending.is_none() && pending_group.is_none() {
-                                        pending = if update.input_turnover {
-                                            reserve_input_turnover(update, &mut registered, &life.0, &mut sequence)
-                                        } else { reserve(update, &registered, &mut sequence, register_key, unregister_key) };
+                                        pending = reserve(update, &registered, &mut sequence, register_key, unregister_key);
                                     } else {
-                                        update.settle_input(InputSettlement::Unchanged);
                                         let _ = update.reply.send(Err("Another shortcut is being saved.".into()));
                                     }
                                 }
@@ -1887,10 +1734,6 @@ mod native {
 
     #[cfg(any(debug_assertions, pressense_transient))]
     impl Registrar {
-        pub(super) fn reserve(&self, action: usize, desired: Option<Chord>) -> Result<Candidate, String> {
-            self.enqueue(action, desired, None)
-        }
-
         pub(super) fn reserve_input_group(&self, actions: Vec<usize>, until: std::time::Instant,
             wake_owner: Arc<dyn Fn() + Send + Sync>) -> Result<InputGroupCandidate, String>
         {
@@ -1908,26 +1751,16 @@ mod native {
             Ok(candidate)
         }
 
-        pub(super) fn reserve_input_token(&self, action: usize, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Candidate, String> {
-            if !(FEATURES.len()..super::ACTION_COUNT).contains(&action) { return Err("Invalid monitor shortcut.".into()); }
-            self.enqueue(action, None, Some(wake))
-        }
-
-        fn enqueue(&self, action: usize, desired: Option<Chord>, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Result<Candidate, String> {
+        pub(super) fn reserve(&self, action: usize, desired: Option<Chord>) -> Result<Candidate, String> {
             if !self.actor.alive.load(Ordering::Acquire) { return Err("The shortcut registrar is no longer running.".into()); }
             if desired.is_some_and(|chord| PUNCTUATION.contains(&chord.key)) {
                 return Err("Use standard PresSense Settings to bind a punctuation shortcut.".into());
             }
             let lease = Reservation::default();
             let (reply, receiver) = mpsc::sync_channel(1);
-            let input_turnover = wake.is_some();
-            let (terminal, result) = if let Some(wake) = wake {
-                let (send, result) = mpsc::sync_channel(1);
-                (Some(SettlementReporter { send, wake }), Some(result))
-            } else { (None, None) };
-            self.queue.try_send(Request { action, desired, input_turnover, lease: lease.clone(), reply, terminal })
+            self.queue.try_send(Request { action, desired, lease: lease.clone(), reply })
                 .map_err(|_| "Shortcut registration is busy.".to_owned())?;
-            let candidate = Candidate { wake: self.wake.clone(), lease, reply: receiver, actor: self.actor.clone(), index: action, staged: None, terminal: result };
+            let candidate = Candidate { wake: self.wake.clone(), lease, reply: receiver, actor: self.actor.clone(), index: action, staged: None };
             if !self.wake.signal() {
                 return Err("The shortcut registrar could not be reached.".into());
             }

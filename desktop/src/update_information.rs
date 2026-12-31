@@ -485,12 +485,6 @@ mod transport {
         deadline: Instant,
     }
     impl InfoJob {
-        pub(crate) fn start(installed: Version, channel: Channel,
-            wake: impl FnOnce() + Send + 'static) -> Option<Self>
-        {
-            Self::start_guarded(installed, channel, Arc::new(|| true), wake)
-        }
-
         pub(crate) fn start_guarded(installed: Version, channel: Channel, allowed: Authority,
             wake: impl FnOnce() + Send + 'static) -> Option<Self>
         {
@@ -541,7 +535,6 @@ pub(crate) use transport::DownloadJob;
 pub(crate) struct InfoJob;
 #[cfg(not(all(feature = "informational-update-check", any(windows, target_os = "linux", target_os = "macos"))))]
 impl InfoJob {
-    pub(crate) fn start(_: Version, _: Channel, _: impl FnOnce() + Send + 'static) -> Option<Self> { None }
     pub(crate) fn start_guarded(_: Version, _: Channel, _: Authority, _: impl FnOnce() + Send + 'static) -> Option<Self> { None }
     pub(crate) fn cancel(&self) {}
     pub(crate) fn poll(&self) -> Option<Result<Option<Candidate>, Error>> { None }

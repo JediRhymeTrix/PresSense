@@ -44,7 +44,7 @@ pub struct PresenceDetail {
     pub verifying: &'static str,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub enum CalibrationMode { Legacy, Synchronizing, Active, Frozen }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -200,6 +200,7 @@ pub fn line(reader: &mut impl BufRead, buffer: &mut Vec<u8>) -> io::Result<bool>
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(serde::Serialize)]
 pub enum Link {
     #[default]
     Waiting,
@@ -316,8 +317,83 @@ impl Sensor {
     }
 }
 
-// Debug builds only. Observe decoded, already subscribed events, never serial bytes.
-#[derive(Default, Clone)]
+// These projections contain only closed categories and counters. In particular,
+// do not derive Serialize for Sensor, Frame, CameraCheck, Inbox or SessionTrace.
+#[derive(serde::Serialize)]
+pub(crate) struct Transport {
+    link: Link,
+    last_engineering_report_age_ms: Option<u64>,
+    interrupted: bool,
+    rechecking: bool,
+    display_ok: Option<bool>,
+    camera_check_pending: Option<bool>,
+    calibration: Option<CalibrationMode>,
+    trace_active: bool,
+    samples: u16,
+    losses: u16,
+    events: Vec<(u64, &'static str)>,
+    capture: Option<Box<Capture>>,
+}
+
+#[derive(Clone, Default, serde::Serialize)]
+struct Capture {
+    wake: std::collections::VecDeque<Wake>,
+    media: std::collections::VecDeque<Media>,
+    camera: Option<Camera>,
+}
+
+#[derive(Clone, Copy, PartialEq, serde::Serialize)]
+struct Wake {
+    notification: &'static str,
+    basis: &'static str,
+    learned: Option<bool>,
+    rearmed: bool,
+    gate: &'static str,
+    used: bool,
+    request: &'static str,
+}
+
+#[derive(Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Media {
+    Checking, NoPlayer, PauseBlocked, Expired, Cancelled, Unavailable, PauseAccepted,
+    PauseDeclined, PauseUncertain, Busy, Toggle, SaverBlocked, AwaitingReturn,
+    NoReceipt, ReturnRetired, ResumeBlocked, SessionChanged, PlayAccepted,
+    PlayDeclined, PlayUncertain, PlaybackChanged, ContentChanged, SessionsChanged,
+    SessionMissing, PlayDisabled, ReturnUnconfirmed, SaverTransitionExpired,
+    NoLongerPaused, LocalSessionUnavailable, DesktopUnavailable, SaverUnverified,
+    ScopeChanged,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+struct Camera {
+    phase: &'static str,
+    status: &'static str,
+    elapsed_ms: u64,
+}
+
+impl Camera {
+    fn redacted(check: CameraCheck) -> Self {
+        let phase = match check.phase { "wake" => "wake", "sleep" => "sleep", _ => "unknown" };
+        let status = match check.result {
+            "person" | "clear" => "completed",
+            "dark" | "uncertain" => "inconclusive",
+            "denied" => "denied", "busy" => "busy", "missing" => "missing",
+            "timeout" => "timeout", "limited" => "limited", _ => "unavailable",
+        };
+        Self { phase, status, elapsed_ms: check.elapsed.min(60_000) }
+    }
+}
+
+fn remember<T: PartialEq>(rows: &mut std::collections::VecDeque<T>, entry: T, limit: usize) {
+    if rows.back() == Some(&entry) { return; }
+    if rows.len() == limit { rows.pop_front(); }
+    rows.push_back(entry);
+}
+
+// Only an explicit, local capture adds diagnostic categories. A reviewed radar
+// trace still observes just the existing bounded transport events.
+#[derive(Default)]
 pub struct SessionTrace {
     start: Option<Instant>,
     pub rows: Vec<String>,
@@ -325,6 +401,7 @@ pub struct SessionTrace {
     losses: u16,
     pub snapshot: Option<String>,
     events: Vec<(u64, &'static str)>,
+    capture: Option<Box<Capture>>,
 }
 
 impl SessionTrace {
@@ -342,8 +419,13 @@ impl SessionTrace {
             && self.rows.len() < 128
     }
 
-    fn observe(&mut self, now: Instant, event: Event) {
+    fn observe(&mut self, now: Instant, event: Event, link: Link) {
         if !self.recording(now) { return; }
+        if let (Event::Camera(check), Some(capture)) = (event, &mut self.capture) {
+            if matches!(link, Link::Validating | Link::Tracking) {
+                capture.camera = Some(Camera::redacted(check));
+            }
+        }
         self.samples += u16::from(matches!(event, Event::Sample(_)));
         self.losses += u16::from(matches!(event, Event::Lost));
         let item = match event {
@@ -384,7 +466,7 @@ fn dev_trace_decodes_reconnect_and_radar_without_raw_data() {
     assert_eq!(inbox.trace.rows[..3], ["0 ms attached", "1 ms lost", "2 ms attached"]);
     assert!(inbox.trace.rows[3].starts_with("3 ms frame Present gate=Some(2)"));
     assert!(!inbox.trace.rows.join("").contains("PS2"));
-    let exported = inbox.snapshot(Link::Tracking).to_string();
+    let exported = serde_json::to_string(&inbox.snapshot(now, Duration::from_secs(2))).unwrap();
     assert!(exported.contains("sample") && !exported.contains("motion") && !exported.contains("Present"));
     let report = inbox.report(Link::Tracking, false);
     assert_eq!(serde_json::from_str::<serde_json::Value>(&report).unwrap(),
@@ -428,16 +510,85 @@ pub struct Inbox {
     generation: u64,
     active: bool,
     overview_scope: Option<(u64, u64)>,
+    // Monotonic for the lifetime of this helper, independent of sensor focus.
+    // Neither clearing trace data nor a view change can reuse a capture ID.
+    capture_generation: u64,
+    media_debug: bool,
+    pub media_status: Option<&'static str>,
+    pub wake_status: Option<[String; 2]>,
     calibration_floor: Option<u64>,
     calibration_frame: Option<(u64, u64, Instant, bool)>,
 }
 
 impl Inbox {
-    pub fn snapshot(&self, link: Link) -> serde_json::Value {
-        let age = self.sensor.latest.map(|(at, _)| at.elapsed().as_millis());
-        serde_json::json!({"link":format!("{link:?}"), "last_engineering_report_age_ms":age,
-            "trace_active":self.trace.recording(Instant::now()), "samples":self.trace.samples,
-            "losses":self.trace.losses, "events":self.trace.events})
+    pub(crate) fn snapshot(&self, now: Instant, stale: Duration) -> Transport {
+        let obs = self.sensor.observation(now, stale);
+        Transport {
+            link: obs.link,
+            last_engineering_report_age_ms: obs.age.map(|age| age.as_millis().min(u64::MAX as u128) as u64),
+            interrupted: obs.interrupted, rechecking: obs.rechecking,
+            display_ok: obs.frame.map(|frame| frame.display_ok),
+            camera_check_pending: obs.detail.map(|(_, detail)| detail.verifying != "none"),
+            calibration: obs.calibration.map(|(_, value)| value.mode),
+            trace_active: self.trace.recording(now), samples: self.trace.samples, losses: self.trace.losses,
+            events: self.trace.events.clone(), capture: self.trace.capture.clone(),
+        }
+    }
+
+    pub(crate) fn begin_capture(&mut self, now: Instant) -> bool {
+        if !self.active || self.overview_scope.is_some() || self.trace.recording(now) { return false; }
+        let Some(next) = self.capture_generation.checked_add(1) else { return false };
+        self.capture_generation = next;
+        self.media_status = None;
+        self.wake_status = None;
+        self.media_debug = false;
+        self.trace.begin(now);
+        self.trace.capture = Some(Box::default());
+        true
+    }
+
+    pub(crate) fn clear_trace(&mut self) {
+        self.trace.clear();
+        self.media_status = None;
+        self.wake_status = None;
+    }
+
+    pub(crate) fn close_capture(&mut self) {
+        if self.trace.capture.is_some() { self.clear_trace(); }
+    }
+
+    // A capture never restarts the ordinary radar subscription. No clock read,
+    // command or allocation for an unused or merely visible diagnostic panel.
+    pub(crate) fn capture_command(&mut self, permitted: bool) -> Option<(char, u64, u64)> {
+        // Revocation also covers the independent radar-only trace and any
+        // retained inspection, even when the sensor subscription is unchanged.
+        if !permitted && (self.trace.start.is_some() || self.trace.capture.is_some()
+            || self.trace.snapshot.is_some() || self.media_status.is_some() || self.wake_status.is_some()) {
+            self.clear_trace();
+        }
+        let enabled = self.active && self.trace.capture.is_some() && self.trace.start.is_some()
+            && self.trace.recording(Instant::now());
+        if !enabled && self.trace.capture.is_some() && self.trace.start.is_some() {
+            self.trace.start = None;
+        }
+        if !enabled && self.media_debug && self.trace.capture.is_none() {
+            self.media_status = None;
+            self.wake_status = None;
+        }
+        if enabled == self.media_debug { return None; }
+        self.media_debug = enabled;
+        Some((if enabled { 'M' } else { 'm' }, self.generation, self.capture_generation))
+    }
+
+    fn diagnostic_payload<'a>(&self, bytes: &'a [u8], prefix: &str) -> Option<&'a str> {
+        if !self.active || !self.media_debug || self.trace.capture.is_none()
+            || !self.trace.recording(Instant::now()) { return None; }
+        let line = std::str::from_utf8(bytes).ok()?.strip_prefix(prefix)?.strip_suffix('\n')?;
+        let (epoch, rest) = line.strip_suffix('\r').unwrap_or(line).split_once(' ')?;
+        let (capture, payload) = rest.split_once(' ')?;
+        let matches = |field: &str, expected: u64| expected != 0 && !field.starts_with('0')
+            && field.bytes().all(|c| c.is_ascii_digit()) && field.parse::<u64>().ok() == Some(expected);
+        (matches(epoch, self.generation) && matches(capture, self.capture_generation)).then_some(payload)
     }
 
     pub fn report(&self, link: Link, test: bool) -> String {
@@ -462,12 +613,11 @@ impl Inbox {
     /// but does not restart monitoring or reuse pre-refocus capture evidence.
     pub fn set_scoped_view(&mut self, active: bool, focus_scope: Option<(u64, u64)>) -> Option<u64> {
         let focus_scope = focus_scope.filter(|_| active);
-        if self.active == active && self.overview_scope == focus_scope {
-            return None;
-        }
+        if self.active == active && self.overview_scope == focus_scope { return None; }
         self.active = active;
         self.overview_scope = focus_scope;
-        self.trace.clear();
+        self.media_debug = false;
+        self.clear_trace();
         self.sensor = Sensor { had_report: self.sensor.had_report, ..Sensor::default() };
         self.calibration_floor = None;
         self.calibration_frame = None;
@@ -477,6 +627,80 @@ impl Inbox {
         } else {
             Some(0)
         }
+    }
+
+    // One coalesced snapshot behind the same local debug subscription as
+    // media. Only the seven defined categories can reach Overview.
+    pub fn accept_wake_status(&mut self, bytes: &[u8]) -> bool {
+        let Some(data) = self.diagnostic_payload(bytes, "PSW2 ") else { return false };
+        let mut fields = data.split(' ');
+        let mut pick = |labels: &[&'static str]| -> Option<&'static str> {
+            let [value] = fields.next()?.as_bytes() else { return None };
+            labels.get(value.checked_sub(b'0')? as usize).copied()
+        };
+        let Some((lines, projection)) = (|| {
+            let power = ["unknown", "On", "Dim", "Off", "unsubscribed"];
+            let raw = pick(&power)?;
+            let basis = pick(&power)?;
+            let radar = pick(&["no edge", "Away", "learned Away", "Return", "learned Return", "qualified", "learned qualified"])?;
+            let rearm = pick(&["no rearm", "rearmed"])?;
+            let gate = pick(&["idle", "no Off", "confirming", "scope denied", "camera", "camera veto", "already used", "sent"])?;
+            let used = pick(&["unused", "used"])?;
+            let result = pick(&["no request", "OS accepted", "OS unconfirmed", "inferred accepted", "inferred unconfirmed"])?;
+            let projection = Wake {
+                notification: raw, basis, learned: (radar != "no edge").then(|| radar.starts_with("learned")),
+                rearmed: rearm == "rearmed", gate, used: used == "used", request: result,
+            };
+            Some(([format!("Wake · Win {raw} · basis {basis} · {radar} · {rearm}"),
+                  format!("Wake · {gate} · {used} · {result}")], projection))
+        })() else { return false };
+        if fields.next().is_some() || self.wake_status.as_ref() == Some(&lines) { return false; }
+        if let Some(capture) = &mut self.trace.capture { remember(&mut capture.wake, projection, 4); }
+        self.wake_status = Some(lines);
+        true
+    }
+
+    // Display only a known local label. Never copy helper text into a view,
+    // diagnostics share, event, radar trace or persistent preference.
+    pub fn accept_media_status(&mut self, bytes: &[u8]) -> bool {
+        let Some(code) = self.diagnostic_payload(bytes, "PSM2 ") else { return false };
+        let (status, projection) = match code {
+            "1" => ("Media · Checking for eligible playback", Media::Checking),
+            "2" => ("Media · No playing session with Pause enabled", Media::NoPlayer),
+            "3" => ("Media · Session or desktop check failed", Media::PauseBlocked),
+            "4" => ("Media · Request expired before Pause", Media::Expired),
+            "5" => ("Media · Request cancelled before Pause", Media::Cancelled),
+            "6" => ("Media · Windows session information unavailable", Media::Unavailable),
+            "7" => ("Media · Windows accepted at least one Pause", Media::PauseAccepted),
+            "8" => ("Media · Windows declined Pause", Media::PauseDeclined),
+            "9" => ("Media · Pause outcome unknown", Media::PauseUncertain),
+            "10" => ("Media · Previous worker still active", Media::Busy),
+            "11" => ("Media · Toggle mode selected", Media::Toggle),
+            "12" => ("Media · Saver or session check failed", Media::SaverBlocked),
+            "13" => ("Media · Pause accepted, waiting for return", Media::AwaitingReturn),
+            "14" => ("Media · Pause accepted, no verified Resume receipt", Media::NoReceipt),
+            "15" => ("Media · Return expired or cancelled", Media::ReturnRetired),
+            "16" => ("Media · Desktop or session blocked Resume", Media::ResumeBlocked),
+            "17" => ("Media · Unchanged paused player or Play control could not be verified", Media::SessionChanged),
+            "18" => ("Media · Windows accepted at least one Play", Media::PlayAccepted),
+            "19" => ("Media · Windows declined Play", Media::PlayDeclined),
+            "20" => ("Media · Play outcome unknown", Media::PlayUncertain),
+            "22" => ("Media · Playback changed after Pause", Media::PlaybackChanged),
+            "25" => ("Media · Media change cancelled Resume", Media::ContentChanged),
+            "26" => ("Media · Session list change cancelled Resume", Media::SessionsChanged),
+            "27" => ("Media · Windows could not verify the same player session", Media::SessionMissing),
+            "28" => ("Media · The paused player did not offer Play", Media::PlayDisabled),
+            "30" => ("Media · Pause accepted, no valid return arrived in time", Media::ReturnUnconfirmed),
+            "31" => ("Media · Return expired or was cancelled while the saver was closing", Media::SaverTransitionExpired),
+            "32" => ("Media · The same player was no longer confirmed paused on return", Media::NoLongerPaused),
+            "36" => ("Media · Could not verify an unlocked local session on return", Media::LocalSessionUnavailable),
+            "37" => ("Media · Input desktop unavailable or protected on return", Media::DesktopUnavailable),
+            "38" => ("Media · Could not verify the original nonsecure saver on return", Media::SaverUnverified),
+            "39" => ("Media · Desktop or session changed during the final Play check", Media::ScopeChanged),
+            _ => return false,
+        };
+        if let Some(capture) = &mut self.trace.capture { remember(&mut capture.media, projection, 8); }
+        self.media_status.replace(status) != Some(status)
     }
 
     pub fn accept_wire(&mut self, epoch: u64, stamp: u64, now: Instant, event: Event) -> bool {
@@ -526,7 +750,7 @@ impl Inbox {
         if !self.active || self.generation != epoch {
             return false;
         }
-        self.trace.observe(now, event);
+        self.trace.observe(now, event, self.sensor.link);
         self.sensor.accept(now, event);
         true
     }
@@ -550,6 +774,185 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_off_and_enabled_idle_have_no_capture_work() {
+        use std::hint::black_box;
+        let mut inbox = Inbox::default();
+        let now = Instant::now();
+        assert!(!inbox.begin_capture(now));
+        let epoch = inbox.set_view(true).unwrap();
+        inbox.accept(epoch, now, Event::Attached);
+        let frame = sample();
+        for permitted in [false, true] {
+            let start = Instant::now();
+            for _ in 0..100_000 {
+                let state = black_box(&mut inbox);
+                assert_eq!(state.set_scoped_view(true, None), None);
+                assert_eq!(state.capture_command(black_box(permitted)), None);
+                assert!(state.accept(epoch, now, frame));
+                assert!(!state.accept_wake_status(b"PSW2 1 1 3 3 2 1 4 1 1\n"));
+                assert!(!state.accept_media_status(b"PSM2 1 1 7\n"));
+            }
+            println!("visible={permitted} iterations=100000 elapsed_us={} commands=0 queues=0", start.elapsed().as_micros());
+            assert!(inbox.trace.capture.is_none() && inbox.trace.start.is_none());
+            assert_eq!((inbox.trace.events.capacity(), inbox.trace.rows.capacity()), (0, 0));
+            assert!(inbox.media_status.is_none() && inbox.wake_status.is_none() && !inbox.media_debug);
+            assert_eq!(inbox.sensor.link, Link::Tracking);
+            assert_eq!(inbox.generation, epoch);
+        }
+    }
+
+    #[test]
+    fn diagnostics_capture_retires_without_changing_monitoring() {
+        let mut inbox = Inbox::default();
+        let now = Instant::now();
+        let epoch = inbox.set_view(true).unwrap();
+        inbox.accept(epoch, now, Event::Attached);
+        inbox.accept(epoch, now, sample());
+        let before = inbox.sensor.latest;
+        assert!(inbox.begin_capture(now));
+        assert!(!inbox.begin_capture(now));
+        assert_eq!(inbox.capture_command(true), Some(('M', epoch, 1)));
+        assert_eq!(inbox.capture_command(true), None);
+        assert!(!inbox.accept_media_status(b"PSM2 2 1 7\n"));
+        assert!(inbox.accept_media_status(b"PSM2 1 1 7\n"));
+        inbox.trace.start = Some(now - Duration::from_secs(16));
+        assert!(!inbox.accept_media_status(b"PSM2 1 1 4\n"));
+        assert_eq!(inbox.capture_command(true), Some(('m', epoch, 1)));
+        assert!(inbox.trace.start.is_none() && inbox.trace.capture.is_some());
+        assert_eq!(inbox.capture_command(true), None);
+        assert_eq!(inbox.sensor.latest, before);
+        assert_eq!(inbox.capture_command(false), None);
+        assert!(inbox.trace.capture.is_none() && inbox.media_status.is_none());
+        assert!(inbox.begin_capture(now));
+        assert_eq!(inbox.capture_command(true), Some(('M', epoch, 2)));
+        assert_eq!(inbox.capture_command(false), Some(('m', epoch, 2)));
+        assert!(!inbox.accept_media_status(b"PSM2 1 1 7\n"));
+        inbox.trace.begin(now);
+        assert_eq!(inbox.capture_command(true), None); // radar-only
+        assert!(!inbox.accept_wake_status(b"PSW2 1 1 3 3 2 1 4 1 1\n"));
+        inbox.clear_trace();
+        assert!(inbox.begin_capture(now));
+        assert_eq!(inbox.capture_command(true), Some(('M', epoch, 3)));
+        inbox.close_capture();
+        assert_eq!(inbox.capture_command(true), Some(('m', epoch, 3)));
+        assert_eq!(inbox.sensor.latest, before);
+        assert!(inbox.begin_capture(now));
+        assert_eq!(inbox.set_view(false), Some(0));
+        assert!(inbox.trace.capture.is_none());
+        assert!(!inbox.begin_capture(now));
+        inbox.set_scoped_view(true, Some((10, 4)));
+        assert!(!inbox.begin_capture(now));
+    }
+
+    #[test]
+    fn diagnostics_withdrawal_clears_both_modes_without_a_view_change() {
+        for combined in [false, true] {
+            for expired in [false, true] {
+                let mut inbox = Inbox::default();
+                let epoch = inbox.set_view(true).unwrap();
+                let now = Instant::now();
+                inbox.accept(epoch, now, Event::Attached);
+                if combined {
+                    assert!(inbox.begin_capture(now));
+                    assert_eq!(inbox.capture_command(true), Some(('M', epoch, 1)));
+                    assert!(inbox.accept_media_status(b"PSM2 1 1 7\n"));
+                    assert!(inbox.accept_wake_status(b"PSW2 1 1 3 3 2 1 4 1 1\n"));
+                } else {
+                    inbox.trace.begin(now);
+                    assert_eq!(inbox.capture_command(true), None);
+                }
+                inbox.accept(epoch, now, sample());
+                let latest = inbox.sensor.latest;
+                inbox.trace.snapshot = Some(inbox.report(Link::Tracking, false));
+                assert_eq!(inbox.trace.rows.len(), 1);
+                if expired {
+                    inbox.trace.start = Some(now - Duration::from_secs(16));
+                    assert_eq!(inbox.capture_command(true), combined.then_some(('m', epoch, 1)));
+                }
+                assert_eq!(inbox.capture_command(false), (combined && !expired).then_some(('m', epoch, 1)));
+                assert_eq!(inbox.sensor.latest, latest);
+                assert_eq!(inbox.set_view(true), None);
+                assert!(inbox.accept(epoch, now, Event::Lost)); // ordinary monitoring still active
+                assert!(!inbox.trace.recording(now));
+                assert!(inbox.trace.capture.is_none() && inbox.trace.snapshot.is_none());
+                assert!(inbox.trace.rows.is_empty() && inbox.trace.events.is_empty());
+                assert_eq!((inbox.trace.losses, inbox.trace.samples), (0, 0));
+                assert!(inbox.media_status.is_none() && inbox.wake_status.is_none());
+                assert_eq!(inbox.capture_command(true), None); // permission alone cannot restart
+                assert!(!inbox.accept_media_status(b"PSM2 1 1 7\n"));
+            }
+        }
+    }
+
+    #[test]
+    fn diagnostics_capture_ids_survive_refocus_and_never_wrap() {
+        let mut inbox = Inbox::default();
+        let now = Instant::now();
+        for n in 1..=2 {
+            assert_eq!(inbox.set_view(true), Some(n));
+            assert!(inbox.begin_capture(now));
+            assert_eq!(inbox.capture_command(true), Some(('M', n, n)));
+            assert_eq!(inbox.set_view(false), Some(0));
+        }
+        inbox.set_view(true);
+        inbox.capture_generation = u64::MAX;
+        assert!(!inbox.begin_capture(now));
+        assert!(inbox.trace.capture.is_none());
+        assert!(inbox.capture_command(true).is_none());
+    }
+
+    #[test]
+    fn diagnostics_categories_are_bounded_and_omit_sensitive_values() {
+        let mut inbox = Inbox::default();
+        let now = Instant::now();
+        let epoch = inbox.set_view(true).unwrap();
+        assert!(inbox.begin_capture(now));
+        assert!(inbox.capture_command(true).is_some());
+        let event = |result| Event::Camera(CameraCheck { phase: "sleep", result, elapsed: 88_888 });
+        inbox.accept(epoch, now, event("denied"));
+        assert!(inbox.trace.capture.as_ref().unwrap().camera.is_none());
+        inbox.accept(epoch, now, Event::Attached);
+        for (result, status) in [("denied", "denied"), ("busy", "busy"), ("missing", "missing"),
+            ("timeout", "timeout"), ("limited", "limited"), ("unavailable", "unavailable"),
+            ("dark", "inconclusive"), ("uncertain", "inconclusive"), ("token", "unavailable"),
+            ("person", "completed"), ("clear", "completed")] {
+            inbox.accept(epoch, now, event(result));
+            let camera = inbox.trace.capture.as_ref().unwrap().camera.unwrap();
+            assert_eq!((camera.status, camera.elapsed_ms), (status, 60_000));
+        }
+        assert!(!inbox.accept_wake_status(b"PSW2 1 1 3 4 3 1 2 1 1 token\n"));
+        assert!(!inbox.accept_media_status(b"PSM2 1 1 18 token\n"));
+        for code in [1, 7, 13, 25, 27, 28, 30, 31, 32, 36, 37, 38, 39] {
+            let line = format!("PSM2 1 1 {code}\n");
+            assert!(inbox.accept_media_status(line.as_bytes()));
+            assert!(!inbox.accept_media_status(line.as_bytes()));
+        }
+        for gate in 0..8 {
+            assert!(inbox.accept_wake_status(format!("PSW2 1 1 3 4 4 1 {gate} 1 4\n").as_bytes()));
+        }
+        inbox.accept(epoch, now, sample());
+        let detail = parse(b"PS2 1 20 detail motion none 0 wake").unwrap().2;
+        inbox.accept(epoch, now, detail);
+        assert_eq!(inbox.snapshot(now, Duration::from_secs(1)).camera_check_pending, Some(true));
+        let data = serde_json::to_value(inbox.snapshot(now + Duration::from_secs(4), Duration::from_secs(1))).unwrap();
+        assert!(data["camera_check_pending"].is_null());
+        assert_eq!(data["link"], "Stale");
+        assert_eq!(data["last_engineering_report_age_ms"], 4000);
+        assert_eq!(data["capture"]["wake"].as_array().unwrap().len(), 4);
+        assert_eq!(data["capture"]["media"].as_array().unwrap().len(), 8);
+        assert_eq!(data["capture"]["media"][7], "scope_changed");
+        assert_eq!(data["capture"]["wake"][3]["learned"], true);
+        let encoded = data.to_string();
+        for excluded in ["token", "Present", "Away", "Return", "motion", "still", "person", "clear", "PSW2", "PSM2"] {
+            assert!(!encoded.contains(excluded), "{excluded}");
+        }
+        inbox.accept(epoch, now, Event::Lost);
+        assert!(inbox.snapshot(now, Duration::from_secs(1)).interrupted);
+        inbox.accept(epoch, now, Event::Attached);
+        assert!(inbox.snapshot(now, Duration::from_secs(1)).rechecking);
+    }
 
     #[test]
     fn split_focus_renews_subscription_without_reusing_presence_evidence() {

@@ -26,6 +26,20 @@ public:
         if (phase_ == Phase::away) phase_ = Phase::returning;
     }
 
+#if defined(_WIN32)
+    // Only the owner of this exact, still-returning Pause can supply the
+    // revalidated close witness. The worker can see it only on confirmed Return.
+    void saver_closed(std::shared_ptr<const SaverStartIdentity> proof) {
+        const std::lock_guard lock(mutex_);
+        if (phase_ == Phase::returning && !closed_) closed_ = std::move(proof);
+    }
+
+    std::shared_ptr<const SaverStartIdentity> closed_saver() const {
+        const std::lock_guard lock(mutex_);
+        return phase_ == Phase::returned ? closed_ : nullptr;
+    }
+#endif
+
     void confirmed_return(MediaDeadline now, MediaDeadline cutoff) {
         {
             const std::lock_guard lock(mutex_);
@@ -70,6 +84,9 @@ private:
     std::condition_variable_any wake_;
     Phase phase_ = Phase::away;
     MediaDeadline return_cutoff_{};
+#if defined(_WIN32)
+    std::shared_ptr<const SaverStartIdentity> closed_;
+#endif
 };
 
 } // namespace pressense

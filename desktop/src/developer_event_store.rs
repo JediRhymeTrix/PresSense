@@ -44,6 +44,12 @@ struct Enabled {
 }
 
 impl OwnerEvents {
+    #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+    pub(crate) fn losses(&self) -> Option<(u64, u64, u64)> {
+        let live = self.enabled.as_ref()?;
+        Some((live.native_dropped, live.wire_missing, live.history_evicted))
+    }
+
     // This method is for a trusted owner apply/restart only, never a reader
     // request, scope proposal, preview or a message read from a helper pipe.
     pub fn enable(&mut self, epoch: NonZeroU64, readers: ReaderAccess) -> bool {

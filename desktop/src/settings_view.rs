@@ -4,6 +4,19 @@ use super::{card, muted};
 use eframe::egui;
 use std::ops::RangeInclusive;
 
+pub(crate) fn counted_label(title: &str, configured: usize) -> String {
+    format!("{title} ({configured})")
+}
+
+// egui normally derives the disclosure ID from its text. Keep the original
+// title as the ID and wrap the full accessible caption on narrow screens.
+pub(crate) fn counted_header(ui: &egui::Ui, title: &'static str, configured: usize) -> egui::CollapsingHeader {
+    let width = ui.available_width() - ui.spacing().indent - ui.spacing().button_padding.x;
+    let label = egui::WidgetText::from(counted_label(title, configured))
+        .into_galley(ui, Some(egui::TextWrapMode::Wrap), width.max(1.), egui::TextStyle::Button);
+    egui::CollapsingHeader::new(label).id_salt(title)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PresenceTiming {

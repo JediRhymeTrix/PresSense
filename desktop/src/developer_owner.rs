@@ -146,6 +146,12 @@ impl DeveloperOwner {
         self.active.is_none() && self.hooks.ready_for_replacement()
     }
 
+    #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+    pub(crate) fn losses(&self) -> Option<(u64, u64, u64)> { self.events.losses() }
+
+    #[cfg(all(windows, feature = "developer-webhooks-transport"))]
+    pub(crate) fn delivery_stats(&self) -> Option<Stats> { self.hooks.delivery_stats() }
+
     pub fn stats(&self) -> Stats { self.hooks.stats() }
 }
 

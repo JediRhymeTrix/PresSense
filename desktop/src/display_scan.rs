@@ -1299,7 +1299,7 @@ impl Desktop {
                 return Ok(crate::view_settings::Persisted { revision: self.scoped_revision(crate::view_settings::Revision::Preferences), monitor: MonitorUpdate::Unchanged });
             }
             ScopedStage::OverviewDeveloper(file) => {
-                self.overview_debug_saved = Some(file.commit(|| allowed())?);
+                self.accept_overview_debug(file.commit(|| allowed())?);
                 return Ok(crate::view_settings::Persisted {
                     revision: self.scoped_revision(crate::view_settings::Revision::Preferences),
                     monitor: MonitorUpdate::Unchanged,
@@ -2318,6 +2318,22 @@ fn split_overview_debug_visibility_commit_requires_owner_and_does_not_reload() {
     assert_eq!(applied.monitor, crate::view_settings::MonitorUpdate::Unchanged);
     assert!(owner.show_overview_debug() && owner.prefs.paused);
     assert!(owner.live.is_none() && owner.sharing.is_none() && owner.alert_preview.is_none());
+    let commands = root.path().join("controls");
+    let mut live = native::Live::control_fixture(&owner.prefs, "OS idle", &commands);
+    live.scoped_view(true, None, true).unwrap();
+    let inbox = live.inbox.clone();
+    assert!(inbox.lock().unwrap().begin_capture(std::time::Instant::now()));
+    live.scoped_view(true, None, true).unwrap();
+    owner.live = Some(live);
+    let saved = owner.overview_debug_saved.clone().unwrap();
+    let off = || ScopedStage::OverviewDeveloper(saved.stage(&paths, false).unwrap());
+    assert!(owner.commit_scoped_settings(off(), &ctx, || false).is_err());
+    assert!(inbox.lock().unwrap().trace.recording(std::time::Instant::now()));
+    owner.commit_scoped_settings(off(), &ctx, || true).unwrap();
+    assert!(!owner.show_overview_debug());
+    assert!(!inbox.lock().unwrap().trace.recording(std::time::Instant::now()));
+    drop(owner.live.take());
+    assert_eq!(std::fs::read_to_string(commands).unwrap(), "S 1\nM 1 1\nm 1 1\n");
     assert_eq!(std::fs::read(&paths.prefs).unwrap(), initial);
     assert!(!paths.profile.exists());
 }

@@ -17,13 +17,13 @@ def expected_identity():
         r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
         r"(?:-(?:alpha|beta|rc)\.[1-9][0-9]*)?", version,
     )
-    if not match:
+    if not match and version != "0.2.0-alpha.19.1":
         raise ValueError("Desktop version is not a supported release version")
     source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     if not re.fullmatch(r"[0-9a-f]{40}", source) or os.environ.get("GITHUB_SHA", source) != source:
         raise ValueError("macOS package checkout does not match the expected source commit")
     return {
-        "CFBundleShortVersionString": ".".join(match.groups()),
+        "CFBundleShortVersionString": version.partition("-")[0],
         "PresSenseReleaseVersion": version,
         "PresSenseBuildSource": source,
     }

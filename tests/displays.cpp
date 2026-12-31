@@ -32,7 +32,7 @@ std::atomic<unsigned> media_dispatched{0};
 namespace pressense {
 #if defined(_WIN32)
 void pause_exposed_media(std::stop_token stop, bool, MediaDeadline cutoff, MediaIdleOrigin,
-                        std::shared_ptr<const SaverStartIdentity>, std::shared_ptr<MediaResumeSignal>) noexcept {
+                        std::shared_ptr<const SaverStartIdentity>, std::shared_ptr<MediaResumeSignal>, MediaReport) noexcept {
 #else
 void pause_exposed_media(std::stop_token stop, bool, MediaDeadline cutoff) noexcept {
 #endif
@@ -579,16 +579,35 @@ public:
         if (!supports_wake(selected) || saver || !saver_accepts) return false;
         events += 'A'; saver = true; return true;
     }
+    bool input_changed = false;
+    Millis checked_at = 0;
+    ReturnCheck bind_return(std::span<const std::string> selected) const override {
+        if (!layered_saver || !unlocked || !local_scope(selected)) return {};
+        return [this](auto ids, Millis deadline) {
+            return !input_changed && checked_at < deadline && !saver && unlocked && local_scope(ids);
+        };
+    }
+    bool request_system_saver_start_for_idle(std::span<const std::string> selected, bool,
+                                              ReturnCheck* gate = nullptr) override {
+        if (!request_system_saver_start(selected)) return false;
+        if (gate && layered_saver) {
+            *gate = [this](auto targets, Millis deadline) {
+                return !input_changed && checked_at < deadline && !saver && trusted && !secure &&
+                    unique && unlocked && supports_wake(targets);
+            };
+        }
+        return true;
+    }
     void close_system_saver(std::span<const std::string> selected) override {
         if (supports_wake(selected) && saver && trusted && !secure && unique && unlocked) { events += 'C'; saver = false; }
     }
-    bool supports_learned_saver() const override { return layered_saver; }
-    void close_return_saver(std::span<const std::string> selected, bool infer_wake, bool& wake_attempted) override {
+    bool supports_system_saver() const override { return true; }
+    void close_return_saver(std::span<const std::string> selected, bool infer_wake, InferredWake& inferred) override {
         const bool trusted_attempt = layered_saver && infer_wake && saver_close_eligible(selected);
         close_system_saver(selected);
         if (trusted_attempt) {
-            wake_attempted = true;
-            (void)wake_displays_for(WakeCause::return_confirmed);
+            inferred = wake_displays_for(WakeCause::return_confirmed)
+                ? InferredWake::accepted : InferredWake::unconfirmed;
         }
     }
     bool layered_saver = false;
@@ -605,6 +624,8 @@ public:
         return sleep_accepts;
     }
     MediaDeadline media_clock() const noexcept override { return media_now; }
+    void media_expired() noexcept override { ++expired_reports; }
+    unsigned expired_reports = 0;
     MediaDeadline media_now = MediaClock::now();
     std::chrono::milliseconds saver_delay{};
     unsigned media_calls_at_sleep = 0;
@@ -899,6 +920,69 @@ void camera_requires_authorized_return() {
     check(camera.starts == 1 && os.events == "SW");
 }
 
+// Exercise the independent review sequence on an already-spent return.
+// A held Return can qualify without observing a saver. Neither a new
+// Off nor unlocking starts a new occupancy.
+void scoped_external_rearm() {
+    enum class Trial { steady, unlock, lock_only, stale, partial, clone, nonlocal, unknown,
+                       unsubscribed, locked_away, recovered, genuine, no_witness, failed_inference };
+    using enum Trial;
+    for (const auto test : {steady, unlock, lock_only, stale, partial, clone, nonlocal, unknown,
+                            unsubscribed, locked_away, recovered, genuine, no_witness, failed_inference}) {
+        CustomBench os;
+        os.layered_saver = true;
+        os.accepted = test != failed_inference;
+        auto cfg = camera_config(false, false);
+        cfg.away_action = AwayAction::system_screensaver;
+        DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
+        desk.session_display(SessionDisplay::on);
+        departure(desk, 0);
+        desk.observe(1100, {});
+        check(os.events == "A");
+        if (test != no_witness) desk.observe(1150, occupied());
+        os.saver = false;
+        desk.observe(1200, occupied());
+        desk.observe(1300, occupied());
+        check(os.events == "AW");
+        if (test == steady || test == genuine) {
+            // A new capture sees current power and the spent latch. The old
+            // receipt, rearm flag and Return must not appear in the capture.
+            check(desk.wake_status(SessionDisplay::on)[6] == 3);
+            desk.reset_wake_diagnostics();
+            check(desk.wake_status(SessionDisplay::on) == std::array<unsigned, 7>{1, 1, 0, 0, 0, 1, 0});
+            check(desk.presence().state() == State::present && desk.last_wake_basis() == SessionDisplay::on);
+        }
+        if (test == unlock || test == lock_only || test == locked_away) desk.session_locked(1400, true);
+        if (test == unlock) desk.session_locked(1450, false);
+        if (test == stale) desk.tick(3400);
+        if (test == partial) os.active.push_back("unselected");
+        if (test == clone || test == recovered) os.clone = true;
+        if (test == nonlocal) os.local = false;
+        if (test == unknown) desk.session_display(SessionDisplay::unknown);
+        if (test == unsubscribed) desk.session_display(SessionDisplay::unsubscribed);
+        if (test >= partial && test <= genuine) {
+            departure(desk, 1500);
+            desk.observe(2600, {});
+            os.active = {"desk"};
+            os.local = true;
+            os.clone = os.saver = false;
+            if (test == recovered) desk.observe(2601, {}); // same Away, no new edge
+        }
+        const auto status = desk.wake_status(SessionDisplay::on);
+        const bool next_wake = test == genuine || test == failed_inference;
+        check(status[5] == unsigned(!next_wake) && status[3] == unsigned(test == genuine));
+        os.accepted = true;
+        const Millis start = test == stale ? 3500 : 2700;
+        for (Millis t = start; t < start + 30000; t += 300) {
+            desk.session_display(SessionDisplay::on);
+            desk.session_display(SessionDisplay::off);
+            desk.observe(t, occupied());
+            desk.observe(t + 100, occupied());
+        }
+        check(std::count(os.events.begin(), os.events.end(), 'W') == (next_wake ? 2 : 1));
+    }
+}
+
 void independent_dark_episode() {
     // A late Off after a native request must not cause another wake or standby.
     {
@@ -960,7 +1044,9 @@ void independent_dark_episode() {
             desk.session_display(SessionDisplay::off);
             desk.observe(t + 200, occupied());
             desk.observe(t + 400, occupied());
-            check(os.events == before + (os.local && !os.clone ? "W" : ""));
+            // Unlock, notification churn and a rejected native send do not
+            // grant another attempt in this continuous occupancy.
+            check(os.events == before + (before.empty() && os.local && !os.clone ? "W" : ""));
         }
     }
     for (bool person : {false, true}) {
@@ -1032,7 +1118,9 @@ void batched_dark_episodes() {
     for (bool accepted : {true, false}) {
         CustomBench os;
         os.accepted = accepted;
-        DisplayFleet desk(custom_config(), os, {}, {}, false, nullptr, &os, "desk");
+        auto config = custom_config();
+        config.away_action = AwayAction::os_idle; // isolate external power from owned shade
+        DisplayFleet desk(config, os, {}, {}, false, nullptr, &os, "desk");
         SessionPowerEvents batch;
         auto drain = [&](std::initializer_list<unsigned> values) {
             for (auto value : values) batch.observe(value);
@@ -1057,46 +1145,61 @@ void batched_dark_episodes() {
         desk.observe(489, occupied());
         check(os.events == "W");
         desk.observe(490, occupied());
-        check(os.events == "WW");
+        check(os.events == "W");
         drain({0});
         desk.observe(600, occupied());
         desk.observe(700, occupied());
-        check(os.events == "WW");
+        check(os.events == "W");
         drain({1, 0});
         desk.observe(800, occupied());
         desk.tick(2800);
         desk.observe(2810, occupied());
-        check(os.events == "WW");
-        os.active.push_back("unselected");
         desk.observe(2890, occupied());
+        check(os.events == "W"); // stale and reseeded Present is still one occupancy
+
+        departure(desk, 3000);
+        desk.observe(4100, {});
+        desk.observe(4200, occupied());
+        desk.observe(4279, occupied());
+        check(os.events == "W");
+        desk.observe(4280, occupied());
+        check(os.events == "WW"); // confirmed Away and fresh Return
+        drain({1, 0});
+        departure(desk, 4400);
+        desk.observe(5500, {});
+        desk.observe(5600, occupied());
+        os.active.push_back("unselected");
+        desk.observe(5680, occupied());
         check(os.events == "WW" && desk.wake_blocked());
     }
 }
 
 void topology_event_order() {
-    for (bool off_last : {false, true}) {
-        for (bool clone : {false, true}) {
-            CustomBench os;
-            DisplayFleet desk(custom_config(), os, {}, {}, false, nullptr, &os, "desk");
-            SessionPowerEvents batch;
-            batch.observe(0);
-            desk.session_power_events(batch, true);
-            desk.observe(0, occupied());
-            desk.observe(80, occupied());
-            check(os.events == "W");
-            if (!off_last) batch.observe(0);
-            batch.topology_changed();
-            if (off_last) batch.observe(0);
-            desk.session_power_events(batch, true);
-            check(!batch.take_wake());
-            desk.reset(100, Reason::display_changed);
-            desk.observe(110, occupied());
-            desk.observe(189, occupied());
-            check(os.events == "W");
-            os.clone = clone;
-            desk.observe(190, occupied());
-            check(os.events == (off_last && !clone ? "WW" : "W"));
-            check(desk.wake_blocked() == (off_last && clone));
+    for (bool prior_wake : {false, true}) {
+        for (bool off_last : {false, true}) {
+            for (bool clone : {false, true}) {
+                CustomBench os;
+                DisplayFleet desk(custom_config(), os, {}, {}, false, nullptr, &os, "desk");
+                SessionPowerEvents batch;
+                batch.observe(prior_wake ? 0 : 1);
+                desk.session_power_events(batch, true);
+                desk.observe(0, occupied());
+                desk.observe(80, occupied());
+                check(os.events == (prior_wake ? "W" : ""));
+                if (!off_last) batch.observe(0);
+                batch.topology_changed();
+                if (off_last) batch.observe(0);
+                desk.session_power_events(batch, true);
+                check(!batch.take_wake());
+                desk.reset(100, Reason::display_changed);
+                desk.observe(110, occupied());
+                desk.observe(189, occupied());
+                check(os.events == (prior_wake ? "W" : ""));
+                os.clone = clone;
+                desk.observe(190, occupied());
+                check(os.events == (prior_wake || (off_last && !clone) ? "W" : ""));
+                check(desk.wake_blocked() == (!prior_wake && off_last && clone));
+            }
         }
     }
 }
@@ -1397,6 +1500,114 @@ void media_pause_does_not_inherit_display_coverage_or_camera() {
     }
 }
 
+void same_port_recovery_is_bounded_until_a_new_report() {
+    pressense::SerialReconnect retry;
+    check(!retry.remaining(100, true));
+    for (const auto delay : {0u, 250u, 1000u, 4000u}) {
+        retry.failed(100);
+        check(!retry.remaining(5000, false));
+        check(retry.remaining(100, true) == delay);
+        check(retry.remaining(100 + delay, true) == 0);
+        retry.opened();
+        check(!retry.remaining(5000, true));
+    }
+    retry.failed(5000);
+    check(!retry.remaining(10000, true));
+    retry.report();
+    retry.failed(10001);
+    check(retry.remaining(10001, true) == 0);
+}
+
+void latest_media_result_requires_current_local_subscription() {
+    pressense::DesktopBridge bridge(true);
+    const auto report = bridge.media_report();
+    std::ostringstream initial, output;
+    bridge.subscribe(41);
+    bridge.drain(initial);
+    report(pressense::MediaResult::accepted);
+    const auto unobserved = report.bound();
+    for (const auto* invalid : {"M 40 1", "M 41", "M 41 0", "M 41 01", "M 41 +1", "M 41 2 3",
+                                "M 41 18446744073709551616", "M 0 1", "m 41 1"})
+        bridge.diagnostics_request(invalid);
+    bridge.drain(output);
+    check(output.str().empty());
+    check(!bridge.diagnostics_active());
+    for (int i = 0; i < 10000; ++i) {
+        report(pressense::MediaResult::declined);
+        bridge.wake_status({1, 3, 4, 1, 7, 1, 1});
+    }
+    bridge.diagnostics_request("M 41 1");
+    check(bridge.diagnostics_generation() == 1);
+    unobserved(pressense::MediaResult::accepted);
+    bridge.wake_status({1, 3, 4, 1, 7, 1, 1}); // no originating lease
+    bridge.drain(output);
+    check(output.str().empty()); // No history from before capture.
+    report(pressense::MediaResult::accepted);
+    bridge.drain(output);
+    check(output.str() == "PSM2 41 1 7\n");
+    report(pressense::MediaResult::checking);
+    report(pressense::MediaResult::declined);
+    bridge.drain(output);
+    check(output.str() == "PSM2 41 1 7\nPSM2 41 1 8\n");
+    bridge.wake_status({3, 3, 2, 1, 2, 0, 0}, 1);
+    bridge.wake_status({1, 3, 4, 1, 7, 1, 1}, 1);
+    bridge.drain(output);
+    check(output.str().ends_with("PSW2 41 1 1 3 4 1 7 1 1\n"));
+    output.str("");
+    report(pressense::MediaResult::no_player);
+    const auto first_report = report.bound();
+    const auto wake_id = bridge.diagnostics_generation();
+    bridge.diagnostics_request("m 40 1");
+    check(bridge.diagnostics_active());
+    bridge.diagnostics_request("m 41 1");
+    check(!bridge.diagnostics_active());
+    bridge.drain(output);
+    check(output.str().empty());
+    bridge.diagnostics_request("M 41 1"); // stale start cannot renew
+    check(!bridge.diagnostics_active());
+    bridge.diagnostics_request("M 41 2");
+    bridge.diagnostics_request("m 41 1"); // stale cancel cannot revoke the successor
+    bridge.diagnostics_request("M 41 1");
+    check(bridge.diagnostics_generation() == 2);
+    first_report(pressense::MediaResult::accepted);
+    bridge.wake_status({1, 3, 4, 1, 7, 1, 1}, wake_id);
+    bridge.drain(output);
+    check(output.str().empty());
+
+    // Stop and restart after the writer popped each record and checked its
+    // generation. The in-flight bytes must still identify the original lease.
+    struct Restart final : std::stringbuf {
+        pressense::DesktopBridge& bridge;
+        const char* next;
+        Restart(pressense::DesktopBridge& owner, const char* command) : bridge(owner), next(command) {}
+        std::streamsize xsputn(const char* data, std::streamsize size) override {
+            if (next) {
+                bridge.request_media_status(41, bridge.diagnostics_generation(), false);
+                bridge.diagnostics_request(next);
+                next = nullptr;
+            }
+            return std::stringbuf::xsputn(data, size);
+        }
+    };
+    Restart media(bridge, "M 41 3");
+    std::ostream media_pipe(&media);
+    report(pressense::MediaResult::accepted);
+    bridge.drain(media_pipe);
+    check(bridge.diagnostics_generation() == 3);
+    check(media.str() == "PSM2 41 2 7\n");
+    Restart wake(bridge, "M 41 4");
+    std::ostream wake_pipe(&wake);
+    bridge.wake_status({1, 3, 4, 1, 7, 1, 1}, 3);
+    bridge.drain(wake_pipe);
+    check(bridge.diagnostics_generation() == 4);
+    check(wake.str() == "PSW2 41 3 1 3 4 1 7 1 1\n");
+    report(pressense::MediaResult::no_player);
+    bridge.subscribe(0);
+    bridge.diagnostics_request("M 41 5");
+    bridge.drain(output);
+    check(output.str().empty());
+}
+
 void media_pause_never_renews_report_freshness_after_display_work() {
     auto cfg = custom_config();
     cfg.pause_media_on_idle = true;
@@ -1410,7 +1621,7 @@ void media_pause_never_renews_report_freshness_after_display_work() {
         desk.observe(1100, {});
         check(os.saver == accepted && os.media_calls == 0 && os.media_saver_calls == 0);
         desk.observe(1200, {});
-        check(os.media_calls == 0);
+        check(os.media_calls == 0 && os.expired_reports == 1);
     }
     cfg.away_action = AwayAction::sleep;
     CustomBench os;
@@ -1483,6 +1694,135 @@ void media_pause_once_across_away_effects() {
 }
 
 void media_resume_requires_same_episode_held_return() {
+    // The media worker must not race the owner thread while it is still
+    // preparing the cooperative close. Account for close time in the same lease.
+    {
+        struct SaverBench final : CustomBench {
+            MediaDeadline deadline{};
+            void close_system_saver(std::span<const std::string> selected) override {
+                CustomBench::close_system_saver(selected);
+                media_now += std::chrono::milliseconds(450);
+            }
+            void media_return_confirmed(MediaDeadline cutoff) noexcept override {
+                events += 'R';
+                deadline = cutoff;
+                ++confirmed_returns;
+            }
+        } os;
+        auto cfg = custom_config();
+        cfg.away_action = AwayAction::system_screensaver;
+        cfg.pause_media_on_idle = cfg.media_resume_on_return = os.resume_supported = true;
+        DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
+        departure(desk, 0);
+        desk.observe(1100, {});
+        check(os.resume_arms == 1 && os.media_saver_calls == 1 && os.events == "A");
+        desk.observe(1200, occupied());
+        const auto original = os.media_now + std::chrono::milliseconds(1300);
+        desk.observe(1300, occupied());
+        desk.observe(1400, occupied());
+        if (os.events != "ACR") std::cerr << "Synchronous order (A start, C close, R return): " << os.events << '\n';
+        check(os.events == "ACR" && os.confirmed_returns == 1 && os.deadline == original);
+    }
+    // A departure camera delays the saver until after ordinary Pause. A
+    // second camera on Return must finish before handing off that one receipt.
+    enum class ReturnCase { lit, veto, expired, ready, stalled, slow_close, stale, lost_scope, pause_off, resume_off, no_worker };
+    using enum ReturnCase;
+    for (const auto outcome : {lit, veto, expired, ready, stalled, slow_close, stale, lost_scope, pause_off, resume_off, no_worker}) {
+        struct AsyncSaver final : CustomBench {
+            MediaDeadline received{};
+            bool closing = false;
+            std::chrono::milliseconds close_delay{};
+            void close_system_saver(std::span<const std::string> selected) override {
+                CustomBench::close_system_saver(selected);
+                media_now += close_delay;
+            }
+            bool media_close_pending() const noexcept override { return closing; }
+            mutable unsigned probes = 0;
+            bool saver_running() const override {
+                ++probes;
+                return CustomBench::saver_running();
+            }
+            void media_return_confirmed(MediaDeadline cutoff) noexcept override {
+                CustomBench::media_return_confirmed(cutoff);
+                received = cutoff;
+                events += 'R';
+            }
+        } os;
+        FakeCamera probe;
+        auto cfg = camera_config(true, true);
+        cfg.away_action = AwayAction::system_screensaver;
+        const bool dark = outcome != lit && outcome != veto && outcome != expired;
+        cfg.pause_media_on_idle = outcome != pause_off;
+        cfg.media_resume_on_return = cfg.pause_media_on_idle && outcome != resume_off;
+        os.resume_supported = true;
+        cfg.stale_ms = 900;
+        DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk", &probe);
+        departure(desk, 0);
+        desk.observe(1100, {});
+        check(probe.open && os.resume_arms == unsigned(cfg.media_resume_on_return) &&
+              os.media_calls == unsigned(cfg.pause_media_on_idle) && !os.media_saver_calls && os.events.empty());
+        probe.result = CameraResult::clear;
+        desk.tick(1300);
+        check(os.events == "A");
+        if (dark) {
+            os.closing = outcome != no_worker;
+            if (outcome == slow_close) os.close_delay = std::chrono::milliseconds(620);
+            desk.session_display(SessionDisplay::off);
+        }
+        const auto probes = os.probes;
+        for (Millis t : {1500, 2000, 2500, 3000, 3500, 4000}) {
+            desk.observe(t, {});
+            desk.tick(t + 10);
+        }
+        check(os.probes == probes);
+        desk.observe(4200, occupied());
+        check(os.probes > probes);
+        const auto original = os.media_now + std::chrono::milliseconds(900);
+        desk.observe(4300, occupied());
+        check(probe.open && os.confirmed_returns == 0);
+        desk.observe(4500, occupied());
+        check(os.confirmed_returns == 0);
+        os.media_now += std::chrono::milliseconds(outcome == expired ? 900 : 280);
+        probe.result = outcome == veto ? CameraResult::clear : CameraResult::person;
+        desk.tick(4580);
+        if (outcome == pause_off || outcome == resume_off) {
+            check(os.events == "AWC" && !os.confirmed_returns);
+        } else if (outcome == no_worker) {
+            check(os.events == "ACRW" && os.confirmed_returns == 1 && os.received == original);
+        } else if (outcome == ready) {
+            check(os.events == "ACR");
+            desk.observe(4585, occupied());
+            os.closing = false;
+            desk.tick(4590);
+            check(os.events == "ACR"); // a tick cannot spend the deferred wake
+            desk.observe(4600, occupied());
+            check(os.events == "ACRW" && os.confirmed_returns == 1 && os.received == original);
+        } else if (dark) {
+            // The original Return lease expires while later radar reports are
+            // still fresh. Only a current report may spend the verified wake.
+            const std::string before = outcome == slow_close ? "AC" : "ACR";
+            check(os.events == before);
+            if (outcome != slow_close && outcome != stale) desk.observe(4900, occupied());
+            const auto cancels = os.media_cancels;
+            os.media_now = original;
+            desk.tick(outcome == stale ? 5400 : 5200);
+            check(os.events == before);
+            if (outcome == lost_scope) os.local = false;
+            desk.observe(outcome == stale ? 5410 : 5210, occupied());
+            const bool wake = outcome != stale && outcome != lost_scope;
+            check(os.events == (wake ? before + "W" : before));
+            check(os.confirmed_returns == unsigned(outcome != slow_close));
+            if (outcome != slow_close) check(os.media_cancels == cancels + 1 && os.received == original);
+            if (wake) {
+                desk.observe(5320, occupied());
+                check(os.events == before + "W");
+            }
+        } else {
+            desk.observe(4600, occupied());
+            if (outcome == lit) check(os.events == "ACR" && os.confirmed_returns == 1 && os.received == original);
+            else check(os.confirmed_returns == 0);
+        }
+    }
     // 0 valid; gated by opt-in, Pause, explicit (not toggle), platform,
     // then revoke on lock and config reload even when still physically away.
     for (int change = 0; change != 7; ++change) {
@@ -1541,7 +1881,7 @@ void media_confirmed_round_trip_keeps_other_sessions_untouched() {
                 p.state = StateOfPlayer::paused;
                 if (retain) {
                     p.receipt.emplace(cutoff + 30s);
-                    check(p.receipt->seal(true, true, p.state, p.pauses, media_now));
+                    check(p.receipt->seal(true, true, media_now));
                 }
             }
         }
@@ -1556,7 +1896,7 @@ void media_confirmed_round_trip_keeps_other_sessions_untouched() {
         void media_return_confirmed(MediaDeadline cutoff) noexcept override {
             for (auto& p : players) {
                 if (!p.receipt || !p.receipt->confirmed_return(media_now, cutoff)) continue;
-                if (p.receipt->consume(p.controllable, p.state, true, p.pauses, media_now)) {
+                if (p.receipt->consume(p.controllable, p.state, true, media_now)) {
                     ++p.plays;
                     p.state = StateOfPlayer::playing;
                 }
@@ -1677,9 +2017,191 @@ void media_pause_epoch_is_revocable() {
     }
 }
 
+// Natural timeout on Windows, 2026-12-30. Replay the observed decision edges
+// and gaps, with neutral samples between them. The session only reported On.
+// The camera outcome on Return is a controlled input: the old code
+// never reached it. There is no claim of a physical panel acknowledgement.
+void qualified_return_after_system_saver_exit() {
+    enum class Path { normal, input, locked, partial, veto, invalidated, lost, early, secure, unbound, acknowledged, expired };
+    using enum Path;
+    for (const auto path : {normal, input, locked, partial, veto, invalidated, lost, early, secure, unbound, acknowledged, expired}) {
+        CustomBench os;
+        os.layered_saver = true;
+        os.active = {"desk", "panel"};
+        FakeCamera camera;
+        auto cfg = camera_config(true, true);
+        cfg.away_action = AwayAction::system_screensaver;
+        cfg.absence_ms = 10000;
+        cfg.return_ms = 80;
+        cfg.stale_ms = 900;
+        if (path == unbound) cfg.wake_route_port.clear();
+        DisplayFleet fleet(cfg, os, {{"panel", {}, {}}},
+            [](const char*) { return std::make_unique<MockDisplay>(); }, false, nullptr, &os, "desk", &camera);
+        SessionPowerEvents session;
+        session.observe(1);
+        fleet.session_power_events(session, true);
+        fleet.observe(138362690, occupied());
+        for (Millis t = 138362796; t < 138372796; t += 100) fleet.observe(t, {});
+        fleet.observe(138372859, {});
+        check(camera.open);
+        for (Millis t = 138372959; t < 138374659; t += 100) fleet.observe(t, {});
+        fleet.tick(138374672);
+        check(os.events == "A" && camera.starts == 1);
+        for (Millis t = 138374796; t <= 138428796; t += 100) fleet.observe(t, {});
+        fleet.tick(138430031); // actual 1,235 ms gap exceeds the 900 ms radar lease
+        check(fleet.presence().state() == State::unknown && os.saver);
+        os.saver = false; // the OS saver has exited without any Off or sampled user input
+        if (path == early) {
+            for (Millis t = 138430093; t < 138431093; t += 100) fleet.observe(t, occupied());
+            check(os.events == "A" && camera.starts == 1);
+            continue;
+        }
+        for (Millis t = 138430093; t <= 138458593; t += 100) fleet.observe(t, {});
+        check(fleet.presence().state() == State::away);
+        if (path == invalidated) fleet.controls(138458620, cfg);
+        if (path == partial) os.active.pop_back();
+        if (path == locked) fleet.session_locked(138458620, true);
+        if (path == input) os.input_changed = true;
+        if (path == secure) os.secure = true;
+        if (path == acknowledged) fleet.display_woke();
+        if (path == expired) os.checked_at = 138459696; // at the radar cutoff
+        fleet.observe(138458703, occupied());
+        check(os.events == "A");
+        fleet.observe(138458796, occupied());
+        if (path == normal || path == veto || path == lost) {
+            check(camera.open && camera.starts == 2 && os.events == "A");
+            if (path == lost) os.clone = true;
+            camera.result = path == veto ? CameraResult::clear : CameraResult::person;
+        }
+        if (path == partial) os.active.push_back("panel"); // scope recovery cannot replay it
+        fleet.observe(138458906, occupied());
+        if (path == lost) os.clone = false;
+        fleet.observe(138459000, {});
+        for (Millis t = 138459203; t < 138465203; t += 100) fleet.observe(t, occupied());
+        check(os.events == (path == normal ? "AW" : "A"));
+        if (path == normal) {
+            check(fleet.last_wake_basis() == SessionDisplay::on);
+            check(fleet.wake_status(SessionDisplay::on)[6] == 3); // inferred accepted
+            fleet.session_display(SessionDisplay::off);
+            fleet.observe(138465300, occupied());
+            fleet.observe(138465410, occupied());
+            check(os.events == "AW"); // late Off cannot replay this return
+        }
+    }
+}
+
+// Windows may leave the last power report at On after the saver exits.
+// An uninterrupted radar stream must not need a stale frame to observe it.
+void continuous_saver_departures() {
+    enum class Exit { observed, late_start, never_ran, veto, input, topology, actual_off };
+    using enum Exit;
+    for (auto outcome : {observed, late_start, never_ran, veto, input, topology, actual_off}) {
+        struct Witness final : CustomBench {
+            mutable unsigned samples = 0;
+            bool saver_running() const override { ++samples; return saver; }
+        } os;
+        os.layered_saver = os.resume_supported = true;
+        os.active = {"desk", "panel"};
+        FakeCamera camera;
+        auto cfg = camera_config(true, true);
+        cfg.away_action = AwayAction::system_screensaver;
+        cfg.pause_media_on_idle = cfg.media_resume_on_return = true;
+        cfg.absence_ms = 10000;
+        cfg.return_ms = 80;
+        cfg.stale_ms = 900;
+        DisplayFleet fleet(cfg, os, {{"panel", {}, {}}},
+            [](const char*) { return std::make_unique<MockDisplay>(); }, false, nullptr, &os, "desk", &camera);
+        fleet.session_display(SessionDisplay::on);
+        // Keep the same owner and no intervening input across both returns.
+        for (Millis t = 0; t < 200000; t += 100) {
+            const auto offset = t % 100000;
+            const bool second = t >= 100000;
+            if (offset == 0) camera.result.reset();
+            if (offset == 60000) {
+                os.saver = false;
+                if (!second || outcome == actual_off) fleet.session_display(SessionDisplay::off);
+                else if (outcome == input) os.input_changed = true;
+                else if (outcome == topology) {
+                    fleet.session_display(SessionDisplay::unknown);
+                    fleet.session_display(SessionDisplay::on);
+                }
+            }
+            if (offset == 80000)
+                camera.result = second && outcome == veto ? CameraResult::clear : CameraResult::person;
+            if (offset == 82000) fleet.session_display(SessionDisplay::on);
+            fleet.observe(t, offset < 1000 || offset >= 80000 ? occupied() : Sample{});
+            if (offset == 13000) {
+                check(os.saver && os.events == (second ? "AWA" : "A"));
+                if (second) {
+                    auto state = fleet.wake_status(SessionDisplay::on);
+                    check(state[3] && !state[5]);
+                    if (outcome == late_start || outcome == never_ran) os.saver = false;
+                }
+                os.samples = 0;
+            }
+            if (second && offset == 13300 && outcome == late_start) os.saver = true;
+            if (offset == 79700) check(os.samples == 0);
+        }
+        const bool eligible = outcome == observed || outcome == late_start || outcome == never_ran ||
+                              outcome == actual_off;
+        check(os.events == (eligible ? "AWAW" : "AWA"));
+        check(os.resume_arms == 2 && os.confirmed_returns == (outcome == veto ? 1u : 2u));
+        fleet.session_display(SessionDisplay::off);
+        if (eligible) {
+            fleet.observe(200000, occupied());
+            fleet.observe(200100, occupied());
+            check(os.events == "AWAW"); // no third wake on late Off
+        }
+    }
+}
+
 void layered_saver_return() {
     auto cfg = custom_config();
     cfg.away_action = AwayAction::system_screensaver;
+    // The saver closes while the last Windows observation is still On.
+    // A failed inferred wake cannot consume the later independent Off.
+    for (const unsigned path : {0u, 1u, 2u, 3u}) {
+        CustomBench os;
+        os.layered_saver = true;
+        os.accepted = path == 1;
+        DisplayFleet desk(cfg, os, {}, {}, false, nullptr, &os, "desk");
+        SessionPowerEvents batch;
+        batch.observe(1);
+        desk.session_power_events(batch, true);
+        departure(desk, 0);
+        desk.observe(1100, {});
+        check(os.events == "A");
+        desk.observe(1200, occupied());
+        desk.observe(1300, occupied());
+        desk.observe(1400, occupied());
+        check(os.events == "ACW" && !os.saver);
+        os.accepted = true;
+        desk.observe(1500, occupied());
+        desk.tick(1600);
+        check(os.events == "ACW"); // no repeat on continued Present
+        batch.observe(0);
+        desk.session_power_events(batch, true);
+        desk.tick(1700);
+        check(os.events == "ACW"); // cached presence never qualifies
+        if (path == 2) os.clone = true;
+        if (path == 3) desk.reset(1740, Reason::disconnected);
+        else {
+            desk.observe(1800, occupied());
+            desk.observe(1800 + cfg.return_ms - 1, occupied());
+            check(os.events == "ACW");
+            desk.observe(1800 + cfg.return_ms, occupied());
+        }
+        desk.tick(2100);
+        check(os.events == (path == 0 ? "ACWW" : "ACW"));
+        if (path == 0) {
+            check(desk.last_wake_basis() == SessionDisplay::off);
+            batch.observe(0);
+            desk.session_power_events(batch, true);
+            desk.observe(2200, occupied());
+            desk.observe(2400, occupied());
+            check(os.events == "ACWW"); // no repeat for the same Off
+        }
+    }
     // The original saver ran before Windows' Off notification was delivered.
     for (const bool secure : {false, true}) {
         CustomBench os;
@@ -1747,6 +2269,26 @@ void layered_saver_return() {
 }
 
 void system_saver_transitions() {
+    // A Windows profile can be opened on a host with no native saver.
+    // Retain the radar lifecycle without predicting or opening a camera for
+    // an action that this platform can never perform.
+    {
+        ScreenPower no_saver;
+        MockDisplay panel;
+        FakeCamera camera;
+        auto imported = camera_config(true, true);
+        imported.away_action = AwayAction::system_screensaver;
+        DisplayFleet desk(imported, panel, {}, {}, false, nullptr, &no_saver, "desk", &camera);
+        departure(desk, 0);
+        const auto plan = desk.notification_plan(1099);
+        desk.observe(1100, {});
+        check(desk.presence().state() == State::away && camera.starts == 0);
+        check(!plan[3] && !plan[4]);
+        desk.observe(1200, occupied());
+        desk.observe(1500, occupied());
+        check(desk.presence().state() == State::present && camera.starts == 0);
+        check(no_saver.sleeps == 0 && no_saver.wakes == 0);
+    }
     auto cfg = custom_config();
     cfg.away_action = AwayAction::system_screensaver;
     {
@@ -2262,9 +2804,20 @@ void verified_learned_fleet(const std::filesystem::path& fixtures) {
         }
         bool supports_wake(std::span<const std::string> ids) const override { return supports_sleep(ids); }
         bool supports_software_shade() const override { return true; }
-        bool supports_learned_saver() const override { return saver_supported; }
+        bool supports_system_saver() const override { return saver_supported; }
         bool saver_running() const override { return saver; }
         bool request_system_saver_start(std::span<const std::string>) override { ++starts; return saver = true; }
+        bool request_system_saver_start_for_idle(std::span<const std::string> selected, bool,
+                                                  ReturnCheck* gate = nullptr) override {
+            if (gate && ended_allowed)
+                *gate = [this](auto ids, Millis) { return scope && !saver && supports_wake(ids); };
+            return request_system_saver_start(selected);
+        }
+        ReturnCheck bind_return(std::span<const std::string> selected) const override {
+            if (!ended_allowed || !supports_wake(selected)) return {};
+            return [this](auto ids, Millis) { return !saver && supports_wake(ids); };
+        }
+        bool ended_allowed = false;
         bool request_system_saver_close(std::span<const std::string>) override {
             ++closes;
             if (close_accepts) saver = false;
@@ -2279,6 +2832,125 @@ void verified_learned_fleet(const std::filesystem::path& fixtures) {
         bool scope = true, saver = false, saver_supported = true, wake_accepts = true, close_accepts = true;
     };
     const Timing timing{30, 20, 5, 100, 125};
+    // One fleet, two real classifier cycles. Keep Windows reporting On
+    // throughout, or deliver Off before/after the configured effect.
+    enum class Notice { on_only, early_off, late_off };
+    for (auto action : {AwayAction::os_idle, AwayAction::sleep, AwayAction::software_shade,
+                        AwayAction::system_screensaver}) {
+        for (bool learned : {false, true}) for (auto notice : {Notice::on_only, Notice::early_off, Notice::late_off}) {
+            CustomBench power;
+            power.layered_saver = true;
+            auto cfg = camera_config(false, false);
+            cfg.away_action = action;
+            cfg.fade_ms = 0;
+            cfg.shade_blank = true;
+            cfg.wake_route_port = "COM9";
+            if (learned)
+                cfg.calibration = {ProfileStatus::candidate, ProfileApproval{*fitting.model, timing, "COM9", "esp32s3", "fw"}};
+            DisplayFleet fleet(cfg, power, {}, {}, false, nullptr, &power, "desk");
+            SessionPowerEvents events;
+            const auto power_event = [&](unsigned value) {
+                events.observe(value);
+                fleet.session_power_events(events, true);
+                if (events.take_wake()) fleet.display_woke();
+            };
+            const auto frame = [&](Millis t, bool occupied_here) {
+                if (learned) fleet.observe_verified(t, sample(occupied_here ? Pose::sit : Pose::away), 4);
+                else fleet.observe(t, occupied_here ? occupied() : Sample{});
+            };
+            power_event(1);
+            if (learned) check(fleet.bind_learned(0, 4));
+            frame(1, true);
+            frame(6, true);
+            std::string expected;
+            const auto verify = [&] {
+                if (power.events != expected)
+                    std::cerr << "mode=" << int(action) << " learned=" << learned << " notice=" << int(notice)
+                              << " expected=" << expected << " observed=" << power.events << '\n';
+                check(power.events == expected);
+            };
+            for (Millis start : {10, 2430}) {
+                frame(start, false);
+                if (notice == Notice::early_off) power_event(0);
+                for (Millis t = start + 20; t <= start + 1500; t += 20) frame(t, false);
+                if (notice == Notice::late_off) power_event(0);
+                if (action == AwayAction::software_shade && (!learned || notice != Notice::early_off))
+                    expected += "+-";
+                if (notice != Notice::early_off && action == AwayAction::sleep) expected += 'S';
+                if (notice != Notice::early_off && action == AwayAction::system_screensaver) expected += 'A';
+                power.saver = false; // no active saver to close, including on OS idle
+                for (Millis t = start + 1520; t <= start + 2000; t += 20) frame(t, true);
+                expected += 'W';
+                verify();
+                // No input, new absence or new permission between these notices.
+                power_event(1);
+                power_event(0);
+                for (Millis t = start + 2020; t <= start + 2400; t += 20) frame(t, true);
+                power_event(1);
+                verify();
+            }
+        }
+    }
+    // A held Return on an ordinary desktop needs a new, eligible departure.
+    enum class Scope { allowed, denied_away, partial, cloned, locked, stale, input, unsupported, topology, veto };
+    for (bool learned : {false, true}) {
+        for (auto test : {Scope::allowed, Scope::denied_away, Scope::partial, Scope::cloned, Scope::locked,
+                          Scope::stale, Scope::input, Scope::unsupported, Scope::topology, Scope::veto}) {
+            CustomBench os;
+            os.layered_saver = test != Scope::unsupported;
+            FakeCamera camera;
+            auto cfg = camera_config(false, true);
+            cfg.away_action = AwayAction::os_idle;
+            cfg.wake_route_port = "COM9";
+            if (learned)
+                cfg.calibration = {ProfileStatus::candidate, ProfileApproval{*fitting.model, timing, "COM9", "esp32s3", "fw"}};
+            DisplayFleet fleet(cfg, os, {}, {}, false, nullptr, &os, "desk", &camera);
+            fleet.session_display(SessionDisplay::on);
+            if (learned) check(fleet.bind_learned(0, 4));
+            const auto frame = [&](Millis t, bool here) {
+                if (learned) fleet.observe_verified(t, sample(here ? Pose::sit : Pose::away), 4);
+                else fleet.observe(t, here ? occupied() : Sample{});
+            };
+            for (Millis t = 0; t < 500; t += 10) frame(t, true);
+            check(os.events.empty() && !camera.open); // steady Present
+            if (test == Scope::denied_away) os.local = false;
+            for (Millis t = 500; t < 2000; t += 10) frame(t, false);
+            os.local = true;
+            if (test == Scope::partial) os.active.push_back("additional");
+            if (test == Scope::cloned) os.clone = true;
+            if (test == Scope::locked) fleet.session_locked(2000, true);
+            if (test == Scope::input) os.input_changed = true;
+            if (test == Scope::topology) {
+                fleet.session_display(SessionDisplay::unknown);
+                fleet.session_display(SessionDisplay::on);
+            }
+            const Millis start = test == Scope::stale ? 4500 : 2010;
+            frame(start, true);
+            fleet.tick(start + 15);
+            check(os.events.empty() && !camera.open); // no single report or timer
+            for (Millis t = start + 20; t <= start + 400; t += 20) {
+                if (camera.open) camera.result = test == Scope::veto ? CameraResult::clear : CameraResult::person;
+                frame(t, true);
+            }
+            os.clone = false;
+            os.active = {"desk"};
+            for (Millis t = start + 420; t < start + 600; t += 20) frame(t, true);
+            if (os.events != (test == Scope::allowed ? "W" : ""))
+                std::cerr << "scope=" << int(test) << " learned=" << learned << " observed=" << os.events << '\n';
+            check(os.events == (test == Scope::allowed ? "W" : ""));
+            if (test == Scope::allowed || test == Scope::veto) check(camera.starts == 1);
+            if (test == Scope::veto) {
+                // The veto holds throughout this occupancy. A distinct,
+                // qualified departure must earn its own camera decision.
+                for (Millis t = start + 600; t < start + 4000; t += 20) frame(t, false);
+                for (Millis t = start + 4000; t < start + 4300; t += 20) {
+                    if (camera.open) camera.result = CameraResult::person;
+                    frame(t, true);
+                }
+                check(camera.starts == 2 && os.events == "W");
+            }
+        }
+    }
     for (const bool toggle : {false, true}) {
         Backend power;
         MockDisplay monitor;
@@ -2357,6 +3029,99 @@ void verified_learned_fleet(const std::filesystem::path& fixtures) {
         check(power.media_cancels == 1);
         fleet.invalidate_learned();
         check(power.media_cancels == 1);
+    }
+    {
+        Backend power;
+        MockDisplay monitor;
+        Config cfg;
+        cfg.away_action = AwayAction::os_idle;
+        cfg.wake_route_port = "COM9";
+        cfg.fade_ms = 0;
+        cfg.calibration = {ProfileStatus::candidate, ProfileApproval{*fitting.model, timing, "COM9", "esp32s3", "fw"}};
+        DisplayFleet fleet(cfg, monitor, {}, {}, false, nullptr, &power, "desk");
+        fleet.session_display(SessionDisplay::on);
+        check(fleet.bind_learned(0, 2));
+        fleet.observe_verified(1, sample(Pose::sit), 2);
+        fleet.observe_verified(6, sample(Pose::sit), 2);
+        const auto dark_return = [&](Millis start) {
+            fleet.session_display(SessionDisplay::on);
+            fleet.session_display(SessionDisplay::off);
+            fleet.observe_verified(start, sample(Pose::sit), 2);
+            fleet.observe_verified(start + 20, sample(Pose::sit), 2);
+        };
+        dark_return(8);
+        check(power.wakes == 1);
+        dark_return(29);
+        check(power.wakes == 1);
+        fleet.session_display(SessionDisplay::on);
+        fleet.observe_verified(50, sample(Pose::away), 2);
+        fleet.observe_verified(80, sample(Pose::away), 2);
+        dark_return(81);
+        check(power.wakes == 2);
+    }
+    // Neither a rejected scope nor an unknown power basis is a new
+    // eligible departure, including when the learned dispatcher runs.
+    for (const auto basis : {SessionDisplay::unknown, SessionDisplay::unsubscribed, SessionDisplay::on}) {
+        Backend power;
+        MockDisplay monitor;
+        Config cfg;
+        cfg.away_action = AwayAction::system_screensaver;
+        cfg.wake_route_port = "COM9";
+        cfg.calibration = {ProfileStatus::candidate, ProfileApproval{*fitting.model, timing, "COM9", "esp32s3", "fw"}};
+        DisplayFleet fleet(cfg, monitor, {}, {}, false, nullptr, &power, "desk");
+        fleet.session_display(SessionDisplay::on);
+        check(fleet.bind_learned(0, 4));
+        const auto frame = [&](Millis t, Pose pose) { fleet.observe_verified(t, sample(pose), 4); };
+        frame(1, Pose::sit); frame(6, Pose::sit);
+        fleet.session_display(SessionDisplay::off);
+        frame(8, Pose::sit); frame(28, Pose::sit);
+        check(power.wakes == 1);
+        fleet.session_display(basis);
+        power.scope = basis != SessionDisplay::on;
+        frame(50, Pose::away); frame(80, Pose::away);
+        const auto status = fleet.wake_status(basis);
+        check(status[5] && !status[3]);
+        power.scope = true;
+        power.saver = false;
+        fleet.session_display(SessionDisplay::off);
+        frame(90, Pose::sit); frame(110, Pose::sit); frame(135, Pose::sit);
+        check(power.wakes == 1);
+    }
+    // A running saver requests Return routing, even while the classifier
+    // can independently prove a new clear departure.
+    {
+        Backend power;
+        MockDisplay monitor;
+        Config cfg;
+        cfg.away_action = AwayAction::system_screensaver;
+        cfg.wake_route_port = "COM9";
+        cfg.calibration = {ProfileStatus::candidate, ProfileApproval{*fitting.model, timing, "COM9", "esp32s3", "fw"}};
+        DisplayFleet fleet(cfg, monitor, {}, {}, false, nullptr, &power, "desk");
+        fleet.session_display(SessionDisplay::on);
+        check(fleet.bind_learned(0, 2));
+        const auto sit = [&](Millis t) { fleet.observe_verified(t, sample(Pose::sit), 2); };
+        sit(1); sit(6);
+        fleet.session_display(SessionDisplay::off);
+        sit(8); sit(28);
+        check(power.wakes == 1);
+        fleet.session_display(SessionDisplay::on);
+        sit(88); sit(158); sit(228); sit(298);
+        power.saver = true; // let the 250 ms OS saver sample refresh on the next frame
+        fleet.observe_verified(343, sample(Pose::away), 2);
+        fleet.observe_verified(373, sample(Pose::away), 2);
+        check(fleet.learned_evidence().transition == Transition::enter_away && power.starts == 0);
+        fleet.session_display(SessionDisplay::off);
+        sit(374); sit(393);
+        check(power.wakes == 1);
+        sit(394);
+        if (power.wakes != 2) std::cerr << "Confirmed learned departure, return wakes=" << power.wakes << '\n';
+        check(power.wakes == 2 && power.closes == 1);
+        check(fleet.wake_status(SessionDisplay::off) == std::array<unsigned, 7>{3, 3, 4, 1, 7, 1, 1});
+        fleet.session_display(SessionDisplay::on);
+        fleet.session_display(SessionDisplay::off);
+        sit(395); sit(415);
+        check(power.wakes == 2);
+        check(fleet.wake_status(SessionDisplay::off)[4] == 6);
     }
     for (const auto mode : {AwayAction::sleep, AwayAction::os_idle, AwayAction::software_shade,
                             AwayAction::system_screensaver}) {
@@ -2484,6 +3249,33 @@ void verified_learned_fleet(const std::filesystem::path& fixtures) {
         fleet.tick(72);
         fleet.tick(73);
         check(camera.starts == 2 && camera.closes == 2 && power.wakes == 1 && power.sleeps == 0);
+    }
+    // The attested detector shares the same narrow backend receipt. An
+    // unsupported adapter cannot turn an On-only observation into a wake.
+    for (const bool supported : {false, true}) for (const bool witnessed : {false, true}) {
+        Backend power;
+        power.ended_allowed = supported;
+        MockDisplay screen;
+        Config cfg;
+        cfg.away_action = AwayAction::system_screensaver;
+        cfg.wake_route_port = "COM9";
+        cfg.calibration = {ProfileStatus::candidate, ProfileApproval{*fitting.model, timing, "COM9", "esp32s3", "fw"}};
+        DisplayFleet fleet(cfg, screen, {}, {}, false, nullptr, &power, "desk");
+        fleet.session_display(SessionDisplay::on);
+        check(fleet.bind_learned(0, 4));
+        fleet.observe_verified(1, sample(Pose::sit), 4);
+        fleet.observe_verified(6, sample(Pose::sit), 4);
+        fleet.observe_verified(10, sample(Pose::away), 4);
+        fleet.observe_verified(40, sample(Pose::away), 4);
+        check(power.starts == 1 && power.wakes == 0);
+        power.saver = witnessed;
+        for (Millis t = 100; t <= 300; t += 50) fleet.observe_verified(t, sample(Pose::away), 4);
+        power.saver = false;
+        for (Millis t = 350; t <= 550; t += 50) fleet.observe_verified(t, sample(Pose::away), 4);
+        fleet.observe_verified(560, sample(Pose::returning), 4);
+        fleet.observe_verified(580, sample(Pose::returning), 4);
+        fleet.observe_verified(600, sample(Pose::sit), 4);
+        check(power.wakes == int(supported) && power.closes == 0);
     }
     for (const bool close_allowed : {false, true}) {
         Backend power;
@@ -2799,6 +3591,7 @@ int main(int argc, char** argv) {
     slow_group_warning(argv[1]);
     scoped_sleep_restore();
     camera_requires_authorized_return();
+    scoped_external_rearm();
     independent_dark_episode();
     topology_event_order();
     batched_dark_episodes();
@@ -2807,10 +3600,14 @@ int main(int argc, char** argv) {
     custom_camera();
     saver_camera_privacy();
     system_saver_transitions();
+    qualified_return_after_system_saver_exit();
+    continuous_saver_departures();
     layered_saver_return();
     media_pause_follows_confirmed_away_not_display_dispatch();
     media_pause_cannot_learn_an_away_episode_from_an_empty_room();
     media_pause_does_not_inherit_display_coverage_or_camera();
+    same_port_recovery_is_bounded_until_a_new_report();
+    latest_media_result_requires_current_local_subscription();
     media_pause_never_renews_report_freshness_after_display_work();
     media_resume_requires_same_episode_held_return();
     media_pause_epoch_is_revocable();

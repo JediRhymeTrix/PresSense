@@ -78,6 +78,7 @@ public:
     Mode mode() const { return mode_; }
     bool accepts_epoch(std::uint64_t epoch) const { return eval_ && epoch == epoch_; }
     const Observation& evidence() const { return evidence_; }
+    bool return_vetoed() const { return mode_ == Mode::active && gate_ && gate_->return_vetoed(); }
     std::optional<LearnedDirection> pending_direction() const { return pending_direction_; }
     Time pending_remaining() const { return pending_remaining_; }
     std::optional<CameraPhase> verifying_phase() const {

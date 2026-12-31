@@ -152,7 +152,6 @@ public:
     const Presence& presence() const { return presence_; }
     bool paused() const { return paused_; }
     bool display_ok() const { return display_ok_; }
-    bool shade_applied() const { return applied_.opacity > 0; }
 
 private:
     void render(Millis now);

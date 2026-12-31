@@ -4,7 +4,9 @@ Read [the developer handbook](docs/developer.md) before changing a device, packa
 
 Use the `suat` skill for Synthetic UAT (S.UAT, pronounced “swat”). See [the developer handbook](docs/developer.md) for the workflow.
 
-Follow the [PresSense UX standard](docs/developer.md#pressense-ux-standard) for changes to the desktop, tray and setup guides.
+For diagnostics, use the [shared schema 2 reference](docs/protocol.md#shared-diagnostics-schema-2). Keep sources, redaction, enum names and consent gates aligned with the serializer. Test delayed rows across a restart and permission withdrawal without a focus change. Distinguish startup cleanup, steady-state collection and explicit capture or sharing in resource reports.
+
+Follow the [PresSense UX standard](docs/developer.md#pressense-ux-standard) for changes to the desktop, tray and setup guides. In each independent review, record the visible UX consistency check or explain why it does not apply.
 
 1. Identify the user action and the process that owns it. Follow [the flow diagrams](docs/flows.md) and read the tests covering that boundary.
 2. Reproduce with the smallest synthetic input. Add both a successful case and the closest failure. Run the relevant local commands in the handbook. Keep the original guard unless the requirement explicitly changes it.

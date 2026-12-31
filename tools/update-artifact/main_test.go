@@ -211,6 +211,21 @@ func (r *cancelReader) Read(p []byte) (int, error) {
 	r.cancel()
 	return 0, r.ctx.Err()
 }
+func TestHotfixArtifactIdentity(t *testing.T) {
+	r := request{protocol: 1, tag: "v0.2.0-alpha.19.1", role: "windows-x64-managed-v1",
+		name: "PresSense-v0.2.0-alpha.19.1-windows-x64-managed.zip", sha: strings.Repeat("a", 64), size: 4096}
+	if !r.valid() {
+		t.Fatal("exact hotfix managed name denied")
+	}
+	for _, tag := range []string{"v0.2.0-alpha.19.01", "v0.2.0-alpha.19.2", "v0.2.0-alpha.19.1+meta"} {
+		r.tag = tag
+		r.name = "PresSense-" + tag + "-windows-x64-managed.zip"
+		if r.valid() {
+			t.Fatal("unreviewed dotted form", tag)
+		}
+	}
+}
+
 func TestManagedRoleCannotAliasPortableOrTransientArchive(t *testing.T) {
 	r := request{protocol: 1, tag: "v0.2.0-beta.1", role: "windows-x64-managed-v1",
 		name: "PresSense-v0.2.0-beta.1-windows-x64-managed.zip", sha: strings.Repeat("a", 64), size: 4096}

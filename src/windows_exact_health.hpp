@@ -1,9 +1,13 @@
 #pragma once
 
+#include "calibrated_health.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace pressense {
 class DesktopBridge;
@@ -63,3 +67,31 @@ extern "C" std::uint32_t pressense_private_windows_check_health_observe_board(
 // 2 S3 packaged, or 3 S3 with explicitly compatible alpha.13. All negatives emit 0.
 extern "C" std::uint32_t pressense_private_windows_check_setup_compatible(
     void*, PressensePrivateHealthResolve, PressensePrivateHealthAllowed, std::uint32_t*) noexcept;
+
+namespace pressense::exact_serial {
+// Decode the counted fields returned by the trusted catalog callback. Only
+// Setup may discover the board from the subsequent verified health exchange.
+inline std::optional<HealthSelection> resolve_health_route(
+    void* ctx, PressensePrivateHealthResolve resolve,
+    calibrated::BoardRule rule = calibrated::BoardRule::require_expected) {
+    PressensePrivateHealthRoute route{};
+    const auto label = [](const auto& text, std::uint32_t size) {
+        return size > 0 && size <= std::size(text) &&
+            std::all_of(text, text + size, [](char c) { return c > 32 && c <= 126; });
+    };
+    if (resolve(ctx, &route) != 1 || !route.interface_path_units ||
+        route.interface_path_units > std::size(route.interface_path) ||
+        !label(route.port, route.port_bytes) ||
+        (!(rule == calibrated::BoardRule::observe_supported_setup_board && !route.board_bytes) &&
+            !label(route.board, route.board_bytes)) ||
+        !label(route.firmware, route.firmware_bytes)) return std::nullopt;
+    std::wstring path;
+    path.reserve(route.interface_path_units);
+    for (std::uint32_t i = 0; i < route.interface_path_units; ++i) {
+        if (!route.interface_path[i]) return std::nullopt;
+        path.push_back(static_cast<wchar_t>(route.interface_path[i]));
+    }
+    return HealthSelection{std::move(path), {route.port, route.port_bytes},
+        {route.board, route.board_bytes}, {route.firmware, route.firmware_bytes}};
+}
+} // namespace pressense::exact_serial

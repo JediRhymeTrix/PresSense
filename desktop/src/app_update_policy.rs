@@ -14,10 +14,21 @@ enum Maturity { Stable, Beta, Alpha }
 fn maturity(version: &Version) -> Option<Maturity> {
     if !version.build.is_empty() { return None; }
     if version.pre.is_empty() { return Some(Maturity::Stable); }
+    // A single published-format exception. Keep dotted or metadata variants out.
+    if (version.major, version.minor, version.patch, version.pre.as_str())
+        == (0, 2, 0, "alpha.19.1") { return Some(Maturity::Alpha); }
     let (name, number) = version.pre.as_str().split_once('.')?;
     if number.is_empty() || number.len() > 9 || !number.bytes().all(|byte| byte.is_ascii_digit())
         || number.starts_with('0') { return None; }
     match name { "alpha" => Some(Maturity::Alpha), "beta" | "rc" => Some(Maturity::Beta), _ => None }
+}
+
+pub(crate) fn release_channel(version: &Version) -> Option<Channel> {
+    Some(match maturity(version)? {
+        Maturity::Stable => Channel::Stable,
+        Maturity::Beta => Channel::Beta,
+        Maturity::Alpha => Channel::Alpha,
+    })
 }
 
 impl Channel {
@@ -207,9 +218,7 @@ fn decode_attested_index(bytes: &[u8], expected_repository_id: u64, expected_tag
     }
     let mut index: Index = serde_json::from_slice(bytes).ok()?;
     let version = Version::parse(index.tag.strip_prefix('v')?).ok()?;
-    let channel = match maturity(&version)? {
-        Maturity::Stable => Channel::Stable, Maturity::Beta => Channel::Beta, Maturity::Alpha => Channel::Alpha,
-    };
+    let channel = release_channel(&version)?;
     if index.schema != 1 || index.repository != REPOSITORY || index.tag != expected_tag
         || index.tag != format!("v{version}") || index.channel != channel
         || index.source_commit != exact_commit || !(1..=5).contains(&index.artifacts.len())

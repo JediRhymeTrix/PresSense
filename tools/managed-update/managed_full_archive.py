@@ -1,4 +1,4 @@
-"""Exact managed Windows ZIP for Alpha.19/Beta.1; never accepts a legacy subset."""
+"""Exact managed Windows ZIP for reviewed full releases; never accepts a legacy subset."""
 import contextlib
 import json
 import os
@@ -11,7 +11,9 @@ from zipfile import ZIP_STORED, ZipFile, ZipInfo
 import package_windows as core
 from stock_enrollment_payload import _stored
 
-TAGS = frozenset({"v0.2.0-alpha.19", "v0.2.0-beta.1"})
+FULL_CHANNELS = {"v0.2.0-alpha.19": "alpha", "v0.2.0-alpha.19.1": "alpha",
+                 "v0.2.0-alpha.20": "alpha", "v0.2.0-beta.1": "beta"}
+TAGS = frozenset(FULL_CHANNELS)
 FORMAT = "pressense-windows-managed-full-zip32-v1"
 CAMERA = ("pressense-camera.exe", "onnxruntime.dll", "onnxruntime_providers_shared.dll",
           "person.onnx", "License-onnxruntime.txt", "License-person.txt",

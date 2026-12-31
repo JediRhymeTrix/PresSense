@@ -1,6 +1,8 @@
 # Developer handbook
 
-[Control flow](flows.md) · [Decisions](adr/0003-input-readback.md) · [Research](research.md) · [Release procedure](releases.md) · [Roadmap](roadmap.md)
+[Shared diagnostics schema 2](protocol.md#shared-diagnostics-schema-2) · [Control flow](flows.md) · [Decisions](adr/0003-input-readback.md) · [Research](research.md) · [Release procedure](releases.md) · [Roadmap](roadmap.md)
+
+Use the [canonical diagnostics reference](protocol.md#shared-diagnostics-schema-2) for all platforms. Keep the report fields and their tests in sync. From `desktop`, run `cargo test --locked --bin pressense-desktop -- diagnostics` on the exact integrated source before acceptance. Include the Windows feature build, the native `display-groups` tests and the existing Unix lease and crash-recovery tests on their own hosts. Rebuild and verify the guides and check the links in the generated site. A collector-only idle measurement cannot establish whole-app startup or hardware costs.
 
 ## Prepare a checkout
 
@@ -26,6 +28,8 @@ python -m unittest discover -s tools/bench
 ```
 
 For Windows, copy `build/Release/pressense.exe` beside `desktop/target/release/pressense-desktop.exe` and run the desktop with `--demo`. For Unix use [the desktop commands](desktop.md#build-and-start). The demo owns an ephemeral profile. A source build without a pinned setup index cannot install firmware. Never work around that guard.
+
+For the ordinary Windows release, use the CI helper and setup pins and run `pwsh .github/scripts/build-desktop.ps1 -TestWindowsRelease` followed by `pwsh .github/scripts/build-desktop.ps1` from the repository root. Both use the same Windows feature list. A plain Cargo build omits the Developer Events editor and Dolby playback matching. Check the extracted desktop and helper together with `python -B tests/portable_smoke.py EXTRACTED_DIRECTORY --windows-release`.
 
 ## Choose checks by risk
 

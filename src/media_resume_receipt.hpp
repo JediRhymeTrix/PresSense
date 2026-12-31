@@ -2,8 +2,6 @@
 
 #include "media_pause.hpp"
 
-#include <cstdint>
-
 namespace pressense {
 
 // Stack-local receipt per retained native session on the media worker. No
@@ -16,17 +14,13 @@ public:
 
     explicit MediaResumeReceipt(MediaDeadline expires) noexcept : expires_(expires) {}
 
-    // The provider installed change observers before dispatch. Its adapter
-    // supplies an exact revision proving a single expected Playing->Paused
-    // observation, and separately reads the actual bool result of Pause.
-    bool seal(bool pause_accepted, bool expected_edge_only, State state,
-              std::uint64_t revision, MediaDeadline now) noexcept {
-        if (stage_ != Stage::awaiting_pause || !pause_accepted ||
-            !expected_edge_only || !revision || state != State::paused || now >= expires_) {
+    // This receipt belongs to one retained session. Only the result of
+    // our own Pause grants it. Read the actual state at confirmed Return.
+    bool seal(bool accepted, bool unchanged, MediaDeadline now) noexcept {
+        if (stage_ != Stage::awaiting_pause || !accepted || !unchanged || now >= expires_) {
             revoke();
             return false;
         }
-        revision_ = revision;
         stage_ = Stage::sealed;
         return true;
     }
@@ -47,9 +41,9 @@ public:
 
     // Single use even on denial or if the platform command subsequently fails.
     bool consume(bool exact_unchanged_session, State state, bool can_play,
-                 std::uint64_t revision, MediaDeadline now) noexcept {
+                 MediaDeadline now) noexcept {
         const bool live = stage_ == Stage::returned && exact_unchanged_session &&
-            state == State::paused && can_play && revision == revision_ && now < expires_;
+            state == State::paused && can_play && now < expires_;
         revoke();
         return live;
     }
@@ -58,7 +52,6 @@ public:
 
 private:
     Stage stage_ = Stage::awaiting_pause;
-    std::uint64_t revision_ = 0;
     MediaDeadline expires_;
 };
 
