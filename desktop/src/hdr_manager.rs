@@ -1177,10 +1177,12 @@ impl Manager {
         }
         // The cached snapshot remains authoritative until the owner confirms a save.
         let saved_rules = state.configuration.rules.iter().filter(|rule| rule.display == id).count();
-        crate::app::settings_view::counted_header(ui, "App rules", saved_rules).show(ui, |ui| {
+        crate::app::settings_view::counted_header(ui, "App rules", saved_rules).id_salt("hdr-app-rules").show(ui, |ui| {
             if pending { ui.disable(); }
             ui.label("Checks running apps every five seconds, even in the background or with radar paused. First match wins.");
-            if !enrolled.manage {
+            if saved_rules == 0 {
+                ui.label("No app rules for this display yet.");
+            } else if !enrolled.manage {
                 ui.label("Rules are saved but inactive. Enable Manage HDR format on this display.");
             } else if observed_ready && next.rules.iter().any(|r| r.enabled && r.display == id) {
                 match state.reasons.get(id) {
@@ -1278,6 +1280,52 @@ mod tests {
     }
 
     #[test]
+    fn app_rules_disclosures_are_independent_across_pages() {
+        use egui::accesskit::{Action, ActionRequest};
+        let temp = tempfile::tempdir().unwrap();
+        let paths = native::Paths::new(temp.path().join("unused"), temp.path().join("profile"), true);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut hdr = Manager::default();
+        hdr.simulation = Some(crate::hdr_simulation_panel::Fixture::default());
+        hdr.operate_fixture(Request::Bootstrap);
+        let mut oled = crate::oled::Controller::default();
+        let mut draw = |show_hdr: bool, events| {
+            let input = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO, egui::vec2(720., 1800.))), ..Default::default() };
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if show_hdr { hdr.view(ui, ctx, &paths, || None); }
+                    else { oled.panel(ui, &paths, &[], &Default::default(), false); }
+                });
+            });
+            let tree = out.platform_output.accesskit_update.unwrap();
+            let id = tree.nodes.iter().find(|(_, n)| n.label() == Some("App rules (0)")).unwrap().0;
+            let body = if show_hdr { "Checks running apps" } else { "Off wins." };
+            let open = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text().starts_with(body)));
+            (id, open)
+        };
+        for page in [false, true] {
+            let (id, open) = draw(page, vec![]);
+            assert!(!open);
+            draw(page, vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Focus, target: id, data: None })]);
+            let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None,
+                pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+            assert!(draw(page, vec![enter(true)]).1);
+            assert!(!draw(!page, vec![enter(false)]).1);
+            assert_eq!(draw(page, vec![]), (id, true));
+            draw(page, vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Focus, target: id, data: None })]);
+            assert!(!draw(page, vec![enter(true)]).1);
+            draw(page, vec![enter(false)]);
+        }
+        assert!(!paths.root.exists());
+    }
+
+    #[test]
     fn configured_count_uses_committed_hdr_scope_and_keeps_disclosure_focus() {
         use egui::accesskit::{Action, ActionRequest};
         let temp = tempfile::tempdir().unwrap();
@@ -1312,6 +1360,11 @@ mod tests {
             let id = tree.nodes.iter().find(|(_, n)| n.label() == Some(title.as_str())).unwrap().0;
             assert_eq!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
                 if t.galley.text().starts_with("Checks running apps"))), open);
+            let inactive = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text().starts_with("Rules are saved but inactive")));
+            assert_eq!(inactive, open && count > 0 && m.selected.as_ref() != Some(&a));
+            assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text() == "No app rules for this display yet.")), open && count == 0);
             #[cfg(pressense_hdr_playback)]
             if m.selected.as_ref() == Some(&a) {
                 let (_, players) = tree.nodes.iter().find(|(_, n)| n.label() ==
@@ -1338,6 +1391,10 @@ mod tests {
         assert_eq!(draw(&mut manager, vec![], 2, true), (id, id));
         manager.selected = Some(b);
         assert_eq!(draw(&mut manager, vec![], 1, true), (id, id));
+        let state = manager.state.as_mut().unwrap();
+        state.displays[1].state = Availability::Unavailable;
+        state.configuration.rules.retain(|r| r.display == a);
+        assert_eq!(draw(&mut manager, vec![], 0, true), (id, id));
         assert!(!paths.root.exists());
     }
 
