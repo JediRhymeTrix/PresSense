@@ -5,7 +5,7 @@ PresSense can manage the Windows HDR format preference for supported displays. C
 1. In **Monitors → HDR format**, select **Check display** and choose a display. Windows HDR must already be on for that display.
 2. Turn on **Manage HDR format on this display**. You can select **HDR10** or **Dolby Vision** directly.
 3. Under **App rules**, select the format and **Choose running app**. Check the full path if two apps have the same name. You can also browse to the actual executable. A launcher or shortcut can start a different executable. The first enabled matching rule wins. PresSense checks about every five seconds while a managed display and rule are eligible, including when the app is in the background or radar monitoring is paused. A rule stops matching after the last instance exits.
-4. Choose **Follow automation** to clear a manual override. If another app or Windows Settings changes a preference PresSense was using, PresSense stops managing that display until you resume.
+4. A manual change does not turn off app rules. The next matching app or playback change applies automatically. **Follow automation** clears the manual change immediately, if you want to hand control back early.
 
 Changing the Windows preference can briefly blank a display. Turning management off or quitting normally restores the original preference only when the display is still connected, HDR is still active, and the current preference is still the one PresSense set. If Windows cannot confirm that, PresSense leaves it alone.
 
@@ -13,11 +13,11 @@ Changing the Windows preference can briefly blank a display. Turning management 
 
 In **Monitors → HDR format**, select a **Quick control display**. With only one managed display, PresSense can select it automatically. With more than one, choose one explicitly. A disconnected or retired choice never silently switches another display.
 
-The Controls dropdown and Windows tray offer **Toggle Dolby Vision** for that one display while HDR format management is on. To use it from other apps, assign a key in **Settings → Keyboard Shortcuts**. Nothing is assigned by default. This action reads the Windows preference before switching it and holds the choice as a manual override. Choose **Follow automation** to return control to app rules and playback. If PresSense cannot verify the preference before the switch, it does not write. If Windows does not confirm the switch afterward, PresSense does not retry or assume what Windows applied; use **Check display** to read it again.
+The Controls dropdown and Windows tray offer **Toggle Dolby Vision** for that one display while HDR format management is on. To use it from other apps, assign a key in **Settings → Keyboard Shortcuts**. Nothing is assigned by default. Each action flips the current Windows preference, even while an app rule is active. The next rule change still applies, even if it requests the format already in use. When the last override ends, PresSense restores the preference it read before taking control. If you change the preference in Windows, PresSense does not undo that change on release. If PresSense cannot verify the preference before the switch, it does not write. If Windows does not confirm the switch afterward, PresSense does not retry or assume what Windows applied; use **Check display** to read it again.
 
 ### Experimental playback matching
 
-**Match playback on this display** is off by default. Under **Best-effort Dolby Vision playback (Experimental)**, enable it on each checked, managed display you want PresSense to control. Choose **Follow automation** to release a manual override. A matching app rule still takes priority.
+**Match playback on this display** is off by default. Under **Best-effort Dolby Vision playback (Experimental)**, enable it on each checked, managed display you want PresSense to control. A manual choice lasts until a relevant app or playback change, or until you choose **Follow automation**. A matching app rule takes priority over playback.
 
 Windows Media Foundation players that emit supported Dolby Vision renderer events are detected automatically. You do not need to add a player. **Listening** means the Windows event source is open. Missing events, HDR10, and a running process alone do not trigger Dolby Vision. If Windows denies access or your player uses a different pipeline, use an app rule or choose the format manually. PresSense does not change Windows permissions.
 
