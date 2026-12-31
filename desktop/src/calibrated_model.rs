@@ -31,6 +31,7 @@ unsafe extern "C" {
         evaluator: *mut c_void, energies: *const u8, energy_count: usize,
         timestamp: u64, sequence: u64, epoch: u64, result: *mut u64, result_count: usize,
     ) -> bool;
+    #[cfg(test)]
     fn pressense_calibration_tick(evaluator: *mut c_void, now: u64, result: *mut u64,
                                   result_count: usize) -> bool;
 }
@@ -137,6 +138,7 @@ impl CalibratedModel {
         Self::validate(bytes)
     }
 
+    #[cfg(test)]
     pub fn with_weight(&self, pose: Pose, gate: usize, weight: u8) -> Option<Self> {
         if gate >= GATES { return None; }
         let mut bytes = self.0;
@@ -254,6 +256,7 @@ impl Evaluator {
         if ok { Observation::decode(result) } else { None }
     }
 
+    #[cfg(test)]
     pub fn tick(&mut self, now: u64) -> Option<Observation> {
         let mut result = [0; OBSERVATION_FIELDS];
         let ok = unsafe { pressense_calibration_tick(self.0.as_ptr(), now, result.as_mut_ptr(), result.len()) };
