@@ -155,6 +155,10 @@ func userRead(root, name string, v any) error {
 	return nil
 }
 func userHold(path, hash string) (*os.File, error) {
+	return userHoldFile(path, hash, 96<<20)
+}
+
+func userHoldFile(path, hash string, limit int64) (*os.File, error) {
 	if !hash64.MatchString(hash) || userPlain(path, false) != nil {
 		return nil, denied
 	}
@@ -170,8 +174,8 @@ func userHold(path, hash string) (*os.File, error) {
 	f := os.NewFile(uintptr(h), path)
 	var st windows.ByHandleFileInformation
 	hasher := sha256.New()
-	n, err := io.Copy(hasher, io.LimitReader(f, 96<<20+1))
-	if err != nil || n == 0 || n > 96<<20 || windows.GetFileInformationByHandle(h, &st) != nil ||
+	n, err := io.Copy(hasher, io.LimitReader(f, limit+1))
+	if err != nil || n == 0 || n > limit || windows.GetFileInformationByHandle(h, &st) != nil ||
 		st.NumberOfLinks != 1 || st.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
 		fmt.Sprintf("%x", hasher.Sum(nil)) != hash {
 		f.Close()

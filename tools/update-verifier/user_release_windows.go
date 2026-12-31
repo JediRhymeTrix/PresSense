@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/mod/semver"
 )
 
 const (
@@ -124,36 +126,81 @@ func userRun(ctx context.Context, commit string, n uint64) error {
 	return nil
 }
 
-// This maintained, per-user route is distinct from the retired Alpha.18
-// qualification pair and from the separately privileged stock verifier.
-const (
-	userSeedTag   = "v0.2.0-alpha.19.1"
-	userRCTag     = "v0.2.0-alpha.20"
-	userTargetTag = "v0.2.0-beta.1"
-)
-
-// The same launcher must be byte-identical across both hops. Never infer a
-// successor from GitHub's ordering or from a caller-supplied tag.
-func userNextTag(tag string) string {
-	switch tag {
-	case userSeedTag:
-		return userRCTag
-	case userRCTag:
-		return userTargetTag
-	default:
-		return ""
+// The managed channel is deliberately narrower than informational browsing.
+// Reuse the verifier's canonical Beta grammar. Neither GitHub's prerelease
+// flag (which changes on promotion) nor an API response authorizes a package.
+func userChannel(tag string) string {
+	if betaTag.MatchString(tag) {
+		return "beta"
 	}
+	return ""
 }
 
-func userChannel(tag string) string {
-	switch tag {
-	case userSeedTag, userRCTag:
-		return "alpha"
-	case userTargetTag:
-		return "beta"
-	default:
-		return ""
+func userNewer(old, next string) bool {
+	return userChannel(old) != "" && userChannel(next) != "" && semver.Compare(next, old) > 0
+}
+
+// As in desktop discovery, reject a changing or incomplete inventory. Never
+// substitute an older result when the highest eligible version fails proof.
+func userLatest(page func(int) ([]userRelease, error)) (userRelease, error) {
+	var best userRelease
+	tags := map[string]bool{}
+	ids := map[uint64]bool{}
+	for n := 1; n <= 3; n++ {
+		rows, err := page(n)
+		if err != nil || len(rows) > 20 {
+			return userRelease{}, denied
+		}
+		for _, row := range rows {
+			if row.Draft || userChannel(row.Tag) == "" {
+				continue
+			}
+			if row.ID == 0 || ids[row.ID] || tags[row.Tag] {
+				return userRelease{}, denied
+			}
+			ids[row.ID], tags[row.Tag] = true, true
+			if best.ID == 0 || userNewer(best.Tag, row.Tag) {
+				best = row
+			}
+		}
+		if len(rows) < 20 {
+			if best.ID == 0 || !best.Immutable || !hash40.MatchString(best.Commit) {
+				return userRelease{}, denied
+			}
+			return best, nil
+		}
 	}
+	return userRelease{}, denied
+}
+
+func userDiscover(ctx context.Context, installed string) (*userPackage, error) {
+	best, err := userLatest(func(n int) ([]userRelease, error) {
+		var rows []userRelease
+		err := userMeta(ctx, "/releases?per_page=20&page="+strconv.Itoa(n), &rows)
+		if err != nil || rows == nil {
+			return nil, denied
+		}
+		return rows, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if installed != "" {
+		if userChannel(installed) == "" || semver.Compare(best.Tag, installed) < 0 {
+			return nil, denied
+		}
+		if installed == best.Tag {
+			return nil, nil
+		}
+	}
+	p, err := userFetch(ctx, best.Tag)
+	if err != nil {
+		return nil, err
+	}
+	if p.Version.Release != best.ID || p.Version.Commit != best.Commit || p.Version.Tag != best.Tag {
+		return nil, denied
+	}
+	return &p, nil
 }
 
 func userIndex(v userVersion, raw []byte, n int) error {
@@ -183,7 +230,7 @@ func userFetch(ctx context.Context, tag string) (userPackage, error) {
 	if err := userMeta(ctx, "/releases/tags/"+tag, &r); err != nil {
 		return none, err
 	}
-	if r.Tag != tag || r.ID == 0 || r.Draft || (userChannel(tag) == "alpha" && !r.Prerelease) || !r.Immutable || !hash40.MatchString(r.Commit) ||
+	if r.Tag != tag || r.ID == 0 || r.Draft || !r.Immutable || !hash40.MatchString(r.Commit) ||
 		userMeta(ctx, "/commits/"+tag+"?per_page=1", &commit) != nil || commit.SHA != r.Commit {
 		return none, denied
 	}
