@@ -1,36 +1,97 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>Presence for your desk · PresSense</title>
-<meta name="description" content="Explore local radar sleep and wake, Windows OLED protection, monitor input switching, notifications and the PresSense CLI and local MCP server.">
+<meta name="description" content="Explore Windows OLED protection by app and screen, local radar, Dolby Vision and HDR10 preferences, media controls and monitor automation with PresSense.">
 <link rel="icon" href="pressense-mark.svg">
 <link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Presence for your desk · PresSense">
+<meta property="og:description" content="Set idle rules for each Windows display and app. Add local radar to detect when you step away and return.">
+<meta property="og:image" content="https://jedirhymetrix.github.io/PresSense/media/pressense-social-d7ff12c51e1888fd.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="The companion your OLED deserves. PresSense on Windows with a live radar update and an Away status.">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
 <a class="skip" href="#content">Skip to content</a>
-<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
-<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
-<main id="content"><section class="hero">
-<p class="kicker">Local radar presence</p>
-<h1>Step away.<br>Come back to light.</h1>
-<p>PresSense can let your displays sleep when you leave and wake them when you return. A USB radar senses presence at your desk. Your computer makes the decision locally.</p>
-<p>Built in Rust to stay lightweight and out of the way. Enable close to tray to keep monitoring while you work.</p>
-<p><a class="cta" href="START-HERE.html">Try the demo</a> <a href="https://github.com/JediRhymeTrix/PresSense/releases">View releases</a></p>
-<figure><img src="presence-loop.svg" alt="Display awake during presence, asleep after confirmed absence and awake on return"><figcaption>Illustration of sleep and wake with a verified USB route. Try the replay without a sensor.</figcaption></figure>
+<header>
+  <a class="brand" href="index.html"><img alt="" src="pressense-mark.svg" width="36" height="36">PresSense</a>
+  <nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="desktop.html">Desktop</a><a href="compatibility.html">Hardware</a><a href="https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1">Download Beta.1</a></nav>
+</header>
+<main id="content" tabindex="-1"><section class="hero" aria-labelledby="headline">
+  <div>
+    <p class="kicker">PresSense · Public Beta 1</p>
+    <h1 id="headline">The companion<br>your OLED<br><em>deserves.</em></h1>
+    <p>Keep a game in view while your second screen goes dark. Set rules for each Windows app and display, or add local radar so your desk can respond when you step away.</p>
+    <div class="actions"><a class="cta" href="START-HERE.html">Get started <span aria-hidden="true">→</span></a><a href="START-HERE.html#try-the-presence-demo">Try the demo</a><a href="releases.html#beta1-downloads">Compare downloads</a></div>
+  </div>
+  <figure class="art">
+    <svg viewBox="0 0 536 388" role="img" aria-labelledby="desk-title desk-desc" xmlns="http://www.w3.org/2000/svg">
+      <title id="desk-title">Two screens, two idle rules</title>
+      <desc id="desk-desc">Illustration of a green mountain landscape on the active display and an idle display covered in black.</desc>
+      <defs>
+        <linearGradient id="sky" x2=".6" y2="1"><stop stop-color="#082d30"/><stop offset=".65" stop-color="#2db88f"/><stop offset="1" stop-color="#b9ef9b"/></linearGradient>
+        <linearGradient id="panel" x2="1" y2=".6"><stop stop-color="#a4eccd"/><stop offset="1" stop-color="#28534d"/></linearGradient>
+        <clipPath id="view"><rect x="22" y="99" width="309" height="187" rx="8"/></clipPath>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.4" opacity=".32">
+        <circle cx="271" cy="185" r="172"/><circle cx="271" cy="185" r="139"/><circle cx="271" cy="185" r="106"/>
+        <path d="M32 332H508M88 348H448"/>
+      </g>
+      <g fill="#173632" stroke="url(#panel)" stroke-width="2">
+        <path d="M153 270H197L202 318L233 323V328H117V323L148 318Z"/>
+        <path d="M421 232H456L459 318L481 323V328H395V323L418 318Z"/>
+        <rect x="14" y="91" width="325" height="204" rx="14"/>
+        <rect x="355" y="61" width="166" height="234" rx="14"/>
+      </g>
+      <g clip-path="url(#view)">
+        <rect x="22" y="99" width="309" height="187" fill="url(#sky)"/>
+        <circle cx="246" cy="173" r="39" fill="#fce2a6"/>
+        <path d="M12 239L92 166L124 196L173 155L236 216L288 159L345 202V290H12Z" fill="#176b62"/>
+        <path d="M12 218L78 186L121 228L167 197L219 247L283 196L345 229V290H12Z" fill="#0c453e"/>
+        <path d="M12 256L63 238L116 254L154 227L216 263L283 232L339 204V290H12Z" fill="#06241f"/>
+        <path d="M12 280L68 261L140 286L262 266L345 229V300H12Z" fill="#020d0f"/>
+        <path d="M42 139H107M87 145H134M300 124H328" stroke="#f1fff3" opacity=".75" stroke-linecap="round" stroke-width="2"/>
+      </g>
+      <rect x="363" y="69" width="150" height="216" rx="8" fill="#000"/>
+      <circle cx="323" cy="290" r="2" fill="#93f8bf"/><circle cx="506" cy="290" r="2" fill="#ffcd82"/>
+    </svg>
+    <figcaption><span>Active screen</span><span>Idle screen · Blackout</span></figcaption>
+  </figure>
 </section>
-<h2>Set up your desk</h2>
-<div class="grid">
-<a href="FIRMWARE-START-HERE.html"><b>01 · Connect a bridge</b>Check a working sensor or prepare a new board.</a>
-<a href="desktop-tuning.html"><b>02 · Find your range</b>Capture four postures and verify them with fresh reports.</a>
-<a href="display-controls.html"><b>03 · Choose a response</b>Check display coverage and the USB wake route.</a>
-</div>
-<h2>More ways to use PresSense</h2>
-<div class="grid features">
-<a href="oled.html"><b>OLED protection</b>Darken idle Windows screens on separate timers, even without radar.</a>
-<a href="monitor-inputs.html"><b>Monitor input switching</b>Switch between computers with DDC/CI on Windows or BetterDisplay Shortcuts on macOS.</a>
-<a href="presence-actions.html#notifications"><b>Notifications</b>Choose which changes to hear about and preview an on-screen countdown.</a>
-<a href="cli.html"><b>CLI and local MCP</b>Check your setup from a terminal or connect an MCP client in read-only mode.</a>
-</div>
-<p><a href="camera-presence.html">Optional camera checks</a> · <a href="display-groups.html">Multiple displays</a> · <a href="linux-plasma.html">Plasma Wayland</a></p>
+<section class="start">
+  <p class="kicker">Two ways to start</p>
+  <h2>Choose what drives your desk.</h2>
+  <div class="grid pair">
+    <a href="oled.html"><span>Windows · No sensor needed</span><b>Give each screen its own timer</b>Keep an app in front or match it in the background. Override just one screen’s delay, activity rules or dimming method. Leave your other defaults in place.</a>
+    <a href="START-HERE.html#add-presence-detection"><span>Local USB radar · Optional camera</span><b>Stay visible while sitting still</b>Tune the radar for your posture. Request display sleep after confirmed absence and wake on return with a verified USB route and an awake host.</a>
+  </div>
+  <figure class="loop"><img src="presence-loop.svg" alt="Illustration of a screen staying awake during presence, sleeping after confirmed absence and waking on return."><figcaption><a href="FIRMWARE-START-HERE.html">Connect a bridge</a><a href="desktop-tuning.html">Tune presence</a><a href="display-controls.html">Check your wake route</a></figcaption></figure>
+</section>
+<figure class="pres-proof" id="view-overview-dark"><a href="https://jedirhymetrix.github.io/PresSense/media/overview-dark-60f9f0fe4ab1f427.png" aria-label="Open image at original size. PresSense shows Away, monitoring running and a fresh radar update from the local bridge."><img alt="PresSense shows Away, monitoring running and a fresh radar update from the local bridge." src="https://jedirhymetrix.github.io/PresSense/media/overview-dark-60f9f0fe4ab1f427.png" width="1074" height="798" loading="lazy"></a><figcaption><span class="context">Windows · 0.2.0-beta.1 · Live radar</span>The absence delay has passed. PresSense is watching for a return, with a radar update 146 ms old.</figcaption></figure>
+<section class="features">
+  <p class="kicker">Around the desk</p>
+  <h2>Make it work your way.</h2>
+  <div class="grid">
+    <a href="hdr-format.html"><b>Dolby Vision &amp; HDR10</b>Choose a format manually or per app on supported Windows displays with HDR on. The ordinary Windows ZIP adds experimental playback matching for compatible players.</a>
+    <a href="presence-actions.html#pause-media-when-away"><b>Media when you leave</b>Pause compatible players on Windows or Plasma Wayland, even with OS idle. Windows can also resume eligible sessions it paused.</a>
+    <a href="monitor-inputs.html"><b>One desk, two computers</b>Name monitor inputs and switch with Windows DDC/CI or macOS BetterDisplay Shortcuts.</a>
+    <a href="presence-actions.html#notifications"><b>A quiet warning</b>Choose which changes need a countdown. Preview five seconds without changing display power.</a>
+    <a href="cli.html"><b>CLI &amp; local MCP</b>Inspect the desktop from a terminal or connect an MCP client with read-only access by default.</a>
+    <a href="developer-events.html"><b>Developer Events</b>In supported Windows builds, opt into local events. Send selected events to a webhook only if you choose a destination.</a>
+  </div>
+</section>
+<section class="platforms">
+  <h2>A lightweight Rust desktop that works in the background.</h2>
+  <p>Radar processing stays local. Use the Windows tray or macOS menu bar to put the window away. On Linux, live radar requires KDE Plasma Wayland. Hardware support varies by platform.</p>
+  <p class="links"><a href="compatibility.html">Hardware</a><a href="camera-presence.html">Camera privacy</a><a href="display-groups.html">Display groups</a><a href="linux-plasma.html">Linux setup</a><a href="desktop.html#check-for-an-app-release">App updates</a><a href="validation.html#windows-beta1-monitoring-measurements">Windows Beta.1 measurements</a></p>
+</section>
 </main>
-<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+<footer><a href="index.html">PresSense home</a><a href="releases.html#verify-a-download">Verify a download</a><a href="validation.html">Validation</a><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</body>
 </html>

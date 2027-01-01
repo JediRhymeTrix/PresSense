@@ -1,15 +1,29 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>Camera presence checks · PresSense</title>
-<meta name="description" content="Explore local radar sleep and wake, Windows OLED protection, monitor input switching, notifications and the PresSense CLI and local MCP server.">
+<meta name="description" content="Explore Windows OLED protection by app and screen, local radar, Dolby Vision and HDR10 preferences, media controls and monitor automation with PresSense.">
 <link rel="icon" href="pressense-mark.svg">
 <link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Camera presence checks · PresSense">
+<meta property="og:description" content="Set idle rules for each Windows display and app. Add local radar to detect when you step away and return.">
+<meta property="og:image" content="https://jedirhymetrix.github.io/PresSense/media/pressense-social-d7ff12c51e1888fd.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="The companion your OLED deserves. PresSense on Windows with a live radar update and an Away status.">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
 <a class="skip" href="#content">Skip to content</a>
-<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
-<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
-<main id="content"><h1 id="camera-presence-checks">Camera presence checks</h1>
+<header>
+  <a class="brand" href="index.html"><img alt="" src="pressense-mark.svg" width="36" height="36">PresSense</a>
+  <nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="desktop.html">Desktop</a><a href="compatibility.html">Hardware</a><a href="https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1">Download Beta.1</a></nav>
+</header>
+<main id="content" tabindex="-1"><h1 id="camera-presence-checks">Camera presence checks</h1>
 <p><strong>Return checks and privacy.</strong> The Windows agent checks the active console and complete display selection before a wake camera check. A clone, ambiguous route or missing output blocks the check and session-wide wake. A local Custom shade can still clear. Locking cancels pending capture. While locked, clear radar evidence alone can request an authorized wake to Windows sign-in. Borderline radar without a verdict holds. Presence never authenticates a session.</p>
 <p><strong>Lit Windows saver.</strong> A running saver alone cannot initiate a Return camera check. When dismissal is the only purpose, PresSense first checks the current configured provider, unique trusted saver window, session, policy and output scope. A refusal leaves ordinary input available. An eligible candidate still requires fresh native checks at dispatch. If Windows reports the displays Off, a separate authorized display wake may use your opted-in Return check even when the saver cannot be dismissed.</p>
 <p>Camera checks are opt-in on <strong>Windows 11 x64</strong>, <strong>macOS</strong>, and <strong>KDE Plasma Wayland x64</strong>. Each check starts an isolated worker. The camera stays closed between checks. The worker discards the startup sample and uses up to three low-resolution frames. Automated checks have a 1.8 second deadline including launch. On Windows, a manual Test camera allows up to 1.2 seconds for worker and detector startup, then up to 2.5 seconds for device setup and the first discarded sample, then 1.5 seconds for remaining samples, shutdown and inference. These are parent wait limits. Stage timestamps start in the worker. A timeout ends the worker without retrying. Windows uses Media Foundation and the OpenCV Zoo MediaPipe Person Detector on CPU. macOS uses AVFoundation and Apple Vision. Plasma uses V4L2 USB capture and the same CPU detector as Windows. PresSense retains no frames after the check and collects no recordings, faces, identities, or audio.</p>
@@ -37,21 +51,21 @@ On Windows, both sensitivity results use one burst. This is a detection check wi
 <tr>
 <td>Person</td>
 <td>Veto this sleep. With continuing fresh radar absence, try once more after 15 seconds. A second person result hands timing to OS idle.</td>
-<td>Wake immediately on the confirmed radar return.</td>
+<td>Permit the qualified wake request on the fresh radar return.</td>
 </tr>
 <tr>
 <td>No person</td>
 <td>Proceed with configured display sleep.</td>
-<td>Veto radar wake until a fresh confirmed absence and return. Ordinary input can wake immediately.</td>
+<td>Veto this wake attempt. A later fresh eligible return may recheck after cooldown; that retry requires a positive person verdict. Ordinary input can wake immediately.</td>
 </tr>
 <tr>
 <td>Dark, uncertain, denied, busy, missing, timeout, unavailable or rate limited</td>
 <td>Leave display timing to the qualified radar policy.</td>
-<td>Fall back to confirmed radar return.</td>
+<td>Fall back to confirmed radar return unless a prior veto requires a positive retry verdict.</td>
 </tr>
 </tbody>
 </table>
-<p>OS idle uses your configured display timeout. PresSense does not hold a camera-based idle assertion after a veto. A failed or unusable check applies a 20-second camera backoff. Checks are ordinarily separated by at least three seconds. A changed radar decision, an obsolete session, USB handoff, pause and external display wake cancel pending work. Continued radar presence and momentary gaps never clear a no-person wake veto. The display keep-awake request is deferred while PresSense owns a sleeping display, so it cannot bypass verification. Ordinary keyboard and mouse wake continue to work. Auto-lock and sign-in remain independent.</p>
+<p>OS idle uses your configured display timeout. PresSense does not hold a camera-based idle assertion after a veto. A failed or unusable check applies a 20-second camera backoff. Checks are ordinarily separated by at least three seconds. A changed radar decision, an obsolete session, USB handoff, pause and external display wake cancel pending work. Continued presence or a momentary gap alone never clears a no-person veto; a later fresh eligible return can recheck after cooldown, and needs a positive person result. The display keep-awake request is deferred while PresSense owns a sleeping display, so it cannot bypass verification. Ordinary keyboard and mouse wake continue to work. Auto-lock and sign-in remain independent.</p>
 <p>A shutter or poor lighting can yield <strong>Dark</strong>. A plausible low-confidence detection or insufficient usable frames can yield <strong>Uncertain</strong>. A camera can report <strong>Busy</strong> when another app owns it. If the OS reports no frame or specific error, the fallback is <strong>Timeout</strong> or <strong>Unavailable</strong>. Neither timing nor detector accuracy has been verified on a physical bench. Measure repeatedly on your own setup, starting with animations off and a direct host USB path.</p>
 <h2 id="keyboard-shortcuts">Keyboard shortcuts</h2>
 <p>In <strong>Settings → Keyboard Shortcuts</strong>, enter optional combinations such as <code>Ctrl+Alt+F9</code> for pause/resume or a feature toggle. Valid shortcuts register automatically. Use a letter, number or F1–F12 with Ctrl, Alt or Command. macOS uses the corresponding physical key positions. Leave a field blank to disable it. PresSense rejects duplicates and displays native registration errors. Choose alternatives to any OS shortcut even if registration succeeds. Windows and macOS use registered key events without key polling, administrative or Accessibility permission. The existing macOS auto-lock action has its own separate Accessibility requirement.</p>
@@ -96,7 +110,8 @@ cmake --build build --parallel
 </code></pre>
 <p>The synthetic self-test exercises padded YUYV frames through real inference and verifies dark-frame rejection, exact device selection, and distinct errors without opening a camera. The process test checks cancellation, a fresh run after cancellation and absence of a resident child descriptor at idle. The physical camera indicator, busy access, exposure behavior and cold-start latency still require on-device testing.</p>
 <h2 id="verification-availability">Verification availability</h2>
-<p>An unavailable, inconclusive, denied, busy, timed-out or unusable camera check yields to the existing qualified radar action. Display-route, session and output safeguards still apply. A valid person can defer sleep. A valid clear result can veto a radar-triggered wake. A manual camera test only diagnoses. Windows manual diagnostics can report redacted counts in the order reports received, dark reports, usable dim reports and accepted stable reports. Images and device names are excluded. A finding of persistently dark video can indicate a closed shutter or a dark scene.</p>
+<p>An unavailable, inconclusive, denied, busy, timed-out or unusable camera check yields to the existing qualified radar action only when an earlier negative camera verdict has not vetoed that wake. After a veto, a later fresh eligible return needs a positive camera verdict; an unavailable result cannot override it. Display-route, session and output safeguards still apply. A valid person can defer sleep. A valid clear result can veto a radar-triggered wake. A manual camera test only diagnoses. Windows manual diagnostics can report redacted counts in the order reports received, dark reports, usable dim reports and accepted stable reports. Images and device names are excluded. A finding of persistently dark video can indicate a closed shutter or a dark scene.</p>
 </main>
-<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+<footer><a href="index.html">PresSense home</a><a href="releases.html#verify-a-download">Verify a download</a><a href="validation.html">Validation</a><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</body>
 </html>

@@ -1,15 +1,29 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>Display sleep, wake and monitor controls · PresSense</title>
-<meta name="description" content="Explore local radar sleep and wake, Windows OLED protection, monitor input switching, notifications and the PresSense CLI and local MCP server.">
+<meta name="description" content="Explore Windows OLED protection by app and screen, local radar, Dolby Vision and HDR10 preferences, media controls and monitor automation with PresSense.">
 <link rel="icon" href="pressense-mark.svg">
 <link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Display sleep, wake and monitor controls · PresSense">
+<meta property="og:description" content="Set idle rules for each Windows display and app. Add local radar to detect when you step away and return.">
+<meta property="og:image" content="https://jedirhymetrix.github.io/PresSense/media/pressense-social-d7ff12c51e1888fd.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="The companion your OLED deserves. PresSense on Windows with a live radar update and an Away status.">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
 <a class="skip" href="#content">Skip to content</a>
-<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
-<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
-<main id="content"><h1 id="display-sleep-wake-and-monitor-controls">Display sleep, wake and monitor controls</h1>
+<header>
+  <a class="brand" href="index.html"><img alt="" src="pressense-mark.svg" width="36" height="36">PresSense</a>
+  <nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="desktop.html">Desktop</a><a href="compatibility.html">Hardware</a><a href="https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1">Download Beta.1</a></nav>
+</header>
+<main id="content" tabindex="-1"><h1 id="display-sleep-wake-and-monitor-controls">Display sleep, wake and monitor controls</h1>
 <p>New profiles select <strong>Sleep &amp; wake</strong> with animations off. After fresh presence followed by confirmed absence, PresSense can ask Windows or macOS to put the session’s displays to sleep. The running agent requests display wake on qualifying evidence. When Windows reports Off, a normal return requires fresh confirmation. This operates on the display session. System suspend and authentication follow the operating system’s policies.</p>
 <table>
 <thead>
@@ -55,13 +69,17 @@
 <h2 id="software-dim-or-blank-on-windows">Software dim or blank on Windows</h2>
 <p>Choose <strong>Settings → Display → Custom</strong>, then select one display or a group. Valid changes save automatically. The overlay covers ordinary desktop apps on verified SDR outputs while Windows retains its idle and lock policies. Custom never commands standby, DDC or lock. Windows can independently turn the displays off. It cannot cover the Windows secure desktop or guarantee coverage of protected or exclusive surfaces.</p>
 <p>Choose whether any keyboard or mouse activity dismisses the shade. The emergency <strong>Ctrl+Alt+Shift+F12</strong> shortcut is always required to enable shading. If Windows cannot reserve it, PresSense leaves displays clear. Manual dismissal, stale data, disconnect, pause, session lock, output change and the five-minute watchdog clear the shade. After dismissal PresSense waits for a fresh present-to-away cycle. <strong>Simulate software shade</strong> exercises dismissal inside the settings window.</p>
-<p>On confirmed Return or manual escape the shade clears first. When all active displays are selected, Windows may receive one session-wide display-on request if power is off or unknown. A dimmed or lit session needs no request. A changed or ambiguous selection and cleanup alone do not authorize wake. Windows <a href="https://learn.microsoft.com/windows/win32/power/power-setting-guids">session display notifications</a> do not identify who turned a screen off. Pause before intentionally turning off a screen during shading. A request cannot guarantee illumination, dismiss a Windows saver or unlock the session. Use ordinary input if needed.</p>
+<p>On confirmed Return or manual escape the shade clears first. With every active display selected, a fresh Return can also request display wake when Windows still reports On or Dim. Manual escape only requests wake for Off or unknown power. A changed or ambiguous selection and cleanup alone do not authorize wake. Windows <a href="https://learn.microsoft.com/windows/win32/power/power-setting-guids">session display notifications</a> do not identify who turned a screen off. Pause before intentionally turning off a screen during shading. A request cannot guarantee illumination, dismiss a Windows saver or unlock the session. Use ordinary input if needed.</p>
 <p>Optional camera checks apply before shading and on confirmed Return. A person can veto shading. A clear no-person result blocks automatic restoration until fresh absence and return, manual escape or safety cleanup. Missing evidence follows clear radar or holds the current state on borderline readings. Manual escape never waits for the camera.</p>
 <p><strong>Try in simulation.</strong> With simulated devices, explore Custom blanking and get back to the normal preview using the keyboard. Check whether the preview explains what happens if Windows turns off the screen on its own. Record anything confusing. The miniature preview cannot test Windows power, global shortcuts or lock behavior.</p>
 <p>The new mode is opt-in. Other modes preserve their saved sleep, lock and presence policies.</p>
 <h2 id="windows-wake-scope">Windows wake scope</h2>
-<p>While monitoring, Windows <strong>Off</strong> can start a wake check in any away mode, including OS idle. Windows, the user or PresSense may have darkened the screen. Pause monitoring before intentionally keeping the screen dark. Even if the detector still says Present, new positive reports must span the return debounce after independent Off. Cached readings and timers alone cannot start this check. An enabled Return camera check can veto it. A request consumes the episode even on failure. An observed On followed by Off starts a fresh confirmation window even when both notifications arrive together. Only a final On releases native sleep ownership as a reported wake. A topology change discards preceding power observations. A later Off requires new reports and a current check of all outputs. Dim, missing notifications and unknown power alone do not start independent wake. Custom escape and recovery of an app-requested sleep remain separate paths.</p>
+<p>While monitoring, Windows <strong>Off</strong> can start a wake check in any away mode, including OS idle. Windows, the user or PresSense may have darkened the screen. Pause monitoring before intentionally keeping the screen dark. Even if the detector still says Present, new positive reports must span the return debounce after independent Off. Cached readings and timers alone cannot start this check. An enabled Return camera check can veto it. A rejected or failed request can retry only on later fresh eligible radar evidence, within the bounded wake rate; a camera veto also requires cooldown and a positive new verdict. After an accepted request, another attempt during continuous presence requires independently renewed Off and fresh eligible evidence. Confirmed On suppresses repeats. Unlocking, a topology change or a radar reconnect cannot grant another attempt by itself. To rearm after an ended episode during monitoring, PresSense must confirm a new Away while the local session is unlocked, display power is known and all active outputs still match the selection. Restoring that selection later cannot replay the departure. Only a final On releases native sleep ownership as a reported wake. A topology change discards preceding power observations. Dim, missing notifications and unknown power alone do not start independent wake. Custom escape and recovery of an app-requested sleep remain separate paths.</p>
+<p>A trusted nonsecure saver may close before Windows reports Off. PresSense can request wake once while closing it.</p>
+<p>Some panels can go dark while Windows still reports On or Dim. In any away mode, including <strong>OS idle</strong>, a confirmed Away followed by a fresh, held Return can request display wake. No saver has to run. PresSense checks the bound radar, unchanged input, the unlocked local desktop, the full display selection and the configured Return camera policy. If PresSense started a saver that has since exited, the same nonsecure saver configuration must still be verifiable. Staying Present alone issues no requests on this path.</p>
+<p>After a rejected or failed request, a later fresh eligible radar return can retry within the bounded wake rate without a full new Away. After an accepted request, a fresh eligible return needs an independently renewed Windows Off before another attempt; confirmed On suppresses repeats. A camera veto still requires cooldown and a positive new verdict. These checks do not guarantee that a panel lit when Windows accepted a request.</p>
 <p>Immediately before requesting session wake, PresSense checks the active local console and re-enumerates the original selection. A matching locked session may wake to Windows sign-in. A clone, replacement, split, newly added output, failed enumeration or console handoff cancels that recovery. Use ordinary input after a blocked wake. Windows has no atomic check-and-wake operation, so a simultaneous hotplug remains an attended test.</p>
+<p>While monitoring with <strong>Show debugging tools on Overview</strong> on, open <strong>Local diagnostics</strong> and choose <strong>Capture diagnostics</strong> before reproducing the issue. The two Wake lines show the latest Windows power notification, the state used for the decision, the latest confirmed radar transition, whether an earlier attempt was rearmed, and the latest check and request outcome. A learned Away can rearm a used attempt even while a trusted saver is already running. The radar source, session and selected displays still have to qualify. A later Windows On does not establish which action lit a panel. “OS accepted” means the one-shot Windows display request returned success. “Inferred” means a verified Return or a trusted saver close qualified a request without an observed Off. A <a href="desktop.html#local-diagnostics">one-shot local report</a> can include up to four recent wake decisions. The report omits the raw radar transition and display identifiers.</p>
 <p>An unavailable display power subscription and a subscription awaiting a usable event both mean <strong>unknown</strong>. Ctrl+Alt+F11 in the standalone Windows agent reports the last request's basis. A single scoped fallback can light a screen that was already dark before observation began. Only an actual Off notification counts as observed Off. Dispatch and request acceptance do not verify illumination or dismiss a saver.</p>
 <h2 id="windows-system-screensaver-preview">Windows System Screensaver preview</h2>
 <p>In Settings, check the Windows screensaver status before selecting System
@@ -77,5 +95,6 @@ auto-lock delay still applies, and Windows handles sign-in.</p>
 <p>The native running flag reports whether a saver started. Panel illumination
 requires a physical observation.</p>
 </main>
-<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+<footer><a href="index.html">PresSense home</a><a href="releases.html#verify-a-download">Verify a download</a><a href="validation.html">Validation</a><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</body>
 </html>

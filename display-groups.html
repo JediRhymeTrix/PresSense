@@ -1,15 +1,29 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>Display groups · PresSense</title>
-<meta name="description" content="Explore local radar sleep and wake, Windows OLED protection, monitor input switching, notifications and the PresSense CLI and local MCP server.">
+<meta name="description" content="Explore Windows OLED protection by app and screen, local radar, Dolby Vision and HDR10 preferences, media controls and monitor automation with PresSense.">
 <link rel="icon" href="pressense-mark.svg">
 <link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Display groups · PresSense">
+<meta property="og:description" content="Set idle rules for each Windows display and app. Add local radar to detect when you step away and return.">
+<meta property="og:image" content="https://jedirhymetrix.github.io/PresSense/media/pressense-social-d7ff12c51e1888fd.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="The companion your OLED deserves. PresSense on Windows with a live radar update and an Away status.">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
 <a class="skip" href="#content">Skip to content</a>
-<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
-<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
-<main id="content"><h1 id="display-groups">Display groups</h1>
+<header>
+  <a class="brand" href="index.html"><img alt="" src="pressense-mark.svg" width="36" height="36">PresSense</a>
+  <nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="desktop.html">Desktop</a><a href="compatibility.html">Hardware</a><a href="https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1">Download Beta.1</a></nav>
+</header>
+<main id="content" tabindex="-1"><h1 id="display-groups">Display groups</h1>
 <p>Start in dry run. On Windows or macOS, use <code>pressense monitors</code> or <strong>Settings → List displays</strong> to find the exact monitor device path or Core Graphics display UUID. Groups opt in each physical display individually. Use one desktop profile per host, including setups that share a sensor through a USB switch.</p>
 <h2 id="select-all-windows-screens">Select all Windows screens</h2>
 <p>In <strong>Settings → Display</strong>, choose <strong>List displays</strong>. For one screen, use <strong>Single display</strong>. For two to sixteen screens, choose <strong>Use all detected displays</strong>. This replaces the single selection and creates a local group using your current profile. <strong>Clear group</strong> restores the single selector.</p>
@@ -33,9 +47,13 @@ display &quot;INDEPENDENT-ID&quot; &quot;-&quot; &quot;reference.conf&quot;
 <pre><code class="language-sh">pressense display-plan presence.conf displays.groups
 pressense live /dev/cu.usbmodem101 presence.conf --display-groups displays.groups
 </code></pre>
+<p>Append <code>--global-only</code> to check that every display uses the global profile.
+That mode rejects group and per-display profile overrides before opening the
+referenced profiles. It does not query or change displays.</p>
 <p>Use the exact port from your host. Automatic macOS sensor selection is available with OS idle fallback. On Windows supply the selected <code>COMn</code> data port. The older <code>--overlay</code> flag remains an alias for <code>--display</code>. Restart the standalone agent after changing group assignments.</p>
 <p>The agent matches live outputs by Windows display target path or macOS display UUID. A missing, cloned, mirrored or ambiguously identified monitor is skipped. PresSense never substitutes a display index or name. A monitor with incomplete EDID can participate only if the OS still exposes a unique persistent target. Recheck IDs when changing a cable, dock or KVM. Treat an unstable identity as unavailable.</p>
 <p>PresSense waits for the global profile and every selected display’s policy to confirm absence. If the selection omits an active output or the platform cannot prove the complete set, it uses OS idle and skips animation. With a complete set, an HDR output skips its transition while the other eligible outputs can still animate. All overlays clear before the session-wide sleep request. An output change or return evidence cancels a pending transition. PresSense does not send per-monitor DDC power or brightness commands.</p>
 </main>
-<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+<footer><a href="index.html">PresSense home</a><a href="releases.html#verify-a-download">Verify a download</a><a href="validation.html">Validation</a><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</body>
 </html>

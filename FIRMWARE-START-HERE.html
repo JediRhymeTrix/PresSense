@@ -1,17 +1,32 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>Set up a radar bridge in PresSense · PresSense</title>
-<meta name="description" content="Explore local radar sleep and wake, Windows OLED protection, monitor input switching, notifications and the PresSense CLI and local MCP server.">
+<meta name="description" content="Explore Windows OLED protection by app and screen, local radar, Dolby Vision and HDR10 preferences, media controls and monitor automation with PresSense.">
 <link rel="icon" href="pressense-mark.svg">
 <link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Set up a radar bridge in PresSense · PresSense">
+<meta property="og:description" content="Set idle rules for each Windows display and app. Add local radar to detect when you step away and return.">
+<meta property="og:image" content="https://jedirhymetrix.github.io/PresSense/media/pressense-social-d7ff12c51e1888fd.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="The companion your OLED deserves. PresSense on Windows with a live radar update and an Away status.">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
 <a class="skip" href="#content">Skip to content</a>
-<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
-<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
-<main id="content"><h1 id="set-up-a-radar-bridge-in-pressense">Set up a radar bridge in PresSense</h1>
+<header>
+  <a class="brand" href="index.html"><img alt="" src="pressense-mark.svg" width="36" height="36">PresSense</a>
+  <nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="desktop.html">Desktop</a><a href="compatibility.html">Hardware</a><a href="https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1">Download Beta.1</a></nav>
+</header>
+<main id="content" tabindex="-1"><h1 id="set-up-a-radar-bridge-in-pressense">Set up a radar bridge in PresSense</h1>
 <p>Use the complete portable desktop archive for your platform. It includes both factory firmware packages and a verified setup launcher. Use a native-USB <strong>ESP32-S3 Super Mini</strong> on new builds, or the <strong>ESP32-C3 Super Mini</strong> for an existing C3 setup. Both require 4 MiB of physical SPI flash. Check <a href="compatibility.html">board wiring and fit</a> and <a href="releases.html#verify-a-download">release checksums</a>.</p>
 <h2 id="check-an-installed-bridge">Check an installed bridge</h2>
+<p>The bundled firmware matches the desktop release. Replacing the desktop does not flash an existing bridge. Keep a working bridge connected and validate it before deciding whether to update. Firmware writes always need separate confirmation. If you change the firmware on a bridge with a learned profile, verify the profile against the new firmware before using it again.</p>
 <p>Keep the radar connected. Open <strong>Devices → Set up &amp; validate radar</strong>, select the matching USB data port and choose <strong>Validate bridge &amp; radar</strong>. Setup stops monitoring and releases the port. If the check passes, choose <strong>Use this bridge</strong>, then open <strong>Overview → Start monitoring</strong>. This saves the port. Validation applies to this session only. If the check fails, see Troubleshoot below before deciding whether to install firmware.</p>
 <h2 id="install-on-a-blank-board-update-or-recover-firmware">Install on a blank board, update or recover firmware</h2>
 <ol>
@@ -62,5 +77,6 @@
 <p>Identify reads the chip in ROM/BOOT mode. That step does not verify a live heartbeat. If the board is in BOOT, tap RESET without holding BOOT before <strong>Validate bridge &amp; radar</strong>.</p>
 <p>When Identify finds a supported PresSense factory layout and exactly the bundled build's firmware version, <strong>Advanced firmware recovery → Reflash current firmware</strong> offers a separate confirmed write. Disconnect the radar as instructed and keep the USB data connection secure. Recovery writes only the factory app and checks the complete app image on readback. The same version label can be used by different preview builds; recovery writes the exact verified image from this bundle, not necessarily the original preview bytes. It does not change the partition table or bootloader. After reset, reconnect the radar safely and validate the bridge and radar again. A live heartbeat with zero fresh radar reports still requires checking radar power, shared ground, crossed UART wiring, and engineering mode.</p>
 </main>
-<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+<footer><a href="index.html">PresSense home</a><a href="releases.html#verify-a-download">Verify a download</a><a href="validation.html">Validation</a><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</body>
 </html>

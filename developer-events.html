@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Developer Events · PresSense</title>
+<meta name="description" content="Explore Windows OLED protection by app and screen, local radar, Dolby Vision and HDR10 preferences, media controls and monitor automation with PresSense.">
+<link rel="icon" href="pressense-mark.svg">
+<link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Developer Events · PresSense">
+<meta property="og:description" content="Set idle rules for each Windows display and app. Add local radar to detect when you step away and return.">
+<meta property="og:image" content="https://jedirhymetrix.github.io/PresSense/media/pressense-social-d7ff12c51e1888fd.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="The companion your OLED deserves. PresSense on Windows with a live radar update and an Away status.">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header>
+  <a class="brand" href="index.html"><img alt="" src="pressense-mark.svg" width="36" height="36">PresSense</a>
+  <nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="desktop.html">Desktop</a><a href="compatibility.html">Hardware</a><a href="https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1">Download Beta.1</a></nav>
+</header>
+<main id="content" tabindex="-1"><h1 id="developer-events">Developer Events</h1>
+<p><a href="https://jedirhymetrix.github.io/PresSense/media/events-consent-b103069c9472589e.png"><img src="https://jedirhymetrix.github.io/PresSense/media/events-consent-b103069c9472589e.png" alt="Developer Events is off. No webhooks are configured. The CLI, MCP server and local developer stream are disabled." /></a><br />
+<em>Windows · 0.2.0-beta.1 · Settings</em><br />
+Developer Events is off. To share events, choose each local reader separately, then review and save your choices.</p>
+<p>Developer Events is off by default. In a supported Windows build, choose which tools can read events and which destinations can receive them. <strong>Show debugging tools on Overview</strong> is a separate switch. Showing those controls leaves event delivery, radar monitoring and <a href="desktop.html#local-diagnostics">local diagnostics capture</a> unchanged. It sends no report or network request.</p>
+<p>Both <a href="releases.html#beta1-downloads">Windows Beta.1 packages</a> include Developer Events. Live events require a verified helper and an unlocked local Windows session. The CLI, MCP and local developer stream each need separate permission. Enabling a local reader sends nothing over the network. Outbound webhooks require their own destination for each event type.</p>
+<p>macOS, KDE Linux and feature-disabled source builds do not produce live Developer Events, expose live reader commands, or send webhooks. The separate Overview debugging switch and normal presence/display controls still work.</p>
+<h2 id="enable-and-test-your-setup">Enable and test your setup</h2>
+<ol>
+<li>Open <strong>Settings → Developer Settings → Developer Events and webhooks</strong>. Choose <strong>Configure Developer Events</strong>.</li>
+<li>Turn on <strong>Enable Developer Events</strong>. Under <strong>Read-only local access</strong>, select only the readers you need. For a webhook, find the event under <strong>Webhooks</strong>, choose <strong>Enter destination</strong>, enter the URL and select <strong>Use this destination</strong>. The saved URL stays hidden. You can replace it or choose <strong>Remove destination</strong>.</li>
+<li>Choose <strong>Review changes</strong> and <strong>Save Developer Events settings</strong>. This does not send a test. It retires the previous event scope. Stop and start monitoring in an unlocked local Windows session to use the new settings. Playback, the Overview debugging switch, and notification settings don't enable events.</li>
+<li>To test the CLI reader, select <strong>Allow the PresSense CLI</strong> in step 2 and <a href="#read-locally">open a cursor</a> before moving away. Return normally with a live, verified radar source, then read the next page with that cursor. Simulated, preview and prior events never send webhooks.</li>
+</ol>
+<p>A session lock, console/suspend transition, monitor stop, live source loss or rebind, or relevant policy change may retire a cursor immediately. Start a clean monitoring session and open a new cursor when appropriate. Saving new developer settings does not create a native display action or initialize a destination.</p>
+<h2 id="choose-an-event">Choose an event</h2>
+<table>
+<thead>
+<tr>
+<th>Event</th>
+<th>When PresSense offers it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>presence.away.confirmed</code></td>
+<td>Fresh live evidence confirms Away after PresSense has already confirmed that you're present in this monitoring scope. Starting with an empty desk is not an Away event.</td>
+</tr>
+<tr>
+<td><code>presence.return.confirmed</code></td>
+<td>Fresh live evidence confirms Return from an Away episode that PresSense observed in the same scope. Reconnecting after a gap is not itself Return.</td>
+</tr>
+<tr>
+<td><code>display.action.will_run</code></td>
+<td>The Windows live backend attempts an eligible display action. The event is offered immediately before native dispatch, without waiting for any receiver. This is not an acknowledgment or proof that a panel changed.</td>
+</tr>
+<tr>
+<td><code>display.hdr.preference.will_change</code></td>
+<td><strong>Before an HDR preference change</strong> reports an impending Windows preference request.</td>
+</tr>
+<tr>
+<td><code>display.hdr.preference.changed</code></td>
+<td><strong>After a verified HDR preference change</strong> reports the confirmed result. See <a href="#hdr-format-events">HDR format events</a>.</td>
+</tr>
+</tbody>
+</table>
+<p>Display actions include sleep, wake, system screensaver start and dismissal, and showing or restoring a software shade in the live presence workflow. Preview and animation frames do not publish separate attempts. Per-output attempts identify only their scope, not the display or output. For example:</p>
+<pre><code class="language-json">{
+  &quot;schema&quot;: 1,
+  &quot;stream_epoch&quot;: &quot;8&quot;,
+  &quot;sequence&quot;: &quot;12&quot;,
+  &quot;monotonic_ms&quot;: &quot;23041&quot;,
+  &quot;event&quot;: &quot;display.action.will_run&quot;,
+  &quot;display_action&quot;: {
+    &quot;operation&quot;: &quot;wake&quot;,
+    &quot;trigger&quot;: &quot;return&quot;,
+    &quot;scope&quot;: &quot;session&quot;
+  }
+}
+</code></pre>
+<p>Stream epoch, sequence and time are decimal strings. Use sequence for ordering within one epoch. The monotonic timestamp measures elapsed time and cannot identify the wall-clock time. For <code>display.action.will_run</code>, supported triggers are <code>away</code>, <code>return</code>, <code>recovery</code>, <code>early_evidence</code>, <code>manual</code> and <code>policy</code>. Supported scopes are <code>session</code>, <code>selected</code> and <code>output</code>. No event includes an account, raw radar frames, camera images, device names, file paths, a URL or credentials.</p>
+<h2 id="read-locally">Read locally</h2>
+<p>CLI access, MCP access, and the local automation feed each require their own saved opt-in. They use the existing authenticated local PresSense connection, not a network listener.</p>
+<pre><code class="language-text">pressensectl developer events --json
+pressensectl developer events --cursor CURSOR_FROM_THE_FIRST_REPLY --json
+</code></pre>
+<p>The first call returns an opaque cursor starting <strong>now</strong>, with no older rows. Follow it to read new pages in order; a response can legitimately be empty while no events arrive. The separate stdio automation route follows the same request/response pattern with <code>pressensectl developer stream</code>. For MCP, call <code>pressense_developer_events</code> first with <code>{}</code>, and then with <code>{&quot;cursor&quot;:&quot;CURSOR_FROM_THE_FIRST_REPLY&quot;}</code>. Do not move cursors between surfaces. If a cursor expired or was retired, open a fresh one instead of trying to recover old events.</p>
+<p>The event store is bounded. Each response includes loss counters for native drops, gaps in received sequences, and history eviction. It is not a durable audit log or a reliable-delivery channel.</p>
+<h2 id="webhook-destinations">Webhook destinations</h2>
+<ul>
+<li>The destination is the exact URL you saved for that event. PresSense accepts HTTPS with a publicly routable destination. To target a service running on this same PC, explicitly enable the per-destination exception for numeric <code>http://127.0.0.1</code> or <code>http://[::1]</code>. Other private-network destinations, user-info credentials and redirects are not supported. Public address validation is not a claim about how a VPN routes that address.</li>
+<li>PresSense sends a versioned JSON POST. A webhook receives the same scalar event shape, not local reader cursor or status information. The endpoint is protected for your Windows account at rest and is not part of the ordinary profile, diagnostic exports, or renderer projections. Only add endpoints you control or trust.</li>
+<li>Delivery has a short deadline. The display and media actions never wait for delivery, and one failure does not trigger retries or substitute another URL. Full queues can drop new messages, and events older than their original limit are not sent. Turning off the feature cancels work that has not already been submitted; it cannot recall a request a receiver already got.</li>
+</ul>
+<p><a href="desktop.html#local-diagnostics">Local diagnostics</a> can include build support, observer and save status, the saved destination count if already loaded, and available loss and delivery counters. Sharing opens no reader or webhook connection and includes no endpoint, payload or cursor. A missing counter means it was unavailable.</p>
+<h3 id="hdr-format-events">HDR format events</h3>
+<p>On supported Windows builds, the desktop owner can emit <code>display.hdr.preference.will_change</code> just before requesting an HDR preference change, and <code>display.hdr.preference.changed</code> only after Windows confirms the new value. Verified restores are included; previews and no-ops do not emit either event. A failed write or readback does not emit <code>changed</code>.</p>
+<p>The event's <code>hdr_preference</code> object contains <code>scope</code> (<code>output</code>), <code>previous</code> and <code>preference</code> (<code>hdr10</code> or <code>dolby_vision</code>), and a trigger such as <code>manual</code>, <code>app_rule</code>, <code>playback_match</code>, <code>playback_pending</code> or <code>restore</code>. These events describe the requested or confirmed <a href="hdr-format.html">Windows preference</a>. They cannot establish the active display signal. No monitor IDs, player details, executable names, paths, media titles or trace strings are published.</p>
+<p>These events follow the same existing opt-in readers, cursor and webhook rules. Webhooks are optional per event; network delivery never delays a preference change. Native helper ingress still validates its own loss counters separately.</p>
+</main>
+<footer><a href="index.html">PresSense home</a><a href="releases.html#verify-a-download">Verify a download</a><a href="validation.html">Validation</a><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</body>
+</html>

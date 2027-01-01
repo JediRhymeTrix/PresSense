@@ -1,15 +1,29 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>PresSense compatibility · PresSense</title>
-<meta name="description" content="Explore local radar sleep and wake, Windows OLED protection, monitor input switching, notifications and the PresSense CLI and local MCP server.">
+<meta name="description" content="Explore Windows OLED protection by app and screen, local radar, Dolby Vision and HDR10 preferences, media controls and monitor automation with PresSense.">
 <link rel="icon" href="pressense-mark.svg">
 <link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="PresSense compatibility · PresSense">
+<meta property="og:description" content="Set idle rules for each Windows display and app. Add local radar to detect when you step away and return.">
+<meta property="og:image" content="https://jedirhymetrix.github.io/PresSense/media/pressense-social-d7ff12c51e1888fd.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="The companion your OLED deserves. PresSense on Windows with a live radar update and an Away status.">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
 <a class="skip" href="#content">Skip to content</a>
-<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
-<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
-<main id="content"><h1 id="pressense-compatibility">PresSense compatibility</h1>
+<header>
+  <a class="brand" href="index.html"><img alt="" src="pressense-mark.svg" width="36" height="36">PresSense</a>
+  <nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="desktop.html">Desktop</a><a href="compatibility.html">Hardware</a><a href="https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1">Download Beta.1</a></nav>
+</header>
+<main id="content" tabindex="-1"><h1 id="pressense-compatibility">PresSense compatibility</h1>
 <p>Use the <strong>ESP32-S3 Super Mini</strong> for a new build. A working ESP32-C3 setup can keep its hardware and profile. Both report the same radar data to the desktop. The board label, connector and USB ID are clues. Use the ROM result to choose the firmware.</p>
 <p><a href="https://github.com/JediRhymeTrix/PresSense/releases">Downloads</a> · <a href="releases.html#verify-a-download">Verify downloads</a> · <a href="FIRMWARE-START-HERE.html">Identify and install firmware</a> · <a href="validation.html">Bench checks</a></p>
 <h2 id="choose-your-board">Choose your board</h2>
@@ -96,7 +110,8 @@
 </tr>
 </tbody>
 </table>
-<p>Wire with power disconnected. This is <strong>3.3 V UART</strong>, 256000 baud, 8N1. Keep 5 V off the GPIO and 3V3 pins. During first bring-up, feed only the radar from the separate 5 V supply and use USB for the ESP. Join grounds and avoid tying the supply's 5 V into the host USB rail. Before using a board's 5 V pad to power the radar, verify its routing, available current and backfeed protection on that exact revision. Check the pin order at both ends of any supplied cable. <a href="https://device.report/m/64582bca6f55d0c09d5d7b3ffc549558f6f93b66dc7d68162837f7949c335a87">Hi-Link LD2410C manual</a></p>
+<p>Wire with power disconnected. This is <strong>3.3 V UART</strong>, 256000 baud, 8N1. Keep 5 V off the GPIO and 3V3 pins. During first bring-up, feed only the radar from the separate 5 V supply and use USB for the ESP. Join grounds and avoid tying the supply's 5 V into the host USB rail. Before using a board's 5 V pad to power the radar, verify its routing, available current and backfeed protection on that exact revision. Check the pin order at both ends of any supplied cable.</p>
+<p><a href="https://www.hlktech.net/index.php?id=1154">Hi-Link LD2410C documentation</a> · <a href="https://make.net.za/wp-content/datasheets/HLK%20LD2410C%20User%20Manual%20v1.00.pdf#page=7">User manual, pinout and electrical requirements, pp. 7–8</a></p>
 <h2 id="choose-the-desktop-package">Choose the desktop package</h2>
 <p><a href="oled.html">Per-screen OLED protection</a> requires the local unlocked Windows desktop. Known Advanced color displays in an identified extended layout support opaque Blackout only. Dimming and brightness restoration require verified SDR. Unknown color modes are unavailable. Presence actions have separate requirements.</p>
 <table>
@@ -109,7 +124,7 @@
 </thead>
 <tbody>
 <tr>
-<td>Windows x64</td>
+<td>Windows x64 · ordinary ZIP</td>
 <td>Extract the ZIP fully and run <code>pressense-desktop.exe</code>. Select the COM port, with a direct USB data route first.</td>
 <td>Live radar, local camera checks on Windows 11 x64, tray and delayed lock. Display control remains experimental.</td>
 </tr>
@@ -130,11 +145,14 @@
 </tr>
 </tbody>
 </table>
+<p>The ordinary Windows ZIP includes <a href="developer-events.html">Developer Events</a> and <a href="hdr-format.html#experimental-playback-matching">Dolby Vision playback matching</a>. Both are off by default. Managing the HDR format requires a compatible display with Windows HDR already on. macOS and Linux lack these Windows features. <a href="desktop.html#local-diagnostics">Local diagnostics</a> are available on all three systems in Overview.</p>
+<p>For a managed Windows installation, follow the <a href="releases.html">release instructions</a>. Its launcher and profile are separate. Extracting the ordinary ZIP does not enroll the updater or migrate an existing profile.</p>
 <p>For a working bridge, keep the radar connected and choose <strong>Devices → Set up &amp; validate radar → Validate bridge &amp; radar</strong>. For installation or ROM inspection, power down, disconnect the radar, then connect just the board directly by USB. Selecting <strong>Identify and check board</strong> attempts automatic BOOT entry, identifies the actual ROM chip and selects the bundled 4 MiB board profile. Read the confirmation before flashing. After readback, check wiring with power disconnected, then reconnect and validate the bridge and fresh radar reports from the same screen. Keep display control in OS-idle mode during initial validation. <a href="FIRMWARE-START-HERE.html">Wizard and platform caveats</a> · <a href="host-handoff.html">KVM routing</a></p>
 <h2 id="choose-and-check-an-enclosure">Choose and check an enclosure</h2>
 <p>Print the <strong>S3 fit coupon</strong> first and check the actual PCB, fitted headers, radar lead and USB-C shell. The S3 files passed four watertight mesh and dimension checks and eight nominal interference checks. Those CAD checks do not establish print tolerance, connector clearance, thermal behavior, or fit against the actual AW3926QW. The original C3 prints remain a separate option. Third-party kit cases and attached plug-on harnesses have no verified fit here.</p>
 <p>Leave room for cable bend and strain relief. For a later AW3926QW KVM trial, use a short USB data cable from the rear USB-A #9 where suitable and mechanically support the cable and adhesive mount. Start by proving the bridge on direct host USB. A monitor port can retain power while transferring its USB data to a different upstream host. Use the slicer profile for your printer and material.</p>
 <p>Enclosure designs are separate from the firmware and desktop downloads. Find firmware and desktop archives under GitHub Releases.</p>
 </main>
-<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+<footer><a href="index.html">PresSense home</a><a href="releases.html#verify-a-download">Verify a download</a><a href="validation.html">Validation</a><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</body>
 </html>

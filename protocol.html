@@ -1,15 +1,29 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>Sensor and replay protocol · PresSense</title>
-<meta name="description" content="Explore local radar sleep and wake, Windows OLED protection, monitor input switching, notifications and the PresSense CLI and local MCP server.">
+<meta name="description" content="Explore Windows OLED protection by app and screen, local radar, Dolby Vision and HDR10 preferences, media controls and monitor automation with PresSense.">
 <link rel="icon" href="pressense-mark.svg">
 <link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Sensor and replay protocol · PresSense">
+<meta property="og:description" content="Set idle rules for each Windows display and app. Add local radar to detect when you step away and return.">
+<meta property="og:image" content="https://jedirhymetrix.github.io/PresSense/media/pressense-social-d7ff12c51e1888fd.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="The companion your OLED deserves. PresSense on Windows with a live radar update and an Away status.">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
 <a class="skip" href="#content">Skip to content</a>
-<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
-<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
-<main id="content"><h1 id="sensor-and-replay-protocol">Sensor and replay protocol</h1>
+<header>
+  <a class="brand" href="index.html"><img alt="" src="pressense-mark.svg" width="36" height="36">PresSense</a>
+  <nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="desktop.html">Desktop</a><a href="compatibility.html">Hardware</a><a href="https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1">Download Beta.1</a></nav>
+</header>
+<main id="content" tabindex="-1"><h1 id="sensor-and-replay-protocol">Sensor and replay protocol</h1>
 <p>The radar UART is 256,000 bit/s, 8N1, with TTL signals. The firmware enters configuration, requests engineering mode, acknowledges the mode and exits configuration. It forwards supported engineering reports verbatim to USB. ESP native USB Serial/JTAG uses CDC, and the Windows host requests 115,200 8N1 as its interface line coding.</p>
 <p>PresSense accepts type <code>01</code> reports with the four-byte header <code>f4 f3 f2 f1</code>, a little-endian payload length of 33 or 35, an engineering payload including nine motion and nine still energy bytes, and the four-byte trailer <code>f8 f7 f6 f5</code>. Reports must carry payload markers <code>aa</code> near the start and <code>55 00</code> at the end. Each energy is 0–100 inclusive. Gates above the reported maxima are zeroed. Header, length, marker, value and trailer validation use fixed storage. The radar format has no end-to-end checksum or source timestamp, so freshness means valid arrival at the host. Basic mode and unknown report shapes do not update freshness. See the <a href="https://github.com/ncmreynolds/ld2410/blob/main/docs/HLK-LD2410C_protocol.md">Hi-Link wire specification</a>.</p>
 <p>The target state byte and summary distances do not drive PresSense policy. For example, motion outside enabled gates may leave the radar's target flag asserted even when the desk is empty. Gates are distance bands, and their physical size depends on the module's configured resolution. Verify them against the desk before editing a profile.</p>
@@ -19,7 +33,203 @@
 <p>Each line contains a nondecreasing millisecond timestamp (0 to 86,400,000), a space, and either an unspaced hexadecimal USB chunk or one of <code>tick</code>, <code>pause</code>, <code>resume</code>, <code>disconnect</code>, or <code>connect</code>. Replay starts with an attached link. Between disconnect and connect, sensor bytes are ignored. Blank lines and lines beginning with <code>#</code> are allowed. Chunks can split or concatenate reports. <code>tick</code> advances the watchdog and fade in virtual time. EOF resets the display. The supplied fixture is synthetic and contains errors and fragmented data on purpose.</p>
 <h2 id="desktop-companion">Desktop companion</h2>
 <p>The desktop helper uses inherited stdin and stdout. The UI sends <code>S &lt;positive-epoch&gt;</code> for a new subscription and <code>U</code> to unsubscribe. Commands end in LF. The desktop also sends <code>P</code> to pause, <code>R</code> to resume, and <code>C</code> to apply the saved live action controls. The helper emits <code>PS2 &lt;epoch&gt; &lt;monotonic-ms&gt; &lt;event&gt;</code> for <code>attached</code>, <code>hold</code>, <code>resumed</code> or <code>lost</code>. A reading is <code>PS2 &lt;epoch&gt; &lt;monotonic-ms&gt; frame &lt;state&gt; &lt;gate&gt; &lt;display-ok&gt; &lt;9 motion energies&gt; &lt;9 still energies&gt;</code>. A missing gate is <code>-1</code>. Display status aggregates the currently configured targets. The serial loop never writes to the desktop pipe. The mailbox keeps one status, one reading, and one coarse camera outcome per subscription, and drops them on unsubscribe. It caps radar samples at eight per second. A camera outcome is <code>PS2 &lt;epoch&gt; &lt;monotonic-ms&gt; camera &lt;sleep|wake&gt; &lt;verdict&gt; &lt;elapsed-ms&gt;</code>. It includes no camera identifiers or image data. EOF exits the helper.</p>
+<p>During a focused Windows Overview subscription, <strong>Capture diagnostics</strong> sends <code>M &lt;epoch&gt; &lt;generation&gt;</code> for up to 15 seconds. Enabling the controls or tracing radar alone sends no such request. The helper accepts a positive, increasing capture generation for the current sensor epoch. Only a matching <code>m &lt;epoch&gt; &lt;generation&gt;</code> cancels that lease. A replacement sensor subscription, <code>U</code>, shutdown or expiry also ends the lease. Neither capture command changes the sensor epoch.</p>
+<p>The helper coalesces new media outcomes into one <code>PSM2 &lt;epoch&gt; &lt;generation&gt; &lt;code&gt;</code> slot. In-flight records retain their originating generation through delivery. The desktop rejects old generations, mismatched epochs and legacy status lines that lack a generation. Codes are 1 checking, 2 no eligible player, 3 desktop or session blocked, 4 expired before Pause, 5 cancelled before Pause, 6 unavailable, 7 at least one Pause accepted, 8 declined, 9 uncertain, 10 worker busy, 11 Toggle selected and 12 saver or session blocked. No result authorizes Resume. Older helpers can ignore the command.</p>
+<p>Resume adds 13 waiting for return after an accepted Pause, 14 accepted Pause without a receipt, 15 return expired or revoked, 16 desktop or session blocked, 17 player or Play unavailable, 18 at least one Play accepted, 19 declined and 20 uncertain. Code 22 reports a conflicting playback state. Codes 25–28 report a media change, a session list change, an unverified session and a missing Play control respectively. Codes 30–32 report an unconfirmed return, a return lost during the desktop transition and a player no longer confirmed paused. Values 21, 23, 24, 29 and 33–35 remain reserved for earlier helpers. Codes 36–39 distinguish an unverified unlocked local session, an unavailable or protected input desktop, a saver whose identity or policy could not be verified and a desktop or session change during the final Play check. Diagnostics carry no playback positions, titles or authorization.</p>
+<p>During capture Windows can also emit one coalesced <code>PSW2 &lt;epoch&gt; &lt;generation&gt; &lt;raw&gt; &lt;basis&gt; &lt;radar&gt; &lt;rearmed&gt; &lt;check&gt; &lt;used&gt; &lt;send&gt;</code> snapshot under the same debug subscription. Each field after the generation is one digit. Raw and decision power use 0 unknown, 1 On, 2 Dim, 3 Off and 4 unsubscribed. Radar uses 0 no edge, 1–2 ordinary or learned Away, 3–4 ordinary or learned Return and 5–6 ordinary or learned qualified presence. Rearmed and used are booleans. Check uses 0 idle, 1 no Off, 2 confirming, 3 scope denied, 4 camera active, 5 camera veto, 6 already used or 7 sent. Send uses 0 no request, 1 accepted, 2 unconfirmed, 3 inferred accepted or 4 inferred unconfirmed. A request outcome does not prove illumination. These fields contain no display identifiers or raw frames and never authorize actions.</p>
+<p>See <a href="#shared-diagnostics-schema-2">Shared diagnostics schema 2</a> for the redacted report and its consent boundaries.</p>
 <p>The optional LF-terminated command <code>N</code> enables independent notification summaries. Lowercase <code>n</code> stops planning and drops queued summaries. The helper sends <code>PSN0</code> after any summary already in flight for each active subscription it stops. On rapid resubscription the desktop ignores summaries until all outstanding stops are acknowledged. Use the bundled helper. A legacy helper selected with --native may ignore the stop command. After two seconds without acknowledgment on re-enable, Settings shows a warning and live notifications stay paused pending acknowledgment. Monitoring continues. <code>U</code> stops detailed readings only. <code>PSN1 &lt;monotonic-ms&gt; &lt;state&gt; &lt;lock&gt; &lt;sleep&gt; &lt;camera&gt; &lt;saver&gt; &lt;shade&gt;</code> carries absolute deadlines in the same clock domain, with zero for an inactive deadline. Equal nonzero camera and display deadlines indicate a shared verification decision. State codes are 0 for reset, 1 for Present, 2 for Absence pending, 3 for Away and 4 for signal loss. A reset clears outstanding warnings. Summaries contain no raw samples or camera results.</p>
+<h2 id="shared-diagnostics-schema-2">Shared diagnostics schema 2</h2>
+<p>This is the field reference for the <a href="desktop.html#local-diagnostics">local snapshot</a>. Start with <code>schema</code>, <code>platform</code> and <code>availability</code>. Use exact, case-sensitive names. Treat unfamiliar versions or values as unknown. A report never authorizes a device, media or update action.</p>
+<h3 id="collection-and-consent">Collection and consent</h3>
+<p><strong>Show debugging tools on Overview</strong> exposes the controls. It does not start capture. In focused Classic Overview, <strong>Capture diagnostics</strong> adds a bounded in-memory trace to the existing live subscription. <strong>Trace radar for 15 seconds</strong> records radar events alone. Either trace stops after 15 seconds or 128 radar events. Leaving or unfocusing Overview, <strong>Stop and clear trace</strong>, or turning off debugging clears both types of trace. Closing <strong>Local diagnostics</strong> clears the combined capture. Expiry can leave the finished trace available to share until cleared or replaced.</p>
+<p><strong>Share redacted diagnostics</strong> takes one snapshot of available state, with or without a trace. The desktop encodes at most 8,192 bytes of UTF-8 JSON. It rejects larger reports. The local file has a 60-second lease. <strong>Stop sharing</strong>, hiding or closing the app, or disabling debugging ends the lease early. Clearing the trace alone does not rewrite a shared file. PresSense does not upload the file. A reader can retain its own copy.</p>
+<p>A share starts no device scan, camera test, update check, Developer Events reader or webhook request. Capture adds no idle polling or background timer. The share uses a temporary expiry worker. Windows requests deletion on handle close. Unix can leave a private file after a crash. At ordinary non-demo startup, Unix checks the existing report directory for expired, exclusively lockable files and verifies ownership, mode and identity before removing them. This pre-existing startup cleanup can perform I/O even with debugging hidden.</p>
+<p>The report excludes serial ports, raw device and display identifiers, app and file paths, radar energies and presence labels, images, audio, camera person/clear verdicts, media titles and positions, credentials, addresses, webhook data, cursors and free-form errors. Timing, counts and action categories can still reveal activity. Review the file before passing a copy to anyone.</p>
+<h3 id="reading-the-snapshot">Reading the snapshot</h3>
+<p><code>schema</code> is the integer <code>2</code>. <code>platform</code> is <code>windows</code>, <code>macos</code> or <code>linux</code>. <code>version</code> is the desktop package version. <code>monitoring</code> is the desktop's current <code>running</code>, <code>paused</code>, <code>stopped</code> or <code>simulation</code> state. Counts are nonnegative integers. Durations and ages use milliseconds. Booleans use JSON <code>true</code> and <code>false</code>.</p>
+<p><code>availability</code> contains build and platform capabilities. A false flag means that adapter is unavailable in this build. A true flag says nothing about permissions, configuration, detected hardware or successful operation. A null object or field means no usable value was available at snapshot time. Possible reasons include missing support, an unobserved source or a busy owner. Empty arrays mean no retained observations. A measured zero is different from null. The literal categories <code>unknown</code> and <code>unavailable</code> describe the source's own result.</p>
+<table>
+<thead>
+<tr>
+<th>Capability in <code>availability</code></th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>manual_camera_timing</code>, <code>windows_wake</code>, <code>windows_media</code>, <code>hdr</code></td>
+<td>Windows manual camera worker, wake decisions, system media outcomes and HDR manager respectively.</td>
+</tr>
+<tr>
+<td><code>hdr_playback</code>, <code>developer_transport</code>, <code>managed_updater</code></td>
+<td>Optional Windows playback matching, Developer Events transport and verified update features respectively.</td>
+</tr>
+<tr>
+<td><code>archive_verification</code>, <code>archive_download</code></td>
+<td>Local checksum comparison and optional download support for macOS Apple silicon and Linux x64 builds with the corresponding features.</td>
+</tr>
+</tbody>
+</table>
+<p>All three platforms use the same desktop gates, radar and live camera fields. Windows-only arrays stay empty when unsupported. Other unavailable sections or measurements stay null. This snapshot combines existing readings from different owners. It has no global event clock.</p>
+<h3 id="app-and-monitoring">App and monitoring</h3>
+<table>
+<thead>
+<tr>
+<th>Object</th>
+<th>Fields and meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>app</code></td>
+<td><code>save_pending</code> indicates a scheduled settings save. <code>settings_error</code> and <code>input_error</code> indicate current save or monitor-input errors. <code>setup_busy</code> and <code>camera_test_busy</code> indicate active setup and manual camera work. Windows adds the <code>display_retry</code> flag for a required display retry and <code>oled_error</code> for an OLED manager error. These last two are null elsewhere.</td>
+</tr>
+<tr>
+<td><code>transport</code></td>
+<td>Null without a readable live inbox. <code>link</code> is <code>Waiting</code> for a link, <code>Validating</code> after attach or resume, <code>Held</code> during a hold, <code>Tracking</code> with a fresh frame, or <code>Stale</code> after the freshness deadline. <code>last_engineering_report_age_ms</code> is time since the last retained valid engineering sample, or null without one.</td>
+</tr>
+<tr>
+<td><code>transport</code> health</td>
+<td><code>interrupted</code> reflects a lost previously reporting stream or an overdue revalidation. <code>rechecking</code> means a previously reporting sensor currently lacks a fresh frame. <code>display_ok</code> comes from a current sample. <code>camera_check_pending</code> comes from current verification detail. <code>calibration</code> is <code>Legacy</code>, <code>Synchronizing</code>, <code>Active</code> or <code>Frozen</code> when fresh calibration detail is available. Missing evidence does not establish absence.</td>
+</tr>
+<tr>
+<td><code>transport</code> trace</td>
+<td><code>trace_active</code> indicates a trace still accepting records. <code>samples</code> counts sample rows and <code>losses</code> counts link-loss rows in the retained trace. <code>events</code> lists ordered pairs of elapsed milliseconds since trace start and one of <code>attached</code>, <code>held</code>, <code>resumed</code>, <code>lost</code>, <code>sample</code>. <code>capture</code> is null without a retained combined capture.</td>
+</tr>
+</tbody>
+</table>
+<h3 id="capture-observations">Capture observations</h3>
+<p><code>transport.capture</code> contains <code>camera</code>, <code>wake</code> and <code>media</code>. The current link, app, update and manager state can predate capture. The trace does not reconstruct earlier activity. A new combined capture has a fresh generation even if the sensor epoch stays the same. Only matching generation and epoch pairs enter the Windows wake and media arrays. Their wire IDs stay out of the file. Each array is ordered oldest to newest, with consecutive equal projections coalesced. Native mailboxes can also replace intermediate records. Do not infer a complete history or order events across arrays.</p>
+<p>A wake row describes a decision snapshot. Treat initial retained state as context unless a new transition is established. A generation identifies which capture received a row. It does not prove when the underlying display last changed. A media worker's asynchronous results stay bound to the capture in which its request started.</p>
+<table>
+<thead>
+<tr>
+<th>Object</th>
+<th>Fields and meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>camera</code></td>
+<td>Latest live camera check received in the capture, or null. <code>phase</code> is <code>sleep</code>, <code>wake</code> or <code>unknown</code>. <code>status</code> is <code>completed</code>, <code>inconclusive</code>, <code>denied</code>, <code>busy</code>, <code>missing</code>, <code>timeout</code>, <code>limited</code> or <code>unavailable</code>. <code>elapsed_ms</code> is the reported duration capped at 60,000. Completed combines both definitive results. Inconclusive combines dark and uncertain results.</td>
+</tr>
+<tr>
+<td><code>wake</code></td>
+<td>Up to four Windows decisions. <code>notification</code> is the raw power category and <code>basis</code> the decision's power evidence. Each uses <code>unknown</code>, <code>On</code>, <code>Dim</code>, <code>Off</code> or <code>unsubscribed</code>. <code>learned</code> is true for a learned radar edge, false for an ordinary edge and null for no edge. <code>rearmed</code> and <code>used</code> indicate a reset and whether the wake opportunity has been used.</td>
+</tr>
+<tr>
+<td><code>wake</code> decision</td>
+<td><code>gate</code> is <code>idle</code>, <code>no Off</code>, <code>confirming</code>, <code>scope denied</code>, <code>camera</code>, <code>camera veto</code>, <code>already used</code> or <code>sent</code>. <code>request</code> is <code>no request</code>, <code>OS accepted</code>, <code>OS unconfirmed</code>, <code>inferred accepted</code> or <code>inferred unconfirmed</code>. Inferred outcomes identify a qualified Return or a trusted saver close without an observed Off. Acceptance does not prove illumination.</td>
+</tr>
+<tr>
+<td><code>media</code></td>
+<td>Up to eight Windows outcome strings. The following table maps them to the media wire codes in the desktop companion section. Accepted requests do not prove the player's final state.</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th>Media wire codes</th>
+<th>Serialized outcomes in code order</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1–6</td>
+<td><code>checking</code>, <code>no_player</code>, <code>pause_blocked</code>, <code>expired</code>, <code>cancelled</code>, <code>unavailable</code></td>
+</tr>
+<tr>
+<td>7–12</td>
+<td><code>pause_accepted</code>, <code>pause_declined</code>, <code>pause_uncertain</code>, <code>busy</code>, <code>toggle</code>, <code>saver_blocked</code></td>
+</tr>
+<tr>
+<td>13–17</td>
+<td><code>awaiting_return</code>, <code>no_receipt</code>, <code>return_retired</code>, <code>resume_blocked</code>, <code>session_changed</code></td>
+</tr>
+<tr>
+<td>18–20, 22</td>
+<td><code>play_accepted</code>, <code>play_declined</code>, <code>play_uncertain</code>, <code>playback_changed</code></td>
+</tr>
+<tr>
+<td>25–28</td>
+<td><code>content_changed</code>, <code>sessions_changed</code>, <code>session_missing</code>, <code>play_disabled</code></td>
+</tr>
+<tr>
+<td>30–32</td>
+<td><code>return_unconfirmed</code>, <code>saver_transition_expired</code>, <code>no_longer_paused</code></td>
+</tr>
+<tr>
+<td>36–39</td>
+<td><code>local_session_unavailable</code>, <code>desktop_unavailable</code>, <code>saver_unverified</code>, <code>scope_changed</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="other-sources">Other sources</h3>
+<p>These sections read available operational state at Share time. Their counters and results can cover a longer period than the trace.</p>
+<table>
+<thead>
+<tr>
+<th>Object</th>
+<th>Fields and meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>camera_test</code></td>
+<td>Latest available Windows manual test, or null. <code>elapsed_ms</code> measures total desktop test duration. <code>status</code> is <code>completed</code>, <code>denied</code>, <code>busy</code>, <code>missing</code>, <code>timeout</code> or <code>unavailable</code>. <code>stages</code> contains recognized pairs of worker stage and elapsed milliseconds from the first 16 output lines, up to 60,000 ms per marker. Each stage time is an offset from worker initialization.</td>
+</tr>
+<tr>
+<td><code>camera_test</code> detail</td>
+<td>Stage names are <code>detector startup</code>, <code>device discovery</code>, <code>camera activation</code>, <code>video format setup</code>, <code>waiting for the first frame</code>, <code>collecting samples</code>, <code>releasing camera</code>, <code>detection after camera release</code> and <code>worker cleanup</code>. Optional <code>exposure</code> lists four counts in order, reports received, dark, usable dim and accepted stable. It is omitted if unavailable or invalid.</td>
+</tr>
+<tr>
+<td><code>hdr</code></td>
+<td>Windows manager's last available view, or null. <code>pending</code> signals an operation in flight and <code>error</code> an existing manager error. Committed counts include managed displays (<code>managed</code>), managed displays with playback enabled (<code>playback_enabled</code>), all app rules (<code>rules</code>), enabled rules (<code>active_rules</code>) and optional player entries (<code>optional_players</code>).</td>
+</tr>
+<tr>
+<td><code>hdr</code> display counts</td>
+<td><code>hdr10</code> and <code>dolby_vision</code> count ready displays by reported preference. <code>off</code>, <code>unsupported</code>, <code>ambiguous</code> and <code>unavailable</code> count other display states. A preference does not establish the physical signal.</td>
+</tr>
+<tr>
+<td><code>hdr</code> reason counts</td>
+<td><code>baseline</code>, <code>app_rule</code>, <code>manual</code> and <code>external</code> count displays following Windows, an application rule, a manual choice or an outside change. <code>playback_matched</code>, <code>playback_pending</code>, <code>playback_held</code> and <code>unverified</code> count playback matches, pending matches, held decisions and unverified writes. Missing or unknown reasons contribute to none of these counts.</td>
+</tr>
+<tr>
+<td><code>hdr</code> source</td>
+<td><code>playback_source</code> reports <code>not_built</code>, <code>inactive</code>, <code>listening</code>, <code>permission_denied</code>, <code>session_blocked</code>, <code>unavailable</code> or <code>lost</code>.</td>
+</tr>
+<tr>
+<td><code>developer_events</code></td>
+<td>Windows event owner, or null. <code>source_active</code> indicates an existing observer and <code>saving</code> a configuration save. <code>saved_destinations</code> counts committed webhooks only if already loaded.</td>
+</tr>
+<tr>
+<td><code>developer_events</code> counters</td>
+<td>For the active source, <code>native_dropped</code> is the last reported native drop count, <code>wire_missing</code> counts sequence gaps, <code>history_evicted</code> counts local history evictions and <code>hdr_dropped</code> counts discarded HDR events. For an existing delivery worker, <code>delivered</code>, <code>failed</code>, <code>expired</code> and <code>queue_full</code> count successful, failed, expired and overflowed deliveries. Unavailable counters are null. Do not sum different loss measures.</td>
+</tr>
+<tr>
+<td><code>updates</code></td>
+<td><code>check</code> is the informational check state, <code>unavailable</code>, <code>idle</code>, <code>checking</code>, <code>current</code>, <code>listed</code> or <code>failed</code>. A listing alone has no install authority. <code>preferences_error</code> indicates an error saving update preferences.</td>
+</tr>
+<tr>
+<td><code>updates</code> stage</td>
+<td><code>stage</code> is null without applicable state. Portable builds can report <code>verifying</code>, <code>verified</code>, <code>verification_failed</code>, <code>downloading</code>, <code>download_failed</code> or <code>extracted</code>. The Windows verified owner can report <code>checking</code>, <code>review</code>, <code>handoff</code>, <code>awaiting_active</code>, <code>active</code>, <code>verifying</code>, <code>current</code>, <code>offer</code>, <code>staging</code>, <code>staged</code> or <code>verification_failed</code>. Extraction or staging does not establish a completed install.</td>
+</tr>
+<tr>
+<td><code>updates</code> outcome</td>
+<td><code>active_confirmed</code> is the managed session's activation acknowledgement when available. <code>rollback_confirmed</code> is null because this desktop receives no authenticated terminal rollback receipt. A failed check is insufficient evidence of rollback.</td>
+</tr>
+</tbody>
+</table>
+<h3 id="synthetic-examples">Synthetic examples</h3>
+<p>A <code>transport.capture</code> fragment can represent a completed camera check with no retained Windows outcomes.</p>
+<pre><code class="language-json">{&quot;camera&quot;:{&quot;phase&quot;:&quot;sleep&quot;,&quot;status&quot;:&quot;completed&quot;,&quot;elapsed_ms&quot;:240},&quot;wake&quot;:[],&quot;media&quot;:[]}
+</code></pre>
+<p>An <code>updates</code> fragment can describe an unavailable check without asserting a successful install or rollback.</p>
+<pre><code class="language-json">{&quot;check&quot;:&quot;unavailable&quot;,&quot;preferences_error&quot;:false,&quot;stage&quot;:null,&quot;active_confirmed&quot;:null,&quot;rollback_confirmed&quot;:null}
+</code></pre>
 </main>
-<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+<footer><a href="index.html">PresSense home</a><a href="releases.html#verify-a-download">Verify a download</a><a href="validation.html">Validation</a><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</body>
 </html>

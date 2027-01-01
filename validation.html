@@ -1,17 +1,74 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>Validation · PresSense</title>
-<meta name="description" content="Explore local radar sleep and wake, Windows OLED protection, monitor input switching, notifications and the PresSense CLI and local MCP server.">
+<meta name="description" content="Explore Windows OLED protection by app and screen, local radar, Dolby Vision and HDR10 preferences, media controls and monitor automation with PresSense.">
 <link rel="icon" href="pressense-mark.svg">
 <link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Validation · PresSense">
+<meta property="og:description" content="Set idle rules for each Windows display and app. Add local radar to detect when you step away and return.">
+<meta property="og:image" content="https://jedirhymetrix.github.io/PresSense/media/pressense-social-d7ff12c51e1888fd.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="The companion your OLED deserves. PresSense on Windows with a live radar update and an Away status.">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
 <a class="skip" href="#content">Skip to content</a>
-<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
-<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
-<main id="content"><h1 id="validation">Validation</h1>
+<header>
+  <a class="brand" href="index.html"><img alt="" src="pressense-mark.svg" width="36" height="36">PresSense</a>
+  <nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="desktop.html">Desktop</a><a href="compatibility.html">Hardware</a><a href="https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1">Download Beta.1</a></nav>
+</header>
+<main id="content" tabindex="-1"><h1 id="validation">Validation</h1>
+<h2 id="windows-beta1-monitoring-measurements">Windows Beta.1 monitoring measurements</h2>
+<p>On January 1, 2027, we measured the signed <a href="https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1">Beta.1 managed build</a> during regular monitoring on one Windows x64 PC with 16 logical processors. Across two one-minute intervals, median CPU use was <strong>0.0347% of total machine capacity</strong>. The corresponding medians of the interval means were <strong>149.51 MiB of working set</strong> and <strong>154.79 MiB of private bytes</strong>.</p>
+<table>
+<thead>
+<tr>
+<th>Measurement</th>
+<th style="text-align:right">First run</th>
+<th style="text-align:right">Second run</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Elapsed time</td>
+<td style="text-align:right">60.543 s</td>
+<td style="text-align:right">60.533 s</td>
+</tr>
+<tr>
+<td>CPU time</td>
+<td style="text-align:right">0.25 s</td>
+<td style="text-align:right">0.421875 s</td>
+</tr>
+<tr>
+<td>CPU share</td>
+<td style="text-align:right">0.0258%</td>
+<td style="text-align:right">0.0436%</td>
+</tr>
+<tr>
+<td>Mean working set</td>
+<td style="text-align:right">149.331 MiB</td>
+<td style="text-align:right">149.685 MiB</td>
+</tr>
+<tr>
+<td>Mean private bytes</td>
+<td style="text-align:right">154.708 MiB</td>
+<td style="text-align:right">154.877 MiB</td>
+</tr>
+</tbody>
+</table>
+<p><strong>What this covers.</strong> The launcher ran with <code>--background</code>. We could not verify window visibility or focus throughout the test. Each reading includes the launcher, desktop and native helper. All three returned counters at each of 14 snapshots. The check did not measure radar freshness or count missed radar reports. Lightweight operation requires a <a href="#measure-background-radar-use-on-windows">separate test with the renderer closed</a>.</p>
+<h3 id="how-we-calculated-resource-use">How we calculated resource use</h3>
+<p>We used Windows <code>Get-Process</code> at the start of each interval and roughly every 10 seconds through the end. For CPU share, we divided the three processes’ combined increase in CPU seconds by elapsed seconds and by 16, then multiplied by 100.</p>
+<p>For each of the seven snapshots per interval, we summed <code>WorkingSet64</code> and <code>PrivateMemorySize64</code> separately. Working set counts resident pages and can count shared pages more than once. Private bytes measure committed private memory, including pages outside physical RAM. Neither counter measures private working set. We averaged each sum over seven readings, converted bytes to MiB and calculated medians from the two unrounded interval results. We kept earlier short samples separate.</p>
+<p><strong>Build provenance.</strong> The installed CLI reported <a href="https://github.com/JediRhymeTrix/PresSense/commit/b443fba339d43c00c2f78d349ed4affab3222121">source <code>b443fba</code></a>. All 23 checked installation files matched the verified managed package from <a href="https://github.com/JediRhymeTrix/PresSense/actions/runs/53193953295">release run 53193953295</a>. The <a href="https://github.com/JediRhymeTrix/PresSense/releases/download/v0.2.0-beta.1/SHA256SUMS">published checksums</a> list the Windows x64 managed ZIP under SHA-256 <code>01e4e2926051d8fd8933432979a06296feb72f0f9ef49e6738a64023c28d29ea</code>.</p>
 <h2 id="user-acceptance">User acceptance</h2>
-<p><a href="https://github.com/JediRhymeTrix/synthetic-uat">S.UAT</a> pairs a new tester using only the packaged app and user guides with the original finder checking each fix on a separate copy. Record the exact package, guide revision and simulated adapters. Keep independently authorized live checks separate. A simulated display transition cannot establish that a physical panel slept or woke.</p>
+<p>The <a href="https://github.com/JediRhymeTrix/the-skill-gap">S.UAT skill</a> from The Skill Gap suite pairs a new tester using only the packaged app and user guides with the original finder checking each fix on a separate copy. Record the exact package, guide revision and simulated adapters. Keep independently authorized live checks separate. A simulated display transition cannot establish that a physical panel slept or woke.</p>
 <h2 id="automated-checks">Automated checks</h2>
 <p>CTest covers the bounded engineering report parser, serial fragmentation and resynchronization, gate masking and hysteresis, absence and return timing, the stale watchdog, fail-bright display transitions, bounded calibration, and invalid configuration. The integration check runs the actual CLI against synthetic desk traces and matches display output and transition reasons exactly. Separate traces cover fixed fades, nearest-gate distance debounce and rearm, and manual override during a CRT-style transition.</p>
 <p>Run the normal release build and these commands from the repo root.</p>
@@ -22,7 +79,7 @@
 <p>The initial hosted build passed both CTest checks in GCC 14.2 release and AddressSanitizer/UndefinedBehaviorSanitizer builds. LeakSanitizer was disabled because the hosted sandbox uses ptrace. LLVM-MinGW 20250114 linked the x64 Windows executable against system DLLs. ESP-IDF v5.4.4 compiled and linked the normal and Bluetooth commissioning images. These builds were performed without flashing any device.</p>
 <p>The follow-up tests exercise preview and preset saving through the CLI, monotone masks and flicker, reduced motion, cross-host acquisition, stale-generation rejection, and interruption before the old host closes. The POSIX emulator uses a real pseudo-terminal and checks exclusive open, data readiness, and hangup.</p>
 <h2 id="windows-and-egpu-hardware-harness">Windows and eGPU hardware harness</h2>
-<p>The <a href="https://github.com/JediRhymeTrix/PresSense/blob/cee7af68a1e0034efbc1945288a664a15362300c/tools/bench/README.md">Windows and eGPU bench guide</a> and all harness files are checked into <code>tools/bench</code>. Start at section 0 from the repository root using the existing files. The harness uses Python 3.11 or newer and requires no Python packages.</p>
+<p>The <a href="https://github.com/JediRhymeTrix/PresSense/blob/8c2b621b7de57e2982d7bd1d2970dd2c442d773e/tools/bench/README.md">Windows and eGPU bench guide</a> and all harness files are checked into <code>tools/bench</code>. Start at section 0 from the repository root using the existing files. The harness uses Python 3.11 or newer and requires no Python packages.</p>
 <p>Run the offline tests with <code>py -3 -m unittest discover -s tools/bench -v</code> on Windows or <code>python3 -m unittest discover -s tools/bench -v</code> on Linux. On the Windows bench, then run the guide's <code>bench.py regression</code> command against the built native agent and desktop. Windows CI runs the same offline regression with the desktop included. Use a local, unlocked session and start with read-only inventory and direct USB. Sleep, animation, partial-selection and lock captures require <code>--confirm-active</code> and completed route evidence. The Windows monitor probe reads capabilities and brightness bounds.</p>
 <p>Save captures in the ignored <code>bench-results/</code> directory or outside the repository. Manifests and raw logs can include local paths and device identifiers. Keep actual observations and traces local unless redacted for a deliberate share. The example evidence and trial files are blank templates. The optional QPC timing hooks require the reviewed source revision named in the guide and a separate worktree. Host-clock spans and offline regressions cannot establish physical panel wake or eGPU/KVM behavior.</p>
 <h2 id="aw3926qw-bench">AW3926QW bench</h2>
@@ -69,9 +126,17 @@
 </tr>
 </tbody>
 </table>
-<p>Measure present-edge to visible wake with an external high-frame-rate recording or photodiode and a known sensor input event. Record median, 95th percentile, maximum and sample count for motion and seated return. Separately capture host scheduling and rendering latency, first-frame latency after USB reconnect, and the display response to future DDC writes. Measure idle CPU, private working set and I/O wakeups after warm-up in OS idle fallback and during display sleep monitoring. Measure input current with an inline USB power meter and radar supply current separately if powered separately. Compare the complete setup with the radar disconnected and during steady monitoring. PresSense has no measured bench numbers yet.</p>
+<p>Measure present-edge to visible wake with an external high-frame-rate recording or photodiode and a known sensor input event. Record median, 95th percentile, maximum and sample count for motion and seated return. Separately capture host scheduling and rendering latency, first-frame latency after USB reconnect, and the display response to future DDC writes. Measure idle CPU, private working set and I/O wakeups after warm-up in OS idle fallback and during display sleep monitoring. Measure input current with an inline USB power meter and radar supply current separately if powered separately. Compare the complete setup with the radar disconnected and during steady monitoring. Keep electrical measurements separate from process counters.</p>
+<h2 id="measure-background-radar-use-on-windows">Measure background radar use on Windows</h2>
+<p>Use <code>tools/bench/perf_tree.py</code> with its sibling <code>bench.py</code> from the same revision as the exact extracted or installed build. Record the archive hash, OS build, CPU count, power plan, firmware, displays and active features. Keep ordinary and managed results separate.</p>
+<ol>
+<li>Start live monitoring and confirm fresh radar reports. For the lightweight case, turn off OLED protection, camera checks, Developer Events and diagnostics. Close the window to the tray. Verify monitoring continues and the rendering session has ended. Record visible, minimized and active OLED-rule runs separately.</li>
+<li>Include the desktop, radar helper and any other resident product process, including a retained launcher. Confirm process identity before and after each run. After 60 seconds of steady monitoring, sample once per second for two separate 60-second windows. Record elapsed times, expected and actual samples, missed intervals, read errors and interruptions. Keep incomplete runs and repeat them before quoting a figure.</li>
+<li>Divide the sum of process CPU time deltas by elapsed time and logical processor count for whole-machine CPU utilization. Sum simultaneous memory samples before calculating median, 95th percentile and sampled peak in MiB. Report private working set, total working set, private committed bytes and I/O separately. Total working sets can count shared pages twice. Identify the counter and tool. If comparing Task Manager, capture <strong>Memory (active private working set)</strong> for the same processes in one refresh. Keep that observation separate from the benchmark’s private working set.</li>
+<li>Report both runs with conditions and coverage. Never infer another OS, package or background mode from this sample.</li>
+</ol>
 <h2 id="desktop-and-multi-display-acceptance">Desktop and multi-display acceptance</h2>
-<p>For the UI branch, use the <a href="https://github.com/JediRhymeTrix/PresSense/blob/cee7af68a1e0034efbc1945288a664a15362300c/docs/qa/ui-combined-acceptance.md">combined UI and maintenance acceptance matrix</a>.</p>
+<p>Use the <a href="https://github.com/JediRhymeTrix/PresSense/blob/8c2b621b7de57e2982d7bd1d2970dd2c442d773e/docs/qa/ui-combined-acceptance.md">combined UI and maintenance acceptance matrix</a>.</p>
 <ul>
 <li>Exercise paused, active, locked, stale, and returned states in demo, then confirm the actual native pipe with the desktop self-test.</li>
 <li>Validate a three-monitor plan with a group override, an individual override and a protected or unsupported target. Reverse the display order, attach a mirror, and disconnect one output mid-animation. Verify the other outputs continue, and verify independent restoration on return.</li>
@@ -87,5 +152,6 @@
 <li>Test full host suspend separately. Test KVM display sleep, USB loss and re-enumeration only after direct USB succeeds. Keep KVM in OS idle fallback unless the monitor power state consistently preserves the bridge’s data path.</li>
 </ol>
 </main>
-<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+<footer><a href="index.html">PresSense home</a><a href="releases.html#verify-a-download">Verify a download</a><a href="validation.html">Validation</a><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</body>
 </html>

@@ -1,17 +1,47 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PresSense portable preview · PresSense</title>
-<meta name="description" content="Explore local radar sleep and wake, Windows OLED protection, monitor input switching, notifications and the PresSense CLI and local MCP server.">
+<meta name="color-scheme" content="dark light">
+<title>Get started with PresSense · PresSense</title>
+<meta name="description" content="Explore Windows OLED protection by app and screen, local radar, Dolby Vision and HDR10 preferences, media controls and monitor automation with PresSense.">
 <link rel="icon" href="pressense-mark.svg">
 <link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Get started with PresSense · PresSense">
+<meta property="og:description" content="Set idle rules for each Windows display and app. Add local radar to detect when you step away and return.">
+<meta property="og:image" content="https://jedirhymetrix.github.io/PresSense/media/pressense-social-d7ff12c51e1888fd.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="The companion your OLED deserves. PresSense on Windows with a live radar update and an Away status.">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
 <a class="skip" href="#content">Skip to content</a>
-<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
-<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
-<main id="content"><h1 id="pressense-portable-preview">PresSense portable preview</h1>
-<p>For terminal use, see <a href="cli.html">Command line and local MCP</a>.</p>
-<p>Extract the entire archive. Open <code>pressense-desktop.exe</code> on Windows or <code>PresSense.app</code> in Finder on macOS. To try the built-in demo, open a terminal in the unpacked folder.</p>
+<header>
+  <a class="brand" href="index.html"><img alt="" src="pressense-mark.svg" width="36" height="36">PresSense</a>
+  <nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="desktop.html">Desktop</a><a href="compatibility.html">Hardware</a><a href="https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1">Download Beta.1</a></nav>
+</header>
+<main id="content" tabindex="-1"><h1 id="get-started-with-pressense">Get started with PresSense</h1>
+<p>For a first look, <a href="#try-the-presence-demo">try the replay</a>. To customize an idle Windows display, start without hardware. For presence-based actions, <a href="#add-presence-detection">connect a USB radar</a>.</p>
+<p>For <a href="releases.html#beta1-downloads">Beta.1 downloads</a>, choose the ordinary archive for your platform unless you already use the managed Windows installation process. If you use managed Alpha.19.1, follow the <a href="releases.html#first-managed-beta-installation">first managed Beta installation</a> before opening the new build.</p>
+<p>For an ordinary download, <a href="releases.html#verify-a-download">verify the archive</a> and extract the entire folder. Keep the agent beside the desktop. Open <code>pressense-desktop.exe</code> on Windows or <code>PresSense.app</code> in Finder on macOS. On Linux run <code>./pressense-desktop</code> from the unpacked folder. A managed Windows installation uses its own launcher and <a href="releases.html">update procedure</a>.</p>
+<p>In <strong>Settings</strong>, use <strong>Find a setting</strong> or <strong>Sections</strong> to jump to a topic. Search changes no settings. To check your version, look under <strong>About</strong> at the top of Settings. Expand <strong>Updates &amp; more</strong> to see update details. See <a href="desktop.html">desktop controls</a> or <a href="cli.html">command line and local MCP</a>.</p>
+<h2 id="protect-displays-without-a-sensor">Protect displays without a sensor</h2>
+<ol>
+<li>On Windows, leave protection off while you find displays. Open <strong>Settings → OLED protection → Find screens</strong>. Choose <strong>Add</strong> beside the display you want to protect.</li>
+<li>Start with one extended screen and software <strong>Blackout</strong>. Use <strong>Pointer is here</strong> as the only activity condition for this test. Check the delay, select <strong>Follow app rules</strong> and check <strong>Protect by default</strong>. Move to the other display and wait for the timer. Return the pointer to the dark screen before clicking. Clicks can reach the app underneath.</li>
+<li>Expand <strong>App rules</strong> to set an exception. For example, keep the game screen visible and adjust just the second screen’s delay. See <a href="oled.html">activity conditions, rules and recovery</a>. For Windows HDR preferences, see <a href="hdr-format.html">Dolby Vision and HDR10</a>.</li>
+</ol>
+<h2 id="add-presence-detection">Add presence detection</h2>
+<p>Connect your USB radar and open <strong>Devices → Set up &amp; validate radar</strong>. Keep the complete setup folder beside the extracted desktop. See the <a href="compatibility.html">board matrix</a> and <a href="FIRMWARE-START-HERE.html">setup wizard guide</a>. In <strong>Settings</strong>, choose an absence delay, select your displays and configure what they do when you leave and return. Live radar on Linux requires KDE Plasma Wayland.</p>
+<p>In <strong>Overview</strong>, start monitoring and check that reports are fresh. Use <strong>Tune presence</strong> to set your detection range. Expand <strong>Fine-tune detection</strong> only if you need to adjust how PresSense confirms your return or handles missing reports. <strong>Pause monitoring</strong> suspends presence actions and keeps the radar port open. It can leave the screen dark. Use ordinary input and follow any sign-in prompt. Choose <strong>Tune → Stop monitoring</strong> to release the port.</p>
+<p><a href="https://jedirhymetrix.github.io/PresSense/media/overview-light-7bb8c299050a6bc5.png"><img src="https://jedirhymetrix.github.io/PresSense/media/overview-light-7bb8c299050a6bc5.png" alt="The light Overview shows Away, a fresh live radar update and the Tune presence button." /></a><br />
+<em>Windows · 0.2.0-beta.1 · Live radar</em><br />
+In this live view the local bridge reported 89 ms ago. Choose Tune presence to set the range.</p>
+<h2 id="try-the-presence-demo">Try the presence demo</h2>
+<p>Open a terminal in the unpacked folder. The built-in replay needs no sensor. It cannot demonstrate physical sleep or wake.</p>
 <table>
 <thead>
 <tr>
@@ -34,12 +64,15 @@
 </tr>
 </tbody>
 </table>
+<p>In <strong>Presence overview</strong>, watch the simulated readings and try <a href="desktop-tuning.html#practice-without-hardware">a practice capture</a>. Quit and start normally before connecting live hardware.</p>
 <p>Both programs accept <code>--help</code> and <code>--version</code>. Use <code>pressense doctor [CONFIG]</code> for offline profile checks.</p>
-<p>No sensor is needed for the demo. For live setup, launch the desktop without the demo flag and choose <strong>Devices → Set up &amp; validate radar</strong>. Keep the complete setup folder beside the extracted desktop. See the <a href="compatibility.html">board matrix</a> and <a href="FIRMWARE-START-HERE.html">setup wizard guide</a>. Try <strong>Effects</strong> for animation previews. Open <strong>Tune presence</strong> from Overview. Use <strong>Monitors</strong> for manual input targets. In <strong>Settings</strong>, choose an absence delay, select your display and configure presence actions. Expand <strong>Fine-tune detection</strong> only if you need to adjust how PresSense confirms your return or handles missing reports. <strong>Pause monitoring</strong> suspends actions and keeps the radar port open. Choose <strong>Tune → Stop monitoring</strong> to release the port. Linux also offers live radar on KDE Plasma Wayland.</p>
 <h2 id="find-a-feature">Find a feature</h2>
+<p>For resource use, see the <a href="validation.html#windows-beta1-monitoring-measurements">Windows Beta.1 monitoring measurements</a>. It covers the regular managed build on one machine.</p>
+<p>These paths describe the full desktop. Some features depend on the platform and build.</p>
 <ul>
+<li><a href="presence-actions.html#pause-media-when-away">Pause supported playback</a> independently of your display policy. Windows also offers optional Resume for eligible sessions. Both start off.</li>
+<li><a href="desktop.html#local-diagnostics">Local diagnostics</a> and <a href="developer-events.html">Developer Events</a> use separate controls. Showing debugging tools starts neither a capture nor a share.</li>
 <li><strong>Overview</strong> shows live reports. A single detected port can be selected automatically. To check an existing bridge, keep the radar connected and follow <a href="FIRMWARE-START-HERE.html">the validation guide</a>. Use the separate installation instructions for a blank board or firmware recovery.</li>
-<li><strong>Settings → OLED protection</strong> lets Windows <a href="oled.html">darken one idle display</a> without a radar. Use the normal desktop outside demo mode.</li>
 <li><strong>Tune</strong> offers <a href="desktop-tuning.html">guided capture, comparison and independent verification</a>. Choose a threshold draft or, on Windows, learned posture bands.</li>
 <li>For optional warnings, open <strong>Settings → Notifications</strong> just below <strong>Camera presence checks</strong>. Select a topic under <strong>Notify me about</strong>, choose <strong>Show as</strong> and set <strong>Warn me</strong> for timed alerts. Use <strong>Advanced</strong> for exceptions. Leave <strong>Match PresSense theme</strong> on to follow your app colors. Try <strong>Preview notification</strong> for a five-second sample. Valid edits save automatically. See <a href="presence-actions.html#notifications">notification timing</a>.</li>
 <li>In <strong>Settings</strong>, use <strong>List displays</strong> to check your selection. For multiple Windows screens, choose <strong>Use all detected displays</strong> and review <strong>Display plan</strong>. See <a href="display-groups.html">display groups</a> for multiple screens and <a href="display-controls.html">display controls</a> for sleep and screensavers. In <strong>Effects</strong>, choose <strong>Preview effect</strong> to see a transition.</li>
@@ -47,11 +80,13 @@
 <li>In <strong>Monitors</strong>, use <strong>Refresh monitors</strong>, choose one screen and select <strong>Scan inputs (read only)</strong>. Review <a href="monitor-inputs.html">monitor input controls</a> before choosing a destination.</li>
 <li>In <strong>Settings</strong>, assign shortcuts. Valid bindings register automatically. Under <strong>Background &amp; login</strong>, enable the tray if you want monitoring to continue when you close the window. Use the tray menu to reopen or quit.</li>
 </ul>
+<p>Radar processing stays local. In supported Windows builds, Developer Events are off by default. Local event readers do not use the network. If you enable a webhook, PresSense sends event data to its configured destination without delaying your display action for delivery.</p>
 <p>Use <code>--portable ./profile</code> for a local settings folder and no OS login-launch changes. Otherwise, the app uses the current user's profile. Login launch and background operation are opt-in. Pressing the app window close button hides it only if you opted into background operation.</p>
 <p>For live sensing, open <strong>Devices</strong> first. Confirm the bridge offers a USB data port and produces a fresh heartbeat. An illuminated board only proves power. Disconnect any serial monitor that already owns the port. On Apple silicon, reconnect and approve the accessory from an unlocked session. A KVM can disconnect the data port when you switch inputs. Try a direct host USB connection to isolate a KVM problem. Start on a single-display, awake host with direct USB and animations off. Select the display, then confirm the USB wake route in Settings after checking that radar frames continue during OS display sleep. On Windows, use one presence-to-power policy at a time.</p>
-<p>Windows and Linux downloads are unsigned. The macOS app uses ad hoc signing without Developer ID or notarization. Use the <a href="https://github.com/JediRhymeTrix/PresSense/releases">release page</a> to verify checksums and the <a href="hardware.html">hardware guide</a> for firmware, wiring, and a first-use checklist.</p>
+<p>Ordinary Windows and Linux archives are unsigned. The macOS app uses ad hoc signing without Developer ID or notarization. Use the <a href="https://github.com/JediRhymeTrix/PresSense/releases">release page</a> to verify checksums and the <a href="hardware.html">hardware guide</a> for firmware, wiring, and a first-use checklist.</p>
 <p>On macOS, CI archives that include <code>PresSense.app</code> support launching from Finder. For the demo, run <code>./PresSense.app/Contents/MacOS/pressense-desktop --demo</code>. Camera setup belongs in the signed-in app window. <a href="camera-presence.html">Camera and shortcut setup</a></p>
 <p>KDE Plasma Wayland users can run <code>./pressense linux-probe</code>, then select the stable Espressif bridge port in <strong>Devices</strong>. Direct KWin power is explicitly opt-in. To try the optional USB camera check, use <strong>Settings → Camera presence checks → Find cameras</strong>, select a device and choose <strong>Test camera</strong>. See the <a href="linux-plasma.html">Plasma guide</a> in the Linux archive.</p>
 </main>
-<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+<footer><a href="index.html">PresSense home</a><a href="releases.html#verify-a-download">Verify a download</a><a href="validation.html">Validation</a><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</body>
 </html>

@@ -1,16 +1,36 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>Builds and releases · PresSense</title>
-<meta name="description" content="Explore local radar sleep and wake, Windows OLED protection, monitor input switching, notifications and the PresSense CLI and local MCP server.">
+<meta name="description" content="Explore Windows OLED protection by app and screen, local radar, Dolby Vision and HDR10 preferences, media controls and monitor automation with PresSense.">
 <link rel="icon" href="pressense-mark.svg">
 <link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Builds and releases · PresSense">
+<meta property="og:description" content="Set idle rules for each Windows display and app. Add local radar to detect when you step away and return.">
+<meta property="og:image" content="https://jedirhymetrix.github.io/PresSense/media/pressense-social-d7ff12c51e1888fd.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="The companion your OLED deserves. PresSense on Windows with a live radar update and an Away status.">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
 <a class="skip" href="#content">Skip to content</a>
-<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
-<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
-<main id="content"><h1 id="builds-and-releases">Builds and releases</h1>
-<p><a href="https://github.com/JediRhymeTrix/PresSense/releases">View experimental downloads</a>.</p>
+<header>
+  <a class="brand" href="index.html"><img alt="" src="pressense-mark.svg" width="36" height="36">PresSense</a>
+  <nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="desktop.html">Desktop</a><a href="compatibility.html">Hardware</a><a href="https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1">Download Beta.1</a></nav>
+</header>
+<main id="content" tabindex="-1"><h1 id="builds-and-releases">Builds and releases</h1>
+<p><a href="https://github.com/JediRhymeTrix/PresSense/releases">View releases and prereleases</a>.</p>
+<h2 id="beta1-downloads">Beta.1 downloads</h2>
+<p><a href="https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1">Full public beta notes</a> · <a href="https://github.com/JediRhymeTrix/PresSense/releases/download/v0.2.0-beta.1/SHA256SUMS">SHA256SUMS</a> · <a href="https://github.com/JediRhymeTrix/PresSense/releases/download/v0.2.0-beta.1/BUILDINFO.txt">Build record</a></p>
+<p><strong>Ordinary archives</strong> · <a href="https://github.com/JediRhymeTrix/PresSense/releases/download/v0.2.0-beta.1/PresSense-v0.2.0-beta.1-windows-x64.zip">Windows x64</a> · <a href="https://github.com/JediRhymeTrix/PresSense/releases/download/v0.2.0-beta.1/PresSense-v0.2.0-beta.1-macos-arm64.tar.gz">macOS Apple silicon</a> · <a href="https://github.com/JediRhymeTrix/PresSense/releases/download/v0.2.0-beta.1/PresSense-v0.2.0-beta.1-linux-x64.tar.gz">Linux x64</a></p>
+<p>Both Windows editions support per-screen <a href="oled.html">OLED protection</a>, manual and per-app <a href="hdr-format.html">HDR format</a> choices and opt-in <a href="developer-events.html">Developer Events</a>. Experimental Dolby Vision playback matching ships only in the ordinary Windows ZIP. The managed edition uses a separate launcher, a signed update index and a <a href="#first-managed-beta-installation">one-time installation procedure</a>. GitHub attestations verify the managed ZIP and index. Windows executables have no Authenticode signature.</p>
+<p>Keep an intact copy of your previous installation and settings. If you use a portable profile, include that folder in the backup. Quit the old app before starting live monitoring in another copy so only one process owns the radar.</p>
+<h2 id="ordinary-downloads">Ordinary downloads</h2>
 <table>
 <thead>
 <tr>
@@ -49,22 +69,85 @@
 </tr>
 </tbody>
 </table>
-<p>Keep both desktop executables together and follow the included <a href="START-HERE.html">START-HERE</a>. The <a href="FIRMWARE-START-HERE.html">firmware guide</a> covers explicit device identification and flashing. Downloads use ad hoc signing on macOS without Developer ID or notarization. Windows and Linux archives are unsigned and separate from the app’s signed local-feed staging mechanism. Remote updates and physical hardware qualification are pending.</p>
+<p>Keep the desktop and native agent together and follow the included <a href="START-HERE.html">START-HERE</a>. The <a href="FIRMWARE-START-HERE.html">firmware guide</a> explains board identification and flashing. The macOS app uses ad hoc signing without Apple Developer ID or notarization. Ordinary Windows and Linux archives are unsigned.</p>
+<h3 id="choose-an-update-route">Choose an update route</h3>
+<p>Expand <strong>Updates &amp; more</strong> in <strong>Settings → About</strong>. <a href="desktop.html#check-for-an-app-release">Check your channel</a> and review the release notes. A listing alone cannot verify a download.</p>
+<ul>
+<li><strong>Ordinary Windows ZIP</strong>. Download and verify a fresh archive. Extract to its own folder. Keep the previous installation and back up your settings before switching. Checking a channel does not enroll this ZIP in managed updates.</li>
+<li><strong>Managed Windows installation</strong>. Use the enrolled launcher. Only eligible, verified successors can be installed in the app. Review the exact version and identity before choosing <strong>Install and restart</strong>. Stop if the offer differs from the release you intended. See <a href="#install-the-windows-alpha191-hotfix">Alpha.19.1 installation</a> or <a href="#first-managed-beta-installation">first managed Beta installation</a> for the applicable procedure.</li>
+<li><strong>macOS</strong>. Verify the downloaded archive before extracting in Finder. PresSense leaves extraction and installation to you.</li>
+<li><strong>Linux</strong>. Use your package manager where applicable. For a portable installation, verify the matching archive. If the helper cannot extract a release, download the complete archive from the official release page, <a href="#verify-a-download">check its SHA-256</a> and extract it into a new folder. Installation remains manual.</li>
+</ul>
 <h2 id="verify-a-download">Verify a download</h2>
-<p>Use the checksum file from the same release. On Windows compare the printed hash to the line for your exact filename.</p>
-<pre><code class="language-powershell">Get-FileHash -Algorithm SHA256 .\PresSense-v0.2.0-alpha.13-windows-x64.zip
+<p>Use the checksum file from the same release. These examples use Beta.1. Substitute the filename for your platform and version. On Windows compare the printed hash to the line for that filename.</p>
+<pre><code class="language-powershell">Get-FileHash -Algorithm SHA256 .\PresSense-v0.2.0-beta.1-windows-x64.zip
 </code></pre>
 <p>On macOS or Linux, substitute the file you downloaded or verify all files if you saved them together.</p>
-<pre><code class="language-sh">grep ' PresSense-v0.2.0-alpha.13-macos-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c -
+<pre><code class="language-sh">grep ' PresSense-v0.2.0-beta.1-macos-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c -
 </code></pre>
+<h2 id="signed-windows-updater-qualification">Signed Windows updater qualification</h2>
+<p>The two reserved prereleases use one protected Release run per version. That run builds from the reviewed merge, waits for independent approval of the measured files, signs them, verifies the public bundles and publishes the verified draft. The owner kickoff only dispatches and records the original run so that GitHub can enforce prevention of self-review. It has no signing or release permissions.</p>
+<p>Use <a href="https://github.com/JediRhymeTrix/PresSense/blob/8c2b621b7de57e2982d7bd1d2970dd2c442d773e/tools/managed-update/REHEARSAL.md">the Windows release procedure</a> for <strong>v0.1.999-alpha.1</strong> first and <strong>v0.2.0-alpha.18</strong> second. Both are immutable qualification builds. Their publication supplies the genuine inputs to the Settings rollback and retry test. Record a successful rollback before trying a fresh install on that same profile. Neither release represents acceptance of the post-test product or approval for Beta. Later product changes use Alpha.19 or a newer version.</p>
+<h3 id="install-the-windows-alpha191-hotfix">Install the Windows Alpha.19.1 hotfix</h3>
+<p>Earlier clients cannot discover the dotted version. On <a href="https://github.com/JediRhymeTrix/PresSense/releases">Releases</a>, look for the exact tag <code>v0.2.0-alpha.19.1</code>. Stop if the release or either required asset is missing. Alpha.19 remains immutable. The signed route requires <code>PresSense-v0.2.0-alpha.19.1-windows-x64-managed.zip</code> and <code>update-index.json</code>. Verify both GitHub attestations against the release workflow and the reviewed source before running any file. Follow the <a href="https://github.com/JediRhymeTrix/PresSense/blob/8c2b621b7de57e2982d7bd1d2970dd2c442d773e/tools/managed-update/REHEARSAL.md">managed installation procedure</a>. Keep the previous installation and profile for rollback. The ordinary Windows ZIP has a different purpose and does not enroll the managed updater.</p>
+<p>Enrollment creates a separate profile. It does not import your settings or register login launch. Keep only one monitoring process in control of the radar. The Alpha.19.1 launcher accepts only its pinned Alpha successor. Selecting Beta cannot skip that requirement. Check the managed installation procedure above for the exact route and recovery steps.</p>
 <h2 id="cut-an-experimental-release">Cut an experimental release</h2>
 <ol>
-<li>Update the desktop version and lockfile, plus the embedded firmware version in <code>firmware/CMakeLists.txt</code>. Add a matching <code>## vX.Y.Z-alpha.N</code> entry to <a href="https://github.com/JediRhymeTrix/PresSense/blob/cee7af68a1e0034efbc1945288a664a15362300c/CHANGELOG.md">CHANGELOG.md</a>. The workflow also accepts beta and rc suffixes.</li>
-<li>Check that <code>main</code> contains the intended source in the canonical PresSense repository. In <a href="https://github.com/JediRhymeTrix/PresSense/actions/workflows/release.yml">Actions → Release</a>, use <strong>Run workflow</strong>, choose <code>main</code>, and enter the version tag. Leave <strong>publish</strong> off for a read-only rehearsal. Only after reviewing the results, dispatch again on the same commit with <strong>publish</strong> enabled. This builds fresh artifacts. A plain Git push runs CI without publishing.</li>
-<li>The release work reuses read-only CI for all targets. CI builds and then extracts and smoke-tests the actual archives, including the desktop’s native replay and pipe fixture. It inspects and re-extracts both S3 and C3 firmware ZIPs with native target images and matching manifest hashes. The write-scoped job checks the repository and main branch again, uploads to a draft, verifies server-side hashes and publishes only the prerelease.</li>
-<li>Check the tag, build record, GitHub run, visible Experimental preview label and all seven uploaded assets. Retries require identical hashes for every existing asset, including build metadata. A new run or attempt changes the build record. On mismatch, stop and inspect the draft. Use a new version for different bytes. A later commit with the same version can recover an empty draft created by the workflow. After assets are attached, use a new version for a changed commit. A complete published prerelease is retained. If a differing tag or release exists, resolve it deliberately without moving a published build.</li>
+<li>Update the desktop version and lockfile. Firmware reads the desktop manifest at configure time. Add a matching <code>## vX.Y.Z-alpha.N</code> entry to <a href="https://github.com/JediRhymeTrix/PresSense/blob/8c2b621b7de57e2982d7bd1d2970dd2c442d773e/CHANGELOG.md">CHANGELOG.md</a>. A beta-shaped tag stages a prerelease; it does not promote it.</li>
+<li>For a read-only tooling rehearsal, check that <code>main</code> contains the intended source in the canonical repository. In <a href="https://github.com/JediRhymeTrix/PresSense/actions/workflows/release.yml">Actions -&gt; Release</a>, choose <code>main</code> and leave <strong>publish</strong> off. That workflow rebuilds fresh archives; a rehearsal or ordinary CI run does not authorize publishing those bytes.</li>
+<li>Stage only the frozen, independently verified artifacts that passed the signed and combined acceptance gates below, including the required managed Windows assets. Attach the exact inventory to a draft. Authenticate the server readback and compare the release ID, tag target, asset IDs, sizes and SHA-256 hashes with the approved inventory before publishing; stop on any difference. If the available release workflow rebuilds the package or cannot stage the full verified managed inventory, do not use it to publish. Wait for a reviewed publication path that can use the exact approved bytes.</li>
+<li>Check the tag, build record, GitHub run, channel label and every uploaded asset in the exact approved release inventory, including the build record and checksums. Retries require identical hashes for every existing asset, including build metadata. A new run or attempt changes the build record. On mismatch, stop and inspect the draft. Use a new version for different bytes. A later commit with the same version can recover an empty draft created by the workflow. After assets are attached, use a new version for a changed commit. A complete published prerelease is retained. If a differing tag or release exists, resolve it deliberately without moving a published build.</li>
 </ol>
 <p>The workflow uses GitHub's job token. GitHub Releases and temporary Actions artifacts are the only distribution channels. Public repository access does not grant a license to redistribute PresSense.</p>
+<p><strong>Before general Alpha publication.</strong> Verify the signed Settings sequence on a clean per-user Windows installation. First force a failure before Ready, confirm the original app and profile are restored, then review and install the exact same update with fresh consent. Complete combined simulated and real-hardware S.UAT on that candidate. Ordinary CI, fixtures, and portable installation do not satisfy these gates.</p>
+<h2 id="productization-and-beta-promotion">Productization and beta promotion</h2>
+<p><strong>Optional pre-RC product consult.</strong> Before freezing a candidate, an independent reviewer can compare the shipped baseline with the proposed product, guides, and evidence to identify fixable gaps. This is an advisory review, not user acceptance, a release GO, or permission to promote. For each proposal record:</p>
+<table>
+<thead>
+<tr>
+<th>Observed user-facing gap</th>
+<th>Evidence (baseline vs. candidate)</th>
+<th>Priority, scope, effort</th>
+<th>Exact acceptance criteria</th>
+<th>Owner</th>
+<th>Ship now or defer</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>What a user cannot do or understand</td>
+<td>Where it was observed, and what is still unverified</td>
+<td>Severity, affected surfaces, and size of the fix</td>
+<td>Observable pass/fail result and test method</td>
+<td>Who will follow through</td>
+<td>Decision and rationale</td>
+</tr>
+</tbody>
+</table>
+<p>Route approved ship-now fixes through normal release integration. The release integrator owns the exact freeze, rebuild, and assignment of independent S.UAT and review. Review and land changes before freeze. If a material change lands after freeze, the integrator must re-freeze the exact source and build options, rebuild the artifacts, and rerun affected checks and the exact-candidate docs-only S.UAT and original-finder regression. A result from another commit, platform, or artifact flavor is not acceptance evidence. Record nonblocking deferrals and limit claims accordingly. In the same approved integration change, align the project and agent guidance with the user-facing guides, evaluator/S.UAT expectations, and release decision. Freeze the contributor snapshot bytes with the artifacts and use the same verified snapshot in the managed and ordinary packages. Verify exact asset names and measurements against the frozen evidence; do not carry old numbers or implied updater support forward. Keep private evidence paths, machine identifiers, and profile details out of repo guidance and public artifacts.</p>
+<p><strong>Choosing a version.</strong> The independent promotion reviewer recommends an unused release version from the actual changelog, published history and compatibility of installed updaters. The owner reviews that recommendation and separately authorizes public promotion. Automatic numbering can continue from the approved version. A reserved version in the client policy does not decide the outcome. If the recommendation changes a signed update path, review client compatibility and bind the exact new path before freezing or signing.</p>
+<p><strong>Formal promotion.</strong> After the Alpha prerelease is live and its hardware checks have passed, begin a separate, full-context <strong>Astra High</strong> evaluation of the frozen Beta candidate without an additional Alpha approval hold. Official Windows FIRST enrollment still requires its exact published Alpha. Keep that evidence with the original qualification pair. Evaluate the first managed Beta installation and any later in-app update separately. The evaluator receives the exact commit/tree, build options, archive hashes, baseline and change scope, and evidence and known exclusions from the <a href="https://github.com/JediRhymeTrix/PresSense/blob/8c2b621b7de57e2982d7bd1d2970dd2c442d773e/docs/qa/ui-combined-acceptance.md">combined acceptance guide</a>. It must review:</p>
+<ul>
+<li>The actual product surface and public README, site, setup, compatibility, and release notes. Document unsupported paths accurately.</li>
+<li>All required CI checks and the extracted archives for the exact candidate, including matching host/firmware inventory and provenance. Any updater claim needs separately verified trust, supported format, and recovery evidence.</li>
+<li>Platform-specific results, distinct blind S.UAT and authorized live checks, and only reproducible measured resource claims. Name what was not tested.</li>
+</ul>
+<p>A HOLD or unverified blocking gate stops promotion. Staging a GitHub prerelease exposes the files publicly. After evaluation passes, obtain explicit authorization for that step. Use the protected Release workflow and independent review to stage the exact immutable candidate on its <code>vX.Y.Z-beta.N</code> tag with an explicit Public Beta title. A private build, rehearsal or draft cannot activate a signed managed installation. For the first Beta, verify the one-time installation below. For subsequent Betas, verify the in-app update from a compatible managed Beta.</p>
+<h3 id="first-managed-beta-installation">First managed Beta installation</h3>
+<p>The published Alpha.19.1 launcher cannot install Beta in Settings. Use this one-time procedure on the designated Windows test machine only after the approved Beta prerelease is published. The launcher accepts a first installation only in the canonical <code>%LOCALAPPDATA%\PresSense-Managed</code> root without an existing <code>active.json</code>; do not run <code>--install</code> over Alpha.19.1.</p>
+<ol>
+<li>Confirm the approved Beta tag, release ID, target commit, successful protected run and asset inventory. Before executing anything, verify GitHub attestations for both the managed ZIP and the separately published <code>update-index.json</code> against <code>JediRhymeTrix/PresSense</code>, that commit and the same <code>.github/workflows/release.yml</code> run. Match the signed index to the exact Windows archive name, version, size and SHA-256. Stop on any mismatch or downgrade.</li>
+<li>Quit the Alpha.19.1 desktop, launcher and helper, and confirm no update is pending and no monitoring process still owns the radar. Record the canonical managed root, its complete file inventory and hashes, the saved profile and any external settings paths, and the exact existing login command. Make and read back a separate restorable backup of the entire Alpha.19.1 root, settings and login entry. Keep its original signed files and rollback records together. Do not overwrite or combine version directories or profiles.</li>
+<li>With those backups verified and every old process stopped, retain the whole original managed root outside the canonical path. Leave <code>%LOCALAPPDATA%\PresSense-Managed</code> absent or empty. As a standard user, place only <code>pressense-launcher.exe</code> from the verified Beta managed ZIP and the matching separately published <code>update-index.json</code> in that clean canonical root. Run <code>.\pressense-launcher.exe --install</code> there. The launcher fetches and verifies the release again, checks its own bytes and prepares the Beta slot without opening the profile. Stop if it selects a different release or the root is not clean.</li>
+<li>Verify the active record and installed files against the approved Beta package. After <code>--install</code> exits and the installed slot is verified, create <code>%LOCALAPPDATA%\PresSense-Managed\profile</code> as the standard user while both versions remain closed. Then transfer only approved saved settings from the backup into that new profile and rebind any stored paths. Do not create the profile before <code>--install</code>. Launch the canonical launcher normally; verify Ready, exact version and artifact identity, regular UI, preserved settings, selected devices and one monitoring owner. If login launch was previously enabled, replace that one entry with the verified canonical launcher using <code>--background</code> only after Ready, then read it back. Do not add a duplicate startup entry.</li>
+<li>If installation or validation fails, stop the Beta desktop, launcher and helper. Retain the failed Beta root separately for diagnosis, restore the complete original Alpha.19.1 root and matching profile at the canonical path, and restore the original login command together. Recheck the saved hashes and start the original launcher; confirm its Ready state, settings and single monitoring owner before ending recovery. Never restore only the executable or only the profile.</li>
+</ol>
+<h3 id="later-managed-beta-updates">Later managed Beta updates</h3>
+<p>From a compatible managed Beta, select <strong>Beta</strong> in Settings and choose <strong>Check now</strong>. For a strictly newer signed Beta, match the verified tag, release ID, index ID, package ID and SHA-256 to the approved release before choosing <strong>Install and restart</strong>. Require the same launcher bytes, fresh consent, verified recovery and successful restart. Record this in-app test separately. The first installation cannot establish it.</p>
+<h3 id="public-promotion">Public promotion</h3>
+<p>Leave the verified candidate installed and wait for separate, explicit release-owner approval to promote it.</p>
+<p>After approval, <a href="https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository#editing-a-release">edit the same GitHub release</a> to clear the prerelease flag only. Do not move the tag, rebuild or replace assets, or change the title, release notes, or other metadata. Verify the release ID, tag target, asset IDs and hashes, release notes, site links, and prerelease status after the edit. Public Beta is not a stable-release claim.</p>
 </main>
-<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+<footer><a href="index.html">PresSense home</a><a href="releases.html#verify-a-download">Verify a download</a><a href="validation.html">Validation</a><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</body>
 </html>

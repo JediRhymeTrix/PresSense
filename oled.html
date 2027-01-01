@@ -1,16 +1,31 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>Darken an idle screen on Windows · PresSense</title>
-<meta name="description" content="Explore local radar sleep and wake, Windows OLED protection, monitor input switching, notifications and the PresSense CLI and local MCP server.">
+<meta name="description" content="Explore Windows OLED protection by app and screen, local radar, Dolby Vision and HDR10 preferences, media controls and monitor automation with PresSense.">
 <link rel="icon" href="pressense-mark.svg">
 <link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Darken an idle screen on Windows · PresSense">
+<meta property="og:description" content="Set idle rules for each Windows display and app. Add local radar to detect when you step away and return.">
+<meta property="og:image" content="https://jedirhymetrix.github.io/PresSense/media/pressense-social-d7ff12c51e1888fd.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="The companion your OLED deserves. PresSense on Windows with a live radar update and an Away status.">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
 <a class="skip" href="#content">Skip to content</a>
-<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
-<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
-<main id="content"><h1 id="darken-an-idle-screen-on-windows">Darken an idle screen on Windows</h1>
-<p>Keep a second screen dark while you work on the first. OLED protection is off by default and works without radar. Use the normal desktop on Windows, outside the replay demo. macOS and Linux do not offer this control.</p>
+<header>
+  <a class="brand" href="index.html"><img alt="" src="pressense-mark.svg" width="36" height="36">PresSense</a>
+  <nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="desktop.html">Desktop</a><a href="compatibility.html">Hardware</a><a href="https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1">Download Beta.1</a></nav>
+</header>
+<main id="content" tabindex="-1"><h1 id="darken-an-idle-screen-on-windows">Darken an idle screen on Windows</h1>
+<p>Keep a second screen dark while you work on the first. You can give each app its own screens, delays and activity rules. OLED protection is off by default and works without radar. It requires the normal Windows desktop outside the replay demo. It limits static content on idle screens but cannot guarantee against burn-in. macOS and Linux do not offer this control.</p>
+<p>Choose a display you can restore easily. For your first test, keep another screen active and the mouse nearby.</p>
 <ol>
 <li>Open <strong>Settings → OLED protection → Find screens</strong>. Choose <strong>Add</strong> beside a screen. Start with one extended screen and <strong>Blackout</strong>. If the list changes, choose <strong>Refresh screens</strong>. After a timeout, check the Windows desktop and retry manually.</li>
 <li>Set the delay (1 second to 24 hours, default 30 seconds). Select at least one way to keep this screen active. Any selected condition restarts its timer.
@@ -40,6 +55,9 @@ To type a delay, double-click the seconds value and press Enter after editing. S
 </tr>
 </tbody>
 </table>
+<p><strong>Only black out during reported playback</strong> is optional and off by default. Change it while protection is off. When enabled, each selected software Blackout screen still waits for its own idle timer and respects its configured activity and app rules. Reported playback is shared across compatible Windows apps in your current user session, including background audio. PresSense cannot identify the screen playing media, so select only the screens you want to black out. If playback stops, pauses, or can no longer be verified, playback-gated covers are removed and the idle interval starts fresh when playback is reported again. This option does not change brightness modes or control playback.</p>
+<p>For each app, choose <strong>Use global setting</strong>, <strong>Require playback</strong> or <strong>Ignore playback</strong> for software Blackout. The matching <strong>In front</strong> rule wins, then the first matching <strong>Running</strong> rule. <strong>Use global setting</strong> follows the checkbox even when another matching rule specifies playback. A rule that pauses protection takes priority over every playback choice.</p>
+<p><strong>Require playback</strong> accepts playback from any supported app in the session. <strong>Ignore playback</strong> still respects each screen's delay and activity settings. Neither choice affects dimming or minimum brightness. This check is independent of <a href="hdr-format.html#experimental-playback-matching">Dolby Vision playback matching</a>.</p>
 <h2 id="choose-how-to-darken-each-display">Choose how to darken each display</h2>
 <p><strong>Blackout</strong> places a black layer over the display. It does not turn off the monitor or lock the computer. Optionally lower physical brightness to minimum too. <strong>Dim</strong> requests a percentage of the monitor’s brightness range over DDC/CI. It never intentionally raises a lower setting. If the monitor cannot accept the change, PresSense attempts software shading and reports fallback or unavailability. Software shading leaves the actual brightness setting alone.</p>
 <p>On an <strong>Advanced color (blackout only)</strong> screen, select <strong>Blackout</strong> without lowering brightness. PresSense uses an opaque black window over the ordinary Windows desktop. This requires at least two identified, active screens in extended mode. A single Advanced color screen, mirrored or missing displays and unknown or ambiguous targets are unavailable. <strong>Dim</strong>, software shading fallback and all brightness operations require verified SDR.</p>
@@ -47,11 +65,14 @@ To type a delay, double-click the seconds value and press Enter after editing. S
 <p>Run <code>pressense monitor-timings</code> to check the Windows classification without changing it. Advanced color alone cannot identify a particular HDR format. Exclusive fullscreen, protected video and secure desktops are outside this coverage. A dark layer offers no privacy guarantee. Windows power, security and monitor maintenance policies still apply. Pausing presence monitoring suspends protection. Stopping radar alone leaves this independent feature available.</p>
 <p>PresSense records the original brightness before a change. It restores only a matching target on the original route and leaves a different manual value alone. If a restore is pending, check that the same display is connected and accepts brightness changes over DDC/CI. Keep PresSense open and monitoring unpaused. Pending restores retry even if you removed the rule or turned protection off. Other PresSense profiles in the session cannot start a second OLED worker. An active software shade, OLED protection on a darkened screen and monitor input commands take turns. Wait for restoration or clear the shade before switching inputs. Check the monitor’s own brightness control if a restore remains pending.</p>
 <h2 id="set-a-default-and-change-it-for-one-app">Set a default and change it for one app</h2>
+<p><a href="https://jedirhymetrix.github.io/PresSense/media/oled-app-rules-8ccf6e58bee8ab40.png"><img src="https://jedirhymetrix.github.io/PresSense/media/oled-app-rules-8ccf6e58bee8ab40.png" alt="An app rule shows Only for selected, Require playback and the collapsed Customize screens control." /></a><br />
+<em>Windows · 0.2.0-beta.1 · Settings</em><br />
+This app rule requires playback. Expand Customize screens to see its screen selection.</p>
 <p>Choose <strong>Follow app rules</strong>. Leave <strong>Protect by default</strong> on to protect the selected screens during normal use, or turn it off to protect them only for specific apps.</p>
-<p>Expand <strong>App rules</strong> and choose <strong>Choose running app</strong>. You can also switch to an app and back while rules are active and choose <strong>Add recent app</strong>. <strong>In front</strong> matches the focused app. <strong>Running</strong> keeps matching while the app runs in the background, even when minimized. Apps with the same executable name share a rule. PresSense never matches window titles or documents.</p>
+<p>Expand <strong>App rules</strong>. The number in parentheses counts saved apps. Select <strong>Choose running app</strong>, or switch to an app and back while rules are active and use <strong>Add recent app</strong>. <strong>In front</strong> matches the focused app. <strong>Running</strong> keeps matching in the background, even when minimized. Apps with the same executable name share a rule. PresSense never matches window titles or documents.</p>
 <ul>
-<li><strong>Use default</strong> keeps the usual on/off setting. Open <strong>Customize screens</strong> to adjust just one screen. Each saved display can follow its selection or switch on or off for this app. Change the delay, activity conditions or method independently. Changes to defaults still reach every setting you left alone. Reset any group to follow the default again.</li>
-<li><strong>On</strong> starts protection even if the default is off. For example, while a game is in front, select <strong>Off</strong> for your game screen and <strong>On</strong> with a 60-second <strong>Blackout</strong> for your second screen.</li>
+<li><strong>Use default</strong> keeps the usual on/off setting. In <strong>Customize screens</strong>, the count shows how many saved displays have overrides for this app. Choose which screens to protect and change their delay, activity conditions or method independently. Untouched settings follow future default changes. Reset a single group or choose <strong>Reset screen</strong> to remove all overrides for that display.</li>
+<li><strong>On</strong> starts protection even if the default is off. For a game, choose <strong>In front</strong> and <strong>On</strong>. Under <strong>Customize screens</strong>, set the game screen to <strong>Off</strong> and the second screen to <strong>On</strong> with a 60-second <strong>Blackout</strong>. Switching away from the game releases its rule.</li>
 <li><strong>Off</strong> pauses all screens while the app matches. Use it for presentations. It replaces the old <strong>Pause for</strong> label and wins over matching On rules.</li>
 <li><strong>Only for</strong> restricts an enabled default to matching apps. An explicit <strong>On</strong> can still enable protection.</li>
 </ul>
@@ -77,6 +98,7 @@ $change = @{ op='screen'; target=$screen.target; enabled=$true; seconds=60;
 &amp; $ctl oled edit --change ($change | ConvertTo-Json -Compress) --json
 </code></pre>
 <p>Each edit changes one item. Run <code>oled options</code> again after approval. A screen edit replaces the entire selected row. To keep other values, start from that row’s settings.</p>
+<p>For <code>rule</code>, <code>update_rule</code>, <code>app</code> and <code>app_mode</code>, the optional <code>playback</code> field accepts <code>inherit</code>, <code>require</code> or <code>ignore</code>. Omit it to preserve a saved choice. New rules default to <code>inherit</code>. Check the result with <code>pressensectl oled options</code> after local review.</p>
 <table>
 <thead>
 <tr>
@@ -130,5 +152,6 @@ $change = @{ op='screen'; target=$screen.target; enabled=$true; seconds=60;
 <p>Run <code>pressensectl oled status</code> beside the running desktop. It returns counts without app or display names. Use <code>pressensectl oled setup</code> to request the settings panel, then choose screens and rules there. Use <code>pressensectl oled enable</code> or <code>pressensectl oled disable</code> to request a change. Each requires desktop approval. See <a href="cli.html">local control and MCP</a> for policy and review states.</p>
 <p>The idle controls were inspired by Diego Demétrio’s <a href="https://github.com/Quorthon13/OLED-Sleeper/tree/c8ae4e3b3364acd92c4eb430778a5ee1d203469c">OLED Sleeper v2.3.0</a>. PresSense implements them independently in its Windows desktop. No companion download or background service is required.</p>
 </main>
-<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+<footer><a href="index.html">PresSense home</a><a href="releases.html#verify-a-download">Verify a download</a><a href="validation.html">Validation</a><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</body>
 </html>

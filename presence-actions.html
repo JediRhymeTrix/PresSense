@@ -1,21 +1,44 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>Presence actions · PresSense</title>
-<meta name="description" content="Explore local radar sleep and wake, Windows OLED protection, monitor input switching, notifications and the PresSense CLI and local MCP server.">
+<meta name="description" content="Explore Windows OLED protection by app and screen, local radar, Dolby Vision and HDR10 preferences, media controls and monitor automation with PresSense.">
 <link rel="icon" href="pressense-mark.svg">
 <link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Presence actions · PresSense">
+<meta property="og:description" content="Set idle rules for each Windows display and app. Add local radar to detect when you step away and return.">
+<meta property="og:image" content="https://jedirhymetrix.github.io/PresSense/media/pressense-social-d7ff12c51e1888fd.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="The companion your OLED deserves. PresSense on Windows with a live radar update and an Away status.">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
 <a class="skip" href="#content">Skip to content</a>
-<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
-<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
-<main id="content"><h1 id="presence-actions">Presence actions</h1>
+<header>
+  <a class="brand" href="index.html"><img alt="" src="pressense-mark.svg" width="36" height="36">PresSense</a>
+  <nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="desktop.html">Desktop</a><a href="compatibility.html">Hardware</a><a href="https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1">Download Beta.1</a></nav>
+</header>
+<main id="content" tabindex="-1"><h1 id="presence-actions">Presence actions</h1>
 <p>Use <strong>Settings → Presence actions</strong> or set the global profile. Both keep-awake options default to false. A zero lock delay disables auto-lock.</p>
 <pre><code class="language-ini">keep_awake_display=true
 keep_awake_system=false
 auto_lock_ms=30000
 </code></pre>
 <p>The optional display request protects the desktop session from idle display sleep while presence is confirmed. The system request affects machine-wide idle sleep. These requests release on confirmed departure, unknown or stale data, loss of the session, pause and shutdown. The OS may turn the display off promptly after release if its idle timer is already expired. Keep-awake uses scoped native assertions and is independent of explicit <a href="display-controls.html">display sleep and wake</a>. <a href="https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-powersetrequest">Microsoft power requests</a> · <a href="https://developer.apple.com/documentation/iokit/1557134-iopmassertioncreatewithname">Apple IOPM assertions</a></p>
+<h2 id="pause-media-when-away">Pause media when away</h2>
+<p>Turn on <strong>Pause media when away</strong> in <strong>Settings → Display</strong>. It is off by default. While monitoring, a fresh radar report confirming Away can ask active players to pause once per continuous absence. This is independent of the display action and works with <strong>OS idle</strong>. Uncertain or stale radar readings, locking by itself, and independent OLED Protection do not trigger playback control.</p>
+<p>On Windows, <strong>Resume media on return</strong> is off by default and appears only with explicit Pause enabled. PresSense requests Pause once per eligible playing session on confirmed Away. After a confirmed return to the unlocked desktop, it requests Play at most once for each session where Windows accepted that Pause. The same session must still be paused on unchanged media and offer Play. A change of media, session list or conflicting playback state cancels Resume. PresSense does not read the playback timeline. Seeking within the same paused track alone will not cancel Resume. Toggle mode, KDE and macOS do not offer this option. If you need to roll back to a build from before this option, turn it off in the newer app first or restore a saved copy of your pre-upgrade profile alongside the matching older desktop and helper.</p>
+<p>Leave <strong>Toggle playback instead</strong> off for pause only. Turn it on only if you want Play/Pause for one player. <strong>This can start paused media.</strong> Turning off the parent keeps your toggle choice for next time. The Windows tray and the assignable <strong>Toggle automatic media pause</strong> shortcut change the parent setting. Neither controls playback immediately. Wait for the tray checkmark to update before toggling again. Finish pending Settings edits first.</p>
+<ul>
+<li>Windows uses system media sessions. Toggle targets the current session. With <strong>Show debugging tools on Overview</strong> enabled, choose <strong>Capture diagnostics</strong> under <strong>Local diagnostics</strong> before reproducing a problem. The panel shows media outcomes received during the capture. Windows accepting a request does not confirm that the player stopped. When a return triggers a camera check, PresSense waits for that check and processes the eligible screensaver close before resuming. This also covers a player paused before the screensaver started. PresSense waits for the ordinary desktop only during a verified nonsecure saver transition. The original return deadline still applies. A locked session or an input desktop that cannot be verified blocks Play. Resume checks the actual paused state again on return. Diagnostics distinguish an accepted Pause, an interrupted return, a changed session and a missing Play control. No player name or title is collected. A <a href="desktop.html#local-diagnostics">one-shot local report</a> can include up to eight recent media outcome categories from the capture.</li>
+<li>On Linux, use Settings in a local KDE Plasma Wayland session. PresSense uses MPRIS on the session bus; it does not require a KWin display action. It skips playback control if it cannot verify the session is active and unlocked. Toggle requires a single eligible player. Resume on return is not available: MPRIS cannot confirm that PresSense caused a pause, or bind Play to the unchanged paused track. A profile copied from Windows still uses Pause without automatic resume.</li>
+<li>On systems without a supported media adapter, the saved choices are preserved. A player may decline a request or expose no controls.</li>
+</ul>
 <h2 id="notifications">Notifications</h2>
 <p>Open <strong>Settings → Notifications</strong>. Alerts start off. Existing choices stay as you saved them.</p>
 <ol>
@@ -51,5 +74,6 @@ pressense replay tests/fixtures/room.replay tests/fixtures/actions.conf --trace-
 </code></pre>
 <p>These traces use simulated display, keep-awake and lock callbacks. Test the native behavior with the <a href="validation.html#display-sleep-bench-sequence">bench sequence</a> before relying on it.</p>
 </main>
-<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+<footer><a href="index.html">PresSense home</a><a href="releases.html#verify-a-download">Verify a download</a><a href="validation.html">Validation</a><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</body>
 </html>

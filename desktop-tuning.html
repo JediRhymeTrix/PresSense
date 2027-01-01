@@ -1,15 +1,29 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>Guided Setup and calibration evidence · PresSense</title>
-<meta name="description" content="Explore local radar sleep and wake, Windows OLED protection, monitor input switching, notifications and the PresSense CLI and local MCP server.">
+<meta name="description" content="Explore Windows OLED protection by app and screen, local radar, Dolby Vision and HDR10 preferences, media controls and monitor automation with PresSense.">
 <link rel="icon" href="pressense-mark.svg">
 <link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Guided Setup and calibration evidence · PresSense">
+<meta property="og:description" content="Set idle rules for each Windows display and app. Add local radar to detect when you step away and return.">
+<meta property="og:image" content="https://jedirhymetrix.github.io/PresSense/media/pressense-social-d7ff12c51e1888fd.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="The companion your OLED deserves. PresSense on Windows with a live radar update and an Away status.">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
 <a class="skip" href="#content">Skip to content</a>
-<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
-<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
-<main id="content"><h1 id="guided-setup-and-calibration-evidence">Guided Setup and calibration evidence</h1>
+<header>
+  <a class="brand" href="index.html"><img alt="" src="pressense-mark.svg" width="36" height="36">PresSense</a>
+  <nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="desktop.html">Desktop</a><a href="compatibility.html">Hardware</a><a href="https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1">Download Beta.1</a></nav>
+</header>
+<main id="content" tabindex="-1"><h1 id="guided-setup-and-calibration-evidence">Guided Setup and calibration evidence</h1>
 <p>Open <strong>Tune presence</strong> and connect the read-only preview. Stop monitoring, close the firmware wizard and finish any camera test first. Choose the radar in Devices if no bridge is selected. The preview uses the existing serial helper with a temporary OS-idle profile and no camera, display, or lock actions.</p>
 <p>Keep Tune visible and focused. Switching windows disconnects preview and stops unfinished capture or verification. Reconnect preview to continue. Completed captures remain available. Capture <strong>Sit normally</strong>, <strong>Lean back</strong>, <strong>Step away</strong> and <strong>Return to your seat</strong> in one uninterrupted preview for learned tuning. If the connection changes, repeat any rows marked <strong>previous session</strong> before fitting. Restart interrupted verification from the seated phase.</p>
 <p>During independent verification the recorder takes over from preview. Tune shows the active instructions in a separate view, even when you retry below an earlier review. Keep the window focused and follow the countdown. <strong>Cancel verification</strong> returns to the editor without approving the draft. The chart uses <strong>Absence delay</strong> for the wait before Away and <strong>Return debounce</strong> for the return interval.</p>
@@ -17,6 +31,9 @@
 <p>Start each capture deliberately. Prepare for four seconds, then maintain the requested Sit, Lean, Away or Return pose for the six-second capture. Retry a stage if timing goes wrong or reports drop out. <strong>Cancel capture</strong> keeps the last completed sample for that row. After reconnecting, rows marked <strong>previous session</strong> still need new captures for a learned fit. Use <strong>Retry</strong> on those rows. <strong>Cancel draft</strong> discards all posture samples and verification results. To adjust sensitivity, edit the draft directly. A retry clears draft verification. Collect all four stages in the same preview session for a learned model. The stage label comes from the operator's task. It is independent of the current classifier and absence timer. Samples are bounded timestamped engineering gate energies from the view-only telemetry stream. Paint coalescing can drop intermediate reports; this is not an exact UART byte dump.</p>
 <p>Select <strong>Save local engineering capture</strong> only with consent. The app writes a unique session file under the local profile's <code>calibration-captures</code> directory. It contains stage labels, monotonic offsets and motion/still gate energies. Keep it on the capture host. The app records no images and saves no automatic capture.</p>
 <h2 id="practice-without-hardware">Practice without hardware</h2>
+<p><a href="https://jedirhymetrix.github.io/PresSense/media/radar-practice-8bbcbdab241979a9.png"><img src="https://jedirhymetrix.github.io/PresSense/media/radar-practice-8bbcbdab241979a9.png" alt="Windows Beta.1 simulation with four synthetic posture samples, an occupied posture overlapping the empty-desk band, and Apply radar draft disabled." /></a><br />
+<em>Windows · 0.2.0-beta.1 · Simulation · Synthetic practice</em><br />
+All four practice samples are present, but an occupied posture overlaps the empty-desk range. Retry the sample. Applying a draft requires a separate check with live radar.</p>
 <p>Launch <a href="START-HERE.html">the demo</a> with the matching native helper beside the desktop app. In <strong>Tune presence</strong>, select <strong>Connect preview</strong>. The room runs independently of your clicks. Start a capture near the beginning of each matching signal. Sit starts at 0 seconds, Lean at 16, empty desk at 35 and Return at 51. Allow ten seconds per capture. Use <strong>Compare as draft</strong>, change a tolerance and compare Saved with Draft. <strong>Review practice session</strong> uses a separate synthetic trace. Practice never enables Apply.</p>
 <p>Try two mistakes. Starting Away while the room still says Lean can capture movement. Review the Away hits and retry when the desk is empty. Starting Return too late can cross the signal gap at 66–68 seconds. Wait for the next matching interval and retry. The clock repeats every 68 seconds.</p>
 <h2 id="learn-posture-bands-on-windows">Learn posture bands on Windows</h2>
@@ -57,5 +74,6 @@
 </code></pre>
 <p>The native CLI includes recording. The private QA package includes the scorer under <code>internal/support/</code>. It requires Python 3.9 or later. The scorer snapshots and fingerprints the inputs, then runs the native offline <code>replay</code> command with its mock display. The result counts false radar sleep/wake candidates and reports first in-phase confirmations and observed stale/lost transitions. It accounts for the full half-open labeled intervals as expected, unexpected, pending, or unavailable radar state. A carried state counts across a boundary until the replay changes it. Use the portable guide's observed or coarse label-timing procedure when interpreting these durations. A null confirmation means no matching transition in the phase, possibly because the expected state was already held. Camera behavior is exercised separately with the native fake verifier. Neither tool produces model approval. The posture diagnostic counts gate evidence at the frozen entry threshold, including equality. It does not score display actions or simulate hysteresis across disconnected pose windows.</p>
 </main>
-<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+<footer><a href="index.html">PresSense home</a><a href="releases.html#verify-a-download">Verify a download</a><a href="validation.html">Validation</a><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</body>
 </html>

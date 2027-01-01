@@ -1,15 +1,29 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>Command line and local MCP · PresSense</title>
-<meta name="description" content="Explore local radar sleep and wake, Windows OLED protection, monitor input switching, notifications and the PresSense CLI and local MCP server.">
+<meta name="description" content="Explore Windows OLED protection by app and screen, local radar, Dolby Vision and HDR10 preferences, media controls and monitor automation with PresSense.">
 <link rel="icon" href="pressense-mark.svg">
 <link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Command line and local MCP · PresSense">
+<meta property="og:description" content="Set idle rules for each Windows display and app. Add local radar to detect when you step away and return.">
+<meta property="og:image" content="https://jedirhymetrix.github.io/PresSense/media/pressense-social-d7ff12c51e1888fd.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="The companion your OLED deserves. PresSense on Windows with a live radar update and an Away status.">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
 <a class="skip" href="#content">Skip to content</a>
-<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
-<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
-<main id="content"><h1 id="command-line-and-local-mcp">Command line and local MCP</h1>
+<header>
+  <a class="brand" href="index.html"><img alt="" src="pressense-mark.svg" width="36" height="36">PresSense</a>
+  <nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="desktop.html">Desktop</a><a href="compatibility.html">Hardware</a><a href="https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1">Download Beta.1</a></nav>
+</header>
+<main id="content" tabindex="-1"><h1 id="command-line-and-local-mcp">Command line and local MCP</h1>
 <p>Open a terminal in the extracted folder. Keep the console, desktop and helper together. The original <code>pressense</code> helper still accepts its existing arguments.</p>
 <table>
 <thead>
@@ -116,7 +130,7 @@ try {
 </tbody>
 </table>
 <h3 id="guided-actions-and-plans">Guided actions and plans</h3>
-<p>Use <code>radar record</code> with monitoring running on Overview. After confirmation, keep Overview focused for 15 seconds. Open Local diagnostics to view the trace. Switching windows can clear it. The console receives no individual readings. <code>effect preview</code> plays a synthetic ramp in Effects.</p>
+<p>Enable <strong>Show debugging tools on Overview</strong> in <strong>Settings → Developer Settings</strong> before requesting <code>radar record</code> with monitoring running on Overview. Disabling that permission blocks a pending review and clears any trace. After confirmation, keep Overview focused for 15 seconds. Open Local diagnostics to view the trace. Switching windows can clear it. The console receives no individual readings. <code>effect preview</code> plays a synthetic ramp in Effects.</p>
 <p>Check <code>display group plan</code> for coverage of the last listed screens. <code>saver plan</code> and <code>lock plan</code> explain loaded policy without predicting a deadline. Neither changes the session or unlocks it. <code>firmware plan</code> lists targets and prerequisites offline, even without setup files. It does not identify a connected board.</p>
 <p>Commands marked <strong>[guided]</strong> ask permission to open a workflow. Stop monitoring first. After confirmation, <strong>handed_off</strong> means you must continue in the desktop.</p>
 <ul>
@@ -126,7 +140,7 @@ try {
 </ul>
 <h2 id="request-a-change-on-windows">Request a change on Windows</h2>
 <p>Use the 32 hexadecimal digits in the original response’s <code>request</code> field for review status. For an OLED edit, use one JSON object per command and get the current IDs from <code>oled options</code>.</p>
-<p>Commands marked <strong>[review]</strong> in help ask for a decision in the paired desktop. Open PresSense, resolve pending edits and finish setup or tuning first. Requests expire in 30 seconds. Switch to the window, check the exact change and select <strong>Allow once</strong> or <strong>Decline</strong>. Keep PresSense focused until the checks finish. A request ID lets you check the latest decision. It cannot grant permission.</p>
+<p>Commands marked <strong>[review]</strong> in help ask for a decision in the paired desktop. Open PresSense, resolve pending edits and finish setup or tuning first. Requests expire in 30 seconds. Switch to the window, check the exact change and select <strong>Allow once</strong> or <strong>Decline</strong>. Keep PresSense focused until the checks finish. Closing the window cancels a check that has already started; a request still waiting for a decision can be reviewed after reopening if it has not expired. A request ID lets you check the latest decision. It cannot grant permission.</p>
 <p>Stop monitoring before changing saved timings. For example, review the absence delay before setting it to 45 seconds.</p>
 <pre><code class="language-powershell">.\pressensectl.exe config plan --absence-ms 45000
 $change = .\pressensectl.exe config apply --absence-ms 45000 --json | ConvertFrom-Json
@@ -135,13 +149,15 @@ if ($LASTEXITCODE -ne 0) { throw $change.error.message }
 .\pressensectl.exe review status --request $change.result.request
 </code></pre>
 <ul>
-<li><code>config diff</code> and <code>config plan</code> take the same argument from 1,000 to 3,600,000 ms. The desktop validates the actual save.</li>
+<li><code>config diff</code>, <code>config plan</code> and <code>config apply</code> accept one field at a time. For absence delay use <code>--absence-ms</code> from 1,000 to 3,600,000 ms. The desktop validates the actual save.</li>
+<li>For <a href="presence-actions.html#pause-media-when-away">media controls</a>, try <code>pressensectl config plan --pause-media-on-idle true</code>. On Windows stop monitoring, run <code>pressensectl config apply --pause-media-on-idle true</code> and approve in the desktop. The separate <code>--media-pause-toggle true</code> selects Play/Pause instead and <strong>can start paused media</strong>. Both default to <code>false</code>. Use <code>false</code> to turn either setting off. Start monitoring again after reviewing the saved profile.</li>
+<li><code>config show</code> reports saved <code>pause_media_on_idle</code>, <code>media_pause_toggle</code> and <code>media_resume_on_return</code> booleans plus the selected <code>media_mode</code> (<code>off</code>, <code>pause</code>, <code>toggle</code>, or <code>unavailable</code>). <code>media_platform_supported</code> reports whether the build includes an adapter. <code>media_session_eligible</code> checks the current desktop environment. On Linux this requires KDE Plasma Wayland. The helper skips playback control unless it can verify an active, unlocked local session and fresh confirmed Away while monitoring. The option does not require a KWin display action. Neither field proves Away is confirmed, a player is available, or playback changed. On macOS and Linux the console reads the saved default profile. Use Settings to edit supported options.</li>
 <li><code>alert plan --lead-seconds 10</code> checks the enabled timers. <code>alert apply --lead-seconds 10</code> requests the same lead for all those timers, replacing individual delays. Choose 1 to 3,600 seconds. Instant events and disabled rules are unchanged. Use <code>alert preview</code> to request a five-second preview.</li>
 <li><code>radar list</code> and <code>display list</code> request discovery. Check the count in review status. <code>monitor start</code> requires a specific saved port. Starting allows saved actions to run. <code>monitor stop</code> releases the port.</li>
 <li><code>camera list</code> requests discovery. Choose a camera in Settings. Pause monitoring before <code>camera test</code>. The test opens that camera briefly and shows the result in PresSense.</li>
 <li>Use <code>input list</code> to find saved slot numbers. <code>input plan --slot 1</code> checks local configuration only. To request a read-only scan with <code>input scan --slot 1</code>, select that slot and list monitors in Monitors first. <code>input switch --slot 1</code> and <code>input cycle --slot 1</code> request the same guarded operations as desktop controls. Use the cycle owner slot. Switching can make the desktop disappear.</li>
 </ul>
-<p>After a console delay change, <code>config show --json</code> includes a rollback_revision when the previous profile can be restored. Use <code>config rollback --revision 1</code> with the actual revision and confirm in PresSense. One backup is held in memory for the current desktop session. Another console delay edit replaces it. Changes to the saved profile invalidate the restore. Rollback consumes the backup and leaves unrelated preferences alone. If the profile was originally implicit, the previous default values are saved explicitly.</p>
+<p>After a console profile change, <code>config show --json</code> includes a rollback_revision when the previous profile can be restored. Use <code>config rollback --revision 1</code> with the actual revision and confirm in PresSense. One backup is held in memory for the current desktop session. Another console profile edit replaces it. Changes to the saved profile invalidate the restore. Rollback consumes the backup and leaves unrelated preferences alone. If the profile was originally implicit, the previous default values are saved explicitly.</p>
 <p><strong>Pending</strong> means the request reached the desktop. <strong>Checking</strong> means the user allowed preparation. It can still fail or expire. <strong>Recording</strong> and <strong>previewing</strong> describe a local start, without verifying the final result. Only one request can wait at a time. <strong>Saved</strong> confirms a settings transaction. <strong>Listed</strong> reports discovery. <strong>Dispatched</strong> means the desktop issued the action. Check the desktop for the actual device result. Declined, expired or blocked requests do not imply success. Only the most recent review is available. No request has an unattended approval flag.</p>
 <h2 id="json-and-errors">JSON and errors</h2>
 <p>Add <code>--json</code> for one response. Watch emits one JSON object per line with sequence and elapsed_ms. Example response for a running monitor follows.</p>
@@ -152,8 +168,20 @@ if ($LASTEXITCODE -ne 0) { throw $change.error.message }
 <p>Configure a trusted local MCP client to launch the absolute path to the console above with these arguments.</p>
 <pre><code class="language-json">[&quot;mcp&quot;,&quot;serve&quot;,&quot;--stdio&quot;,&quot;--policy&quot;,&quot;read-only&quot;]
 </code></pre>
-<p>Read-only is the default. On Windows you may explicitly launch with <code>--policy request-review</code> instead. That adds <code>pressense_config_apply</code> with one integer absence_ms, <code>pressense_alert_apply</code> with one integer lead_seconds plus the <a href="oled.html">OLED configuration tools</a> (<code>pressense_oled_edit</code> takes one change object and <code>pressense_display_list</code>, <code>pressense_oled_setup</code>, <code>pressense_oled_enable</code>, <code>pressense_oled_disable</code> take empty objects). These create proposals. You must separately approve each one in the paired desktop. No MCP argument changes policy, grants consent or initiates a device command. The server uses <a href="https://modelcontextprotocol.io/specification/2025-06-18/basic/transports">MCP stdio</a> with protocol 2025-06-18. Each UTF-8 JSON line including its newline must fit in 65,536 bytes. An oversized request ends the session. There is no network listener.</p>
-<p>Ask the client to call <code>pressense_capabilities</code> with an empty object. Entries marked mcp are available in read-only mode. Additional request tools are marked mcp_request_review. Use the input schema returned by tools/list. For example, call <code>pressense_config_plan</code> with <code>{&quot;absence_ms&quot;:45000}</code> on Windows. For example, on Windows ask for <code>pressense_monitor_status</code>. Review what you share with your client. Saved timings, alert rules and feature selections may be sensitive. Tools do not return occupancy, camera images, raw frames, file paths, serial numbers or lease IDs. MCP cannot independently pause, resume, acquire a request, launch a helper, apply a profile or operate a device. Approved OLED settings can change brightness when protection runs.</p>
+<p>Read-only is the default. On Windows you may explicitly launch with <code>--policy request-review</code> instead. That adds <code>pressense_config_apply</code> for one change at a time. Supply an integer <code>absence_ms</code> or one boolean, <code>pause_media_on_idle</code>, <code>media_pause_toggle</code>, or <code>media_resume_on_return</code>. Resume requires the Windows adapter and explicit Pause enabled; the config edit does not start playback. It also adds <code>pressense_alert_apply</code> with one integer <code>lead_seconds</code> and the <a href="oled.html">OLED configuration tools</a> (<code>pressense_oled_edit</code> takes one change object and <code>pressense_display_list</code>, <code>pressense_oled_setup</code>, <code>pressense_oled_enable</code>, <code>pressense_oled_disable</code> take empty objects). These create proposals. You must separately approve each one in the paired desktop. No MCP argument changes policy, grants consent or initiates a device command. The server uses <a href="https://modelcontextprotocol.io/specification/2025-06-18/basic/transports">MCP stdio</a> with protocol 2025-06-18. Each UTF-8 JSON line including its newline must fit in 65,536 bytes. An oversized request ends the session. There is no network listener.</p>
+<p>Ask the client to call <code>pressense_capabilities</code> with an empty object. Entries marked mcp are available in read-only mode. Additional request tools are marked mcp_request_review. Use the input schema returned by tools/list. On Windows, try <code>pressense_config_plan</code> with <code>{&quot;pause_media_on_idle&quot;:true}</code> or <code>{&quot;absence_ms&quot;:45000}</code>. Both <code>pressense_config_diff</code> and <code>pressense_config_plan</code> use the same single-field format. Ask for <code>pressense_monitor_status</code> to check monitoring. Review what you share with your client. Saved timings, alert rules and feature selections may be sensitive. Tools do not return occupancy, camera images, raw frames, file paths, serial numbers or lease IDs. MCP cannot independently pause, resume, acquire a request, launch a helper, apply a profile or operate a device. Approved OLED settings can change brightness when protection runs.</p>
+<h3 id="developer-events">Developer Events</h3>
+<p>A supported Windows package can expose <a href="developer-events.html#read-locally">explicitly enabled live event cursors</a> using the paired local desktop connection. The event CLI and MCP tool do not change settings or control displays, and starting an event cursor does not return older events.</p>
+<h2 id="windows-hdr-format">Windows HDR format</h2>
+<p>Run <code>pressensectl hdr status</code> for cached preference and capability results. The read-only MCP tool exposes the same status without executable paths, monitor identifiers or native probes. The <code>playback_source</code> field distinguishes <code>not_built</code>, <code>inactive</code>, <code>listening</code>, <code>permission_denied</code>, <code>session_blocked</code>, <code>unavailable</code> and <code>lost</code>. Listening alone does not establish playback. Check the display's <code>control</code> for a manual override or a winning app rule. Run <code>pressensectl hdr setup</code> to request opening Monitors for attended changes. This does not apply a preference.</p>
+<ul>
+<li><code>pressensectl hdr options --json</code> returns short-lived opaque display, app, and rule IDs and the current revision. Select executables locally in Monitors before using an app ID. Check the Monitors page if the cache is empty or stale.</li>
+<li><code>pressensectl hdr edit --change JSON</code> requests one change for local confirmation. The request does not apply hardware or settings. The MCP tool uses the same typed payload and is exposed only in request-review mode.</li>
+<li>Supported operation names: <code>check_display</code>, <code>set_managed</code>, <code>set_override</code>, <code>toggle_override</code>, <code>set_quick_display</code>, <code>set_playback_display</code>, <code>set_playback_player</code>, <code>add_rule</code>, <code>update_rule</code>, <code>move_rule</code>, <code>remove_rule</code>. Playback enrollment operations return unavailable unless the build supports the feature. Enable automatic detection on a checked managed display with <code>set_playback_display</code>. The optional <code>set_playback_player</code> supplements late monitor matching for a selected executable. It cannot enable an unsupported playback pipeline. Rules accept <code>hdr10</code> or <code>dolby_vision</code>. Overrides also accept <code>follow_automation</code>. For example, using current IDs from the options command:</li>
+</ul>
+<pre><code class="language-json">{&quot;op&quot;:&quot;set_override&quot;,&quot;revision&quot;:&quot;0123456789abcdef0123456789abcdef&quot;,&quot;id&quot;:&quot;fedcba9876543210fedcba9876543210&quot;,&quot;mode&quot;:&quot;hdr10&quot;}
+</code></pre>
 </main>
-<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+<footer><a href="index.html">PresSense home</a><a href="releases.html#verify-a-download">Verify a download</a><a href="validation.html">Validation</a><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</body>
 </html>

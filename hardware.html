@@ -1,15 +1,29 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>PresSense hardware · PresSense</title>
-<meta name="description" content="Explore local radar sleep and wake, Windows OLED protection, monitor input switching, notifications and the PresSense CLI and local MCP server.">
+<meta name="description" content="Explore Windows OLED protection by app and screen, local radar, Dolby Vision and HDR10 preferences, media controls and monitor automation with PresSense.">
 <link rel="icon" href="pressense-mark.svg">
 <link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="PresSense hardware · PresSense">
+<meta property="og:description" content="Set idle rules for each Windows display and app. Add local radar to detect when you step away and return.">
+<meta property="og:image" content="https://jedirhymetrix.github.io/PresSense/media/pressense-social-d7ff12c51e1888fd.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="The companion your OLED deserves. PresSense on Windows with a live radar update and an Away status.">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
 <a class="skip" href="#content">Skip to content</a>
-<header><a href="index.html"><img alt="" src="pressense-mark.svg" width="38" height="38">PresSense</a>
-<nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="compatibility.html">Hardware</a><a href="desktop.html">Desktop</a></nav></header>
-<main id="content"><h1 id="pressense-hardware">PresSense hardware</h1>
+<header>
+  <a class="brand" href="index.html"><img alt="" src="pressense-mark.svg" width="36" height="36">PresSense</a>
+  <nav aria-label="Main"><a href="START-HERE.html">Start here</a><a href="desktop.html">Desktop</a><a href="compatibility.html">Hardware</a><a href="https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1">Download Beta.1</a></nav>
+</header>
+<main id="content" tabindex="-1"><h1 id="pressense-hardware">PresSense hardware</h1>
 <table>
 <thead>
 <tr>
@@ -39,12 +53,13 @@
 <ul>
 <li><a href="compatibility.html">Versioned board, pinout, wiring and enclosure matrix</a></li>
 <li><a href="https://github.com/JediRhymeTrix/PresSense/releases">Firmware images and checksums</a></li>
-<li><a href="https://github.com/JediRhymeTrix/PresSense/blob/cee7af68a1e0034efbc1945288a664a15362300c/docs/getting-started.md#firmware">Wiring, Bluetooth commissioning and build instructions</a></li>
+<li><a href="https://github.com/JediRhymeTrix/PresSense/blob/8c2b621b7de57e2982d7bd1d2970dd2c442d773e/docs/getting-started.md#firmware">Wiring, Bluetooth commissioning and build instructions</a></li>
 <li><a href="FIRMWARE-START-HERE.html">Safely flash the default bridge</a></li>
 <li><a href="host-handoff.html">Host ownership and KVM setup</a> · <a href="validation.html">Physical bring-up checklist</a></li>
 </ul>
 <p>Release packages are available from GitHub Releases. The default bridge leaves both ESP32 variants’ radios unused. Commission the radar’s own Bluetooth separately if it was shipped enabled.</p>
 <p>For initial testing, connect the bridge to a data-capable USB port on the active computer. The Dell monitor can route its downstream USB data to the host assigned to the current video input. A powered bridge LED can remain on after its data moves to the other host. Validate direct USB, then KVM re-enumeration and wake behavior before relying on cross-host automation.</p>
 </main>
-<footer><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="releases.html">Verify a download</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+<footer><a href="index.html">PresSense home</a><a href="releases.html#verify-a-download">Verify a download</a><a href="validation.html">Validation</a><a href="https://github.com/JediRhymeTrix/PresSense">Source</a><a href="https://github.com/JediRhymeTrix/PresSense/security">Security</a></footer>
+</body>
 </html>
