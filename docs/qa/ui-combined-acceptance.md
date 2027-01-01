@@ -11,8 +11,8 @@ Run [S.UAT](../validation.md#user-acceptance) with a fresh docs-only tester and 
 | Legacy profiles and manual input targets | Rust fixtures load existing fields and target slots, exercise discard and discovery, and check saved bindings independently of the presence profile. |
 | Compact and wide desktop | The desktop draws each page at 480, 740 and 1100 logical pixels with no helper work, registered shortcuts or writes. |
 | Tray status | Pixel tests cover green/amber, the camera-enabled red center, transparency and the shortcut feedback transition. |
-| View-only telemetry | Desktop pipe fixture exercises subscribe, hide/blur/close, fresh resume and disconnect. The tuning companion uses its own explicit, visible preview. |
-| Replay and tuning | Extracted native helper exercises presence/ownership and terminal disconnect. Extracted tuning companion replays sit/lean/away/return and validates a temporary candidate profile. |
+| View-only telemetry | Desktop pipe fixture exercises subscribe, hide/blur/close, fresh resume and disconnect. The desktop Tuning view uses an explicit, visible preview. |
+| Replay and tuning | Extracted native helper exercises presence/ownership and terminal disconnect. The desktop Tuning replay covers sit/lean/away/return and validates a temporary candidate profile. |
 | Existing helpers and setup | Extracted desktop self-test covers effects, diagnostics and input validation. Setup self-test exercises first preparation and reuse with no system Python or ESP-IDF on PATH. |
 | Package compatibility | Windows x64 and macOS arm64 each archive the desktop and native helper. Tuning runs in the desktop. The Mac script verifies ad-hoc signatures. Linux desktop and both firmware targets use their established CI checks. |
 
