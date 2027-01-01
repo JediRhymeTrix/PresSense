@@ -6,6 +6,9 @@
 <a href="docs/desktop.md"><img alt="Native Rust desktop" src="docs/media/native.svg"></a>
 <a href="docs/compatibility.md"><img alt="ESP32 USB bridge" src="docs/media/bridge.svg"></a>
 </p>
+
+[![M8ven Score](https://m8ven.ai/badge/mcp/jedirhymetrix-pressense-9a8g4a?v=395a96e884e05a6ec61b3c356600788f)](https://m8ven.ai/mcp/jedirhymetrix-pressense-9a8g4a?s=readme)
+
 <p align="center"><a href="docs/START-HERE.md#protect-displays-without-a-sensor">Protect displays</a> · <a href="docs/START-HERE.md#add-presence-detection">Add presence detection</a> · <a href="#try-the-presence-demo">Try the demo</a> · <a href="https://github.com/JediRhymeTrix/PresSense/releases">Downloads</a></p>
 
 ## The companion your OLED deserves
