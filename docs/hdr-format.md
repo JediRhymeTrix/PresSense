@@ -19,6 +19,8 @@ In **Monitors → HDR format**, select a **Quick control display**. With only on
 
 The Controls dropdown and Windows tray offer **Toggle Dolby Vision** for that one display while HDR format management is on. To use it from other apps, assign a key in **Settings → Keyboard Shortcuts**. Nothing is assigned by default. Each action flips the current Windows preference, even while an app rule is active. The next rule change still applies, even if it requests the format already in use. When the last override ends, PresSense restores the preference it read before taking control. If you change the preference in Windows, PresSense does not undo that change on release. If PresSense cannot verify the preference before the switch, it does not write. If Windows does not confirm the switch afterward, PresSense does not retry or assume what Windows applied. Use **Check display** to read it again.
 
+PresSense rechecks temporary Windows HDR read failures, retains the saved shortcut, and discards shortcut presses received while the display is unverified.
+
 ### Experimental playback matching
 
 **Match playback on this display** is off by default. The ordinary Windows package includes this option. If your build omits it, you can still use manual choices or app rules on a supported display.
