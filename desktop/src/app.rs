@@ -1452,9 +1452,10 @@ impl Desktop {
 
     #[cfg(windows)]
     fn sync_hdr_hotkey(&mut self, ctx: &egui::Context) -> bool {
+        let ready = self.hdr_format.quick_menu().is_some_and(|menu| menu.ready);
         let target = (!self.closing && !self.input_demo && self.replay.is_none())
             .then(|| self.hdr_format.quick_hotkey_target()).flatten();
-        if !self.hdr_hotkey_scope.sync(target) { return false; }
+        if !self.hdr_hotkey_scope.sync(target, ready) { return false; }
         // A topology change cannot activate unsaved shortcut edits.
         let keys = inputs::bindings(&self.saved_prefs.shortcuts, &self.input_targets);
         self.replace_shortcuts(keys, self.input_epoch, ctx);
@@ -10680,20 +10681,23 @@ struct HdrHotkeyScope {
     target: Option<String>,
     epoch: Option<u64>,
     serial: u64,
+    unverified: bool,
 }
 
 #[cfg(windows)]
 impl HdrHotkeyScope {
-    fn sync(&mut self, target: Option<&str>) -> bool {
-        if target == self.target.as_deref() { return false; }
+    fn sync(&mut self, target: Option<&str>, ready: bool) -> bool {
+        if !ready && self.epoch.is_some() { self.unverified = true; }
+        if target == self.target.as_deref() && (!ready || !self.unverified) { return false; }
         self.target = target.map(str::to_owned);
         self.epoch = target.and_then(|_| self.serial.checked_add(1));
         if let Some(epoch) = self.epoch { self.serial = epoch; }
+        self.unverified = !ready && self.epoch.is_some();
         true
     }
 
     fn epoch(&self) -> Option<u64> { self.epoch }
-    fn accepts(&self, epoch: u64) -> bool { self.epoch == Some(epoch) }
+    fn accepts(&self, epoch: u64) -> bool { !self.unverified && self.epoch == Some(epoch) }
 }
 
 #[cfg(all(windows, test))]
@@ -10701,25 +10705,41 @@ impl HdrHotkeyScope {
 fn hdr_hotkey_epoch_does_not_replay_a_queued_press_after_target_turnover() {
     let mut scope = HdrHotkeyScope::default();
     assert!(scope.epoch().is_none());
-    assert!(scope.sync(Some("A")));
+    assert!(scope.sync(Some("A"), true));
     let old = scope.epoch().unwrap();
-    assert!(!scope.sync(Some("A")), "same eligible target, even during a worker request");
+    assert!(!scope.sync(Some("A"), true), "same eligible target without a worker request");
     assert!(scope.accepts(old));
     let canonical = shortcuts::hdr_activation(shortcuts::HDR, Some(old), Some((123, 456))).unwrap();
     let ordinary = shortcuts::hdr_activation(shortcuts::HDR, Some(old), None).unwrap();
     assert!(shortcuts::hdr_activation(shortcuts::HDR, None, Some((123, 456))).is_none());
     assert!(shortcuts::hdr_activation(0, Some(old), None).is_none());
-    assert!(scope.sync(Some("B")));
+    assert!(scope.sync(Some("B"), true));
     for (event, actor) in [(canonical, Some((123, 456))), (ordinary, None)] {
         let Action::HdrHotkey { epoch, registration } = event else { panic!("unscoped shortcut"); };
         assert_eq!(registration, actor);
         assert!(!scope.accepts(epoch));
     }
     let next = scope.epoch().unwrap();
-    assert!(scope.sync(None));
+    assert!(scope.sync(None, false));
     assert!(!scope.accepts(next));
-    assert!(scope.sync(Some("A")));
+    assert!(scope.sync(Some("A"), true));
     assert!(!scope.accepts(old));
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn hdr_hotkey_queued_during_unverified_readback_cannot_replay_after_recovery() {
+    let mut scope = HdrHotkeyScope::default();
+    assert!(scope.sync(Some("A"), true));
+    let old = scope.epoch().unwrap();
+    assert!(!scope.sync(Some("A"), false), "keep the saved chord registered while busy");
+    assert!(!scope.accepts(old), "a press drained during the unverified interval is denied");
+    assert!(scope.sync(Some("A"), true), "recovery must rotate the registration epoch");
+    let current = scope.epoch().unwrap();
+    assert_ne!(current, old);
+    assert!(!scope.accepts(old), "queued old press cannot execute after recovery");
+    assert!(scope.accepts(current));
+    assert!(!scope.sync(Some("A"), true), "idle repaint does not rotate the binding");
 }
 
 #[cfg(all(test, windows, feature = "verified-app-updates"))]
