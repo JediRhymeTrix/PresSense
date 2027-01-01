@@ -7,7 +7,7 @@
 <a href="docs/compatibility.md"><img alt="ESP32 USB bridge" src="docs/media/bridge.svg"></a>
 </p>
 
-[![M8ven Score](https://m8ven.ai/badge/mcp/jedirhymetrix-pressense-9a8g4a?v=395a96e884e05a6ec61b3c356600788f)](https://m8ven.ai/mcp/jedirhymetrix-pressense-9a8g4a?s=readme)
+<p align="center"><a href="https://m8ven.ai/mcp/jedirhymetrix-pressense-9a8g4a?s=readme"><img alt="M8ven Score" src="https://m8ven.ai/badge/mcp/jedirhymetrix-pressense-9a8g4a?v=395a96e884e05a6ec61b3c356600788f"></a></p>
 
 <p align="center"><a href="docs/START-HERE.md#protect-displays-without-a-sensor">Protect displays</a> · <a href="docs/START-HERE.md#add-presence-detection">Add presence detection</a> · <a href="#try-the-presence-demo">Try the demo</a> · <a href="https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1">Public Beta 1</a> · <a href="https://jedirhymetrix.github.io/PresSense/">Guides</a></p>
 
