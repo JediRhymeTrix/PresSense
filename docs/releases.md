@@ -2,6 +2,16 @@
 
 [View releases and prereleases](https://github.com/JediRhymeTrix/PresSense/releases).
 
+## Beta.1 downloads
+
+[Full public beta notes](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1) · [SHA256SUMS](https://github.com/JediRhymeTrix/PresSense/releases/download/v0.2.0-beta.1/SHA256SUMS) · [Build record](https://github.com/JediRhymeTrix/PresSense/releases/download/v0.2.0-beta.1/BUILDINFO.txt)
+
+**Ordinary archives** · [Windows x64](https://github.com/JediRhymeTrix/PresSense/releases/download/v0.2.0-beta.1/PresSense-v0.2.0-beta.1-windows-x64.zip) · [macOS Apple silicon](https://github.com/JediRhymeTrix/PresSense/releases/download/v0.2.0-beta.1/PresSense-v0.2.0-beta.1-macos-arm64.tar.gz) · [Linux x64](https://github.com/JediRhymeTrix/PresSense/releases/download/v0.2.0-beta.1/PresSense-v0.2.0-beta.1-linux-x64.tar.gz)
+
+Both Windows editions support per-screen [OLED protection](oled.md), manual and per-app [HDR format](hdr-format.md) choices and opt-in [Developer Events](developer-events.md). Experimental Dolby Vision playback matching ships only in the ordinary Windows ZIP. The managed edition uses a separate launcher, a signed update index and a [one-time installation procedure](#first-managed-beta-installation). GitHub attestations verify the managed ZIP and index. Windows executables have no Authenticode signature.
+
+Keep an intact copy of your previous installation and settings. If you use a portable profile, include that folder in the backup. Quit the old app before starting live monitoring in another copy so only one process owns the radar.
+
 ## Ordinary downloads
 
 | Asset suffix | Contents |
@@ -23,20 +33,20 @@ Expand **Updates & more** in **Settings → About**. [Check your channel](deskto
 - **Ordinary Windows ZIP**. Download and verify a fresh archive. Extract to its own folder. Keep the previous installation and back up your settings before switching. Checking a channel does not enroll this ZIP in managed updates.
 - **Managed Windows installation**. Use the enrolled launcher. Only eligible, verified successors can be installed in the app. Review the exact version and identity before choosing **Install and restart**. Stop if the offer differs from the release you intended. See [Alpha.19.1 installation](#install-the-windows-alpha191-hotfix) or [first managed Beta installation](#first-managed-beta-installation) for the applicable procedure.
 - **macOS**. Verify the downloaded archive before extracting in Finder. PresSense leaves extraction and installation to you.
-- **Linux**. Use your package manager where applicable. For a portable installation, verify the matching archive. Builds with the download helper can verify and extract it into Downloads. Installation remains manual.
+- **Linux**. Use your package manager where applicable. For a portable installation, verify the matching archive. If the helper cannot extract a release, download the complete archive from the official release page, [check its SHA-256](#verify-a-download) and extract it into a new folder. Installation remains manual.
 
 ## Verify a download
 
-Use the checksum file from the same release. Replace the example filename with the exact artifact for your selected version and platform. On Windows compare the printed hash to the line for that filename.
+Use the checksum file from the same release. These examples use Beta.1. Substitute the filename for your platform and version. On Windows compare the printed hash to the line for that filename.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\PresSense-vX.Y.Z-alpha.N-windows-x64.zip
+Get-FileHash -Algorithm SHA256 .\PresSense-v0.2.0-beta.1-windows-x64.zip
 ```
 
 On macOS or Linux, substitute the file you downloaded or verify all files if you saved them together.
 
 ```sh
-grep ' PresSense-vX.Y.Z-alpha.N-macos-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c -
+grep ' PresSense-v0.2.0-beta.1-macos-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c -
 ```
 
 ## Signed Windows updater qualification

@@ -14,6 +14,10 @@ Select **Save local engineering capture** only with consent. The app writes a un
 
 ## Practice without hardware
 
+[![Windows Beta.1 simulation with four synthetic posture samples, an occupied posture overlapping the empty-desk band, and Apply radar draft disabled.](https://jedirhymetrix.github.io/PresSense/media/radar-practice-8bbcbdab241979a9.png)](https://jedirhymetrix.github.io/PresSense/media/radar-practice-8bbcbdab241979a9.png)\
+*Windows · 0.2.0-beta.1 · Simulation · Synthetic practice*\
+All four practice samples are present, but an occupied posture overlaps the empty-desk range. Retry the sample. Applying a draft requires a separate check with live radar.
+
 Launch [the demo](../README.md#quick-start) with the matching native helper beside the desktop app. In **Tune presence**, select **Connect preview**. The room runs independently of your clicks. Start a capture near the beginning of each matching signal. Sit starts at 0 seconds, Lean at 16, empty desk at 35 and Return at 51. Allow ten seconds per capture. Use **Compare as draft**, change a tolerance and compare Saved with Draft. **Review practice session** uses a separate synthetic trace. Practice never enables Apply.
 
 Try two mistakes. Starting Away while the room still says Lean can capture movement. Review the Away hits and retry when the desk is empty. Starting Return too late can cross the signal gap at 66–68 seconds. Wait for the next matching interval and retry. The clock repeats every 68 seconds.

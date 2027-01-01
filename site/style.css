@@ -46,6 +46,7 @@ pre code{font-size:inherit;padding:0}
 table{font-size:.97rem;border-spacing:0}
 td,th{min-width:8.1rem;text-align:left;vertical-align:top;padding:.85rem;border-bottom:1px solid var(--line)}
 tr:last-child td{border-bottom:0}
+#windows-beta1-monitoring-measurements + p + table{display:table;width:100%;font-variant-numeric:tabular-nums}
 .hero{display:grid;grid-template-columns:1.08fr 1fr;gap:1.75rem;align-items:center}
 .kicker,.grid span{color:var(--accent);display:block;font-size:.8rem;font-weight:700;text-transform:uppercase;letter-spacing:.115em;margin:0}
 .hero h1{margin:.25em 0;font-size:clamp(3rem,6.5vw,5.3rem);letter-spacing:-.065em;line-height:1.01}
@@ -90,6 +91,7 @@ section h2{margin:.42em 0 .9em}
   .actions{gap:.5rem 1rem}
   nav{font-size:.92rem}
   td,th{padding:.6rem;min-width:7.5rem}
+  #windows-beta1-monitoring-measurements + p + table :is(td,th){min-width:0;padding:.5rem .35rem;font-size:.875rem}
 }
 @media(max-width:23rem){
   nav{display:grid;grid-template-columns:1fr 1fr;width:100%}
@@ -108,3 +110,19 @@ section h2{margin:.42em 0 .9em}
   table{display:table;table-layout:fixed;width:100%;font-size:9pt}
   td,th{min-width:0;padding:.25rem}
 }
+
+/* Screenshot links stay usable in Markdown, on small screens and without scripts. */
+.pres-proof, main p:has(> a:first-child > img[src*="/PresSense/media/"]){
+  max-width:58rem;margin:1.8rem auto;padding:clamp(.65rem,2.5vw,1.4rem);
+  background:#0d1715;border:1px solid #304740;border-radius:18px;
+  font:1rem/1.55 system-ui,sans-serif;color:#d5e8df;
+}
+.pres-proof a, main p > a:has(> img[src*="/PresSense/media/"]){display:block}
+.pres-proof img, main p > a > img[src*="/PresSense/media/"]{margin:auto;border-radius:8px}
+.pres-proof figcaption{display:block;padding-top:.9rem;font:inherit}
+.pres-proof .context, main p:has(> a:first-child > img[src*="/PresSense/media/"]) > em{
+  display:block;margin-bottom:.23rem;color:#95e9bd;font-size:.875rem;font-style:normal;font-weight:650;
+}
+main p:has(> a:first-child > img[src*="/PresSense/media/"]) > a{margin-bottom:.9rem}
+main p:has(> a:first-child > img[src*="/PresSense/media/"]) > br{display:none}
+.pres-proof a:focus-visible, main p > a:has(> img[src*="/PresSense/media/"]):focus-visible{outline:3px solid #95e9bd;outline-offset:5px}

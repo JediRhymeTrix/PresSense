@@ -15,6 +15,10 @@ Changing the Windows preference can briefly blank a display. Turning management 
 
 ### Quick Dolby Vision controls
 
+[![Windows could not verify the display. Follow automation, HDR10 and Dolby Vision are disabled.](https://jedirhymetrix.github.io/PresSense/media/hdr-format-848a38de8e042715.png)](https://jedirhymetrix.github.io/PresSense/media/hdr-format-848a38de8e042715.png)\
+*Windows · 0.2.0-beta.1 · Settings*\
+Windows is waiting for a reliable reading. The format controls stay disabled until it can verify the display.
+
 In **Monitors → HDR format**, select a **Quick control display**. With only one managed display, PresSense can select it automatically. With more than one, choose one explicitly. A disconnected or retired choice never silently switches another display.
 
 The Controls dropdown and Windows tray offer **Toggle Dolby Vision** for that one display while HDR format management is on. To use it from other apps, assign a key in **Settings → Keyboard Shortcuts**. Nothing is assigned by default. Each action flips the current Windows preference, even while an app rule is active. The next rule change still applies, even if it requests the format already in use. When the last override ends, PresSense restores the preference it read before taking control. If you change the preference in Windows, PresSense does not undo that change on release. If PresSense cannot verify the preference before the switch, it does not write. If Windows does not confirm the switch afterward, PresSense does not retry or assume what Windows applied. Use **Check display** to read it again.
@@ -23,7 +27,7 @@ PresSense rechecks temporary Windows HDR read failures, retains the saved shortc
 
 ### Experimental playback matching
 
-**Match playback on this display** is off by default. The ordinary Windows package includes this option. If your build omits it, you can still use manual choices or app rules on a supported display.
+**Match playback on this display** is off by default. The ordinary Beta.1 Windows ZIP includes this option. The [managed Windows edition](releases.md#beta1-downloads) supports manual choices and app rules on eligible displays and omits playback matching.
 
 Expand **Best-effort Dolby Vision playback (Experimental)** and enable matching on each checked, managed display you want to use. The count shows saved player paths across displays. A count of zero still allows automatic detection. A manual choice lasts until a relevant app or playback change, or until you choose **Follow automation**. A matching app rule takes priority over playback.
 

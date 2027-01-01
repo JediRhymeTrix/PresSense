@@ -1,8 +1,30 @@
 # Validation
 
+## Windows Beta.1 monitoring measurements
+
+On January 1, 2027, we measured the signed [Beta.1 managed build](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1) during regular monitoring on one Windows x64 PC with 16 logical processors. Across two one-minute intervals, median CPU use was **0.0347% of total machine capacity**. The corresponding medians of the interval means were **149.51 MiB of working set** and **154.79 MiB of private bytes**.
+
+| Measurement | First run | Second run |
+| --- | ---: | ---: |
+| Elapsed time | 60.543 s | 60.533 s |
+| CPU time | 0.25 s | 0.421875 s |
+| CPU share | 0.0258% | 0.0436% |
+| Mean working set | 149.331 MiB | 149.685 MiB |
+| Mean private bytes | 154.708 MiB | 154.877 MiB |
+
+**What this covers.** The launcher ran with `--background`. We could not verify window visibility or focus throughout the test. Each reading includes the launcher, desktop and native helper. All three returned counters at each of 14 snapshots. The check did not measure radar freshness or count missed radar reports. Lightweight operation requires a [separate test with the renderer closed](#measure-background-radar-use-on-windows).
+
+### How we calculated resource use
+
+We used Windows `Get-Process` at the start of each interval and roughly every 10 seconds through the end. For CPU share, we divided the three processes’ combined increase in CPU seconds by elapsed seconds and by 16, then multiplied by 100.
+
+For each of the seven snapshots per interval, we summed `WorkingSet64` and `PrivateMemorySize64` separately. Working set counts resident pages and can count shared pages more than once. Private bytes measure committed private memory, including pages outside physical RAM. Neither counter measures private working set. We averaged each sum over seven readings, converted bytes to MiB and calculated medians from the two unrounded interval results. We kept earlier short samples separate.
+
+**Build provenance.** The installed CLI reported [source `b443fba`](https://github.com/JediRhymeTrix/PresSense/commit/b443fba339d43c00c2f78d349ed4affab3222121). All 23 checked installation files matched the verified managed package from [release run 53193953295](https://github.com/JediRhymeTrix/PresSense/actions/runs/53193953295). The [published checksums](https://github.com/JediRhymeTrix/PresSense/releases/download/v0.2.0-beta.1/SHA256SUMS) list the Windows x64 managed ZIP under SHA-256 `01e4e2926051d8fd8933432979a06296feb72f0f9ef49e6738a64023c28d29ea`.
+
 ## User acceptance
 
-[S.UAT](https://github.com/JediRhymeTrix/synthetic-uat) from The Skill Gap pairs a new tester using only the packaged app and user guides with the original finder checking each fix on a separate copy. Record the exact package, guide revision and simulated adapters. Keep independently authorized live checks separate. A simulated display transition cannot establish that a physical panel slept or woke.
+The [S.UAT skill](https://github.com/JediRhymeTrix/the-skill-gap) from The Skill Gap suite pairs a new tester using only the packaged app and user guides with the original finder checking each fix on a separate copy. Record the exact package, guide revision and simulated adapters. Keep independently authorized live checks separate. A simulated display transition cannot establish that a physical panel slept or woke.
 
 ## Automated checks
 

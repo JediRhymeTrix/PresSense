@@ -37,6 +37,10 @@ PresSense records the original brightness before a change. It restores only a ma
 
 ## Set a default and change it for one app
 
+[![An app rule shows Only for selected, Require playback and the collapsed Customize screens control.](https://jedirhymetrix.github.io/PresSense/media/oled-app-rules-8ccf6e58bee8ab40.png)](https://jedirhymetrix.github.io/PresSense/media/oled-app-rules-8ccf6e58bee8ab40.png)\
+*Windows · 0.2.0-beta.1 · Settings*\
+This app rule requires playback. Expand Customize screens to see its screen selection.
+
 Choose **Follow app rules**. Leave **Protect by default** on to protect the selected screens during normal use, or turn it off to protect them only for specific apps.
 
 Expand **App rules**. The number in parentheses counts saved apps. Select **Choose running app**, or switch to an app and back while rules are active and use **Add recent app**. **In front** matches the focused app. **Running** keeps matching in the background, even when minimized. Apps with the same executable name share a rule. PresSense never matches window titles or documents.

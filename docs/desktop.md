@@ -24,6 +24,10 @@ Use the `.exe` suffix on Windows. The Visual Studio generator places the agent u
 
 ## Operate
 
+[![The Settings search field contains OLED. The highlighted result is OLED protection, with Blackout and Playback listed beside it.](https://jedirhymetrix.github.io/PresSense/media/settings-search-9e761c58634b622b.png)](https://jedirhymetrix.github.io/PresSense/media/settings-search-9e761c58634b622b.png)\
+*Windows · 0.2.0-beta.1 · Settings*\
+Type OLED in Find a setting. Select OLED protection or press Enter to jump to the matching controls.
+
 - [Camera presence checks and keyboard shortcuts](camera-presence.md) cover optional confirmation, consent, and live pause. [Presence adapter contracts](presence-adapters.md) document source integration.
 - [**Tune presence**](desktop-tuning.md) walks through practice, fitting, independent verification and applying a reviewed draft.
 - **Overview** shows presence, USB ownership, gate energies and the display status. Only its focused, visible view subscribes. Changing tabs, unfocusing, minimizing, hiding, or closing ends the detailed radar stream. Enabled notification summaries continue independently while live monitoring runs. A new subscription receives a current link snapshot and waits for a fresh valid sample. The pipe carries no serial IDs or persistent samples.
@@ -71,7 +75,7 @@ The **Contributors** row in About credits the people who built PresSense. The re
 
 On macOS and Linux, expand **Install a downloaded release manually**. When the release lists a matching archive and `SHA256SUMS`, you can open the download in your browser. Otherwise use the official release page. [Compare the checksum](releases.md#verify-a-download) before opening the archive. On macOS, your build may also offer **Compare files in Downloads**. A matching checksum alone cannot authenticate the publisher or authorize installation. PresSense leaves Mac extraction and installation to you. Copy the installation steps before quitting.
 
-On Linux x64, a portable build with the download helper can offer **Download and extract into Downloads** when a matching archive and checksum are listed. If the option is absent, download in your browser. PresSense compares the archive with the SHA-256 published for that release before extracting into a new private folder in Downloads. Use **Open extracted folder** to open that exact folder. This does not install, overwrite or run anything. The official release page remains available for a browser download. If a package manager installed PresSense, update through that manager instead.
+On Linux x64, a portable build with the download helper can offer **Download and extract into Downloads** when a matching archive and checksum are listed. If the option is absent or the helper rejects a newer archive, download from [GitHub Releases](https://github.com/JediRhymeTrix/PresSense/releases) in your browser, [check the checksum](releases.md#verify-a-download) and extract the entire archive into a new folder. Leave the original archive intact. PresSense compares the archive with the SHA-256 published for that release before extracting into a new private folder in Downloads. Use **Open extracted folder** to open that exact folder. This does not install, overwrite or run anything. The official release page remains available for a browser download. If a package manager installed PresSense, update through that manager instead.
 
 ## Signed local updates
 
