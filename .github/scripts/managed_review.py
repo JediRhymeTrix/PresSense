@@ -70,6 +70,23 @@ def main_source(read, source):
     require(branch["name"] == "main" and branch["protected"] is True and branch["commit"]["sha"] == source)
 
 
+def successful_ci(read, source):
+    # An owner kickoff may only release the source whose protected-main push
+    # passed the repository's original CI. A PR run or a retried run is not it.
+    ci = workflow(read, ".github/workflows/ci.yml")
+    require(ci == 437934090)
+    result = read.json(api_path(
+        f"/actions/workflows/{ci}/runs?head_sha={source}&branch=main&event=push&per_page=100"))
+    runs = result["workflow_runs"]
+    require(result["total_count"] == len(runs) == 1)
+    run = runs[0]
+    require(run["id"] > 0 and run["workflow_id"] == ci and
+            run["head_sha"] == source and run["head_branch"] == "main" and
+            run["event"] == "push" and run["run_attempt"] == 1 and
+            run["status"] == "completed" and run["conclusion"] == "success" and
+            run["repository"]["id"] == run["head_repository"]["id"] == REPO_ID)
+
+
 def kickoff(env):
     source, start = check_context(env, KICK, "kickoff", OWNER_ID)
     root = root_dir(env)
@@ -81,6 +98,7 @@ def kickoff(env):
             and event["sender"]["type"] == "User")
     reader = GitHubRead(env)
     main_source(reader, source)
+    successful_ci(reader, source)
     parent = original_run(reader, start, KICK, workflow(reader, KICK), source, OWNER_ID)
     require(parent["status"] == "in_progress" and parent["conclusion"] is None and
             0 <= time.time() - utc(parent["run_started_at"]) < 600)
@@ -109,6 +127,7 @@ def corroborate(env, phase, job):
     start = number(env.get("MANAGED_KICKOFF"))
     read = GitHubRead(env)
     main_source(read, source)
+    successful_ci(read, source)
     target = workflow(read, path)
     active = original_run(read, run, path, target, source, BOT_ID)
     kickoff_id = workflow(read, KICK)

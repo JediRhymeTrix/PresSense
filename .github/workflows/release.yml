@@ -39,7 +39,7 @@ concurrency:
 
 jobs:
   eligibility:
-    if: github.repository == 'JediRhymeTrix/PresSense' && github.ref == 'refs/heads/main' && !inputs.stock_first_preflight && (!inputs.publish || inputs.tag != 'v0.1.999-alpha.1' || inputs.managed_candidate) && (!inputs.stock_first || (github.actor_id == '26216205' && github.run_attempt == 1 && github.ref_protected && inputs.tag == 'v0.1.999-alpha.1' && vars.PS_INITIAL_STOCK_APPROVED_SOURCE == github.sha && !inputs.publish)) && (!inputs.managed_candidate || (github.repository == 'JediRhymeTrix/PresSense' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '41898282' && vars.PS_MANAGED_CANDIDATE_APPROVED_SOURCE == github.sha && (inputs.tag == 'v0.1.999-alpha.1' || inputs.tag == 'v0.2.0-alpha.18' || inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-alpha.19.1' || inputs.tag == 'v0.2.0-alpha.20' || inputs.tag == 'v0.2.0-beta.1') && inputs.managed_candidate && inputs.managed_kickoff != '' && !inputs.stock_first && !inputs.stock_first_preflight)) && (!inputs.publish || (inputs.tag != 'v0.2.0-alpha.18' && inputs.tag != 'v0.2.0-alpha.19' && inputs.tag != 'v0.2.0-alpha.19.1' && inputs.tag != 'v0.2.0-alpha.20' && inputs.tag != 'v0.2.0-beta.1') || inputs.managed_candidate)
+    if: github.repository == 'JediRhymeTrix/PresSense' && github.ref == 'refs/heads/main' && !inputs.stock_first_preflight && (!inputs.publish || inputs.tag != 'v0.1.999-alpha.1' || inputs.managed_candidate) && (!inputs.stock_first || (github.actor_id == '26216205' && github.run_attempt == 1 && github.ref_protected && inputs.tag == 'v0.1.999-alpha.1' && vars.PS_INITIAL_STOCK_APPROVED_SOURCE == github.sha && !inputs.publish)) && (!inputs.managed_candidate || (github.repository == 'JediRhymeTrix/PresSense' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '41898282' && (inputs.tag == 'v0.1.999-alpha.1' || inputs.tag == 'v0.2.0-alpha.18' || inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-alpha.19.1' || inputs.tag == 'v0.2.0-alpha.20' || inputs.tag == 'v0.2.0-beta.1') && inputs.managed_candidate && inputs.managed_kickoff != '' && !inputs.stock_first && !inputs.stock_first_preflight)) && (!inputs.publish || (inputs.tag != 'v0.2.0-alpha.18' && inputs.tag != 'v0.2.0-alpha.19' && inputs.tag != 'v0.2.0-alpha.19.1' && inputs.tag != 'v0.2.0-alpha.20' && inputs.tag != 'v0.2.0-beta.1') || inputs.managed_candidate)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -307,7 +307,7 @@ jobs:
           overwrite: false
           retention-days: 3
   confirm-managed-source:
-    if: ${{ github.repository == 'JediRhymeTrix/PresSense' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '41898282' && vars.PS_MANAGED_CANDIDATE_APPROVED_SOURCE == github.sha && (inputs.tag == 'v0.1.999-alpha.1' || inputs.tag == 'v0.2.0-alpha.18' || inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-alpha.19.1' || inputs.tag == 'v0.2.0-alpha.20' || inputs.tag == 'v0.2.0-beta.1') && inputs.managed_candidate && inputs.managed_kickoff != '' && !inputs.stock_first && !inputs.stock_first_preflight }}
+    if: ${{ github.repository == 'JediRhymeTrix/PresSense' && github.repository_id == '1480203745' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '41898282' && (inputs.tag == 'v0.1.999-alpha.1' || inputs.tag == 'v0.2.0-alpha.18' || inputs.tag == 'v0.2.0-alpha.19' || inputs.tag == 'v0.2.0-alpha.19.1' || inputs.tag == 'v0.2.0-alpha.20' || inputs.tag == 'v0.2.0-beta.1') && inputs.managed_candidate && inputs.managed_kickoff != '' && !inputs.stock_first && !inputs.stock_first_preflight }}
     needs: eligibility
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -321,7 +321,7 @@ jobs:
       - name: Authenticate the exact owner kickoff before touching native inputs
         env:
           GH_TOKEN: ${{ github.token }}
-          PS_CANDIDATE_SOURCE: ${{ vars.PS_MANAGED_CANDIDATE_APPROVED_SOURCE }}
+          PS_CANDIDATE_SOURCE: ${{ github.sha }}
           MANAGED_KICKOFF: ${{ inputs.managed_kickoff }}
           CANDIDATE_PUBLISH: ${{ inputs.publish }}
           RELEASE_TAG: ${{ inputs.tag }}
@@ -359,7 +359,7 @@ jobs:
       subject_id: ${{ steps.subjects.outputs.artifact-id }}
       subject_digest: ${{ steps.subjects.outputs.artifact-digest }}
     env:
-      PS_CANDIDATE_SOURCE: ${{ vars.PS_MANAGED_CANDIDATE_APPROVED_SOURCE }}
+      PS_CANDIDATE_SOURCE: ${{ github.sha }}
       BUILD_POLICY_SHA256: ${{ vars.PS_MANAGED_CANDIDATE_BUILD_SHA256 }}
       MANAGED_KICKOFF: ${{ inputs.managed_kickoff }}
       CANDIDATE_OPT_IN: ${{ inputs.managed_candidate }}
@@ -424,7 +424,7 @@ jobs:
       contents: read
       actions: read
     env:
-      PS_CANDIDATE_SOURCE: ${{ vars.PS_MANAGED_CANDIDATE_APPROVED_SOURCE }}
+      PS_CANDIDATE_SOURCE: ${{ github.sha }}
       BUILD_POLICY_SHA256: ${{ vars.PS_MANAGED_CANDIDATE_BUILD_SHA256 }}
       MANAGED_KICKOFF: ${{ inputs.managed_kickoff }}
       CANDIDATE_OPT_IN: ${{ inputs.managed_candidate }}
@@ -462,7 +462,7 @@ jobs:
       contents: read
       actions: read
     env:
-      PS_CANDIDATE_SOURCE: ${{ vars.PS_MANAGED_CANDIDATE_APPROVED_SOURCE }}
+      PS_CANDIDATE_SOURCE: ${{ github.sha }}
       BUILD_POLICY_SHA256: ${{ vars.PS_MANAGED_CANDIDATE_BUILD_SHA256 }}
       MANAGED_KICKOFF: ${{ inputs.managed_kickoff }}
       CANDIDATE_OPT_IN: ${{ inputs.managed_candidate }}
@@ -548,7 +548,7 @@ jobs:
       contents: write
       actions: read
     env:
-      PS_CANDIDATE_SOURCE: ${{ vars.PS_MANAGED_CANDIDATE_APPROVED_SOURCE }}
+      PS_CANDIDATE_SOURCE: ${{ github.sha }}
       BUILD_POLICY_SHA256: ${{ vars.PS_MANAGED_CANDIDATE_BUILD_SHA256 }}
       MANAGED_KICKOFF: ${{ inputs.managed_kickoff }}
       CANDIDATE_OPT_IN: ${{ inputs.managed_candidate }}
