@@ -48,7 +48,7 @@ Add a CTest target in CMakeLists.txt for native cases, a Rust test next to the r
 
 ### Synthetic UAT (S.UAT, pronounced “swat”)
 
-Use the [S.UAT skill](https://github.com/JediRhymeTrix/synthetic-uat) (`suat`) from The Skill Gap for the iterative acceptance workflow. Keep the blind, docs-only S.UAT run and original-finder regression on separate clean profiles of the same frozen candidate. Follow the skill’s narrow minor-change exception and label any skipped run. Audit the evidence for each round. Keep developer checks, S.UAT and separately authorized live smoke results distinct. Follow the [release guide](releases.md#productization-and-beta-promotion) for re-freeze ownership and evaluator handoff; neither synthetic UAT nor evaluator acceptance replaces formal promotion review.
+Use the [S.UAT skill](https://github.com/JediRhymeTrix/the-skill-gap) (`suat`) from The Skill Gap suite for the iterative acceptance workflow. Keep the blind, docs-only S.UAT run and original-finder regression on separate clean profiles of the same frozen candidate. Follow the skill’s narrow minor-change exception and label any skipped run. Audit the evidence for each round. Keep developer checks, S.UAT and separately authorized live smoke results distinct. Follow the [release guide](releases.md#productization-and-beta-promotion) for re-freeze ownership and evaluator handoff; neither synthetic UAT nor evaluator acceptance replaces formal promotion review.
 
 ### Autosave and notification previews
 

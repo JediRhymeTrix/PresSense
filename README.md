@@ -1,6 +1,6 @@
 <p align="center"><img width="92" src="docs/media/pressense-mark.svg" alt=""></p>
 <h1 align="center">PresSense</h1>
-<p align="center"><strong>An all-in-one OLED protection toolkit built around local presence detection.</strong></p>
+<p align="center"><strong>Give each Windows display its own idle rules. Add local radar to wake your screens when you return.</strong></p>
 <p align="center">
 <a href="https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/JediRhymeTrix/PresSense/actions/workflows/ci.yml/badge.svg?branch=main"></a>
 <a href="docs/desktop.md"><img alt="Native Rust desktop" src="docs/media/native.svg"></a>
@@ -9,17 +9,23 @@
 
 [![M8ven Score](https://m8ven.ai/badge/mcp/jedirhymetrix-pressense-9a8g4a?v=395a96e884e05a6ec61b3c356600788f)](https://m8ven.ai/mcp/jedirhymetrix-pressense-9a8g4a?s=readme)
 
-<p align="center"><a href="docs/START-HERE.md#protect-displays-without-a-sensor">Protect displays</a> · <a href="docs/START-HERE.md#add-presence-detection">Add presence detection</a> · <a href="#try-the-presence-demo">Try the demo</a> · <a href="https://github.com/JediRhymeTrix/PresSense/releases">Downloads</a></p>
+<p align="center"><a href="docs/START-HERE.md#protect-displays-without-a-sensor">Protect displays</a> · <a href="docs/START-HERE.md#add-presence-detection">Add presence detection</a> · <a href="#try-the-presence-demo">Try the demo</a> · <a href="https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1">Public Beta 1</a> · <a href="https://jedirhymetrix.github.io/PresSense/">Guides</a></p>
 
 ## The companion your OLED deserves
 
 Keep your game in view while your second screen goes dark. On Windows, give each display its own idle timer, then change just one rule when an app comes into focus. Start without a sensor or add a USB radar to detect motion and stillness at your desk. A camera is optional.
 
-The Rust desktop is designed for lightweight use. Opt into the Windows tray or macOS menu bar to keep monitoring with the window closed. Radar processing stays on your computer.
+Enable the Windows tray or macOS menu bar to keep monitoring when you close the window. The agent processes radar reports locally. [See how much CPU and memory the managed Windows Beta.1 build used in two one-minute checks](docs/validation.md#windows-beta1-monitoring-measurements).
+
+<p align="center"><a href="https://jedirhymetrix.github.io/PresSense/media/overview-dark-60f9f0fe4ab1f427.png"><img src="https://jedirhymetrix.github.io/PresSense/media/overview-framed-9098d07cdb04ffef.png" width="920" alt="PresSense shows Away, monitoring running and a fresh radar update from the local bridge."></a></p>
 
 ## Quick start
 
-Choose your platform on [Releases](https://github.com/JediRhymeTrix/PresSense/releases). For an ordinary archive, [verify the checksum](docs/releases.md#verify-a-download), extract the whole folder and keep the desktop and agent together. Open the bundled **START-HERE.md** for controls matching that build.
+**Download Beta.1** · [Windows x64](https://github.com/JediRhymeTrix/PresSense/releases/download/v0.2.0-beta.1/PresSense-v0.2.0-beta.1-windows-x64.zip) · [macOS Apple silicon](https://github.com/JediRhymeTrix/PresSense/releases/download/v0.2.0-beta.1/PresSense-v0.2.0-beta.1-macos-arm64.tar.gz) · [Linux x64](https://github.com/JediRhymeTrix/PresSense/releases/download/v0.2.0-beta.1/PresSense-v0.2.0-beta.1-linux-x64.tar.gz) · [Release notes](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1)
+
+[Verify the checksum](docs/releases.md#verify-a-download), extract the entire ordinary archive to a new folder and keep the desktop and agent together. Open **START-HERE.md** for instructions that match the download. Back up your profile before switching builds.
+
+**Moving from managed Alpha.19.1?** Use the [one-time managed Beta installation](docs/releases.md#first-managed-beta-installation). Settings cannot perform this first upgrade. Keep your existing installation intact for rollback.
 
 - **[Protect a screen without radar](docs/START-HERE.md#protect-displays-without-a-sensor)** on Windows. Try software Blackout on one extended display first. Move the pointer back to restore it before clicking.
 - **[Set up presence detection](docs/START-HERE.md#add-presence-detection)** with a USB radar. Practice with replay first, then check the live bridge, tune your range and verify the USB route before requesting direct display power.
@@ -57,7 +63,7 @@ Choose `--portable ./profile` to store settings beside the extracted app and dis
 | At your desk | What to try |
 | --- | --- |
 | **Work on one screen, play on another** | In [Windows OLED protection](docs/oled.md), match an app **In front** or while **Running**. Override its delay, activity conditions or method per screen. Choose Blackout or dim a verified SDR display. Protection starts off. |
-| **Switch between films and games** | [Choose Dolby Vision or HDR10](docs/hdr-format.md) manually or per app with Windows HDR already on. Experimental playback matching starts off and requires supported Dolby Vision events from a compatible Media Foundation player. The Windows preference alone cannot tell you the actual video format. |
+| **Switch between films and games** | [Choose Dolby Vision or HDR10](docs/hdr-format.md) manually or per app with Windows HDR already on. The ordinary Windows ZIP also includes experimental playback matching. It starts off and needs a compatible Media Foundation player. The managed build supports manual and per-app choices only. The Windows preference alone cannot tell you the actual video format. |
 | **Step away during a video** | [Pause supported players on confirmed absence](docs/presence-actions.md#pause-media-when-away) on Windows or Plasma Wayland, even with OS idle. Windows can also resume eligible sessions PresSense paused when you return to an unlocked desktop. Both actions are opt-in. |
 | **Keep reading without moving the mouse** | [Keep the display awake](docs/presence-actions.md) during presence. On Windows and macOS, separately choose delayed lock after absence. macOS needs Accessibility permission for the agent. Signing back in stays with the OS. |
 | **Choose which displays respond** | Configure [groups](docs/display-groups.md) and preview optional [transitions](docs/animation-presets.md) per screen. New profiles start with animations off. A partial selection leaves display power with the OS. |
@@ -91,5 +97,5 @@ Developer Events start off. Webhooks send selected events to destinations you co
 - [Desktop workspace and guided tuning](docs/desktop-tuning.md) · [Developer handbook](docs/developer.md)
 - [Start here and troubleshoot](docs/START-HERE.md) · [Desktop controls](docs/desktop.md) · [Multiple displays](docs/display-groups.md)
 - [Build from source and verify](docs/getting-started.md#build-and-test-the-desktop) · [Architecture](docs/architecture.md) · [Validation and hardware checklist](docs/validation.md)
-- [S.UAT](https://github.com/JediRhymeTrix/synthetic-uat) from The Skill Gap · [How PresSense separates simulated checks from live validation](docs/validation.md)
+- [S.UAT skill from The Skill Gap suite](https://github.com/JediRhymeTrix/the-skill-gap) · [How PresSense separates simulated checks from live validation](docs/validation.md)
 - [Release process](docs/releases.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Private security reports](SECURITY.md)

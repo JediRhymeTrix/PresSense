@@ -2,6 +2,8 @@
 
 For a first look, [try the replay](#try-the-presence-demo). To customize an idle Windows display, start without hardware. For presence-based actions, [connect a USB radar](#add-presence-detection).
 
+For [Beta.1 downloads](releases.md#beta1-downloads), choose the ordinary archive for your platform unless you already use the managed Windows installation process. If you use managed Alpha.19.1, follow the [first managed Beta installation](releases.md#first-managed-beta-installation) before opening the new build.
+
 For an ordinary download, [verify the archive](releases.md#verify-a-download) and extract the entire folder. Keep the agent beside the desktop. Open `pressense-desktop.exe` on Windows or `PresSense.app` in Finder on macOS. On Linux run `./pressense-desktop` from the unpacked folder. A managed Windows installation uses its own launcher and [update procedure](releases.md).
 
 In **Settings**, use **Find a setting** or **Sections** to jump to a topic. Search changes no settings. To check your version, look under **About** at the top of Settings. Expand **Updates & more** to see update details. See [desktop controls](desktop.md) or [command line and local MCP](cli.md).
@@ -18,6 +20,10 @@ Connect your USB radar and open **Devices → Set up & validate radar**. Keep th
 
 In **Overview**, start monitoring and check that reports are fresh. Use **Tune presence** to set your detection range. Expand **Fine-tune detection** only if you need to adjust how PresSense confirms your return or handles missing reports. **Pause monitoring** suspends presence actions and keeps the radar port open. It can leave the screen dark. Use ordinary input and follow any sign-in prompt. Choose **Tune → Stop monitoring** to release the port.
 
+[![The light Overview shows Away, a fresh live radar update and the Tune presence button.](https://jedirhymetrix.github.io/PresSense/media/overview-light-7bb8c299050a6bc5.png)](https://jedirhymetrix.github.io/PresSense/media/overview-light-7bb8c299050a6bc5.png)\
+*Windows · 0.2.0-beta.1 · Live radar*\
+In this live view the local bridge reported 89 ms ago. Choose Tune presence to set the range.
+
 ## Try the presence demo
 
 Open a terminal in the unpacked folder. The built-in replay needs no sensor. It cannot demonstrate physical sleep or wake.
@@ -33,6 +39,8 @@ In **Presence overview**, watch the simulated readings and try [a practice captu
 Both programs accept `--help` and `--version`. Use `pressense doctor [CONFIG]` for offline profile checks.
 
 ## Find a feature
+
+For resource use, see the [Windows Beta.1 monitoring measurements](validation.md#windows-beta1-monitoring-measurements). It covers the regular managed build on one machine.
 
 These paths describe the full desktop. Some features depend on the platform and build.
 

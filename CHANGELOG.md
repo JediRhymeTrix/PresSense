@@ -2,6 +2,12 @@
 
 ## v0.2.0-beta.1
 
+[First public beta · features, installation and downloads](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-beta.1)
+
+Use per-screen timers and app rules on Windows without a sensor, or connect a USB radar for local presence detection on Windows, macOS and KDE Plasma Wayland. [Practice with replay](docs/START-HERE.md#try-the-presence-demo) before enabling live actions. The [Windows package guide](docs/releases.md#beta1-downloads) explains the differences between ordinary and managed installations.
+
+### Changes since Alpha.19.1
+
 - Keep Windows HDR app rules active after a manual Dolby Vision or HDR10 change. A later matching rule or opted-in playback change can take control again. **Following Windows** is the status for the original preference, while **Follow automation** clears a manual choice. PresSense restores that original preference only while it can verify ownership.
 - Recheck temporary Windows HDR read failures while keeping the saved shortcut; discard shortcut presses received while the display was unverified.
 - Requalify a rejected Windows display wake request on fresh eligible radar evidence. After an accepted request, require renewed independent Off evidence before retrying if the display remains dark. Retain the existing lock, camera, freshness and request safeguards.

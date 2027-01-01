@@ -1,8 +1,12 @@
 # Developer Events
 
+[![Developer Events is off. No webhooks are configured. The CLI, MCP server and local developer stream are disabled.](https://jedirhymetrix.github.io/PresSense/media/events-consent-b103069c9472589e.png)](https://jedirhymetrix.github.io/PresSense/media/events-consent-b103069c9472589e.png)\
+*Windows · 0.2.0-beta.1 · Settings*\
+Developer Events is off. To share events, choose each local reader separately, then review and save your choices.
+
 Developer Events is off by default. In a supported Windows build, choose which tools can read events and which destinations can receive them. **Show debugging tools on Overview** is a separate switch. Showing those controls leaves event delivery, radar monitoring and [local diagnostics capture](desktop.md#local-diagnostics) unchanged. It sends no report or network request.
 
-The standard Windows package includes Developer Events. Live events require a verified helper and an unlocked local Windows session. The CLI, MCP and local developer stream each need separate permission. Enabling a local reader sends nothing over the network. Outbound webhooks require their own destination for each event type.
+Both [Windows Beta.1 packages](releases.md#beta1-downloads) include Developer Events. Live events require a verified helper and an unlocked local Windows session. The CLI, MCP and local developer stream each need separate permission. Enabling a local reader sends nothing over the network. Outbound webhooks require their own destination for each event type.
 
 macOS, KDE Linux and feature-disabled source builds do not produce live Developer Events, expose live reader commands, or send webhooks. The separate Overview debugging switch and normal presence/display controls still work.
 
