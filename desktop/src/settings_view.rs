@@ -87,16 +87,11 @@ fn slider(ui: &mut egui::Ui, value: u64, label: &str, range: RangeInclusive<u64>
     ui.add(egui::Slider::new(&mut next, range).text(label)).changed().then_some(next)
 }
 
-fn bank(ui: &mut egui::Ui, label: &str, mut values: [u8; 9]) -> Option<[u8; 9]> {
-    let mut changed = false;
-    ui.horizontal_wrapped(|ui| {
-        ui.label(label);
-        for (index, value) in values.iter_mut().enumerate() {
-            changed |= ui.add(egui::DragValue::new(value).range(0..=100))
-                .on_hover_text(format!("Gate {index}")).changed();
-        }
-    });
-    changed.then_some(values)
+fn gate_value(ui: &mut egui::Ui, bank: &str, gate: usize, value: &mut u8) {
+    let response = ui.add(egui::DragValue::new(value).range(0..=100));
+    let name = format!("{bank} gate {gate}");
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_label(name.as_str()));
+    response.on_hover_text(name);
 }
 
 pub(crate) fn presence_timing(ui: &mut egui::Ui, draft: PresenceTiming) -> TimingPatch {
@@ -125,8 +120,23 @@ pub(crate) fn presence_timing(ui: &mut egui::Ui, draft: PresenceTiming) -> Timin
             });
             egui::CollapsingHeader::new("Radar thresholds").show(ui, |ui| {
                 muted(ui, "Set independent motion and still thresholds. Zero disables a gate.");
-                patch.motion = bank(ui, "Motion", draft.motion);
-                patch.still = bank(ui, "Still", draft.still);
+                let (mut motion, mut still) = (draft.motion, draft.still);
+                egui::Grid::new("radar-thresholds").num_columns(3).show(ui, |ui| {
+                    ui.strong("Gate");
+                    ui.strong("Motion");
+                    ui.strong("Still");
+                    ui.end_row();
+                    for gate in 0..motion.len() {
+                        ui.label(gate.to_string());
+                        gate_value(ui, "Motion", gate, &mut motion[gate]);
+                        gate_value(ui, "Still", gate, &mut still[gate]);
+                        ui.end_row();
+                    }
+                });
+                if ui.is_enabled() {
+                    patch.motion = (motion != draft.motion).then_some(motion);
+                    patch.still = (still != draft.still).then_some(still);
+                }
             });
         });
     });
@@ -626,6 +636,55 @@ mod tests {
     fn private_power_patch_admits_only_off_or_bounded_lock_grace() {
         for (value, valid) in [(0, true), (999, false), (1000, true), (3_600_000, true), (3_600_001, false)] {
             assert_eq!(PowerPatch { lock_grace: Some(value), ..Default::default() }.valid(), valid);
+        }
+    }
+
+    #[test]
+    fn radar_thresholds_name_and_edit_each_gate_without_crossing_banks() {
+        use egui::accesskit::{Action, ActionData, ActionRequest};
+        let draft = PresenceTiming { absence: 8000, stale: 700, return_ms: 400, hysteresis: 4,
+            motion: [100; 9], still: [0; 9], learned: false };
+        for width in [275., 720.] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            ctx.memory_mut(|m| m.set_everything_is_visible(true));
+            let draw = |events, learned| {
+                let input = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO, egui::vec2(width, 1800.))), ..Default::default() };
+                let mut edit = TimingPatch::default();
+                let out = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        edit = presence_timing(ui, PresenceTiming { learned, ..draft });
+                    });
+                });
+                (out.platform_output.accesskit_update.unwrap(), edit, out.shapes)
+            };
+            draw(vec![], false);
+            let (tree, patch, shapes) = draw(vec![], false);
+            assert_eq!(patch, TimingPatch::default());
+            let control = |name: &str| {
+                let mut matching = tree.nodes.iter().filter(|(_, n)| n.label() == Some(name));
+                let (id, node) = matching.next().unwrap_or_else(|| panic!("missing {name}"));
+                assert!(matching.next().is_none());
+                let rect = node.bounds().unwrap();
+                assert!(rect.x0 >= 0. && rect.x1 <= width as f64);
+                (*id, rect)
+            };
+            for gate in 0..9 {
+                let (_, motion) = control(&format!("Motion gate {gate}"));
+                let (_, still) = control(&format!("Still gate {gate}"));
+                assert!(motion.x1 <= still.x0 && motion.y0 == still.y0);
+                assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.text() == gate.to_string() && (t.pos.x as f64) < motion.x0
+                        && (t.pos.y as f64) >= motion.y0 - 1. && (t.pos.y as f64) < motion.y1)));
+            }
+            let edit = || vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::SetValue, target: control("Still gate 8").0,
+                data: Some(ActionData::NumericValue(17.)) })];
+            let mut still = draft.still;
+            still[8] = 17;
+            assert_eq!(draw(edit(), false).1, TimingPatch { still: Some(still), ..Default::default() });
+            assert_eq!(draw(edit(), true).1, TimingPatch::default());
         }
     }
 

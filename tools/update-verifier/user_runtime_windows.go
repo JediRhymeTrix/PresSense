@@ -22,7 +22,7 @@ type userEngine struct {
 	root         string
 	rollbackOnce bool
 	background   bool
-	fetch        func(context.Context, string) (userPackage, error)
+	discover     func(context.Context, string) (*userPackage, error)
 }
 type userOffer struct {
 	ID        string
@@ -76,10 +76,47 @@ func userLock(root string) (windows.Handle, error) {
 	return windows.CreateFile(p, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_ALWAYS,
 		windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 }
+
+// A one-time bootstrap starts only in a new directory. The independently
+// verified index copied beside this launcher identifies the user's selection.
+// Re-fetch and authenticate both subjects before accepting that selection.
+// Never replace an old launcher, active slot, transaction or profile here.
+func (e *userEngine) install(ctx context.Context) error {
+	for _, name := range []string{"active.json", "pending.json", "rollback.json", "profile", "history.jsonl"} {
+		if _, err := os.Lstat(filepath.Join(e.root, name)); !os.IsNotExist(err) {
+			return denied
+		}
+	}
+	p, err := e.discover(ctx, "")
+	if err != nil {
+		return err
+	}
+	if p == nil || userChannel(p.Version.Tag) == "" {
+		return denied
+	}
+	index, err := userHoldFile(filepath.Join(e.root, "update-index.json"), p.Version.IndexSHA, 8192)
+	if err != nil {
+		return fmt.Errorf("use the verified index from the latest matching Beta release")
+	}
+	defer index.Close()
+	first, err := userStage(e.root, *p)
+	if err != nil {
+		return err
+	}
+	file, err := userHold(filepath.Join(e.root, "pressense-launcher.exe"), first.Version.Images["pressense-launcher.exe"])
+	if err != nil {
+		return fmt.Errorf("launcher does not match the signed installation package")
+	}
+	defer file.Close()
+	if err = e.receipt("verified-installation", first.Version, ""); err != nil {
+		return err
+	}
+	return userSave(e.root, "active.json", first)
+}
+
 // Recovery and staging must agree on the same directed, non-replayed edge.
 func userTransition(old, next userVersion) bool {
-	target := userNextTag(old.Tag)
-	return target != "" && next.Tag == target && next.Commit != old.Commit &&
+	return userNewer(old.Tag, next.Tag) && next.Commit != old.Commit &&
 		next.Run != old.Run && next.Release != old.Release &&
 		next.Index != next.Managed && next.Index != old.Index && next.Managed != old.Managed &&
 		next.Index != old.Managed && next.Managed != old.Index &&
@@ -87,14 +124,13 @@ func userTransition(old, next userVersion) bool {
 }
 
 func (e *userEngine) check(current userSlot) (*userOffer, error) {
-	target := userNextTag(current.Version.Tag)
-	if target == "" {
-		return nil, nil
+	if userChannel(current.Version.Tag) == "" {
+		return nil, denied
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
-	p, err := e.fetch(ctx, target)
-	if err != nil {
+	p, err := e.discover(ctx, current.Version.Tag)
+	if err != nil || p == nil {
 		return nil, err
 	}
 	v := p.Version
@@ -102,7 +138,7 @@ func (e *userEngine) check(current userSlot) (*userOffer, error) {
 	if !userTransition(old, v) {
 		return nil, denied
 	}
-	staged, err := userStage(e.root, p)
+	staged, err := userStage(e.root, *p)
 	if err != nil {
 		return nil, err
 	}
@@ -319,7 +355,7 @@ func (e *userEngine) runSlot(slot userSlot, pending *userPending, retired *userR
 			}
 			reply := userReply{Result: "Failed"}
 			switch {
-			case len(action) == 2 && action[0] == "CHECK":
+			case len(action) == 3 && action[0] == "CHECK" && action[2] == "beta":
 				installedID = ""
 				offer, err = e.check(slot)
 				if err != nil {
@@ -332,8 +368,8 @@ func (e *userEngine) runSlot(slot userSlot, pending *userPending, retired *userR
 					until = time.Now().Add(10 * time.Minute)
 					reply = userReply{"Offer", offer.ID, v.Tag, v.Release, v.Index, v.Managed, v.ManagedSHA, v.Commit}
 				}
-			case len(action) == 3 && action[0] == "INSTALL":
-				if offer == nil || installedID != "" || action[2] != offer.ID || !time.Now().Before(until) {
+			case len(action) == 4 && action[0] == "INSTALL":
+				if offer == nil || installedID != "" || action[2] != offer.ID || action[3] != offer.Candidate.Version.Tag || !time.Now().Before(until) {
 					return true, nil, denied
 				}
 				verify, x := offer.Candidate.hold(e.root)

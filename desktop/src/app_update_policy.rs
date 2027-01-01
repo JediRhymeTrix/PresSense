@@ -31,6 +31,37 @@ pub(crate) fn release_channel(version: &Version) -> Option<Channel> {
     })
 }
 
+// Signed per-user packages currently ship on the explicit Beta channel.
+// Match the native verifier's bounded canonical betaTag grammar. Public
+// listings (including RC and stable) do not grant installation authority.
+#[cfg(any(test, all(windows, feature = "verified-app-updates")))]
+pub(crate) fn managed_beta(text: &str) -> Option<Version> {
+    if text.len() > 44 { return None; }
+    let version = Version::parse(text).ok()?;
+    (version.pre.as_str().starts_with("beta.") && release_channel(&version) == Some(Channel::Beta)
+        && version.major < 1_000_000_000 && version.minor < 1_000_000_000
+        && version.patch < 1_000_000_000 && version.to_string() == text).then_some(version)
+}
+
+#[cfg(any(test, all(windows, feature = "verified-app-updates")))]
+pub(crate) fn managed_upgrade(installed: &str, tag: &str, selected: Channel) -> bool {
+    if selected != Channel::Beta { return false; }
+    let Some(old) = managed_beta(installed) else { return false; };
+    let Some(next) = tag.strip_prefix('v').and_then(managed_beta) else { return false; };
+    next.cmp_precedence(&old).is_gt()
+}
+
+#[test]
+fn managed_versions_match_native_admission() {
+    for line in include_str!("../../tests/managed_versions.tsv").lines() {
+        let [old, new, expected]: [&str; 3] = line.split_ascii_whitespace().collect::<Vec<_>>().try_into().unwrap();
+        let old = old.strip_prefix('v').unwrap();
+        assert_eq!(managed_upgrade(old, new, Channel::Beta), expected == "yes", "{line}");
+        assert!(!managed_upgrade(old, new, Channel::Alpha), "{line}");
+        assert!(!managed_upgrade(old, new, Channel::Stable), "{line}");
+    }
+}
+
 impl Channel {
     pub(crate) fn allows(self, version: &Version) -> bool {
         match maturity(version) {

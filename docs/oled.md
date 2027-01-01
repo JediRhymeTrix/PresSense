@@ -1,6 +1,8 @@
 # Darken an idle screen on Windows
 
-Keep a second screen dark while you work on the first. OLED protection is off by default and works without radar. Use the normal desktop on Windows, outside the replay demo. macOS and Linux do not offer this control.
+Keep a second screen dark while you work on the first. You can give each app its own screens, delays and activity rules. OLED protection is off by default and works without radar. It requires the normal Windows desktop outside the replay demo. It limits static content on idle screens but cannot guarantee against burn-in. macOS and Linux do not offer this control.
+
+Choose a display you can restore easily. For your first test, keep another screen active and the mouse nearby.
 
 1. Open **Settings → OLED protection → Find screens**. Choose **Add** beside a screen. Start with one extended screen and **Blackout**. If the list changes, choose **Refresh screens**. After a timeout, check the Windows desktop and retry manually.
 2. Set the delay (1 second to 24 hours, default 30 seconds). Select at least one way to keep this screen active. Any selected condition restarts its timer.
@@ -17,7 +19,9 @@ Keep a second screen dark while you work on the first. OLED protection is off by
 
 **Only black out during reported playback** is optional and off by default. Change it while protection is off. When enabled, each selected software Blackout screen still waits for its own idle timer and respects its configured activity and app rules. Reported playback is shared across compatible Windows apps in your current user session, including background audio. PresSense cannot identify the screen playing media, so select only the screens you want to black out. If playback stops, pauses, or can no longer be verified, playback-gated covers are removed and the idle interval starts fresh when playback is reported again. This option does not change brightness modes or control playback.
 
-Each app rule can choose **Use global setting**, **Require playback**, or **Ignore playback** for Software Blackout. The matching **In front** rule wins; otherwise the first matching **Running** rule wins. **Use global setting** follows the global checkbox, not a lower-priority rule. An app rule that pauses protection still wins over every playback choice. Require playback accepts reported playback from any supported app, not necessarily the app named in the rule. Ignore playback still respects each screen's inactivity delay and activity settings. Dimming and minimum brightness never use this playback gate. The existing OLED edit proposal accepts the optional JSON field "playback": "inherit", "require", or "ignore" on rule, update_rule, app, and app_mode. Omit the field to preserve an existing rule choice; new rules default to inherit. Check saved choices with pressensectl oled options. Local review still applies.
+For each app, choose **Use global setting**, **Require playback** or **Ignore playback** for software Blackout. The matching **In front** rule wins, then the first matching **Running** rule. **Use global setting** follows the checkbox even when another matching rule specifies playback. A rule that pauses protection takes priority over every playback choice.
+
+**Require playback** accepts playback from any supported app in the session. **Ignore playback** still respects each screen's delay and activity settings. Neither choice affects dimming or minimum brightness. This check is independent of [Dolby Vision playback matching](hdr-format.md#experimental-playback-matching).
 
 ## Choose how to darken each display
 
@@ -35,10 +39,10 @@ PresSense records the original brightness before a change. It restores only a ma
 
 Choose **Follow app rules**. Leave **Protect by default** on to protect the selected screens during normal use, or turn it off to protect them only for specific apps.
 
-Expand **App rules** and choose **Choose running app**. You can also switch to an app and back while rules are active and choose **Add recent app**. **In front** matches the focused app. **Running** keeps matching while the app runs in the background, even when minimized. Apps with the same executable name share a rule. PresSense never matches window titles or documents.
+Expand **App rules**. The number in parentheses counts saved apps. Select **Choose running app**, or switch to an app and back while rules are active and use **Add recent app**. **In front** matches the focused app. **Running** keeps matching in the background, even when minimized. Apps with the same executable name share a rule. PresSense never matches window titles or documents.
 
-- **Use default** keeps the usual on/off setting. Open **Customize screens** to adjust just one screen. Each saved display can follow its selection or switch on or off for this app. Change the delay, activity conditions or method independently. Changes to defaults still reach every setting you left alone. Reset any group to follow the default again.
-- **On** starts protection even if the default is off. For example, while a game is in front, select **Off** for your game screen and **On** with a 60-second **Blackout** for your second screen.
+- **Use default** keeps the usual on/off setting. In **Customize screens**, the count shows how many saved displays have overrides for this app. Choose which screens to protect and change their delay, activity conditions or method independently. Untouched settings follow future default changes. Reset a single group or choose **Reset screen** to remove all overrides for that display.
+- **On** starts protection even if the default is off. For a game, choose **In front** and **On**. Under **Customize screens**, set the game screen to **Off** and the second screen to **On** with a 60-second **Blackout**. Switching away from the game releases its rule.
 - **Off** pauses all screens while the app matches. Use it for presentations. It replaces the old **Pause for** label and wins over matching On rules.
 - **Only for** restricts an enabled default to matching apps. An explicit **On** can still enable protection.
 
@@ -73,6 +77,8 @@ $change = @{ op='screen'; target=$screen.target; enabled=$true; seconds=60;
 ```
 
 Each edit changes one item. Run `oled options` again after approval. A screen edit replaces the entire selected row. To keep other values, start from that row’s settings.
+
+For `rule`, `update_rule`, `app` and `app_mode`, the optional `playback` field accepts `inherit`, `require` or `ignore`. Omit it to preserve a saved choice. New rules default to `inherit`. Check the result with `pressensectl oled options` after local review.
 
 | Operation | Fields inside the change object |
 | --- | --- |

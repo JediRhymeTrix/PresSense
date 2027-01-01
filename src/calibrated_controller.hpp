@@ -79,6 +79,7 @@ public:
     bool accepts_epoch(std::uint64_t epoch) const { return eval_ && epoch == epoch_; }
     const Observation& evidence() const { return evidence_; }
     bool return_vetoed() const { return mode_ == Mode::active && gate_ && gate_->return_vetoed(); }
+    bool recheck_denied() const { return mode_ == Mode::active && gate_ && gate_->recheck_denied(); }
     std::optional<LearnedDirection> pending_direction() const { return pending_direction_; }
     Time pending_remaining() const { return pending_remaining_; }
     std::optional<CameraPhase> verifying_phase() const {
@@ -92,12 +93,12 @@ public:
     template<class Scope, class Dispatch, class CameraAccess = bool, class FreshEvidence = std::nullptr_t>
     void frame(std::uint64_t epoch, Time now, const Sample& sample, bool safe_occupied,
                const CameraSettings& camera, Scope scope, Dispatch dispatch, CameraAccess camera_access = true,
-               FreshEvidence fresh = nullptr) {
+               FreshEvidence fresh = nullptr, ReturnAttempt attempt = ReturnAttempt::first) {
         if (!eval_ || epoch != epoch_) return;
         if (camera != settings_ || sequence_ == UINT64_MAX) { invalidate(); return; }
         const auto id = NativeFrameIdentity{now, ++sequence_, epoch};
         const auto output = gate_->observe(id, eval_->observe(id, sample), safe_occupied,
-            camera.master && camera.before_sleep, camera.master && camera.before_wake);
+            camera.master && camera.before_sleep, camera.master && camera.before_wake, attempt);
         evidence_ = output.evidence;
         pending_direction_ = output.pending_direction;
         pending_remaining_ = output.pending_remaining;

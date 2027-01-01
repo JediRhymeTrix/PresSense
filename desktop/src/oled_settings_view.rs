@@ -179,7 +179,7 @@ impl View<'_> {
         });
         ui.label("Advanced color supports Blackout only on identified extended screens. Dim and monitor brightness require SDR. Unknown or mirrored screens stay untouched.");
         use crate::app::settings_view::counted_header;
-        counted_header(ui, "App rules", self.settings.apps.len()).show(ui, |ui| {
+        counted_header(ui, "App rules", self.settings.apps.len()).id_salt("oled-app-rules").show(ui, |ui| {
             ui.label("Off wins. Only for limits the default to matching apps. On can start protection even when the default is off.");
             ui.label("For the same screen, In front wins, then the first matching Running rule. Rules use app names, never window titles.");
             let mut remove=None;

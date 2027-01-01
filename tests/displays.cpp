@@ -983,6 +983,238 @@ void scoped_external_rearm() {
     }
 }
 
+// Same helper, two 60 s idle timeouts. A ten-second radar absence
+// can already have bound Return before a new input stamp arrives.
+// These are ordered inputs, not an attribution of a physical wake.
+void idle_return_ordering() {
+    for (bool off : {false, true}) for (bool changed : {false, true}) {
+        auto cfg = camera_config(false, false);
+        cfg.camera.master = false;
+        cfg.away_action = AwayAction::os_idle;
+        cfg.absence_ms = 10000;
+        cfg.stale_ms = 900;
+        cfg.return_ms = 80;
+        CustomBench os;
+        os.layered_saver = true;
+        os.active.push_back("panel");
+        DisplayFleet fleet(cfg, os, {{"panel", {}, {}}}, [](const char*) {
+            return std::make_unique<MockDisplay>();
+        }, false, nullptr, &os, "desk");
+        fleet.session_display(SessionDisplay::on);
+        for (Millis t = 0; t <= 193000; t += 100) {
+            if (off && (t == 60000 || t == 135200)) fleet.session_display(SessionDisplay::off);
+            if (t == 63500) fleet.session_display(SessionDisplay::on);
+            if (t == 74600) os.input_changed = changed;
+            const bool here = t < 200 || (t >= 63000 && t < 64000) || t >= 183000;
+            fleet.observe(t, here ? occupied() : Sample{});
+            if (t == 63500) check(os.events == "W");
+        }
+        std::cerr << "two cycles Off=" << off << " changed=" << changed << " calls=" << os.events << '\n';
+        check(os.events == (off || !changed ? "WW" : "W"));
+    }
+}
+
+// An API acceptance is not an On notification. Exercise the real power
+// accumulator, including the empty drains between Windows messages.
+void sustained_dark_returns() {
+    enum class Trial { accepted, refused_twice, confirmed, refused_once, dropout, refused_on,
+                       cached, single_report, batched_on, topology, locked, paused, stale };
+    using enum Trial;
+    for (auto test : {accepted, refused_twice, confirmed, refused_once, dropout, refused_on,
+                      cached, single_report, batched_on, topology, locked, paused, stale}) {
+        auto cfg = camera_config(false, false);
+        cfg.camera.master = false;
+        cfg.away_action = AwayAction::os_idle;
+        cfg.absence_ms = 10000;
+        cfg.stale_ms = 900;
+        cfg.return_ms = 80;
+        CustomBench os;
+        os.layered_saver = true;
+        DisplayFleet fleet(cfg, os, {}, {}, false, nullptr, &os, "desk");
+        SessionPowerEvents power;
+        const auto drain = [&] {
+            fleet.session_power_events(power, true);
+            if (power.take_wake()) fleet.display_woke();
+        };
+        power.observe(1);
+        drain();
+        fleet.observe(0, occupied());
+        for (Millis t = 100; t < 11000; t += 100) fleet.observe(t, {});
+        power.observe(0);
+        drain();
+        std::vector<Millis> calls;
+        for (Millis t = 11000; t <= 101000; t += 100) {
+            os.accepted = test == accepted || test == confirmed || test >= cached ||
+                (test == refused_once && t > 12000) || t >= 18000;
+            if (t == 12000) {
+                if (test == confirmed || test == refused_on || test == batched_on) power.observe(1);
+                if (test == batched_on) power.observe(0);
+                if (test == topology) power.topology_changed();
+                if (test == locked) fleet.session_locked(t, true);
+                if (test == paused) fleet.pause(t, true);
+                if (test == stale) fleet.reset(t, Reason::stale);
+            }
+            if (test != confirmed && test != refused_on && test != cached && t >= 13000 &&
+                t % 2000 == 1000 && (test != single_report || t == 13000)) power.observe(0);
+            const auto before = os.events.size();
+            drain();
+            fleet.tick(t);
+            check(os.events.size() == before);
+            fleet.observe(t, test == dropout && t == 27000 ? Sample{} : occupied());
+            if (os.events.size() != before) {
+                check(os.events.size() == before + 1 && os.events.back() == 'W');
+                calls.push_back(t);
+            }
+        }
+        const std::vector<Millis> sustained{11100, 31200, 51300, 71400, 91500};
+        const std::vector<Millis> initially_refused{11100, 16200, 36300, 56400, 76500, 96600};
+        const bool refused = test == refused_once || test == refused_twice || test == dropout;
+        check(calls == (test == accepted ? sustained : refused ? initially_refused :
+            test == single_report ? std::vector<Millis>{11100, 31200} : std::vector<Millis>{11100}));
+    }
+}
+
+// A changed input stamp denies the On-only inference. A subsequent
+// authoritative Off must qualify anew even if it interrupted that retry.
+void observed_off_supersedes_inference() {
+    for (unsigned visible : {1u, 2u}) {
+        auto cfg = camera_config(false, false);
+        cfg.away_action = AwayAction::os_idle;
+        CustomBench os;
+        os.layered_saver = true;
+        DisplayFleet fleet(cfg, os, {}, {}, false, nullptr, &os, "desk");
+        SessionPowerEvents power;
+        power.observe(visible);
+        fleet.session_power_events(power, true);
+        departure(fleet, 0);
+        fleet.observe(1100, {});
+        os.input_changed = true;
+        fleet.observe(1200, occupied());
+        fleet.observe(1280, occupied());
+        for (Millis t = 1380; t <= 6280; t += 100) fleet.observe(t, occupied());
+        check(os.events.empty());
+        power.observe(0);
+        fleet.session_power_events(power, true);
+        fleet.tick(6380);
+        fleet.observe(6400, occupied());
+        fleet.observe(6479, occupied());
+        check(os.events.empty());
+        fleet.observe(6480, occupied());
+        check(os.events == "W");
+    }
+}
+
+void fresh_wake_recheck() {
+    enum class Case { failed, brief, partial, veto, negative, unavailable, acknowledged, accepted, paused,
+                      locked, stale, topology, still_failed, input };
+    using enum Case;
+    bool passed = true;
+    for (bool off : {true, false}) for (auto test : {failed, brief, partial, veto, negative, unavailable,
+            acknowledged, accepted, paused, locked, stale, topology, still_failed, input}) {
+        if (off && test == input) continue;
+        const bool camera = test == veto || test == negative || test == unavailable;
+        const bool sent = !camera && test != partial;
+        auto cfg = camera_config(false, camera);
+        cfg.away_action = AwayAction::os_idle;
+        cfg.absence_ms = 10000;
+        cfg.stale_ms = 900;
+        cfg.return_ms = 80;
+        CustomBench os;
+        FakeCamera probe;
+        os.layered_saver = true;
+        os.accepted = test == acknowledged || test == accepted;
+        DisplayFleet fleet(cfg, os, {}, {}, false, nullptr, &os, "desk", &probe);
+        fleet.session_display(SessionDisplay::on);
+        fleet.observe(0, occupied());
+        for (Millis t = 100; t < 11000; t += 100) fleet.observe(t, {});
+        if (off) fleet.session_display(SessionDisplay::off);
+        os.clone = test == partial;
+        fleet.observe(11000, occupied());
+        fleet.observe(11080, occupied());
+        if (camera) {
+            check(probe.open);
+            probe.result = CameraResult::clear;
+            fleet.tick(11090);
+            check(!probe.open);
+        }
+        check(os.events == (sent ? "W" : ""));
+        os.clone = false;
+        os.accepted = test != still_failed;
+        if (test == input) os.input_changed = true;
+        if (test == acknowledged) {
+            fleet.session_display(SessionDisplay::on);
+            fleet.display_woke();
+            fleet.session_display(SessionDisplay::off);
+        }
+        if (test == paused) fleet.pause(11100, true);
+        if (test == locked) fleet.session_locked(11100, true);
+        if (test == topology) fleet.session_display(SessionDisplay::unknown);
+        if (test == stale) fleet.tick(12000);
+        for (Millis t = test == stale ? 12100 : 11200; t <= 16000; t += 100)
+            fleet.observe(t, (test == brief || test == acknowledged) && t >= 15000 ? Sample{} : occupied());
+        fleet.tick(16100);
+        check(os.events == (sent ? "W" : "") && !probe.open);
+        fleet.observe(16100, occupied());
+        fleet.observe(16179, occupied());
+        check(os.events == (sent ? "W" : "") && !probe.open);
+        for (Millis t = 16180; t < 32000; t += 100) {
+            fleet.observe(t, occupied());
+            if (probe.open) {
+                probe.result = test == negative ? CameraResult::clear :
+                    test == unavailable ? CameraResult::unavailable : CameraResult::person;
+                fleet.tick(t + 1);
+            }
+        }
+        const bool retry = test == failed || test == brief || test == partial || test == veto || test == still_failed;
+        const std::string expected(unsigned(sent) + unsigned(retry), 'W');
+        std::cerr << "recheck Off=" << off << " case=" << int(test) << " calls=" << os.events << " starts=" << probe.starts << '\n';
+        if (os.events != expected || probe.starts != (camera ? 2u : 0u) || probe.open) passed = false;
+        if (test == still_failed || test == negative || test == unavailable || test == accepted || test == brief) {
+            os.accepted = true;
+            for (Millis t = 32000; t <= 39000; t += 100) {
+                fleet.observe(t, t == 32000 || (t >= 33000 && t < 33300) ? Sample{} : occupied());
+                if (probe.open) {
+                    probe.result = CameraResult::person;
+                    fleet.tick(t + 1);
+                }
+                // An unavailable probe has a longer, independent 20 s backoff.
+                if (t < 33300 || (test == unavailable && t <= 36180))
+                    check(os.events == expected && probe.starts == (camera ? 2u : 0u));
+            }
+            const bool denied = test == still_failed || test == negative || test == unavailable;
+            check(os.events == expected + (denied ? "W" : "") && probe.starts == (camera ? 3u : 0u));
+        }
+    }
+    check(passed);
+    // Cancel a started recheck on a real On, topology change, lock,
+    // control reload or stale radar, including while the camera is open.
+    for (int stop = 0; stop < 6; ++stop) {
+        auto cfg = camera_config(false, true);
+        cfg.away_action = AwayAction::os_idle;
+        CustomBench os;
+        FakeCamera camera;
+        DisplayFleet fleet(cfg, os, {}, {}, false, nullptr, &os, "desk", &camera);
+        fleet.session_display(SessionDisplay::off);
+        for (Millis t = 0; t <= 5400; t += 100) {
+            fleet.observe(t, occupied());
+            if (camera.open && camera.starts == 1) {
+                camera.result = CameraResult::clear;
+                fleet.tick(t + 1);
+            }
+        }
+        check(camera.open && camera.starts == 2);
+        if (stop == 0) fleet.session_display(SessionDisplay::on);
+        if (stop == 1) fleet.session_display(SessionDisplay::unknown);
+        if (stop == 2) fleet.session_locked(5450, true);
+        if (stop == 3) fleet.controls(5450, cfg);
+        if (stop == 4) fleet.reset(5450, Reason::stale);
+        if (stop == 5) fleet.pause(5450, true);
+        check(!camera.open);
+        fleet.tick(5500);
+        check(os.events.empty());
+    }
+}
+
 void independent_dark_episode() {
     // A late Off after a native request must not cause another wake or standby.
     {
@@ -1044,8 +1276,7 @@ void independent_dark_episode() {
             desk.session_display(SessionDisplay::off);
             desk.observe(t + 200, occupied());
             desk.observe(t + 400, occupied());
-            // Unlock, notification churn and a rejected native send do not
-            // grant another attempt in this continuous occupancy.
+            // Unlock and power churn never grant another immediate request.
             check(os.events == before + (before.empty() && os.local && !os.clone ? "W" : ""));
         }
     }
@@ -2891,6 +3122,39 @@ void verified_learned_fleet(const std::filesystem::path& fixtures) {
             }
         }
     }
+    // A recheck cannot turn a failed camera into a radar-only learned
+    // dispatch. The original model, epoch, hold and ticket still apply.
+    for (bool off : {false, true}) for (int test = 0; test < 4; ++test) {
+        CustomBench os;
+        os.layered_saver = true;
+        os.accepted = test != 0;
+        FakeCamera camera;
+        auto cfg = camera_config(false, test != 0);
+        cfg.away_action = AwayAction::os_idle;
+        cfg.wake_route_port = "COM9";
+        cfg.calibration = {ProfileStatus::candidate, ProfileApproval{*fitting.model, timing, "COM9", "esp32s3", "fw"}};
+        DisplayFleet fleet(cfg, os, {}, {}, false, nullptr, &os, "desk", &camera);
+        fleet.session_display(SessionDisplay::on);
+        check(fleet.bind_learned(0, 4));
+        for (Millis t = 0; t < 12500; t += 20) {
+            if (t == 1900 && off) fleet.session_display(SessionDisplay::off);
+            if (t == 3000) os.accepted = true;
+            if (camera.open) camera.result = camera.starts == 1 || test == 3 ? CameraResult::clear :
+                test == 1 ? CameraResult::person : CameraResult::unavailable;
+            fleet.observe_verified(t, sample(t >= 500 && t < 2000 ? Pose::away : Pose::sit), 4);
+            if (t == 6800) check(os.events == (test == 0 ? "W" : "") && camera.starts == unsigned(test != 0));
+        }
+        std::cerr << "learned Off=" << off << " case=" << test << " calls=" << os.events << " starts=" << camera.starts << '\n';
+        check(os.events == (test == 0 ? "WW" : test == 1 ? "W" : ""));
+        check(camera.starts == (test == 0 ? 0u : 2u) && !camera.open);
+        // Two negative reports shorter than the learned Away hold.
+        for (Millis t = 12500; t < 13300; t += 20) {
+            if (camera.open) camera.result = CameraResult::person;
+            fleet.observe_verified(t, sample(t < 12540 ? Pose::away : Pose::sit), 4);
+        }
+        check(os.events == (test == 0 ? "WW" : "W"));
+        check(camera.starts == (test == 0 ? 0u : test == 1 ? 2u : 3u) && !camera.open);
+    }
     // A held Return on an ordinary desktop needs a new, eligible departure.
     enum class Scope { allowed, denied_away, partial, cloned, locked, stale, input, unsupported, topology, veto };
     for (bool learned : {false, true}) {
@@ -2940,7 +3204,7 @@ void verified_learned_fleet(const std::filesystem::path& fixtures) {
             check(os.events == (test == Scope::allowed ? "W" : ""));
             if (test == Scope::allowed || test == Scope::veto) check(camera.starts == 1);
             if (test == Scope::veto) {
-                // The veto holds throughout this occupancy. A distinct,
+                // The veto holds through the cooldown. A distinct,
                 // qualified departure must earn its own camera decision.
                 for (Millis t = start + 600; t < start + 4000; t += 20) frame(t, false);
                 for (Millis t = start + 4000; t < start + 4300; t += 20) {
@@ -3592,6 +3856,10 @@ int main(int argc, char** argv) {
     scoped_sleep_restore();
     camera_requires_authorized_return();
     scoped_external_rearm();
+    idle_return_ordering();
+    sustained_dark_returns();
+    observed_off_supersedes_inference();
+    fresh_wake_recheck();
     independent_dark_episode();
     topology_event_order();
     batched_dark_episodes();

@@ -1,17 +1,17 @@
 # Developer Events
 
-Developer Events is off by default. In a supported Windows build, Developer Settings lets you choose what PresSense shares. **Show debugging tools on Overview** is separate: showing the controls does not enable events, run the radar, start a trace, share a report, or make any network requests.
+Developer Events is off by default. In a supported Windows build, choose which tools can read events and which destinations can receive them. **Show debugging tools on Overview** is a separate switch. Showing those controls leaves event delivery, radar monitoring and [local diagnostics capture](desktop.md#local-diagnostics) unchanged. It sends no report or network request.
 
-The standard Windows release supports Developer Events. A verified helper and an unlocked local Windows session are required. CLI, MCP and local automation are independent, local-only readers; outbound webhooks require their own event-specific destination. Turning on one reader does not turn on any other reader or send an outbound request.
+The standard Windows package includes Developer Events. Live events require a verified helper and an unlocked local Windows session. The CLI, MCP and local developer stream each need separate permission. Enabling a local reader sends nothing over the network. Outbound webhooks require their own destination for each event type.
 
 macOS, KDE Linux and feature-disabled source builds do not produce live Developer Events, expose live reader commands, or send webhooks. The separate Overview debugging switch and normal presence/display controls still work.
 
 ## Enable and test your setup
 
-1. Open **Developer Settings** and choose **Configure Developer Events**. In the separate Settings window, select **Developer** in the sidebar first. In Classic Settings, expand **Developer Events and webhooks**.
-2. Turn on **Enable Developer Events**. Choose each local reader you want to authorize separately, or add a webhook destination for a specific event type. A saved URL is not shown again. To change it, replace or remove the destination.
+1. Open **Settings → Developer Settings → Developer Events and webhooks**. Choose **Configure Developer Events**.
+2. Turn on **Enable Developer Events**. Under **Read-only local access**, select only the readers you need. For a webhook, find the event under **Webhooks**, choose **Enter destination**, enter the URL and select **Use this destination**. The saved URL stays hidden. You can replace it or choose **Remove destination**.
 3. Choose **Review changes** and **Save Developer Events settings**. This does not send a test. It retires the previous event scope. Stop and start monitoring in an unlocked local Windows session to use the new settings. Playback, the Overview debugging switch, and notification settings don't enable events.
-4. To see live data locally, open a cursor first. Then move away and return normally with your live, verified radar source. Simulated, preview, and prior events do not send webhooks.
+4. To test the CLI reader, select **Allow the PresSense CLI** in step 2 and [open a cursor](#read-locally) before moving away. Return normally with a live, verified radar source, then read the next page with that cursor. Simulated, preview and prior events never send webhooks.
 
 A session lock, console/suspend transition, monitor stop, live source loss or rebind, or relevant policy change may retire a cursor immediately. Start a clean monitoring session and open a new cursor when appropriate. Saving new developer settings does not create a native display action or initialize a destination.
 
@@ -22,6 +22,8 @@ A session lock, console/suspend transition, monitor stop, live source loss or re
 | `presence.away.confirmed` | Fresh live evidence confirms Away after PresSense has already confirmed that you're present in this monitoring scope. Starting with an empty desk is not an Away event. |
 | `presence.return.confirmed` | Fresh live evidence confirms Return from an Away episode that PresSense observed in the same scope. Reconnecting after a gap is not itself Return. |
 | `display.action.will_run` | The Windows live backend attempts an eligible display action. The event is offered immediately before native dispatch, without waiting for any receiver. This is not an acknowledgment or proof that a panel changed. |
+| `display.hdr.preference.will_change` | **Before an HDR preference change** reports an impending Windows preference request. |
+| `display.hdr.preference.changed` | **After a verified HDR preference change** reports the confirmed result. See [HDR format events](#hdr-format-events). |
 
 Display actions include sleep, wake, system screensaver start and dismissal, and showing or restoring a software shade in the live presence workflow. Preview and animation frames do not publish separate attempts. Per-output attempts identify only their scope, not the display or output. For example:
 
@@ -40,7 +42,7 @@ Display actions include sleep, wake, system screensaver start and dismissal, and
 }
 ```
 
-Stream epoch, sequence, and time are decimal strings. Use sequence for ordering within one epoch; the timestamp is monotonic and not the wall clock. Supported trigger values are `away`, `return`, `recovery`, `early_evidence`, `manual` and `policy`; supported scopes are `session`, `selected` and `output`. No event includes an account, raw radar frames, camera images, device names, file paths, a URL, or credentials.
+Stream epoch, sequence and time are decimal strings. Use sequence for ordering within one epoch. The monotonic timestamp measures elapsed time and cannot identify the wall-clock time. For `display.action.will_run`, supported triggers are `away`, `return`, `recovery`, `early_evidence`, `manual` and `policy`. Supported scopes are `session`, `selected` and `output`. No event includes an account, raw radar frames, camera images, device names, file paths, a URL or credentials.
 
 ## Read locally
 
@@ -67,6 +69,6 @@ The event store is bounded. Each response includes loss counters for native drop
 
 On supported Windows builds, the desktop owner can emit `display.hdr.preference.will_change` just before requesting an HDR preference change, and `display.hdr.preference.changed` only after Windows confirms the new value. Verified restores are included; previews and no-ops do not emit either event. A failed write or readback does not emit `changed`.
 
-The event's `hdr_preference` object contains `scope` (`output`), `previous` and `preference` (`hdr10` or `dolby_vision`), and a trigger such as `manual`, `app_rule` or `restore`. These values are preferences reported by Windows, not proof of the active display signal. No monitor IDs, player details, executable names, paths, media titles or trace strings are published.
+The event's `hdr_preference` object contains `scope` (`output`), `previous` and `preference` (`hdr10` or `dolby_vision`), and a trigger such as `manual`, `app_rule`, `playback_match`, `playback_pending` or `restore`. These events describe the requested or confirmed [Windows preference](hdr-format.md). They cannot establish the active display signal. No monitor IDs, player details, executable names, paths, media titles or trace strings are published.
 
 These events follow the same existing opt-in readers, cursor and webhook rules. Webhooks are optional per event; network delivery never delays a preference change. Native helper ingress still validates its own loss counters separately.

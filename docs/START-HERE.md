@@ -1,22 +1,26 @@
 # Get started with PresSense
 
-For terminal use, see [Command line and local MCP](cli.md).
+For a first look, [try the replay](#try-the-presence-demo). To customize an idle Windows display, start without hardware. For presence-based actions, [connect a USB radar](#add-presence-detection).
 
-For an ordinary portable download, extract the entire archive. Open `pressense-desktop.exe` on Windows or `PresSense.app` in Finder on macOS. On Linux, run `./pressense-desktop` from the unpacked folder.
+For an ordinary download, [verify the archive](releases.md#verify-a-download) and extract the entire folder. Keep the agent beside the desktop. Open `pressense-desktop.exe` on Windows or `PresSense.app` in Finder on macOS. On Linux run `./pressense-desktop` from the unpacked folder. A managed Windows installation uses its own launcher and [update procedure](releases.md).
+
+In **Settings**, use **Find a setting** or **Sections** to jump to a topic. Search changes no settings. To check your version, look under **About** at the top of Settings. Expand **Updates & more** to see update details. See [desktop controls](desktop.md) or [command line and local MCP](cli.md).
 
 ## Protect displays without a sensor
 
-On Windows, open **Settings → OLED protection → Find screens**. Add an eligible screen and choose when and how it should darken. Start with an idle screen and software **Blackout**. Use **App rules** to set different behavior for specific apps, such as leaving your game screen untouched while protecting a second screen. [Set up OLED protection](oled.md), including how to restore your screens.
+1. On Windows, leave protection off while you find displays. Open **Settings → OLED protection → Find screens**. Choose **Add** beside the display you want to protect.
+2. Start with one extended screen and software **Blackout**. Use **Pointer is here** as the only activity condition for this test. Check the delay, select **Follow app rules** and check **Protect by default**. Move to the other display and wait for the timer. Return the pointer to the dark screen before clicking. Clicks can reach the app underneath.
+3. Expand **App rules** to set an exception. For example, keep the game screen visible and adjust just the second screen’s delay. See [activity conditions, rules and recovery](oled.md). For Windows HDR preferences, see [Dolby Vision and HDR10](hdr-format.md).
 
 ## Add presence detection
 
 Connect your USB radar and open **Devices → Set up & validate radar**. Keep the complete setup folder beside the extracted desktop. See the [board matrix](compatibility.md) and [setup wizard guide](FIRMWARE-START-HERE.md). In **Settings**, choose an absence delay, select your displays and configure what they do when you leave and return. Live radar on Linux requires KDE Plasma Wayland.
 
-Use **Tune presence** from Overview to set your detection range. Expand **Fine-tune detection** only if you need to adjust how PresSense confirms your return or handles missing reports. **Pause monitoring** suspends actions and keeps the radar port open. Choose **Tune → Stop monitoring** to release the port.
+In **Overview**, start monitoring and check that reports are fresh. Use **Tune presence** to set your detection range. Expand **Fine-tune detection** only if you need to adjust how PresSense confirms your return or handles missing reports. **Pause monitoring** suspends presence actions and keeps the radar port open. It can leave the screen dark. Use ordinary input and follow any sign-in prompt. Choose **Tune → Stop monitoring** to release the port.
 
 ## Try the presence demo
 
-No sensor is needed. Open a terminal in the unpacked folder and run:
+Open a terminal in the unpacked folder. The built-in replay needs no sensor. It cannot demonstrate physical sleep or wake.
 
 | Platform | Try the built-in demo |
 | --- | --- |
@@ -24,10 +28,16 @@ No sensor is needed. Open a terminal in the unpacked folder and run:
 | macOS Apple silicon | `./PresSense.app/Contents/MacOS/pressense-desktop --demo` |
 | Linux x64 | `./pressense-desktop --demo` |
 
+In **Presence overview**, watch the simulated readings and try [a practice capture](desktop-tuning.md#practice-without-hardware). Quit and start normally before connecting live hardware.
+
 Both programs accept `--help` and `--version`. Use `pressense doctor [CONFIG]` for offline profile checks.
 
 ## Find a feature
 
+These paths describe the full desktop. Some features depend on the platform and build.
+
+- [Pause supported playback](presence-actions.md#pause-media-when-away) independently of your display policy. Windows also offers optional Resume for eligible sessions. Both start off.
+- [Local diagnostics](desktop.md#local-diagnostics) and [Developer Events](developer-events.md) use separate controls. Showing debugging tools starts neither a capture nor a share.
 - **Overview** shows live reports. A single detected port can be selected automatically. To check an existing bridge, keep the radar connected and follow [the validation guide](FIRMWARE-START-HERE.md). Use the separate installation instructions for a blank board or firmware recovery.
 - **Tune** offers [guided capture, comparison and independent verification](desktop-tuning.md). Choose a threshold draft or, on Windows, learned posture bands.
 - For optional warnings, open **Settings → Notifications** just below **Camera presence checks**. Select a topic under **Notify me about**, choose **Show as** and set **Warn me** for timed alerts. Use **Advanced** for exceptions. Leave **Match PresSense theme** on to follow your app colors. Try **Preview notification** for a five-second sample. Valid edits save automatically. See [notification timing](presence-actions.md#notifications).
@@ -42,7 +52,7 @@ Use `--portable ./profile` for a local settings folder and no OS login-launch ch
 
 For live sensing, open **Devices** first. Confirm the bridge offers a USB data port and produces a fresh heartbeat. An illuminated board only proves power. Disconnect any serial monitor that already owns the port. On Apple silicon, reconnect and approve the accessory from an unlocked session. A KVM can disconnect the data port when you switch inputs. Try a direct host USB connection to isolate a KVM problem. Start on a single-display, awake host with direct USB and animations off. Select the display, then confirm the USB wake route in Settings after checking that radar frames continue during OS display sleep. On Windows, use one presence-to-power policy at a time.
 
-Windows and Linux downloads are unsigned. The macOS app uses ad hoc signing without Developer ID or notarization. Use the [release page](https://github.com/JediRhymeTrix/PresSense/releases) to verify checksums and the [hardware guide](hardware.md) for firmware, wiring, and a first-use checklist.
+Ordinary Windows and Linux archives are unsigned. The macOS app uses ad hoc signing without Developer ID or notarization. Use the [release page](https://github.com/JediRhymeTrix/PresSense/releases) to verify checksums and the [hardware guide](hardware.md) for firmware, wiring, and a first-use checklist.
 
 On macOS, CI archives that include `PresSense.app` support launching from Finder. For the demo, run `./PresSense.app/Contents/MacOS/pressense-desktop --demo`. Camera setup belongs in the signed-in app window. [Camera and shortcut setup](camera-presence.md)
 

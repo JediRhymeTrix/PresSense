@@ -26,7 +26,7 @@ Use only the immutable v0.2.0-alpha.19.1 release in JediRhymeTrix/PresSense. Old
 
 As a standard user, copy only pressense-launcher.exe from the verified archive to a new empty PresSense-Managed directory under LocalAppData. Keep any existing managed installation, pilot, portable application or privileged installation separate. Stop other monitoring before starting the launcher. It retrieves the signed release itself, verifies the index, payload and launcher, then initializes a separate profile. It does not migrate settings or register itself for login. With both applications closed, back up the prior settings and login command, transfer only approved settings, rebind any settings paths and verify the selected devices before resuming monitoring. For an existing login preference, the enrolled launcher accepts --background on its own. Restore the previous login command and original installation on failure.
 
-The managed hotfix follows Alpha.20 on the Alpha channel. Only that successor can offer the reserved Beta update on the Beta channel. Require identical stable launcher bytes, distinct release identities and fresh consent on each hop. Verify compatibility before changing any reserved version.
+The published Alpha.19.1 launcher recognizes only Alpha.20 as its next update. It cannot install Beta directly. Follow the [first managed Beta installation](../../docs/releases.md#first-managed-beta-installation) after authorized publication. Reserve the in-app update test for a later signed Beta on the same compatible launcher.
 
 ## Prove the Settings update
 

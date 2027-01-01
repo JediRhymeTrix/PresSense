@@ -1,6 +1,8 @@
 # Builds and releases
 
-[View experimental downloads](https://github.com/JediRhymeTrix/PresSense/releases).
+[View releases and prereleases](https://github.com/JediRhymeTrix/PresSense/releases).
+
+## Ordinary downloads
 
 | Asset suffix | Contents |
 | --- | --- |
@@ -12,9 +14,16 @@
 | `SHA256SUMS` | SHA-256 for the packages and build record |
 | `BUILDINFO.txt` | Exact Git commit, hosted workflow run and attempt, targets and signing status |
 
-Keep both desktop executables together and follow the included [START-HERE](START-HERE.md). The [firmware guide](FIRMWARE-START-HERE.md) covers explicit device identification and flashing. Downloads use ad hoc signing on macOS without Developer ID or notarization. Windows and Linux archives are unsigned and separate from the app’s signed local-feed staging mechanism. Physical hardware qualification is separate.
+Keep the desktop and native agent together and follow the included [START-HERE](START-HERE.md). The [firmware guide](FIRMWARE-START-HERE.md) explains board identification and flashing. The macOS app uses ad hoc signing without Apple Developer ID or notarization. Ordinary Windows and Linux archives are unsigned.
 
-On Windows, macOS and Linux builds with **App updates**, [check the selected release channel in Settings](desktop.md#check-for-an-app-release) and open the official release notes and download links. A version listing is not a verified package. An eligible Windows portable installation can offer a signed in-app update in Settings; review the available release before installing it. For the ordinary packages above, download and verify the matching archive, then follow your platform's normal installation method. On macOS, download in your browser and compare the published SHA-256 before extracting in Finder. PresSense does not extract or install Mac updates. Supported Linux x64 portable builds can download the matching archive, compare it with the release SHA-256 and extract it into Downloads without installing it. For package-managed installations, use the package manager. The signed Windows route is separate from ordinary archive downloads. If Settings does not offer an install, the official GitHub release page remains available.
+### Choose an update route
+
+Expand **Updates & more** in **Settings → About**. [Check your channel](desktop.md#check-for-an-app-release) and review the release notes. A listing alone cannot verify a download.
+
+- **Ordinary Windows ZIP**. Download and verify a fresh archive. Extract to its own folder. Keep the previous installation and back up your settings before switching. Checking a channel does not enroll this ZIP in managed updates.
+- **Managed Windows installation**. Use the enrolled launcher. Only eligible, verified successors can be installed in the app. Review the exact version and identity before choosing **Install and restart**. Stop if the offer differs from the release you intended. See [Alpha.19.1 installation](#install-the-windows-alpha191-hotfix) or [first managed Beta installation](#first-managed-beta-installation) for the applicable procedure.
+- **macOS**. Verify the downloaded archive before extracting in Finder. PresSense leaves extraction and installation to you.
+- **Linux**. Use your package manager where applicable. For a portable installation, verify the matching archive. Builds with the download helper can verify and extract it into Downloads. Installation remains manual.
 
 ## Verify a download
 
@@ -38,9 +47,9 @@ Use [the Windows release procedure](../tools/managed-update/REHEARSAL.md) for **
 
 ### Install the Windows Alpha.19.1 hotfix
 
-Earlier clients cannot discover the dotted version. Use the [official Alpha.19.1 release](https://github.com/JediRhymeTrix/PresSense/releases/tag/v0.2.0-alpha.19.1) when published. Alpha.19 remains immutable. The signed route uses the Windows managed archive and its update index. Verify both GitHub attestations against the release workflow and the reviewed source before running any file. Follow the [managed installation procedure](../tools/managed-update/REHEARSAL.md). Keep the previous installation and profile for rollback. The ordinary Windows ZIP has a different purpose and does not enroll the managed updater.
+Earlier clients cannot discover the dotted version. On [Releases](https://github.com/JediRhymeTrix/PresSense/releases), look for the exact tag `v0.2.0-alpha.19.1`. Stop if the release or either required asset is missing. Alpha.19 remains immutable. The signed route requires `PresSense-v0.2.0-alpha.19.1-windows-x64-managed.zip` and `update-index.json`. Verify both GitHub attestations against the release workflow and the reviewed source before running any file. Follow the [managed installation procedure](../tools/managed-update/REHEARSAL.md). Keep the previous installation and profile for rollback. The ordinary Windows ZIP has a different purpose and does not enroll the managed updater.
 
-After installation, select Alpha in **Settings → App updates** to check for the reviewed Alpha.20 successor when available. Review the exact version before approving an install. A missing or unverifiable successor cannot be installed.
+Enrollment creates a separate profile. It does not import your settings or register login launch. Keep only one monitoring process in control of the radar. The Alpha.19.1 launcher accepts only its pinned Alpha successor. Selecting Beta cannot skip that requirement. Check the managed installation procedure above for the exact route and recovery steps.
 
 ## Cut an experimental release
 
@@ -65,12 +74,30 @@ Route approved ship-now fixes through normal release integration. The release in
 
 **Choosing a version.** The independent promotion reviewer recommends an unused release version from the actual changelog, published history and compatibility of installed updaters. The owner reviews that recommendation and separately authorizes public promotion. Automatic numbering can continue from the approved version. A reserved version in the client policy does not decide the outcome. If the recommendation changes a signed update path, review client compatibility and bind the exact new path before freezing or signing.
 
-**Formal promotion.** After the Alpha prerelease is live and its hardware checks have passed, begin a separate, full-context **Astra High** evaluation of the frozen Beta candidate without an additional Alpha approval hold. Official managed Windows FIRST enrollment happens only after publication, against that exact Alpha release, never a local build or draft. Enrollment is required before the Beta update test, not before evaluation starts. The evaluator receives the exact commit/tree, build options, archive hashes, baseline and change scope, and evidence and known exclusions from the [combined acceptance guide](qa/ui-combined-acceptance.md). It must review:
+**Formal promotion.** After the Alpha prerelease is live and its hardware checks have passed, begin a separate, full-context **Astra High** evaluation of the frozen Beta candidate without an additional Alpha approval hold. Official Windows FIRST enrollment still requires its exact published Alpha. Keep that evidence with the original qualification pair. Evaluate the first managed Beta installation and any later in-app update separately. The evaluator receives the exact commit/tree, build options, archive hashes, baseline and change scope, and evidence and known exclusions from the [combined acceptance guide](qa/ui-combined-acceptance.md). It must review:
 
 - The actual product surface and public README, site, setup, compatibility, and release notes. Document unsupported paths accurately.
 - All required CI checks and the extracted archives for the exact candidate, including matching host/firmware inventory and provenance. Any updater claim needs separately verified trust, supported format, and recovery evidence.
 - Platform-specific results, distinct blind S.UAT and authorized live checks, and only reproducible measured resource claims. Name what was not tested.
 
-A HOLD or unverified blocking gate stops promotion. After evaluation passes, stage the immutable candidate as a GitHub prerelease on its `vX.Y.Z-beta.N` tag with an explicit Public Beta title. On the designated Windows test machine, run the in-app updater from the enrolled Alpha to install that exact staged Beta. Verify the installed version and artifact identity, preserved profile and settings, and regular UI. Leave the verified Beta RC installed and wait for explicit release-owner approval to promote it.
+A HOLD or unverified blocking gate stops promotion. Staging a GitHub prerelease exposes the files publicly. After evaluation passes, obtain explicit authorization for that step. Use the protected Release workflow and independent review to stage the exact immutable candidate on its `vX.Y.Z-beta.N` tag with an explicit Public Beta title. A private build, rehearsal or draft cannot activate a signed managed installation. For the first Beta, verify the one-time installation below. For subsequent Betas, verify the in-app update from a compatible managed Beta.
+
+### First managed Beta installation
+
+The published Alpha.19.1 launcher cannot install Beta in Settings. Use this one-time procedure on the designated Windows test machine only after the approved Beta prerelease is published. The launcher accepts a first installation only in the canonical `%LOCALAPPDATA%\PresSense-Managed` root without an existing `active.json`; do not run `--install` over Alpha.19.1.
+
+1. Confirm the approved Beta tag, release ID, target commit, successful protected run and asset inventory. Before executing anything, verify GitHub attestations for both the managed ZIP and the separately published `update-index.json` against `JediRhymeTrix/PresSense`, that commit and the same `.github/workflows/release.yml` run. Match the signed index to the exact Windows archive name, version, size and SHA-256. Stop on any mismatch or downgrade.
+2. Quit the Alpha.19.1 desktop, launcher and helper, and confirm no update is pending and no monitoring process still owns the radar. Record the canonical managed root, its complete file inventory and hashes, the saved profile and any external settings paths, and the exact existing login command. Make and read back a separate restorable backup of the entire Alpha.19.1 root, settings and login entry. Keep its original signed files and rollback records together. Do not overwrite or combine version directories or profiles.
+3. With those backups verified and every old process stopped, retain the whole original managed root outside the canonical path. Leave `%LOCALAPPDATA%\PresSense-Managed` absent or empty. As a standard user, place only `pressense-launcher.exe` from the verified Beta managed ZIP and the matching separately published `update-index.json` in that clean canonical root. Run `.\pressense-launcher.exe --install` there. The launcher fetches and verifies the release again, checks its own bytes and prepares the Beta slot without opening the profile. Stop if it selects a different release or the root is not clean.
+4. Verify the active record and installed files against the approved Beta package. After `--install` exits and the installed slot is verified, create `%LOCALAPPDATA%\PresSense-Managed\profile` as the standard user while both versions remain closed. Then transfer only approved saved settings from the backup into that new profile and rebind any stored paths. Do not create the profile before `--install`. Launch the canonical launcher normally; verify Ready, exact version and artifact identity, regular UI, preserved settings, selected devices and one monitoring owner. If login launch was previously enabled, replace that one entry with the verified canonical launcher using `--background` only after Ready, then read it back. Do not add a duplicate startup entry.
+5. If installation or validation fails, stop the Beta desktop, launcher and helper. Retain the failed Beta root separately for diagnosis, restore the complete original Alpha.19.1 root and matching profile at the canonical path, and restore the original login command together. Recheck the saved hashes and start the original launcher; confirm its Ready state, settings and single monitoring owner before ending recovery. Never restore only the executable or only the profile.
+
+### Later managed Beta updates
+
+From a compatible managed Beta, select **Beta** in Settings and choose **Check now**. For a strictly newer signed Beta, match the verified tag, release ID, index ID, package ID and SHA-256 to the approved release before choosing **Install and restart**. Require the same launcher bytes, fresh consent, verified recovery and successful restart. Record this in-app test separately. The first installation cannot establish it.
+
+### Public promotion
+
+Leave the verified candidate installed and wait for separate, explicit release-owner approval to promote it.
 
 After approval, [edit the same GitHub release](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository#editing-a-release) to clear the prerelease flag only. Do not move the tag, rebuild or replace assets, or change the title, release notes, or other metadata. Verify the release ID, tag target, asset IDs and hashes, release notes, site links, and prerelease status after the edit. Public Beta is not a stable-release claim.

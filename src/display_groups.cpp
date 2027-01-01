@@ -225,6 +225,7 @@ void DisplayFleet::manual_pause(Millis now, bool value) {
 }
 
 void DisplayFleet::controls(Millis now, const Config& config) {
+    cancel_wake_recheck();
     return_check_ = {};
     // A saved configuration refresh relinquishes prior media authorization, not the absence epoch.
     cancel_media_pause();
@@ -311,6 +312,7 @@ bool DisplayFleet::bind_learned(Millis now, std::uint64_t epoch, bool recover_st
     if (!learned_.bind_attested(*defaults_.calibration.candidate, epoch, defaults_.camera,
             retain_owner && learned_.mode() == calibrated::LearnedController::Mode::frozen,
             owned_dark)) return false;
+    cancel_wake_recheck();
     return_check_ = {};
     developer_presence_.reset_source();
     learned_recovering_dark_ = owned_dark;
@@ -323,7 +325,10 @@ bool DisplayFleet::bind_learned(Millis now, std::uint64_t epoch, bool recover_st
 }
 
 void DisplayFleet::invalidate_learned() {
-    if (learned_.owns_policy()) return_check_ = {};
+    if (learned_.owns_policy()) {
+        cancel_wake_recheck();
+        return_check_ = {};
+    }
     developer_presence_.reset_source();
     if (media_learned_) {
         cancel_media_pause();
@@ -363,6 +368,7 @@ void DisplayFleet::observe_verified(Millis now, const Sample& sample, std::uint6
     const bool was_active = learned_.mode() == calibrated::LearnedController::Mode::active;
     const bool matching_active_epoch = was_active && learned_.accepts_epoch(epoch);
     bool fresh_learned = false;
+    if (matching_active_epoch && !locked_) admit_wake_recheck(now);
     learned_.external_return(learned_external_return(now));
     // No wake or departure on promotion, or while an older policy owns effects.
     const bool visibly_lit = session_display_ == SessionDisplay::on || session_display_ == SessionDisplay::dim;
@@ -377,6 +383,7 @@ void DisplayFleet::observe_verified(Millis now, const Sample& sample, std::uint6
         [&] { return !locked_ && power_ && power_->camera_session_unlocked(); },
         [&](const auto& evidence) {
             fresh_learned = true;
+            if (matching_active_epoch) wake_retry_.observe_clear(learned_clear_away());
             // A running OS saver can route dispatch to Return while the
             // classifier independently confirms a new departure. Rearm only
             // on the attested edge. No display action is authorized here.
@@ -389,7 +396,7 @@ void DisplayFleet::observe_verified(Millis now, const Sample& sample, std::uint6
             if (matching_active_epoch && evidence.transition == calibrated::Transition::confirm_return)
                 note_return(true);
             fresh_learned_media(now, evidence);
-        });
+        }, wake_retry_.phase);
     if (matching_active_epoch && !fresh_learned && media_learned_) {
         cancel_media_pause();
         media_authority_until_.reset();
@@ -416,6 +423,7 @@ void DisplayFleet::observe_verified(Millis now, const Sample& sample, std::uint6
 
 bool DisplayFleet::learned_external_return(Millis now) {
     if (learned_.mode() != calibrated::LearnedController::Mode::active || !power_) return false;
+    if (wake_retry_.phase == ReturnAttempt::recheck && return_check_) return true;
     if (session_display_ == SessionDisplay::off && !wake_sent_ && !external_wake_used_)
         return true;
     if (locked_ || defaults_.away_action != AwayAction::system_screensaver) return false;
@@ -490,6 +498,11 @@ void DisplayFleet::advance_learned_sleep(Millis now, bool just_locked, bool fres
 bool DisplayFleet::dispatch_learned(Millis now, calibrated::LearnedDirection direction) {
     if (!learned_action_scope(direction)) return false;
     using calibrated::LearnedDirection;
+    if (direction == LearnedDirection::returning && wake_retry_.phase == ReturnAttempt::recheck &&
+        (locked_ || !power_->camera_session_unlocked())) {
+        cancel_wake_recheck();
+        return false;
+    }
     if (direction == LearnedDirection::away) {
         if (locked_) return false;
         if (wake_snapshot_.radar != RadarEdge::learned_away)
@@ -551,7 +564,12 @@ bool DisplayFleet::dispatch_learned(Millis now, calibrated::LearnedDirection dir
         note_request(wake_accepted);
         wake_basis_ = session_display_;
         wake_cause_ = WakeCause::return_confirmed;
-        if (!wake_accepted) fallback_ = true;
+        if (!wake_accepted) {
+            fallback_ = true;
+            defer_wake_recheck(now);
+        } else if (!owned && session_display_ == SessionDisplay::off) {
+            defer_wake_recheck(now, true);
+        }
         if (had_overlay) custom_wake_ = wake_accepted ? CustomWake::requested : CustomWake::failed;
     }
     // Display wake and a cooperative saver close are independent requests.
@@ -574,7 +592,7 @@ bool DisplayFleet::dispatch_learned(Millis now, calibrated::LearnedDirection dir
     }
     // The learned dispatcher has already qualified the current epoch,
     // clear return, scope and configured camera. Never wake on resync.
-    if (genuine_return && !running && !request_wake && return_check_) {
+    if ((genuine_return || wake_retry_.phase == ReturnAttempt::recheck) && !running && !request_wake && return_check_) {
         wake_on_return(now);
         if (had_overlay && inferred_wake_ != InferredWake::none)
             custom_wake_ = inferred_wake_ == InferredWake::accepted ? CustomWake::requested : CustomWake::failed;
@@ -635,6 +653,7 @@ void DisplayFleet::tick(Millis now) {
 }
 
 void DisplayFleet::reset(Millis now, Reason reason) {
+    cancel_wake_recheck();
     // A same-handle timeout cancels radar evidence, not the dispatched saver.
     // Another full verified absence is required before a return can qualify.
     if (reason != Reason::stale || !saver_start_attempted_) return_check_ = {};
@@ -652,6 +671,7 @@ void DisplayFleet::reset(Millis now, Reason reason) {
 }
 
 void DisplayFleet::pause(Millis now, bool value) {
+    cancel_wake_recheck();
     return_check_ = {};
     if (value) cancel_media_pause();
     media_return_positive_since_.reset();
@@ -667,6 +687,7 @@ void DisplayFleet::pause(Millis now, bool value) {
 }
 
 void DisplayFleet::session_locked(Millis now, bool value) {
+    cancel_wake_recheck();
     return_check_ = {};
     developer_presence_.reset_source();
     if (value) cancel_media_pause();
@@ -757,6 +778,9 @@ void DisplayFleet::note_return(bool learned) {
 }
 
 void DisplayFleet::note_request(bool accepted, bool inferred) {
+    // Retire the previous attempt. An accepted external request can be
+    // revisited only on a subsequent independent Off, never a cached one.
+    if (accepted) wake_retry_ = {};
     // A real Off also consumes this occupancy when a sleep or shade was
     // ours. Otherwise a delayed On/Off pair could send a second Wake.
     if (!inferred && (session_display_ == SessionDisplay::off || return_check_)) {
@@ -772,7 +796,60 @@ void DisplayFleet::note_request(bool accepted, bool inferred) {
                                    : (accepted ? WakeSend::accepted : WakeSend::unconfirmed);
 }
 
+void DisplayFleet::cancel_wake_recheck() {
+    if (wake_retry_.phase == ReturnAttempt::recheck) {
+        // Do not turn a cancelled recheck into a new first attempt.
+        external_wake_used_ = true;
+        return_check_ = {};
+        cancel_dark_candidate();
+        cancel_saver_candidate();
+    }
+    wake_retry_ = {};
+}
+
+void DisplayFleet::defer_wake_recheck(Millis now, bool await_off) {
+    if (wake_retry_.deferred() || locked_ || paused() || sleeping_ || software_shading()) return;
+    const bool saver = saver_camera_checked_ && legacy_saver_running_ && saver_absence_seen_;
+    if (session_display_ != SessionDisplay::off &&
+        ((session_display_ != SessionDisplay::on && session_display_ != SessionDisplay::dim) ||
+         (!return_check_ && !saver))) return;
+    wake_retry_.phase = !await_off && wake_retry_.phase == ReturnAttempt::first ?
+        ReturnAttempt::waiting : ReturnAttempt::backoff;
+    wake_retry_.await_off = await_off;
+    wake_retry_.clear_report = false;
+    wake_retry_.attempted_at = now;
+    wake_retry_.bound = std::exchange(return_check_, {});
+    cancel_dark_candidate();
+    cancel_saver_candidate();
+}
+
+void DisplayFleet::admit_wake_recheck(Millis now) {
+    // No timer, synthetic edge or cached Present. Only a fresh report may
+    // start one more full Return hold, beyond the camera's capture cooldown.
+    auto& retry = wake_retry_;
+    const Millis interval = retry.phase == ReturnAttempt::backoff ? 20000 : 5000;
+    if (!retry.deferred() || retry.await_off || now < retry.attempted_at ||
+        now - retry.attempted_at < interval) return;
+    if (!learned_.owns_policy() && defaults_.camera.master && defaults_.camera.before_wake &&
+        camera_.cooling_down(now)) return;
+    if (!current_wake_scope() || !power_->camera_session_unlocked()) {
+        retry.attempted_at = now;
+        return;
+    }
+    cancel_dark_candidate();
+    cancel_saver_candidate();
+    retry.phase = ReturnAttempt::recheck;
+    wake_sent_ = external_wake_used_ = wake_vetoed_ = false;
+    inferred_wake_ = InferredWake::none;
+    if (retry.bound) {
+        return_check_ = std::move(retry.bound);
+        saver_absence_seen_ = true;
+    }
+    wake_snapshot_.check = WakeCheck::confirming;
+}
+
 void DisplayFleet::rearm_external_wake() {
+    cancel_wake_recheck();
     if (external_wake_used_) {
         wake_sent_ = false;
         wake_snapshot_.rearmed = true;
@@ -787,12 +864,15 @@ void DisplayFleet::rearm_on_fresh_away() {
     const bool known = session_display_ == SessionDisplay::on || session_display_ == SessionDisplay::off ||
                        session_display_ == SessionDisplay::dim;
     const bool bind = known && !defaults_.wake_route_port.empty() && session_display_ != SessionDisplay::off;
-    if (!bind && !external_wake_used_ && inferred_wake_ == InferredWake::none) return;
+    const bool retry = wake_retry_.phase != ReturnAttempt::first;
+    if (!bind && !external_wake_used_ && !retry && inferred_wake_ == InferredWake::none) return;
     if (!known || locked_ || !current_wake_scope() || !power_->camera_session_unlocked()) {
+        cancel_wake_recheck();
         return_check_ = {};
         wake_snapshot_.check = WakeCheck::scope;
         return;
     }
+    if (retry) wake_sent_ = false;
     rearm_external_wake();
     if (bind && !return_check_) return_check_ = power_->bind_return(selected_);
     if (return_check_) wake_vetoed_ = false; // a new qualified absence needs its own verdict
@@ -825,9 +905,10 @@ bool DisplayFleet::return_eligible(Millis now) const {
 }
 
 void DisplayFleet::wake_on_return(Millis now) {
-    // On/Dim is only the last notification. Never fabricate an Off or repeat
-    // a failed inference. A later genuine Off still has its own fresh gate.
+    // On/Dim is only the last notification. A failed send may be
+    // reconsidered only under the unchanged departure binding.
     if (!return_eligible(now)) {
+        defer_wake_recheck(now);
         return_check_ = {};
         wake_snapshot_.check = WakeCheck::scope;
         return;
@@ -835,6 +916,7 @@ void DisplayFleet::wake_on_return(Millis now) {
     wake_basis_ = session_display_;
     wake_cause_ = WakeCause::return_confirmed;
     const bool accepted = power_->wake_displays_for(wake_cause_);
+    if (!accepted) defer_wake_recheck(now);
     return_check_ = {};
     inferred_wake_ = accepted ? InferredWake::accepted : InferredWake::unconfirmed;
     if (accepted) external_wake_used_ = true;
@@ -855,16 +937,26 @@ void DisplayFleet::cancel_saver_candidate() {
 }
 
 void DisplayFleet::session_power_events(SessionPowerEvents& events, bool subscribed) {
+    if (subscribed && events.fresh_on()) cancel_wake_recheck();
     if (subscribed && events.take_new_off()) {
+        cancel_wake_recheck();
         cancel_dark_candidate();
         wake_sent_ = false;
         if (!sleeping_ && !software_shading()) wake_vetoed_ = false;
     }
+    if (events.take_off_report() && subscribed && session_display_ == SessionDisplay::off)
+        wake_retry_.await_off = false; // only a later, fresh radar hold can dispatch
     session_display(events.latest(subscribed));
 }
 
 void DisplayFleet::session_display(SessionDisplay status) {
     if (status == session_display_) return;
+    // The unsubmitted On/Dim inference owns no actual Off. Discard its
+    // binding and hold without spending the new dark episode.
+    if (status == SessionDisplay::off && return_check_ && wake_retry_.phase == ReturnAttempt::recheck) {
+        learned_.external_return(false);
+        wake_retry_ = {};
+    } else cancel_wake_recheck();
     if (status != SessionDisplay::dim && status != SessionDisplay::on) return_check_ = {};
     cancel_dark_candidate();
     cancel_saver_candidate();
@@ -1009,6 +1101,9 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
         (locked_ || paused() || just_locked || !media_authority_until_ ||
          now >= *media_authority_until_)) cancel_media_pause();
     if (learned_.owns_policy()) {
+        if (learned_.mode() != calibrated::LearnedController::Mode::active || just_locked)
+            cancel_wake_recheck();
+        else if (learned_.return_vetoed() || learned_.recheck_denied()) defer_wake_recheck(now);
         advance_learned_sleep(now, just_locked, report);
         return;
     }
@@ -1028,6 +1123,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
         return output.engine.presence().state() == State::present;
     });
     const bool quiet = all_away && !return_evidence;
+    if (report) wake_retry_.observe_clear(!confirmed && !return_evidence && state == State::pending);
     // Off is a session observation, independent of the overlay and sleep request.
     // Only fresh sensor reports accrue confirmation time. A tick can finish an
     // already-qualified verifier but cannot promote a cached Present reading.
@@ -1037,6 +1133,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
     if (paused() || locked_ || just_locked || state == State::unknown || backend_failed_) {
         if (!saver_start_attempted_ || paused() || locked_ || just_locked || backend_failed_ ||
             presence().reason() != Reason::stale) return_check_ = {};
+        cancel_wake_recheck();
         ordinary_away_ = false;
         saver_absence_seen_ = false;
         inferred_wake_ = InferredWake::none;
@@ -1050,6 +1147,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
         }
     } else if (report && confirmed) {
         ordinary_away_ = false;
+        admit_wake_recheck(now);
     }
     // Only a bound departure can admit a Return when Windows still says
     // On/Dim. Reuse the existing held-return and camera gate. Never poll
@@ -1084,9 +1182,9 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
             saver_absence_seen_ = false;
         }
     };
-    // Never repeat an inferred request. Only acceptance can consume a later actual Off.
-    if (!dark || wake_sent_ || external_wake_used_ || sleeping_ || software_shading() || paused() ||
-        state == State::unknown || !power_->healthy() || selected_.empty()) {
+    // A real Off is independent of a failed inference.
+    if (!dark || wake_retry_.deferred() || wake_sent_ || external_wake_used_ ||
+        sleeping_ || software_shading() || paused() || state == State::unknown || !power_->healthy() || selected_.empty()) {
         cancel_dark_candidate();
     } else {
         if (quiet) wake_vetoed_ = false;
@@ -1125,8 +1223,9 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
                 }
             }
             cancel_dark_candidate();
-            wake_sent_ = true; // No retry on a failed request or a changed selection.
-            wake_blocked_ = !power_->supports_wake(selected_);
+            wake_sent_ = true;
+            wake_blocked_ = !power_->supports_wake(selected_) ||
+                (wake_retry_.phase == ReturnAttempt::recheck && (locked_ || just_locked || !power_->camera_session_unlocked()));
             if (!wake_blocked_) {
                 external_wake_used_ = true;
                 wake_cause_ = WakeCause::return_confirmed;
@@ -1137,6 +1236,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
                 wake_snapshot_.check = WakeCheck::scope;
                 fallback_ = true;
             }
+            defer_wake_recheck(now, !fallback_);
             if (!media_first && !resuming) close_saver(false, saver_absence_seen_);
             armed_ = !locked_;
             attempted_ = false;
@@ -1177,6 +1277,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
                 if (confirmed && saver_positive_ && now - *saver_positive_ >= defaults_.return_ms &&
                     (report || camera_.active())) {
                     if (wake_vetoed_ || !power_->supports_wake(selected_)) {
+                        if (ordinary) defer_wake_recheck(now);
                         return_check_ = {};
                         wake_snapshot_.check = wake_vetoed_ ? WakeCheck::veto : WakeCheck::scope;
                         cancel_saver_candidate();
@@ -1191,6 +1292,7 @@ void DisplayFleet::update_power(Millis now, bool just_locked, bool report) {
                     }
                     if (ordinary && defaults_.camera.master && defaults_.camera.before_wake &&
                         !saver_camera_checked_ && !return_eligible(now)) {
+                        defer_wake_recheck(now);
                         return_check_ = {};
                         wake_snapshot_.check = WakeCheck::scope;
                         cancel_saver_candidate();
@@ -1397,17 +1499,29 @@ bool DisplayFleet::camera_allows_return(Millis now, bool confirmed, bool quiet) 
             wake_blocked_ = true;
             wake_snapshot_.check = WakeCheck::scope;
             if (session_display_ == SessionDisplay::off) wake_sent_ = true;
+            defer_wake_recheck(now);
             return false;
         }
         if (locked_ || !power_->camera_session_unlocked()) {
             camera_.cancel();
+            if (wake_retry_.phase == ReturnAttempt::recheck) {
+                cancel_wake_recheck();
+                return false;
+            }
             return strong; // No verdict. Clear radar can wake to OS sign-in.
         }
     }
-    const auto result = camera_.check(now, CameraPhase::wake, defaults_.camera, strong);
-    if (result == CameraDecision::veto_wake) {
+    // A renewed camera gate requires an actual positive verdict. An
+    // unavailable/limited verifier cannot override an earlier denial.
+    const bool recheck = wake_retry_.phase == ReturnAttempt::recheck;
+    const auto result = camera_.check(now, CameraPhase::wake, defaults_.camera, strong && !recheck);
+    if (recheck && result == CameraDecision::hold) {
+        camera_.cancel();
+        defer_wake_recheck(now);
+    } else if (result == CameraDecision::veto_wake) {
         wake_vetoed_ = true;
         wake_snapshot_.check = WakeCheck::veto;
+        defer_wake_recheck(now);
     } else if (result == CameraDecision::waiting) wake_snapshot_.check = WakeCheck::camera;
     return result == CameraDecision::proceed;
 }

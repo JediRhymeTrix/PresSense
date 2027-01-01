@@ -29,7 +29,9 @@ A QIQIAZI board marked **Super Mini ESP32-S3** with the reported 18 edge positio
 | `VCC` | A stable, regulated 5 V supply rated above 200 mA |
 | `OUT` | Leave disconnected for the USB bridge |
 
-Wire with power disconnected. This is **3.3 V UART**, 256000 baud, 8N1. Keep 5 V off the GPIO and 3V3 pins. During first bring-up, feed only the radar from the separate 5 V supply and use USB for the ESP. Join grounds and avoid tying the supply's 5 V into the host USB rail. Before using a board's 5 V pad to power the radar, verify its routing, available current and backfeed protection on that exact revision. Check the pin order at both ends of any supplied cable. [Hi-Link LD2410C manual](https://device.report/m/64582bca6f55d0c09d5d7b3ffc549558f6f93b66dc7d68162837f7949c335a87)
+Wire with power disconnected. This is **3.3 V UART**, 256000 baud, 8N1. Keep 5 V off the GPIO and 3V3 pins. During first bring-up, feed only the radar from the separate 5 V supply and use USB for the ESP. Join grounds and avoid tying the supply's 5 V into the host USB rail. Before using a board's 5 V pad to power the radar, verify its routing, available current and backfeed protection on that exact revision. Check the pin order at both ends of any supplied cable.
+
+[Hi-Link LD2410C documentation](https://www.hlktech.net/index.php?id=1154) · [User manual, pinout and electrical requirements, pp. 7–8](https://make.net.za/wp-content/datasheets/HLK%20LD2410C%20User%20Manual%20v1.00.pdf#page=7)
 
 ## Choose the desktop package
 
@@ -37,10 +39,14 @@ Wire with power disconnected. This is **3.3 V UART**, 256000 baud, 8N1. Keep 5 V
 
 | System | Install and initial connection | Current scope |
 | --- | --- | --- |
-| Windows x64 | Extract the ZIP fully and run `pressense-desktop.exe`. Select the COM port, with a direct USB data route first. | Live radar, local camera checks on Windows 11 x64, tray and delayed lock. Display control remains experimental. |
+| Windows x64 · ordinary ZIP | Extract the ZIP fully and run `pressense-desktop.exe`. Select the COM port, with a direct USB data route first. | Live radar, local camera checks on Windows 11 x64, tray and delayed lock. Display control remains experimental. |
 | macOS Apple silicon | Extract the archive, open `PresSense.app` from Finder and approve the USB accessory while unlocked if prompted. | Live radar, local camera checks, menu bar and opt-in lock. Experimental build lacks Developer ID notarization. |
 | Linux x64 · KDE Plasma Wayland | Extract, run `./pressense-desktop`, and choose the stable port. Use `./pressense linux-probe` to check udev, session and permissions. | Live radar, PowerDevil, optional V4L2 YUYV USB camera checks. Direct KWin power is separately opt-in. |
 | Other desktops and hardware | Use supported packages for demo/replay where applicable. | Full-system suspend wake, cross-desktop Linux display automation, and simultaneous USB ownership by two hosts are outside the preview. |
+
+The ordinary Windows ZIP includes [Developer Events](developer-events.md) and [Dolby Vision playback matching](hdr-format.md#experimental-playback-matching). Both are off by default. Managing the HDR format requires a compatible display with Windows HDR already on. macOS and Linux lack these Windows features. [Local diagnostics](desktop.md#local-diagnostics) are available on all three systems in Overview.
+
+For a managed Windows installation, follow the [release instructions](releases.md). Its launcher and profile are separate. Extracting the ordinary ZIP does not enroll the updater or migrate an existing profile.
 
 For a working bridge, keep the radar connected and choose **Devices → Set up & validate radar → Validate bridge & radar**. For installation or ROM inspection, power down, disconnect the radar, then connect just the board directly by USB. Selecting **Identify and check board** attempts automatic BOOT entry, identifies the actual ROM chip and selects the bundled 4 MiB board profile. Read the confirmation before flashing. After readback, check wiring with power disconnected, then reconnect and validate the bridge and fresh radar reports from the same screen. Keep display control in OS-idle mode during initial validation. [Wizard and platform caveats](FIRMWARE-START-HERE.md) · [KVM routing](host-handoff.md)
 

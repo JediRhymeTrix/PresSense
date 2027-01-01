@@ -2,7 +2,7 @@
 
 ## User acceptance
 
-[S.UAT](https://github.com/JediRhymeTrix/synthetic-uat) pairs a new tester using only the packaged app and user guides with the original finder checking each fix on a separate copy. Record the exact package, guide revision and simulated adapters. Keep independently authorized live checks separate. A simulated display transition cannot establish that a physical panel slept or woke.
+[S.UAT](https://github.com/JediRhymeTrix/synthetic-uat) from The Skill Gap pairs a new tester using only the packaged app and user guides with the original finder checking each fix on a separate copy. Record the exact package, guide revision and simulated adapters. Keep independently authorized live checks separate. A simulated display transition cannot establish that a physical panel slept or woke.
 
 ## Automated checks
 
@@ -44,11 +44,20 @@ Use the same GPU, cable, port, monitor firmware and Windows build you intend to 
 | Hardware brightness | Use the read-only `probe MONITOR_PATH` command to compare capability, reported bounds and OSD values for each intended SDR/HDR link before the first opt-in write |
 | Monitor-managed OLED care | Observe the monitor's scheduled behavior in normal use. Record whether a long standby permits the cycle and how it affects wake. |
 
-Measure present-edge to visible wake with an external high-frame-rate recording or photodiode and a known sensor input event. Record median, 95th percentile, maximum and sample count for motion and seated return. Separately capture host scheduling and rendering latency, first-frame latency after USB reconnect, and the display response to future DDC writes. Measure idle CPU, private working set and I/O wakeups after warm-up in OS idle fallback and during display sleep monitoring. Measure input current with an inline USB power meter and radar supply current separately if powered separately. Compare the complete setup with the radar disconnected and during steady monitoring. PresSense has no measured bench numbers yet.
+Measure present-edge to visible wake with an external high-frame-rate recording or photodiode and a known sensor input event. Record median, 95th percentile, maximum and sample count for motion and seated return. Separately capture host scheduling and rendering latency, first-frame latency after USB reconnect, and the display response to future DDC writes. Measure idle CPU, private working set and I/O wakeups after warm-up in OS idle fallback and during display sleep monitoring. Measure input current with an inline USB power meter and radar supply current separately if powered separately. Compare the complete setup with the radar disconnected and during steady monitoring. Keep electrical measurements separate from process counters.
+
+## Measure background radar use on Windows
+
+Use `tools/bench/perf_tree.py` with its sibling `bench.py` from the same revision as the exact extracted or installed build. Record the archive hash, OS build, CPU count, power plan, firmware, displays and active features. Keep ordinary and managed results separate.
+
+1. Start live monitoring and confirm fresh radar reports. For the lightweight case, turn off OLED protection, camera checks, Developer Events and diagnostics. Close the window to the tray. Verify monitoring continues and the rendering session has ended. Record visible, minimized and active OLED-rule runs separately.
+2. Include the desktop, radar helper and any other resident product process, including a retained launcher. Confirm process identity before and after each run. After 60 seconds of steady monitoring, sample once per second for two separate 60-second windows. Record elapsed times, expected and actual samples, missed intervals, read errors and interruptions. Keep incomplete runs and repeat them before quoting a figure.
+3. Divide the sum of process CPU time deltas by elapsed time and logical processor count for whole-machine CPU utilization. Sum simultaneous memory samples before calculating median, 95th percentile and sampled peak in MiB. Report private working set, total working set, private committed bytes and I/O separately. Total working sets can count shared pages twice. Identify the counter and tool. If comparing Task Manager, capture **Memory (active private working set)** for the same processes in one refresh. Keep that observation separate from the benchmark’s private working set.
+4. Report both runs with conditions and coverage. Never infer another OS, package or background mode from this sample.
 
 ## Desktop and multi-display acceptance
 
-For the UI branch, use the [combined UI and maintenance acceptance matrix](qa/ui-combined-acceptance.md).
+Use the [combined UI and maintenance acceptance matrix](qa/ui-combined-acceptance.md).
 
 - Exercise paused, active, locked, stale, and returned states in demo, then confirm the actual native pipe with the desktop self-test.
 - Validate a three-monitor plan with a group override, an individual override and a protected or unsupported target. Reverse the display order, attach a mirror, and disconnect one output mid-animation. Verify the other outputs continue, and verify independent restoration on return.

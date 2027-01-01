@@ -19,6 +19,8 @@ const MAX_CONFIG: usize = 64 * 1024;
 const MAX_DISPLAYS: usize = 16;
 const MAX_RULES: usize = 64;
 const PERIOD: Duration = Duration::from_secs(5);
+const RECHECK_SECONDS: [u64; 4] = [1, 4, 15, 40];
+const DISCOVERY_ERROR: &str = "Windows display check failed. Previous displays are unverified. Try Check display again.";
 const SAVE_ERROR: &str = "HDR format settings could not be verified. No settings were applied.";
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -150,6 +152,7 @@ fn save(paths: &native::Paths, settings: &Settings, before: &Option<Vec<u8>>) ->
 enum Request {
     Bootstrap,
     Check,
+    Recheck,
     CheckOne(String),
     Configure(Settings),
     Override(String, Option<Preference>),
@@ -223,12 +226,35 @@ impl State {
     }
 
     fn discover(&mut self) {
-        if let Some(displays) = hdr_preference_windows::inspect() {
-            self.displays = displays;
-        } else {
-            self.displays.clear();
-            self.error = Some("Couldn't check the active Windows displays. Try Check display again.".to_owned());
+        self.install_readback(hdr_preference_windows::inspect());
+    }
+
+    fn install_readback(&mut self, result: Option<Vec<DisplayInfo>>) {
+        // Keep names and selection on an inconclusive Windows read, never write authority.
+        let Some(displays) = result else {
+            for display in &mut self.displays { display.state = Availability::Unavailable; }
+            self.error = Some(DISCOVERY_ERROR.into());
+            return;
+        };
+        self.displays = displays; // A complete inventory is authoritative, including removal.
+        for display in &self.displays {
+            if matches!(display.state, Availability::Ready(_))
+                && self.reasons.get(&display.key) == Some(&Reason::Unavailable) {
+                // Drop an unavailable observation and any stale manual intent, never
+                // retry a write or release a WriteUnverified / external-change fence.
+                self.reasons.remove(&display.key);
+                if let Some(policy) = self.policies.get_mut(&display.key) { policy.follow(); }
+            }
         }
+    }
+
+    fn uncertain(&self, id: &str) -> bool {
+        let reason = self.reasons.get(id);
+        reason != Some(&Reason::WriteUnverified) && self.displays.iter().any(|d| d.key == id && match d.state {
+            Availability::Unavailable | Availability::Unsupported => true,
+            Availability::Ready(_) => reason == Some(&Reason::Unavailable),
+            Availability::HdrOff | Availability::Ambiguous => false,
+        })
     }
 
     fn operate(&mut self, paths: &native::Paths, request: Request) {
@@ -265,7 +291,7 @@ impl State {
                 if self.configuration.displays.values().all(|d| !d.manage) { return; }
                 self.discover();
             }
-            Request::Check => { self.discover(); return; }
+            Request::Check | Request::Recheck => { self.discover(); return; }
             Request::CheckOne(id) => {
                 if let Some(detail) = self.displays.iter_mut().find(|detail| detail.key == id) {
                     detail.state = hdr_preference_windows::read_current(&id);
@@ -507,6 +533,9 @@ pub(crate) struct Manager {
     playback_wake: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     inflight: Option<mpsc::Receiver<State>>,
     due: Option<Instant>,
+    recheck_at: Option<Instant>,
+    rechecks: usize,
+    retained_hotkey: Option<String>,
     hotkey_topology_dirty: bool,
     selected: Option<String>,
     rule_preference: Option<Preference>,
@@ -530,7 +559,13 @@ impl Manager {
         if !matches!(&request, Request::Tick) {
             let Some(next) = self.generation.checked_add(1) else { return false; };
             self.generation = next;
-            self.review_until = Some(Instant::now() + Duration::from_secs(600));
+            if !matches!(&request, Request::Recheck) {
+                self.review_until = Some(Instant::now() + Duration::from_secs(600));
+            }
+        }
+        if matches!(&request, Request::Check | Request::CheckOne(_)) {
+            self.rechecks = 0;
+            self.recheck_at = None;
         }
         let mut state = self.state.take().unwrap_or_default();
         #[cfg(feature = "developer-webhooks-transport")]
@@ -568,6 +603,39 @@ impl Manager {
         }
     }
 
+    fn received(&mut self, state: State, now: Instant) {
+        // Reserve only an already eligible binding for the same enrolled target.
+        // quick_menu and quick_action still require a fresh Ready observation.
+        self.retained_hotkey = self.quick_hotkey_target().filter(|&id|
+            state.configuration.quick_target() == Some(id) && state.uncertain(id)).map(str::to_owned);
+        let retry = state.configuration.displays.iter().any(|(id, d)| d.manage && match state.error.as_deref() {
+            Some(DISCOVERY_ERROR) => true,
+            None => state.uncertain(id),
+            _ => false,
+        });
+        if !retry {
+            self.rechecks = 0;
+            self.recheck_at = None;
+        } else if let Some(&delay) = RECHECK_SECONDS.get(self.rechecks) {
+            self.recheck_at.get_or_insert(now + Duration::from_secs(delay));
+        }
+        self.due = state.deadline().into_iter().chain(self.recheck_at).min();
+        self.state = Some(state);
+        self.inflight = None;
+        self.cached = None;
+    }
+
+    fn scheduled_request(&mut self, now: Instant) -> Request {
+        self.due = None;
+        if self.recheck_at.is_some_and(|at| at <= now) {
+            self.recheck_at = None;
+            self.rechecks += 1;
+            Request::Recheck
+        } else {
+            Request::Tick
+        }
+    }
+
     pub(crate) fn hotkey_topology_changed(&mut self) {
         if self.quick_menu().is_some() { self.hotkey_topology_dirty = true; }
     }
@@ -593,12 +661,7 @@ impl Manager {
         }
         if let Some(receiver) = &self.inflight {
             match receiver.try_recv() {
-                Ok(state) => {
-                    self.due = state.deadline();
-                    self.state = Some(state);
-                    self.inflight = None;
-                    self.cached = None;
-                }
+                Ok(state) => self.received(state, Instant::now()),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.inflight = None;
                     self.cached = None;
@@ -622,8 +685,8 @@ impl Manager {
         if let Some(due) = self.due {
             if !enabled { return; }
             if due <= Instant::now() {
-                self.due = None;
-                self.send(ctx, paths, Request::Tick);
+                let request = self.scheduled_request(Instant::now());
+                self.send(ctx, paths, request);
             } else {
                 ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
             }
@@ -669,7 +732,18 @@ impl Manager {
             .map(|state| (&state.configuration, &state.displays, &state.reasons))
             .or_else(|| self.cached.as_ref().map(|state| (&state.configuration, &state.displays, &state.reasons)))?;
         let target = configuration.quick_target()?;
-        quick_hotkey_eligible(target, displays, reasons).then_some(target)
+        (quick_hotkey_eligible(target, displays, reasons)
+            || self.retained_hotkey.as_deref() == Some(target)).then_some(target)
+    }
+
+    // A busy worker can temporarily hide the menu without invalidating the
+    // last verified display reading or its shortcut registration.
+    pub(crate) fn quick_hotkey_readback_verified(&self) -> bool {
+        let Some((configuration, displays, reasons)) = self.state.as_ref()
+            .map(|state| (&state.configuration, &state.displays, &state.reasons))
+            .or_else(|| self.cached.as_ref().map(|state| (&state.configuration, &state.displays, &state.reasons)))
+        else { return false; };
+        configuration.quick_target().is_some_and(|target| quick_hotkey_eligible(target, displays, reasons))
     }
 
     pub(crate) fn quick_menu(&self) -> Option<QuickMenu> {
@@ -684,6 +758,7 @@ impl Manager {
         let ready = !busy && target.is_some_and(|id| quick_hotkey_eligible(id, displays, reasons));
         let reason = if busy { "HDR is busy" }
             else if target.is_none() { "Choose a quick control display" }
+            else if self.recheck_at.is_some() && !ready { "Rechecking HDR availability" }
             else if !info.is_some_and(|item| matches!(item.state, Availability::Ready(_))) { "Display unavailable. Check HDR format in Monitors." }
             else if !ready { "HDR preference is not confirmed. Check the display in Monitors." }
             else { "" };
@@ -964,7 +1039,7 @@ impl Manager {
         state.loaded = true;
         state.displays = fixture.inspect();
         match request {
-            Request::Check | Request::CheckOne(_) => return,
+            Request::Check | Request::Recheck | Request::CheckOne(_) => return,
             Request::Configure(next) if next.validate() => state.configuration = next,
             Request::Configure(_) => return,
             Request::Override(id, mode) => {
@@ -1076,14 +1151,16 @@ impl Manager {
             ui.label("Check which displays support changing the Windows HDR format preference.");
             return;
         };
-        if let Some(error) = &state.error { ui.label(error); }
+        if self.recheck_at.is_some() { ui.label("Rechecking HDR availability. Your settings are saved."); }
+        else if let Some(error) = &state.error { ui.label(error); }
         if state.displays.is_empty() { return; }
-        if !state.displays.iter().any(|d| self.selected.as_ref() == Some(&d.key)) {
+        if self.selected.as_ref().is_none_or(|id| !state.configuration.displays.contains_key(id)
+            && !state.displays.iter().any(|d| d.key == *id)) {
             self.selected = state.displays.first().map(|d| d.key.clone());
         }
         fn display_label(detail: &DisplayInfo) -> &str { if detail.label.is_empty() { "Unnamed display" } else { &detail.label } }
         let selected_name = state.displays.iter().find(|d| self.selected.as_ref() == Some(&d.key))
-            .map(|d| display_label(d).to_owned()).unwrap_or_default();
+            .map(|d| display_label(d).to_owned()).unwrap_or_else(|| "Selected display disconnected".into());
         egui::ComboBox::from_label("HDR display").selected_text(selected_name).show_ui(ui, |ui| {
             for (index, d) in state.displays.iter().enumerate() {
                 ui.selectable_value(&mut self.selected, Some(d.key.clone()), format!("{} ({})", display_label(d), index + 1));
@@ -1097,7 +1174,7 @@ impl Manager {
         let enrolled = state.configuration.displays.get(id).cloned().unwrap_or_default();
         let observed_ready = match info.state {
             Availability::Ready(value) => { ui.label(format!("{} preference", value.label())); true }
-            Availability::Unavailable => { ui.label("This display is unavailable. Reconnect it, then check again."); false }
+            Availability::Unavailable => { ui.label("Windows could not verify this display."); false }
             Availability::HdrOff => { ui.label("HDR is off. Enable HDR in Windows, then check the display."); false }
             Availability::Unsupported => { ui.label("Windows or this display doesn't expose a supported HDR format preference."); false }
             Availability::Ambiguous => { ui.label("Windows reported this display more than once. No changes are safe."); false }
@@ -1177,10 +1254,12 @@ impl Manager {
         }
         // The cached snapshot remains authoritative until the owner confirms a save.
         let saved_rules = state.configuration.rules.iter().filter(|rule| rule.display == id).count();
-        crate::app::settings_view::counted_header(ui, "App rules", saved_rules).show(ui, |ui| {
+        crate::app::settings_view::counted_header(ui, "App rules", saved_rules).id_salt("hdr-app-rules").show(ui, |ui| {
             if pending { ui.disable(); }
             ui.label("Checks running apps every five seconds, even in the background or with radar paused. First match wins.");
-            if !enrolled.manage {
+            if saved_rules == 0 {
+                ui.label("No app rules for this display yet.");
+            } else if !enrolled.manage {
                 ui.label("Rules are saved but inactive. Enable Manage HDR format on this display.");
             } else if observed_ready && next.rules.iter().any(|r| r.enabled && r.display == id) {
                 match state.reasons.get(id) {
@@ -1278,6 +1357,52 @@ mod tests {
     }
 
     #[test]
+    fn app_rules_disclosures_are_independent_across_pages() {
+        use egui::accesskit::{Action, ActionRequest};
+        let temp = tempfile::tempdir().unwrap();
+        let paths = native::Paths::new(temp.path().join("unused"), temp.path().join("profile"), true);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut hdr = Manager::default();
+        hdr.simulation = Some(crate::hdr_simulation_panel::Fixture::default());
+        hdr.operate_fixture(Request::Bootstrap);
+        let mut oled = crate::oled::Controller::default();
+        let mut draw = |show_hdr: bool, events| {
+            let input = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO, egui::vec2(720., 1800.))), ..Default::default() };
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if show_hdr { hdr.view(ui, ctx, &paths, || None); }
+                    else { oled.panel(ui, &paths, &[], &Default::default(), false); }
+                });
+            });
+            let tree = out.platform_output.accesskit_update.unwrap();
+            let id = tree.nodes.iter().find(|(_, n)| n.label() == Some("App rules (0)")).unwrap().0;
+            let body = if show_hdr { "Checks running apps" } else { "Off wins." };
+            let open = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text().starts_with(body)));
+            (id, open)
+        };
+        for page in [false, true] {
+            let (id, open) = draw(page, vec![]);
+            assert!(!open);
+            draw(page, vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Focus, target: id, data: None })]);
+            let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None,
+                pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+            assert!(draw(page, vec![enter(true)]).1);
+            assert!(!draw(!page, vec![enter(false)]).1);
+            assert_eq!(draw(page, vec![]), (id, true));
+            draw(page, vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Focus, target: id, data: None })]);
+            assert!(!draw(page, vec![enter(true)]).1);
+            draw(page, vec![enter(false)]);
+        }
+        assert!(!paths.root.exists());
+    }
+
+    #[test]
     fn configured_count_uses_committed_hdr_scope_and_keeps_disclosure_focus() {
         use egui::accesskit::{Action, ActionRequest};
         let temp = tempfile::tempdir().unwrap();
@@ -1312,6 +1437,11 @@ mod tests {
             let id = tree.nodes.iter().find(|(_, n)| n.label() == Some(title.as_str())).unwrap().0;
             assert_eq!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
                 if t.galley.text().starts_with("Checks running apps"))), open);
+            let inactive = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text().starts_with("Rules are saved but inactive")));
+            assert_eq!(inactive, open && count > 0 && m.selected.as_ref() != Some(&a));
+            assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text() == "No app rules for this display yet.")), open && count == 0);
             #[cfg(pressense_hdr_playback)]
             if m.selected.as_ref() == Some(&a) {
                 let (_, players) = tree.nodes.iter().find(|(_, n)| n.label() ==
@@ -1338,6 +1468,10 @@ mod tests {
         assert_eq!(draw(&mut manager, vec![], 2, true), (id, id));
         manager.selected = Some(b);
         assert_eq!(draw(&mut manager, vec![], 1, true), (id, id));
+        let state = manager.state.as_mut().unwrap();
+        state.displays[1].state = Availability::Unavailable;
+        state.configuration.rules.retain(|r| r.display == a);
+        assert_eq!(draw(&mut manager, vec![], 0, true), (id, id));
         assert!(!paths.root.exists());
     }
 
@@ -1702,4 +1836,58 @@ fn hdr_simulated_quick_action_only_flips_the_named_output_and_emits_manual_event
     assert!(manager.quick_action(&ctx,&paths,true,None));
     assert_eq!(manager.state.as_ref().unwrap().displays[0].state,before[0].state);
     assert!(!paths.root.join(NAME).exists());
+}
+
+#[test]
+fn hdr_transient_readback_keeps_identity_and_binding_but_never_arms_a_cached_write() {
+    let id = r"\\?\display#a#output#guid";
+    let panel = |state| DisplayInfo { key: id.into(), label: "OLED".into(), state };
+    let ready = || panel(Availability::Ready(Preference::Hdr10));
+    let mut m = Manager { selected: Some(id.into()), ..Manager::default() };
+    let mut state = State { loaded: true, displays: vec![ready()], ..State::default() };
+    state.configuration.displays.insert(id.into(), DisplaySettings { manage: true, playback: false });
+    state.configuration.quick_display = Some(id.into());
+    let settings = serde_json::to_vec(&state.configuration).unwrap();
+    m.state = Some(state);
+    let mut now = Instant::now();
+    let receive = |m: &mut Manager, result, now| {
+        let mut state = m.state.take().unwrap();
+        m.cached = Some(View::from(&state));
+        state.error = None;
+        state.install_readback(result);
+        m.received(state, now);
+    };
+    receive(&mut m, None, now);
+    for delay in [1, 4, 15, 40] {
+        assert_eq!(m.quick_hotkey_target(), Some(id));
+        assert_eq!(m.quick_menu().unwrap().label, "OLED");
+        assert!(!m.quick_menu().unwrap().ready && !m.state.as_ref().unwrap().ready(id));
+        assert_eq!(m.selected.as_deref(), Some(id));
+        now += Duration::from_secs(delay);
+        assert_eq!(m.due, Some(now));
+        assert!(matches!(m.scheduled_request(now), Request::Recheck));
+        receive(&mut m, Some(vec![panel(Availability::Unsupported)]), now);
+    }
+    assert!(m.due.is_none());
+    m.state.as_mut().unwrap().reasons.insert(id.into(), Reason::Unavailable);
+    receive(&mut m, Some(vec![ready()]), now);
+    assert!(m.quick_menu().unwrap().ready && m.due.is_none());
+    assert_eq!(m.quick_hotkey_target(), Some(id));
+    assert_eq!(serde_json::to_vec(&m.state.as_ref().unwrap().configuration).unwrap(), settings);
+
+    for status in [Availability::HdrOff, Availability::Ambiguous] {
+        receive(&mut m, Some(vec![panel(status)]), now);
+        assert!(m.quick_hotkey_target().is_none() && m.due.is_none());
+    }
+    receive(&mut m, Some(vec![ready()]), now);
+    receive(&mut m, None, now);
+    assert!(m.due.is_some());
+    receive(&mut m, Some(vec![DisplayInfo { key: "replacement".into(), ..ready() }]), now);
+    assert!(m.quick_hotkey_target().is_none() && !m.quick_menu().unwrap().ready);
+    assert_eq!(m.state.as_ref().unwrap().configuration.quick_target(), Some(id));
+    receive(&mut m, None, now);
+    assert!(m.quick_hotkey_target().is_none());
+    m.state.as_mut().unwrap().reasons.insert(id.into(), Reason::WriteUnverified);
+    receive(&mut m, Some(vec![ready()]), now);
+    assert!(m.quick_hotkey_target().is_none() && !m.quick_menu().unwrap().ready);
 }

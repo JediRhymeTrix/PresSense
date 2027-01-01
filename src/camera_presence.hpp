@@ -65,6 +65,7 @@ public:
     void cancel();
     std::optional<Millis> deadline() const { return deadline_; }
     bool active() const { return phase_.has_value(); }
+    bool cooling_down(Millis now) const { return now < next_capture_; }
     std::optional<CameraPhase> capturing_phase() const { return capturing_ ? phase_ : std::nullopt; }
 
 private:

@@ -44,9 +44,12 @@ func userMain() error {
 	}
 	lock, err := userLock(root)
 	if err != nil {
-		return fmt.Errorf("another PresSense pilot is running")
+		return fmt.Errorf("another PresSense session is running")
 	}
 	defer windows.CloseHandle(lock)
+	if len(os.Args) > 2 {
+		return denied
+	}
 	var install, trial, background bool
 	for _, arg := range os.Args[1:] {
 		switch arg {
@@ -80,31 +83,20 @@ func userMain() error {
 	if err = userDir(filepath.Join(root, "versions")); err != nil {
 		return err
 	}
-	engine := userEngine{root: root, rollbackOnce: trial, fetch: userFetch, background: background}
+	engine := userEngine{root: root, rollbackOnce: trial, discover: userDiscover, background: background}
 	if install {
 		if _, err = os.Lstat(filepath.Join(root, "active.json")); !os.IsNotExist(err) {
 			return fmt.Errorf("this installation already exists")
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		p, err := userFetch(ctx, userSeedTag)
-		if err != nil {
+		if err = engine.install(ctx); err != nil {
 			return err
 		}
-		first, err := userStage(root, p)
-		if err != nil {
-			return err
-		}
-		file, err := userHold(start, first.Version.Images["pressense-launcher.exe"])
-		if err != nil {
-			return fmt.Errorf("launcher does not match the signed installation package")
-		}
-		file.Close()
-		if err = engine.receipt("verified-installation", first.Version, ""); err != nil {
-			return err
-		}
-		if err = userSave(root, "active.json", first); err != nil {
-			return err
+		// Explicit installation is preparation only. Keep the profile closed
+		// until the operator has transferred and checked the saved settings.
+		if len(os.Args) == 2 && os.Args[1] == "--install" {
+			return nil
 		}
 	}
 	return engine.run()
