@@ -736,6 +736,16 @@ impl Manager {
             || self.retained_hotkey.as_deref() == Some(target)).then_some(target)
     }
 
+    // A busy worker can temporarily hide the menu without invalidating the
+    // last verified display reading or its shortcut registration.
+    pub(crate) fn quick_hotkey_readback_verified(&self) -> bool {
+        let Some((configuration, displays, reasons)) = self.state.as_ref()
+            .map(|state| (&state.configuration, &state.displays, &state.reasons))
+            .or_else(|| self.cached.as_ref().map(|state| (&state.configuration, &state.displays, &state.reasons)))
+        else { return false; };
+        configuration.quick_target().is_some_and(|target| quick_hotkey_eligible(target, displays, reasons))
+    }
+
     pub(crate) fn quick_menu(&self) -> Option<QuickMenu> {
         let (configuration, displays, reasons) = self.state.as_ref()
             .map(|state| (&state.configuration, &state.displays, &state.reasons))

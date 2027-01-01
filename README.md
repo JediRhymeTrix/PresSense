@@ -59,7 +59,7 @@ Choose `--portable ./profile` to store settings beside the extracted app and dis
 | **Keep reading without moving the mouse** | [Keep the display awake](docs/presence-actions.md) during presence. On Windows and macOS, separately choose delayed lock after absence. macOS needs Accessibility permission for the agent. Signing back in stays with the OS. |
 | **Choose which displays respond** | Configure [groups](docs/display-groups.md) and preview optional [transitions](docs/animation-presets.md) per screen. New profiles start with animations off. A partial selection leaves display power with the OS. |
 | **Share a monitor between computers** | [Name your inputs](docs/monitor-inputs.md) and switch from the tray, menu bar or a shortcut using Windows DDC/CI or macOS BetterDisplay Shortcuts. |
-| **Check a detection** | Add [local camera checks](docs/camera-presence.md) on Windows 11 x64, macOS or Plasma Wayland x64. A clear no-person result blocks radar-triggered wake until a fresh absence and return. |
+| **Check a detection** | Add [local camera checks](docs/camera-presence.md) on Windows 11 x64, macOS or Plasma Wayland x64. A clear no-person result vetoes that wake attempt. A later fresh eligible return can retry after camera cooldown, but needs a positive person verdict. |
 | **Connect your own tools** | Use the [CLI or local MCP](docs/cli.md) with read-only MCP access by default. In supported Windows builds, choose [Developer Events](docs/developer-events.md) readers and outbound webhooks separately. |
 
 ## Notifications

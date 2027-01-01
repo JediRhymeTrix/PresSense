@@ -1452,10 +1452,10 @@ impl Desktop {
 
     #[cfg(windows)]
     fn sync_hdr_hotkey(&mut self, ctx: &egui::Context) -> bool {
-        let ready = self.hdr_format.quick_menu().is_some_and(|menu| menu.ready);
+        let verified = self.hdr_format.quick_hotkey_readback_verified();
         let target = (!self.closing && !self.input_demo && self.replay.is_none())
             .then(|| self.hdr_format.quick_hotkey_target()).flatten();
-        if !self.hdr_hotkey_scope.sync(target, ready) { return false; }
+        if !self.hdr_hotkey_scope.sync(target, verified) { return false; }
         // A topology change cannot activate unsaved shortcut edits.
         let keys = inputs::bindings(&self.saved_prefs.shortcuts, &self.input_targets);
         self.replace_shortcuts(keys, self.input_epoch, ctx);
@@ -10686,13 +10686,13 @@ struct HdrHotkeyScope {
 
 #[cfg(windows)]
 impl HdrHotkeyScope {
-    fn sync(&mut self, target: Option<&str>, ready: bool) -> bool {
-        if !ready && self.epoch.is_some() { self.unverified = true; }
-        if target == self.target.as_deref() && (!ready || !self.unverified) { return false; }
+    fn sync(&mut self, target: Option<&str>, verified: bool) -> bool {
+        if !verified && self.epoch.is_some() { self.unverified = true; }
+        if target == self.target.as_deref() && (!verified || !self.unverified) { return false; }
         self.target = target.map(str::to_owned);
         self.epoch = target.and_then(|_| self.serial.checked_add(1));
         if let Some(epoch) = self.epoch { self.serial = epoch; }
-        self.unverified = !ready && self.epoch.is_some();
+        self.unverified = !verified && self.epoch.is_some();
         true
     }
 
@@ -10740,6 +10740,20 @@ fn hdr_hotkey_queued_during_unverified_readback_cannot_replay_after_recovery() {
     assert!(!scope.accepts(old), "queued old press cannot execute after recovery");
     assert!(scope.accepts(current));
     assert!(!scope.sync(Some("A"), true), "idle repaint does not rotate the binding");
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn hdr_hotkey_worker_busy_keeps_verified_registration_epoch() {
+    let mut scope = HdrHotkeyScope::default();
+    assert!(scope.sync(Some("A"), true));
+    let epoch = scope.epoch().unwrap();
+    for _ in 0..100 {
+        // The menu can be busy while the cached display readback stays valid.
+        assert!(!scope.sync(Some("A"), true));
+        assert_eq!(scope.epoch(), Some(epoch));
+    }
+    assert!(scope.accepts(epoch));
 }
 
 #[cfg(all(test, windows, feature = "verified-app-updates"))]

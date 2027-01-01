@@ -46,9 +46,9 @@ While monitoring, Windows **Off** can start a wake check in any away mode, inclu
 
 A trusted nonsecure saver may close before Windows reports Off. PresSense can request wake once while closing it.
 
-Some panels can go dark while Windows still reports On or Dim. In any away mode, including **OS idle**, a confirmed Away followed by a fresh, held Return can request display wake once. No saver has to run. PresSense checks the bound radar, unchanged input, the unlocked local desktop, the full display selection and the configured Return camera policy. If PresSense started a saver that has since exited, the same nonsecure saver configuration must still be verifiable. Staying Present alone issues no requests on this path.
+Some panels can go dark while Windows still reports On or Dim. In any away mode, including **OS idle**, a confirmed Away followed by a fresh, held Return can request display wake. No saver has to run. PresSense checks the bound radar, unchanged input, the unlocked local desktop, the full display selection and the configured Return camera policy. If PresSense started a saver that has since exited, the same nonsecure saver configuration must still be verifiable. Staying Present alone issues no requests on this path.
 
-If Windows accepts either inferred request, a delayed Off cannot trigger a duplicate on the same return. If the request fails, a later Off and new qualifying radar reports can still trigger the ordinary wake check.
+After a rejected or failed request, a later fresh eligible radar return can retry within the bounded wake rate without a full new Away. After an accepted request, a fresh eligible return needs an independently renewed Windows Off before another attempt; confirmed On suppresses repeats. A camera veto still requires cooldown and a positive new verdict. These checks do not guarantee that a panel lit when Windows accepted a request.
 
 Immediately before requesting session wake, PresSense checks the active local console and re-enumerates the original selection. A matching locked session may wake to Windows sign-in. A clone, replacement, split, newly added output, failed enumeration or console handoff cancels that recovery. Use ordinary input after a blocked wake. Windows has no atomic check-and-wake operation, so a simultaneous hotplug remains an attended test.
 
