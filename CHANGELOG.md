@@ -2,8 +2,8 @@
 
 ## v0.2.0-beta.1
 
-- Keep Windows HDR app rules active after a manual Dolby Vision or HDR10 change. A later matching rule or opted-in playback change can take control again, and Windows Managed restores the preference PresSense originally observed when ownership can still be verified.
-- Requalify a Windows display wake after a fresh eligible radar return and renewed independent Off evidence when an earlier native request was rejected or the display remained off. Retain the existing lock, camera, freshness and request safeguards.
+- Keep Windows HDR app rules active after a manual Dolby Vision or HDR10 change. A later matching rule or opted-in playback change can take control again. **Following Windows** is the status for the original preference, while **Follow automation** clears a manual choice. PresSense restores that original preference only while it can verify ownership.
+- Requalify a rejected Windows display wake request on fresh eligible radar evidence. After an accepted request, require renewed independent Off evidence before retrying if the display remains dark. Retain the existing lock, camera, freshness and request safeguards.
 - Clarify independent OLED and HDR app-rule disclosures, show meaningful radar gate names, and count applicable saved HDR rules, including a zero state. Keep settings search and the compact About section.
 - Select strictly newer, signed managed Beta updates by their explicit channel and semantic version. The first move from signed Alpha.19.1 to Beta uses the separately verified one-time installation procedure.
 - Refresh bundled setup, compatibility, HDR, diagnostics and release guidance for the supported Windows, macOS and KDE Plasma Wayland surfaces. Features and hardware requirements vary by platform.
